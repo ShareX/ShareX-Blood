@@ -1,0 +1,296 @@
+/// Pure multi-line UTF-8 text editor for the QR Code window.
+/// Preserves `\n` and `\r\n` verbatim so editing pasted or scanned multi-line QR text never
+/// flattens line breaks. All cursor and selection offsets are UTF-8 byte offsets aligned to
+/// extended grapheme cluster boundaries via `ui.doc.boundary`.
+namespace qr_code.window
+
+pub const EDITOR_VISIBLE_LINES: u64 = 5u64
+pub const EDITOR_LINE_H: f32 = 17.0
+pub const EDITOR_PAD_X: f32 = 8.0
+pub const EDITOR_PAD_Y: f32 = 6.0
+
+@derive(Copy, Eq)
+pub struct LineSpan {
+    /// Byte offset where this line starts (inclusive).
+    pub start: u64
+    /// Byte offset of the line break (`\r` or `\n`) or end of text (exclusive).
+    pub display_end: u64
+    /// Byte offset where the next line starts (equals `text.len` for the final line).
+    pub next_start: u64
+}
+
+pub struct MultiLineEditor {
+    pub value: str = ""
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+    pub scroll_line: u64 = 0u64
+    pub focused: bool = false
+}
+
+pub fn MultiLineEditor.new(text: str) -> MultiLineEditor {
+    let e = MultiLineEditor {}
+    e.set(text)
+    e
+}
+
+pub fn MultiLineEditor.set(mut e: MultiLineEditor, text: str) {
+    e.value = text.clone()
+    e.anchor = e.value.len
+    e.caret = e.value.len
+    e.scroll_line = 0u64
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+pub fn MultiLineEditor.sel_start(e: MultiLineEditor) -> u64 {
+    if e.anchor < e.caret { e.anchor } else { e.caret }
+}
+
+pub fn MultiLineEditor.sel_end(e: MultiLineEditor) -> u64 {
+    if e.anchor > e.caret { e.anchor } else { e.caret }
+}
+
+pub fn MultiLineEditor.has_selection(e: MultiLineEditor) -> bool {
+    e.anchor != e.caret
+}
+
+pub fn MultiLineEditor.selected_text(e: MultiLineEditor) -> str {
+    let lo = e.sel_start()
+    let hi = e.sel_end()
+    if lo >= hi || hi > e.value.len { "" } else { e.value[lo..hi].clone() }
+}
+
+pub fn MultiLineEditor.select_all(mut e: MultiLineEditor) {
+    e.anchor = 0u64
+    e.caret = e.value.len
+}
+
+pub fn MultiLineEditor.lines(e: MultiLineEditor) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = Vec.new()
+    let s = e.value
+    let n = s.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            let next = if i + 1u64 < n && s.byte(i + 1u64) == '\n' { i + 2u64 } else { i + 1u64 }
+            out.push(LineSpan { start, display_end: i, next_start: next })
+            start = next
+            i = next
+        } else if b == '\n' {
+            let next = i + 1u64
+            out.push(LineSpan { start, display_end: i, next_start: next })
+            start = next
+            i = next
+        } else {
+            i = i + 1u64
+        }
+    }
+    out.push(LineSpan { start, display_end: n, next_start: n })
+    out
+}
+
+pub fn MultiLineEditor.replace_range(mut e: MultiLineEditor, lo: u64, hi: u64, insert: str) {
+    let a = if lo > e.value.len { e.value.len } else { lo }
+    let b = if hi > e.value.len { e.value.len } else { hi }
+    let (start, end) = if a <= b { (a, b) } else { (b, a) }
+    let buf = std.bytes.Bytes.with_capacity(e.value.len - (end - start) + insert.len)
+    let orig = std.bytes.of_str(e.value).view_of()
+    if start > 0u64 {
+        buf.push_bytes(orig[0u64..start])
+    }
+    if insert.len > 0u64 {
+        buf.push_bytes(std.bytes.of_str(insert).view_of())
+    }
+    if end < orig.len() {
+        buf.push_bytes(orig[end..orig.len()])
+    }
+    e.value = std.text.from_utf8_lossy(buf.view_of())
+    let pos = start + insert.len
+    e.anchor = pos
+    e.caret = pos
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+pub fn MultiLineEditor.insert_text(mut e: MultiLineEditor, text: str) {
+    if text.len == 0u64 { return }
+    let lo = e.sel_start()
+    let hi = e.sel_end()
+    e.replace_range(lo, hi, text)
+}
+
+pub fn MultiLineEditor.insert_newline(mut e: MultiLineEditor) {
+    e.insert_text("\n")
+}
+
+pub fn MultiLineEditor.backspace(mut e: MultiLineEditor) {
+    if e.has_selection() {
+        let lo = e.sel_start()
+        let hi = e.sel_end()
+        e.replace_range(lo, hi, "")
+        return
+    }
+    if e.caret == 0u64 { return }
+    let prev = ui.doc.boundary(e.value, e.caret - 1u64, .Before)
+    e.replace_range(prev, e.caret, "")
+}
+
+pub fn MultiLineEditor.delete_forward(mut e: MultiLineEditor) {
+    if e.has_selection() {
+        let lo = e.sel_start()
+        let hi = e.sel_end()
+        e.replace_range(lo, hi, "")
+        return
+    }
+    if e.caret >= e.value.len { return }
+    let next = ui.doc.boundary(e.value, e.caret + 1u64, .After)
+    e.replace_range(e.caret, next, "")
+}
+
+priv fn place_caret(mut e: MultiLineEditor, pos: u64, extend: bool) {
+    let clamped = if pos > e.value.len { e.value.len } else { pos }
+    e.caret = clamped
+    if !extend { e.anchor = clamped }
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+pub fn MultiLineEditor.move_left(mut e: MultiLineEditor, extend: bool) {
+    if !extend && e.has_selection() {
+        place_caret(mut e, e.sel_start(), false)
+        return
+    }
+    if e.caret == 0u64 {
+        place_caret(mut e, 0u64, extend)
+        return
+    }
+    let prev = ui.doc.boundary(e.value, e.caret - 1u64, .Before)
+    place_caret(mut e, prev, extend)
+}
+
+pub fn MultiLineEditor.move_right(mut e: MultiLineEditor, extend: bool) {
+    if !extend && e.has_selection() {
+        place_caret(mut e, e.sel_end(), false)
+        return
+    }
+    if e.caret >= e.value.len {
+        place_caret(mut e, e.value.len, extend)
+        return
+    }
+    let next = ui.doc.boundary(e.value, e.caret + 1u64, .After)
+    place_caret(mut e, next, extend)
+}
+
+priv fn caret_line_and_col(spans: [LineSpan], text: str, caret: u64) -> (u64, u64) {
+    let row: u64 = 0u64
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let is_last = i + 1u64 == spans.len()
+        if caret >= sp.start && (caret <= sp.display_end || (is_last && caret <= sp.next_start)) {
+            row = i
+            break
+        }
+        if caret >= sp.next_start {
+            row = i + 1u64
+        }
+    }
+    if row >= spans.len() { row = spans.len() - 1u64 }
+    let sp = spans[row]
+    let col: u64 = 0u64
+    let p = sp.start
+    while p < caret && p < sp.display_end {
+        let nxt = ui.doc.boundary(text, p + 1u64, .After)
+        if nxt <= p { break }
+        p = nxt
+        col = col + 1u64
+    }
+    (row, col)
+}
+
+priv fn offset_at_line_col(sp: LineSpan, text: str, target_col: u64) -> u64 {
+    let p = sp.start
+    let col: u64 = 0u64
+    while col < target_col && p < sp.display_end {
+        let nxt = ui.doc.boundary(text, p + 1u64, .After)
+        if nxt <= p || nxt > sp.display_end { break }
+        p = nxt
+        col = col + 1u64
+    }
+    p
+}
+
+pub fn MultiLineEditor.move_home(mut e: MultiLineEditor, extend: bool) {
+    let spans = e.lines()
+    let (row, _) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    place_caret(mut e, spans[row].start, extend)
+}
+
+pub fn MultiLineEditor.move_end(mut e: MultiLineEditor, extend: bool) {
+    let spans = e.lines()
+    let (row, _) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    place_caret(mut e, spans[row].display_end, extend)
+}
+
+pub fn MultiLineEditor.move_up(mut e: MultiLineEditor, extend: bool) {
+    let spans = e.lines()
+    let (row, col) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    if row == 0u64 {
+        place_caret(mut e, 0u64, extend)
+    } else {
+        place_caret(mut e, offset_at_line_col(spans[row - 1u64], e.value, col), extend)
+    }
+}
+
+pub fn MultiLineEditor.move_down(mut e: MultiLineEditor, extend: bool) {
+    let spans = e.lines()
+    let (row, col) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    if row + 1u64 >= spans.len() {
+        place_caret(mut e, e.value.len, extend)
+    } else {
+        place_caret(mut e, offset_at_line_col(spans[row + 1u64], e.value, col), extend)
+    }
+}
+
+pub fn MultiLineEditor.click_at(mut e: MultiLineEditor, x: f32, y: f32, char_w: f32) {
+    e.focused = true
+    let spans = e.lines()
+    let rel_y = y - EDITOR_PAD_Y
+    let line_off: u64 = if rel_y <= 0.0 { 0u64 } else { (rel_y / EDITOR_LINE_H).to_u64() }
+    let row = e.scroll_line + line_off
+    let clamped_row = if row >= spans.len() { spans.len() - 1u64 } else { row }
+    let rel_x = x - EDITOR_PAD_X
+    let step = if char_w > 1.0 { char_w } else { 7.0 }
+    let col: u64 = if rel_x <= 0.0 { 0u64 } else { ((rel_x + step * 0.5) / step).to_u64() }
+    let pos = offset_at_line_col(spans[clamped_row], e.value, col)
+    e.anchor = pos
+    e.caret = pos
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+pub fn MultiLineEditor.caret_line_index(e: MultiLineEditor) -> u64 {
+    let spans = e.lines()
+    let (row, _) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    row
+}
+
+pub fn MultiLineEditor.ensure_caret_visible(mut e: MultiLineEditor, visible_lines: u64) {
+    let spans = e.lines()
+    let total = spans.len()
+    let (row, _) = caret_line_and_col(spans.view_of(), e.value, e.caret)
+    if row < e.scroll_line {
+        e.scroll_line = row
+    } else if visible_lines > 0u64 && row >= e.scroll_line + visible_lines {
+        e.scroll_line = row + 1u64 - visible_lines
+    }
+    e.scroll_line = clamp_editor_scroll(e.scroll_line, total, visible_lines)
+}
+
+pub fn MultiLineEditor.scroll_by(mut e: MultiLineEditor, delta: i64, visible_lines: u64) {
+    let total = e.lines().len()
+    let next: i64 = e.scroll_line.to_i64() + delta
+    let wanted: u64 = if next < 0i64 { 0u64 } else { next.to_u64() }
+    e.scroll_line = clamp_editor_scroll(wanted, total, visible_lines)
+}
+
+pub fn clamp_editor_scroll(scroll: u64, total: u64, visible: u64) -> u64 {
+    if total <= visible { 0u64 } else { std.num.min<u64>(scroll, total - visible) }
+}

@@ -1,0 +1,400 @@
+/// Unit, Canary golden parity, CLI, `--job`, and headless window tests for `qr-code`.
+namespace qr_code
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len * count)
+    for _ in 0..count { out.push_str(s) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn assert_matrix_matches_canary(fixture: str, text: str, size: u32, exp_ver: u32, exp_mod: u32, exp_mask: u32) needs { std.sys.Fs } {
+    let (mat, img) = try {
+        qr.generate(text, size)?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert mat.version == exp_ver
+    assert mat.modules == exp_mod
+    assert mat.mask == exp_mask
+
+    let png_bytes = try {
+        std.sys.Fs.read("fixtures/qr-code/$fixture.png")?
+    } catch {
+        _ => { assert false; return }
+    }
+    let expected_img = try {
+        image.decode(png_bytes.view_of(), image.Caps.default())?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert img.w == expected_img.w && img.h == expected_img.h
+
+    let got_px = img.pixels.view_of()
+    let exp_px = expected_img.pixels.view_of()
+    assert got_px.len() == exp_px.len()
+    let diffs: u64 = 0u64
+    for i in 0..got_px.len() {
+        if got_px[i] != exp_px[i] {
+            diffs = diffs + 1u64
+        }
+    }
+    assert diffs == 0u64
+}
+
+priv fn scan_fixture(file: str) -> Vec<str> needs { std.sys.Fs } {
+    let img = try {
+        qr.load_image_file(std.path.OsPath.from_str("fixtures/qr-code/$file"))?
+    } catch {
+        _ => { assert false; return Vec.new() }
+    }
+    qr.scan(img)
+}
+
+test "content limit matches Canary (2952 UTF-8 bytes)" {
+    assert !qr.check_content("")
+    assert qr.check_content(repeat_str("a", 2952u64))
+    assert !qr.check_content(repeat_str("a", 2953u64))
+    // Bytes of UTF-8, not characters: 1477 * 2 = 2954 > 2952.
+    assert !qr.check_content(repeat_str("é", 1477u64))
+    assert qr.check_content(repeat_str("é", 1476u64))
+}
+
+test "suggested file name and SVG match Canary" {
+    assert qr.suggested_file_name("https://getsharex.com/a?b") == "https___getsharex.com_a_b.png"
+    assert qr.suggested_file_name("   ") == "qr-code.png"
+    assert qr.suggested_file_name(repeat_str("x", 100u64)).len == 84u64
+    let (_, img) = try { qr.generate("hi", 64u32)? } catch { _ => { assert false; return } }
+    let s = qr.svg_of_image(img)
+    assert s.starts_with("<svg") && s.ends_with("</svg>")
+    assert s.contains("fill=\"#000000\"")
+}
+
+test "Reed-Solomon round-trip corrects errors" {
+    let gf = qr.gf_new()
+    let data: Vec<u8> = Vec.new()
+    for i in 0..19u8 { data.push(i * 3u8 + 7u8) }
+    let ec = qr.rs_encode(gf, data.view_of(), 7u64)
+    let cw: Vec<u8> = Vec.new()
+    for i in 0..data.len() { cw.push(data[i]) }
+    for i in 0..ec.len() { cw.push(ec[i]) }
+    // Corrupt 3 bytes (max for 7 EC bytes is floor(7/2) = 3).
+    cw[2] = cw[2] ^ 0xa5u8
+    cw[11] = cw[11] ^ 0x5au8
+    cw[22] = cw[22] ^ 0xffu8
+    assert qr.rs_decode(gf, mut cw, 7u64)
+    for i in 0..19u64 {
+        assert cw[i] == data[i]
+    }
+}
+
+test "generate matches Canary pixels byte-for-byte on all golden fixtures" {
+    provide { std.sys.SystemFs } {
+        assert_matrix_matches_canary("numeric_short", "1234567890", 200u32, 1u32, 21u32, 0u32)
+        assert_matrix_matches_canary("alpha_short", "HELLO WORLD 42", 200u32, 1u32, 21u32, 0u32)
+        assert_matrix_matches_canary("url_sharex", "https://getsharex.com", 200u32, 2u32, 25u32, 3u32)
+        assert_matrix_matches_canary("hello_small", "hi", 64u32, 1u32, 21u32, 7u32)
+        assert_matrix_matches_canary("hello_tiny_expand", "hi", 10u32, 1u32, 21u32, 7u32)
+        assert_matrix_matches_canary("unicode", "ShareX ✓ 日本", 240u32, 2u32, 25u32, 2u32)
+        assert_matrix_matches_canary("max_ascii_2952", repeat_str("a", 2952u64), 400u32, 40u32, 177u32, 1u32)
+    }
+}
+
+test "scan matches Canary on normal, inverted, rotated, blank, and multi fixtures" {
+    provide { std.sys.SystemFs } {
+        let url = scan_fixture("url_sharex.png")
+        assert url.len() == 1u64 && url[0] == "https://getsharex.com"
+
+        let num = scan_fixture("numeric_short.png")
+        assert num.len() == 1u64 && num[0] == "1234567890"
+
+        let alpha = scan_fixture("alpha_short.png")
+        assert alpha.len() == 1u64 && alpha[0] == "HELLO WORLD 42"
+
+        let uni = scan_fixture("unicode.png")
+        assert uni.len() == 1u64 && uni[0] == "ShareX ✓ 日本"
+
+        let max_res = scan_fixture("max_ascii_2952.png")
+        assert max_res.len() == 1u64 && max_res[0] == repeat_str("a", 2952u64)
+
+        let inv = scan_fixture("inverted_unicode.png")
+        assert inv.len() == 1u64 && inv[0] == "ShareX ✓ 日本"
+
+        let rot90 = scan_fixture("rotated_90.png")
+        assert rot90.len() == 1u64 && rot90[0] == "Rotated QR 90"
+
+        let rot180 = scan_fixture("rotated_180.png")
+        assert rot180.len() == 1u64 && rot180[0] == "Rotated QR 90"
+
+        let rot45 = scan_fixture("rotated_45.png")
+        assert rot45.len() == 1u64 && rot45[0] == "ANGLE-45"
+
+        let blank = scan_fixture("blank.png")
+        assert blank.len() == 0u64
+
+        let multi = scan_fixture("multi_two.png")
+        assert multi.len() == 2u64 && multi[0] == "FIRST-QR" && multi[1] == "SECOND-QR"
+    }
+}
+
+test "round-trip across PNG, JPEG, and BMP encoders" {
+    let (_, img) = try { qr.generate("RoundTrip-123", 240u32)? } catch { _ => { assert false; return } }
+    let png = try { qr.encode_image_bytes(img, .Png)? } catch { _ => { assert false; return } }
+    let jpg = try { qr.encode_image_bytes(img, .Jpeg)? } catch { _ => { assert false; return } }
+    let bmp = try { qr.encode_image_bytes(img, .Bmp)? } catch { _ => { assert false; return } }
+
+    let d_png = try { image.decode(png.view_of(), image.Caps.default())? } catch { _ => { assert false; return } }
+    let d_jpg = try { image.decode(jpg.view_of(), image.Caps.default())? } catch { _ => { assert false; return } }
+    let d_bmp = try { image.decode(bmp.view_of(), image.Caps.default())? } catch { _ => { assert false; return } }
+
+    assert qr.scan(d_png).len() == 1u64 && qr.scan(d_png)[0] == "RoundTrip-123"
+    assert qr.scan(d_jpg).len() == 1u64 && qr.scan(d_jpg)[0] == "RoundTrip-123"
+    assert qr.scan(d_bmp).len() == 1u64 && qr.scan(d_bmp)[0] == "RoundTrip-123"
+}
+
+test "damaged and empty image bytes never crash" {
+    let bad: Vec<u8> = Vec.new()
+    bad.push(0x89u8); bad.push(0x50u8); bad.push(0x4eu8); bad.push(0x47u8)
+    let ok = try {
+        let _ = image.decode(bad.view_of(), image.Caps.default())?
+        true
+    } catch {
+        image.Error.Malformed => false
+        image.Error.Unsupported => false
+        image.Error.PixelLimit { .. } => false
+    }
+    assert !ok
+    let empty_img = image.Image { w: 0u32, h: 0u32, pixels: Vec.new() }
+    assert qr.scan(empty_img).len() == 0u64
+}
+
+test "window draws cleanly in dark, light, compact, and modal states" {
+    let s = window.initial_state(
+        std.path.OsPath.from_str("/tmp"),
+        qr.Settings {},
+        std.path.OsPath.from_str("/tmp"),
+    )
+    s.content_editor.set("https://getsharex.com")
+    window.regenerate_state(mut s)
+    assert s.matrix is .Some(_)
+
+    let scene = ui.Scene.open<window.Msg>(4096u64, 960.0, 640.0)
+    window.draw_window(s, mut scene.draft)
+    s.theme = .Light
+    window.draw_window(s, mut scene.draft)
+    s.viewport_w = 740.0
+    s.active_pane = .Preview
+    window.draw_window(s, mut scene.draft)
+    s.browser_mode = .SaveFile
+    window.draw_window(s, mut scene.draft)
+    s.confirm_replace = .Some(std.path.OsPath.from_str("/tmp/existing.png"))
+    window.draw_window(s, mut scene.draft)
+}
+
+test "version 40 preview image preserves every single module with zero canvas truncation" {
+    let payload = repeat_str("a", 2952u64)
+    let mat = try { qr.encode_matrix(payload)? } catch { _ => { assert false; return } }
+    assert mat.version == 40u32 && mat.modules == 177u32
+
+    let img = window.preview_image_for_matrix(mat)
+    let qr_w = mat.modules + qr.DEFAULT_MARGIN * 2u32
+    assert img.w == img.h && img.w >= qr_w
+    let mult = img.w / qr_w
+    assert mult >= 3u32
+    let pad = (img.w - mat.modules * mult) / 2u32
+    let px = img.pixels.view_of()
+
+    // Check quiet zone border pixels are white.
+    assert px[0u64] == 255u8 && px[1u64] == 255u8 && px[2u64] == 255u8
+    let last_off = ((img.h - 1u32).to_u64() * img.w.to_u64() + (img.w - 1u32).to_u64()) * 4u64
+    assert px[last_off] == 255u8 && px[last_off + 1u64] == 255u8 && px[last_off + 2u64] == 255u8
+
+    // Verify every single one of the 177 x 177 = 31,329 modules matches the encoder.
+    for my in 0..mat.modules {
+        let sy = pad + my * mult + mult / 2u32
+        for mx in 0..mat.modules {
+            let sx = pad + mx * mult + mult / 2u32
+            let off = (sy.to_u64() * img.w.to_u64() + sx.to_u64()) * 4u64
+            let is_dark = px[off] == 0u8
+            assert is_dark == mat.get(mx, my)
+        }
+    }
+
+    // The preview image itself decodes cleanly back to the full 2952-byte payload.
+    let scanned = qr.scan(img)
+    assert scanned.len() == 1u64 && scanned[0] == payload
+
+    // With an uploaded preview ImageId, draw_window emits one image node and adds zero canvases
+    // beyond the baseline title-strip blood drop icon.
+    let s = window.initial_state(
+        std.path.OsPath.from_str("/tmp"),
+        qr.Settings {},
+        std.path.OsPath.from_str("/tmp"),
+    )
+    let scene_empty = ui.Scene.open<window.Msg>(4096u64, 960.0, 640.0)
+    scene_empty.draft.begin()
+    window.draw_window(s, mut scene_empty.draft)
+    let base_canvases = scene_empty.draft.decl.canvases.len()
+
+    s.content_editor.set(payload)
+    window.regenerate_state(mut s)
+    s.preview_image = ui.ImageId { raw: 1u32 }
+    let scene = ui.Scene.open<window.Msg>(4096u64, 960.0, 640.0)
+    scene.draft.begin()
+    window.draw_window(s, mut scene.draft)
+    assert scene.draft.decl.images.len() == 1u64
+    assert scene.draft.decl.canvases.len() == base_canvases
+}
+
+test "multi-line editor preserves line breaks across edits, navigation, and regeneration" {
+    let ed = window.MultiLineEditor.new("line1\nline2\r\nline3")
+    assert ed.lines().len() == 3u64
+    assert ed.value == "line1\nline2\r\nline3"
+
+    // Move to end of line1, insert text, and add a new line.
+    ed.move_up(false)
+    ed.move_up(false)
+    ed.move_end(false)
+    ed.insert_text("!")
+    assert ed.value == "line1!\nline2\r\nline3"
+    ed.insert_newline()
+    assert ed.value == "line1!\n\nline2\r\nline3"
+    assert ed.lines().len() == 4u64
+
+    // Backspace deletes only the newly inserted newline.
+    ed.backspace()
+    assert ed.value == "line1!\nline2\r\nline3"
+
+    // Regenerating from the state keeps exact multi-line bytes intact (scannable round-trip).
+    let s = window.initial_state(
+        std.path.OsPath.from_str("/tmp"),
+        qr.Settings {},
+        std.path.OsPath.from_str("/tmp"),
+    )
+    s.content_editor.set("first\nsecond\nthird")
+    s.content_editor.move_home(false)
+    s.content_editor.insert_text(">")
+    assert s.content_editor.value == "first\nsecond\n>third"
+    window.regenerate_state(mut s)
+    let m = match s.matrix { .Some(mm) => mm, .None => { assert false; return } }
+    let decoded = qr.scan(window.preview_image_for_matrix(m))
+    assert decoded.len() == 1u64 && decoded[0] == "first\nsecond\n>third"
+
+    // UTF-8 multibyte backspace stays on character boundaries.
+    ed.set("aé日本")
+    ed.backspace()
+    assert ed.value == "aé日"
+    ed.backspace()
+    assert ed.value == "aé"
+    ed.backspace()
+    assert ed.value == "a"
+}
+
+test "save name validation prevents format/extension mismatch and invalid paths" {
+    match qr.check_save_name("code.svg", .Png) {
+        .Invalid { message } => assert message.contains(".svg")
+        .Valid { .. } => assert false
+    }
+    match qr.check_save_name("code.png", .Svg) {
+        .Invalid { message } => assert message.contains(".png")
+        .Valid { .. } => assert false
+    }
+    match qr.check_save_name("code.JPG", .Png) {
+        .Invalid { .. } => ()
+        .Valid { .. } => assert false
+    }
+    match qr.check_save_name("code.jpeg", .Jpeg) {
+        .Valid { name } => assert name == "code.jpeg"
+        .Invalid { .. } => assert false
+    }
+    match qr.check_save_name("my-qr", .Svg) {
+        .Valid { name } => assert name == "my-qr.svg"
+        .Invalid { .. } => assert false
+    }
+    match qr.check_save_name("my.qr", .Png) {
+        .Valid { name } => assert name == "my.qr"
+        .Invalid { .. } => assert false
+    }
+    match qr.check_save_name("/tmp/bad.png", .Png) {
+        .Invalid { .. } => ()
+        .Valid { .. } => assert false
+    }
+    match qr.check_save_name("..", .Png) {
+        .Invalid { .. } => ()
+        .Valid { .. } => assert false
+    }
+    match qr.check_save_name("   ", .Png) {
+        .Invalid { .. } => ()
+        .Valid { .. } => assert false
+    }
+}
+
+test "browser scrolling and navigation reach entries past row 10" {
+    let s = window.initial_state(
+        std.path.OsPath.from_str("/tmp"),
+        qr.Settings {},
+        std.path.OsPath.from_str("/tmp"),
+    )
+    for i in 0..25u64 {
+        let name = "item-$i.png"
+        s.browser_entries.push(window.BrowserEntry {
+            name_raw: std.bytes.Bytes.from_vec(std.bytes.of_str(name))
+            name_display: name
+            is_dir: false
+            size: i
+        })
+    }
+    assert window.clamp_browser_scroll(99u64, 25u64) == 25u64 - window.BROWSER_ROWS
+    window.browser_move(mut s, 16i64)
+    assert s.browser_selected == 16u64
+    assert s.browser_scroll == 16u64 + 1u64 - window.BROWSER_ROWS
+    window.browser_move(mut s, -16i64)
+    assert s.browser_selected == 0u64 && s.browser_scroll == 0u64
+    assert window.parent_of(std.path.OsPath.from_str("/a/b/c")).display_safe() == "/a/b"
+    assert window.parent_of(std.path.OsPath.from_str("/a")).display_safe() == "/"
+    assert window.parent_of(std.path.OsPath.from_str("/")).display_safe() == "/"
+}
+
+priv fn flip_image_h(src: image.Image) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.pixels.len())
+    let sp = src.pixels.view_of()
+    let stride = src.w.to_u64() * 4u64
+    for y in 0..src.h {
+        let row = y.to_u64() * stride
+        for x in 0..src.w {
+            let sx = (src.w - 1u32 - x).to_u64() * 4u64
+            out.push(sp[row + sx])
+            out.push(sp[row + sx + 1u64])
+            out.push(sp[row + sx + 2u64])
+            out.push(sp[row + sx + 3u64])
+        }
+    }
+    image.Image { w: src.w, h: src.h, pixels: move out }
+}
+
+priv fn flip_image_v(src: image.Image) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.pixels.len())
+    let sp = src.pixels.view_of()
+    let stride = src.w.to_u64() * 4u64
+    for y in 0..src.h {
+        let sy = (src.h - 1u32 - y).to_u64() * stride
+        for x in 0..stride {
+            out.push(sp[sy + x])
+        }
+    }
+    image.Image { w: src.w, h: src.h, pixels: move out }
+}
+
+test "scan decodes mirrored QR codes (horizontal and vertical flips)" {
+    provide { std.sys.SystemFs } {
+        let url_img = try { qr.load_image_file(std.path.OsPath.from_str("fixtures/qr-code/url_sharex.png"))? } catch { _ => { assert false; return } }
+        let mh = qr.scan(flip_image_h(url_img))
+        assert mh.len() == 1u64 && mh[0] == "https://getsharex.com"
+
+        let mv = qr.scan(flip_image_v(url_img))
+        assert mv.len() == 1u64 && mv[0] == "https://getsharex.com"
+
+        let uni_img = try { qr.load_image_file(std.path.OsPath.from_str("fixtures/qr-code/unicode.png"))? } catch { _ => { assert false; return } }
+        let m_uni = qr.scan(flip_image_h(uni_img))
+        assert m_uni.len() == 1u64 && m_uni[0] == "ShareX ✓ 日本"
+    }
+}

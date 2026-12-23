@@ -1,0 +1,247 @@
+/// Typed command line for `qr-code`: `--version`, `--job`, `generate`, `scan`, `check`,
+/// or no arguments to open the standalone Blood Sheet window.
+/// Contract: `contracts/qr-code.md`.
+namespace qr_code.cli
+
+/// What the command line asks `main` to do next.
+pub enum Next {
+    Exit { code: u8 }
+    Window { personal: std.path.OsPath }
+}
+
+priv const HELP: str = "qr-code: generate and scan QR codes\n\nUsage:\n  qr-code                                  Open the standalone window\n  qr-code --version                        Print 'qr-code 0.1.0 contract 1'\n  qr-code --job                            Read one JSON request on stdin, answer on stdout\n  qr-code generate TEXT [options]          Encode TEXT into a QR code image\n  qr-code scan FILE [--json]               Scan image FILE for QR codes\n  qr-code check TEXT                       Check if TEXT fits a QR code (1..2952 UTF-8 bytes)\n\nOptions:\n  --size N                 Target square size in pixels (0 = 360, else 64..=2048)\n  --format KIND            png, jpg, jpeg, bmp or svg (default from --output, else png)\n  --output FILE            Write generated image to FILE instead of stdout\n  --json                   scan: print JSON array of decoded texts\n  --personal-folder DIR    Folder for QRCode.json and window lock\n  -h, --help               Show this help\n"
+
+/// Parses raw OS argument bytes (preserving non-UTF-8 paths) and executes non-GUI commands.
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if raw.len() == 0u64 {
+        return Next.Window { personal: qr_code.qr.personal_folder(.None) }
+    }
+    let first = std.text.from_utf8_lossy(raw[0].view_of())
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return Next.Exit { code: refuse("qr-code: --version takes no extra arguments") } }
+        return Next.Exit { code: write_out("qr-code ${qr_code.VERSION} contract ${qr_code.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" {
+        return Next.Exit { code: write_out(HELP) }
+    }
+    if first == "--job" {
+        if raw.len() > 1u64 { return Next.Exit { code: refuse("qr-code: --job takes its arguments from stdin JSON") } }
+        return Next.Exit { code: job() }
+    }
+    if first == "--personal-folder" {
+        if raw.len() != 2u64 {
+            return Next.Exit { code: refuse("qr-code: --personal-folder requires DIR") }
+        }
+        let dir = std.path.OsPath.from_bytes(raw[1].clone())
+        return Next.Window { personal: qr_code.qr.personal_folder(.Some(dir)) }
+    }
+    if first == "generate" {
+        return Next.Exit { code: cmd_generate(raw) }
+    }
+    if first == "scan" {
+        return Next.Exit { code: cmd_scan(raw) }
+    }
+    if first == "check" {
+        return Next.Exit { code: cmd_check(raw) }
+    }
+    Next.Exit { code: refuse("qr-code: unknown command '$first' (try --help)") }
+}
+
+priv fn cmd_generate(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: Option<str> = .None
+    let size: u32 = qr_code.qr.DEFAULT_SIZE
+    let fmt_opt: Option<qr_code.qr.ImageFormat> = .None
+    let out_opt: Option<std.path.OsPath> = .None
+    let i: u64 = 1u64
+    let end_opts = false
+    while i < raw.len() {
+        let arg = std.text.from_utf8_lossy(raw[i].view_of())
+        if !end_opts && arg == "--" {
+            end_opts = true
+            i = i + 1u64
+            continue
+        }
+        if !end_opts && (arg == "--help" || arg == "-h") {
+            return write_out(HELP)
+        }
+        if !end_opts && arg == "--size" {
+            if i + 1u64 >= raw.len() { return refuse("qr-code: --size requires a number") }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match parse_u32(val) {
+                .Some(n) => size = n
+                .None => return refuse("qr-code: invalid --size '$val'")
+            }
+            i = i + 2u64
+            continue
+        }
+        if !end_opts && arg == "--format" {
+            if i + 1u64 >= raw.len() { return refuse("qr-code: --format requires png, jpg, jpeg, bmp or svg") }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match qr_code.qr.parse_format(val) {
+                .Some(f) => fmt_opt = .Some(f)
+                .None => return refuse("qr-code: unsupported format '$val' (expected png, jpg, jpeg, bmp or svg)")
+            }
+            i = i + 2u64
+            continue
+        }
+        if !end_opts && arg == "--output" {
+            if i + 1u64 >= raw.len() { return refuse("qr-code: --output requires FILE") }
+            out_opt = .Some(std.path.OsPath.from_bytes(raw[i + 1u64].clone()))
+            i = i + 2u64
+            continue
+        }
+        if !end_opts && arg.starts_with("-") {
+            return refuse("qr-code: unknown option '$arg'")
+        }
+        if text is .Some(_) {
+            return refuse("qr-code: generate takes only one TEXT argument")
+        }
+        text = .Some(std.text.from_utf8_lossy(raw[i].view_of()))
+        i = i + 1u64
+    }
+    let content = match text {
+        .Some(t) => t
+        .None => return refuse("qr-code: generate requires TEXT")
+    }
+    let fmt: qr_code.qr.ImageFormat = match fmt_opt {
+        .Some(f) => {
+            if out_opt is .Some(p) {
+                if qr_code.qr.explicit_format_from_name(p.display_safe()) is .Some(ext_fmt) && ext_fmt != f {
+                    return refuse("qr-code: output extension disagrees with --format '${qr_code.qr.format_ext(f)}'")
+                }
+            }
+            f
+        }
+        .None => match out_opt {
+            .Some(p) => qr_code.qr.format_from_path(p.display_safe())
+            .None => .Png
+        }
+    }
+    let eff = qr_code.qr.effective_size(size)
+    let encoded: Vec<u8> = try {
+        let (_, img) = qr_code.qr.generate(content, eff)?
+        qr_code.qr.encode_image_bytes(img, fmt)?
+    } catch {
+        f => {
+            std.sys.Stdio.eprintln("qr-code: ${qr_code.qr.fault_message(f)}")
+            return 1u8
+        }
+    }
+    match out_opt {
+        .Some(path) => try {
+            qr_code.qr.save_bytes(path, encoded.view_of())?
+            0u8
+        } catch {
+            f => {
+                std.sys.Stdio.eprintln("qr-code: ${qr_code.qr.fault_message(f)}")
+                1u8
+            }
+        }
+        .None => write_out_bytes(encoded.view_of())
+    }
+}
+
+priv fn cmd_scan(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file_opt: Option<std.path.OsPath> = .None
+    let as_json = false
+    let i: u64 = 1u64
+    let end_opts = false
+    while i < raw.len() {
+        let arg = std.text.from_utf8_lossy(raw[i].view_of())
+        if !end_opts && arg == "--" {
+            end_opts = true
+            i = i + 1u64
+            continue
+        }
+        if !end_opts && (arg == "--help" || arg == "-h") {
+            return write_out(HELP)
+        }
+        if !end_opts && arg == "--json" {
+            as_json = true
+            i = i + 1u64
+            continue
+        }
+        if !end_opts && arg.starts_with("-") {
+            return refuse("qr-code: unknown option '$arg'")
+        }
+        if file_opt is .Some(_) {
+            return refuse("qr-code: scan takes only one FILE argument")
+        }
+        file_opt = .Some(std.path.OsPath.from_bytes(raw[i].clone()))
+        i = i + 1u64
+    }
+    let path = match file_opt {
+        .Some(p) => p
+        .None => return refuse("qr-code: scan requires FILE")
+    }
+    let img = try {
+        qr_code.qr.load_image_file(path)?
+    } catch {
+        f => {
+            std.sys.Stdio.eprintln("qr-code: ${qr_code.qr.fault_message(f)}")
+            return 1u8
+        }
+    }
+    let results = qr_code.qr.scan(img)
+    if as_json {
+        let encoded = std.json.encode<Vec<str>>(results)
+        write_out("$encoded\n")
+    } else {
+        let out = std.bytes.Bytes.new()
+        for j in 0..results.len() {
+            out.push_str(results[j])
+            out.push_str("\n")
+        }
+        write_out(std.text.from_utf8_lossy(out.view_of()))
+    }
+}
+
+priv fn cmd_check(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() < 2u64 {
+        return refuse("qr-code: check requires TEXT")
+    }
+    if raw.len() > 2u64 {
+        return refuse("qr-code: check takes only one TEXT argument")
+    }
+    let text = std.text.from_utf8_lossy(raw[1].view_of())
+    let valid = qr_code.qr.check_content(text)
+    if valid {
+        write_out("valid (${text.len} / ${qr_code.qr.MAX_CONTENT_BYTES} bytes)\n")
+    } else {
+        std.sys.Stdio.eprintln("qr-code: invalid content (${text.len} / ${qr_code.qr.MAX_CONTENT_BYTES} bytes)")
+        1u8
+    }
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    if s.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xffffffffu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    write_out_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn write_out_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("qr-code: could not write to stdout: $kind")
+            1u8
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message.trim_end())
+    2u8
+}

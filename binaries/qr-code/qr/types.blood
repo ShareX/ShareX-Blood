@@ -1,0 +1,288 @@
+/// Shared QR code types, limits, luminance conversion, SVG export, and file-name helpers.
+namespace qr_code.qr
+
+/// Canary `CheckQRCodeContent` limit: 2952 bytes of UTF-8 (Version 40-L with ECI 26 header).
+pub const MAX_CONTENT_BYTES: u64 = 2952u64
+
+/// Canary `QrCodeEncodingOptions` default quiet-zone margin in modules.
+pub const DEFAULT_MARGIN: u32 = 1u32
+
+/// Default window/job size when requested size is 0 (auto).
+pub const DEFAULT_SIZE: u32 = 360u32
+pub const MIN_SIZE: u32 = 64u32
+pub const MAX_SIZE: u32 = 2048u32
+pub const SIZE_STEP: u32 = 64u32
+
+/// Untrusted image input caps (checked before pixel allocation).
+pub const MAX_IMAGE_BYTES: u64 = 33554432u64
+pub const MAX_IMAGE_PIXELS: u64 = 16777216u64
+
+/// Error correction level (Canary always encodes with `L`).
+@derive(Copy, Eq, Show)
+pub enum EcLevel { L, M, Q, H }
+
+/// QR encoding mode.
+@derive(Copy, Eq, Show)
+pub enum Mode { Numeric, Alphanumeric, Byte }
+
+/// Output image format for saving or `--job`.
+@derive(Copy, Eq, Show)
+pub enum ImageFormat { Png, Jpeg, Bmp, Svg }
+
+/// Failures from QR generation, decoding, or image loading.
+pub enum Fault {
+    InvalidContent { message: str }
+    EncodeFailed { message: str }
+    ImageNotFound { path: str }
+    ImageTooLarge { message: str }
+    ImageInvalid { message: str }
+    WriteFailed { path: str, message: str }
+}
+
+/// Human-readable error message for `Fault`.
+pub fn fault_message(f: Fault) -> str {
+    match f {
+        .InvalidContent { message } => message.clone()
+        .EncodeFailed { message } => message.clone()
+        .ImageNotFound { path } => "Could not find image '$path'"
+        .ImageTooLarge { message } => message.clone()
+        .ImageInvalid { message } => message.clone()
+        .WriteFailed { path, message } => "Could not write '$path': $message"
+    }
+}
+
+/// Stable contract error code for `Fault`.
+pub fn fault_code(f: Fault) -> str {
+    match f {
+        .InvalidContent { .. } => "invalid-content"
+        .EncodeFailed { .. } => "encode-failed"
+        .ImageNotFound { .. } => "image-not-found"
+        .ImageTooLarge { .. } => "image-too-large"
+        .ImageInvalid { .. } => "image-invalid"
+        .WriteFailed { .. } => "write-failed"
+    }
+}
+
+/// Encoded QR module matrix (`dark == true` is black, `false` is white).
+pub struct QrMatrix {
+    pub version: u32
+    pub modules: u32
+    pub mask: u32
+    pub ec: EcLevel
+    pub mode: Mode
+    /// Row-major `modules * modules` bytes: `1` = black, `0` = white.
+    pub data: Vec<u8>
+}
+
+pub fn QrMatrix.get(m: QrMatrix, x: u32, y: u32) -> bool {
+    let idx = (y * m.modules + x).to_u64()
+    if idx >= m.data.len() { false } else { m.data[idx] != 0u8 }
+}
+
+/// Canary `check_content`: non-empty and at most 2952 bytes of UTF-8 (bytes, not characters).
+pub fn check_content(text: str) -> bool {
+    text.len > 0u64 && text.len <= MAX_CONTENT_BYTES
+}
+
+/// Exact ZXing.Net / Canary luminance formula for RGBA pixels, blended onto white by alpha.
+pub fn rgba_to_luma(r: u8, g: u8, b: u8, a: u8) -> u8 {
+    let ru = r.to_u32()
+    let gu = g.to_u32()
+    let bu = b.to_u32()
+    let au = a.to_u32()
+    let luma = (19562u32 * ru + 38550u32 * gu + 7424u32 * bu) >> 16u32
+    let blended = (luma * au + 255u32 * (255u32 - au)) >> 8u32
+    if blended > 255u32 { 255u8 } else { blended.to_u8() }
+}
+
+/// Converts an RGBA8 `image.Image` into a row-major grayscale luminance buffer.
+pub fn image_to_luma(img: image.Image) -> Vec<u8> {
+    let count = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(count)
+    let px = img.pixels.view_of()
+    let i: u64 = 0u64
+    while i + 3u64 < px.len() && out.len() < count {
+        out.push(rgba_to_luma(px[i], px[i + 1u64], px[i + 2u64], px[i + 3u64]))
+        i = i + 4u64
+    }
+    out
+}
+
+/// Normalizes a requested QR pixel size (`0` becomes `360`; non-zero clamped to `64..=2048`).
+pub fn effective_size(requested: u32) -> u32 {
+    if requested == 0u32 {
+        DEFAULT_SIZE
+    } else if requested < MIN_SIZE {
+        MIN_SIZE
+    } else if requested > MAX_SIZE {
+        MAX_SIZE
+    } else {
+        requested
+    }
+}
+
+/// Exact format bits string for contract JSON.
+pub fn ec_name(ec: EcLevel) -> str {
+    match ec {
+        .L => "L"
+        .M => "M"
+        .Q => "Q"
+        .H => "H"
+    }
+}
+
+/// Format extension string (`png`, `jpg`, `bmp`, `svg`).
+pub fn format_ext(fmt: ImageFormat) -> str {
+    match fmt {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Bmp => "bmp"
+        .Svg => "svg"
+    }
+}
+
+/// Uppercase format display label (`PNG`, `JPEG`, `BMP`, `SVG`).
+pub fn format_name(fmt: ImageFormat) -> str {
+    match fmt {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Bmp => "BMP"
+        .Svg => "SVG"
+    }
+}
+
+/// Parses a format string case-insensitively.
+pub fn parse_format(s: str) -> Option<ImageFormat> {
+    let low = std.text.ascii_lower_str(s)
+    if low == "png" { .Some(.Png) }
+    else if low == "jpg" || low == "jpeg" { .Some(.Jpeg) }
+    else if low == "bmp" { .Some(.Bmp) }
+    else if low == "svg" { .Some(.Svg) }
+    else { .None }
+}
+
+/// Returns the explicit image format named by `name`'s extension, if it is a known QR output format.
+pub fn explicit_format_from_name(name: str) -> Option<ImageFormat> {
+    let slash: i64 = -1i64
+    let dot: Option<u64> = .None
+    for k in 0..name.len {
+        let i = name.len - 1u64 - k
+        let b = name.byte(i)
+        if b == '/' || b == '\\' { slash = i.to_i64(); break }
+        if b == '.' { dot = .Some(i); break }
+    }
+    if dot is .Some(ix) && ix.to_i64() > slash && ix + 1u64 < name.len {
+        let ext = name[ix + 1u64..name.len]
+        return parse_format(ext)
+    }
+    .None
+}
+
+/// Result of validating a save file name against the selected output format.
+pub enum SaveNameCheck {
+    Valid { name: str }
+    Invalid { message: str }
+}
+
+/// Validates a save file name (no path separators, non-empty, not `.` or `..`), appends the
+/// selected format's extension when none is present, and rejects an explicit extension that
+/// disagrees with `fmt` (so PNG bytes are never written into a `.svg` file).
+pub fn check_save_name(raw_name: str, fmt: ImageFormat) -> SaveNameCheck {
+    let trimmed = raw_name.trim().clone()
+    if trimmed.len == 0u64 || trimmed == "." || trimmed == ".." || trimmed.contains("/") || trimmed.contains("\\") {
+        return .Invalid { message: "Enter a valid file name." }
+    }
+    match explicit_format_from_name(trimmed) {
+        .Some(ext_fmt) => {
+            if ext_fmt != fmt {
+                let lbl = format_name(fmt)
+                let dot: Option<u64> = try { .Some(trimmed.rfind(".")?) } catch { std.NotFound { .. } => .None }
+                let ext = match dot {
+                    .Some(ix) => trimmed[ix..trimmed.len].clone()
+                    .None => ""
+                }
+                .Invalid { message: "Extension '$ext' does not match format $lbl. Choose ${format_name(ext_fmt)} or rename the file." }
+            } else {
+                .Valid { name: trimmed }
+            }
+        }
+        .None => {
+            let dot: Option<u64> = try { .Some(trimmed.rfind(".")?) } catch { std.NotFound { .. } => .None }
+            match dot {
+                .Some(ix) if ix > 0u64 && ix + 1u64 < trimmed.len => .Valid { name: trimmed }
+                _ => .Valid { name: "$trimmed.${format_ext(fmt)}" }
+            }
+        }
+    }
+}
+
+/// Derives format from a file path extension (defaults to `Png`).
+pub fn format_from_path(path: str) -> ImageFormat {
+    match explicit_format_from_name(path) {
+        .Some(fmt) => fmt
+        .None => .Png
+    }
+}
+
+/// Canary `suggested_file_name`: first 80 chars, control and `< > : " / \ | ? *` replaced with `_`,
+/// trimmed, fallback `qr-code.png`.
+pub fn suggested_file_name(text: str) -> str {
+    let raw = std.bytes.of_str(text).view_of()
+    let buf: Vec<u8> = Vec.with_capacity_u8(96u64)
+    let taken: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() && taken < 80u64 {
+        let b = raw[i]
+        if b < 0x80u8 {
+            let invalid = b < 0x20u8 || b == 0x7fu8
+                || b == '<' || b == '>' || b == ':' || b == '"'
+                || b == '/' || b == '\\' || b == '|' || b == '?' || b == '*'
+            buf.push(if invalid { '_' } else { b })
+            i = i + 1u64
+        } else {
+            let seq_len: u64 = if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+                else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+                else if (b & 0xf8u8) == 0xf0u8 { 4u64 }
+                else { 1u64 }
+            let end = if i + seq_len <= raw.len() { i + seq_len } else { raw.len() }
+            let is_c1 = seq_len == 2u64 && b == 0xc2u8 && i + 1u64 < raw.len() && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9fu8
+            if is_c1 {
+                buf.push('_')
+            } else {
+                for j in i..end { buf.push(raw[j]) }
+            }
+            i = end
+        }
+        taken = taken + 1u64
+    }
+    let name = std.text.from_utf8_lossy(buf.view_of()).trim().clone()
+    if name.len == 0u64 { "qr-code.png" } else { "$name.png" }
+}
+
+/// Matches Canary's `svg` output: white square background plus one black `<rect>` per dark run.
+pub fn svg_of_image(img: image.Image) -> str {
+    let w = img.w
+    let h = img.h
+    let out = std.bytes.Bytes.with_capacity(w.to_u64() * 32u64 + 256u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\"><rect width=\"$w\" height=\"$h\" fill=\"#FFFFFF\"/>")
+    let px = img.pixels.view_of()
+    let stride = w.to_u64() * 4u64
+    for y in 0..h {
+        let row_off = y.to_u64() * stride
+        let x: u32 = 0u32
+        while x < w {
+            if px[row_off + x.to_u64() * 4u64] == 0u8 {
+                let start = x
+                while x < w && px[row_off + x.to_u64() * 4u64] == 0u8 {
+                    x = x + 1u32
+                }
+                let run_w = x - start
+                out.push_str("<rect x=\"$start\" y=\"$y\" width=\"$run_w\" height=\"1\" fill=\"#000000\"/>")
+            } else {
+                x = x + 1u32
+            }
+        }
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}

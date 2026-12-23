@@ -1,0 +1,1052 @@
+/// Pure Blood QR Code Model 2 decoder (versions 1..=40, normal & inverted, rotated & perspective,
+/// multiple codes per image). Uses `HybridBinarizer` with `GlobalHistogramBinarizer` fallback.
+///
+/// NOTE: Only `QR_CODE` Model 2 is decoded in 0.1.0; the 20 other barcode formats accepted by
+/// ShareX Canary's `rxing` build are explicitly listed as missing in `contracts/qr-code.md`.
+namespace qr_code.qr
+
+/// Max finder pattern clusters kept per binarization pass so adversarial noise stays bounded.
+priv const MAX_FINDERS: u64 = 48u64
+
+@derive(Copy)
+priv struct Pt {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+priv struct Finder {
+    x: f64
+    y: f64
+    mod_size: f64
+    count: u32
+}
+
+/// 3x3 projective homography mapping source module coords `(u, v)` to image coords `(x, y)`.
+priv struct Homography {
+    a11: f64
+    a12: f64
+    a13: f64
+    a21: f64
+    a22: f64
+    a23: f64
+    a31: f64
+    a32: f64
+    a33: f64
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn sqrt_f64(v: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else { std.f64.sqrt(v) }
+}
+
+priv fn dist_pts(a: Pt, b: Pt) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    sqrt_f64(dx * dx + dy * dy)
+}
+
+priv fn square_to_quad(p0: Pt, p1: Pt, p2: Pt, p3: Pt) -> Homography {
+    let dx3 = p0.x - p1.x + p2.x - p3.x
+    let dy3 = p0.y - p1.y + p2.y - p3.y
+    if abs_f64(dx3) < 1e-9 && abs_f64(dy3) < 1e-9 {
+        return Homography {
+            a11: p1.x - p0.x, a21: p2.x - p1.x, a31: p0.x
+            a12: p1.y - p0.y, a22: p2.y - p1.y, a32: p0.y
+            a13: 0.0, a23: 0.0, a33: 1.0
+        }
+    }
+    let dx1 = p1.x - p2.x
+    let dx2 = p3.x - p2.x
+    let dy1 = p1.y - p2.y
+    let dy2 = p3.y - p2.y
+    let denom = dx1 * dy2 - dx2 * dy1
+    if abs_f64(denom) < 1e-12 {
+        return Homography {
+            a11: p1.x - p0.x, a21: p2.x - p1.x, a31: p0.x
+            a12: p1.y - p0.y, a22: p2.y - p1.y, a32: p0.y
+            a13: 0.0, a23: 0.0, a33: 1.0
+        }
+    }
+    let a13 = (dx3 * dy2 - dx2 * dy3) / denom
+    let a23 = (dx1 * dy3 - dx3 * dy1) / denom
+    Homography {
+        a11: p1.x - p0.x + a13 * p1.x
+        a21: p3.x - p0.x + a23 * p3.x
+        a31: p0.x
+        a12: p1.y - p0.y + a13 * p1.y
+        a22: p3.y - p0.y + a23 * p3.y
+        a32: p0.y
+        a13
+        a23
+        a33: 1.0
+    }
+}
+
+priv fn homography_adjoint(m: Homography) -> Homography {
+    // Column-vector layout: row 0=(a11,a21,a31), row 1=(a12,a22,a32), row 2=(a13,a23,a33).
+    Homography {
+        a11: m.a22 * m.a33 - m.a32 * m.a23
+        a21: m.a31 * m.a23 - m.a21 * m.a33
+        a31: m.a21 * m.a32 - m.a31 * m.a22
+        a12: m.a32 * m.a13 - m.a12 * m.a33
+        a22: m.a11 * m.a33 - m.a31 * m.a13
+        a32: m.a31 * m.a12 - m.a11 * m.a32
+        a13: m.a12 * m.a23 - m.a22 * m.a13
+        a23: m.a21 * m.a13 - m.a11 * m.a23
+        a33: m.a11 * m.a22 - m.a21 * m.a12
+    }
+}
+
+priv fn homography_times(a: Homography, b: Homography) -> Homography {
+    Homography {
+        a11: a.a11 * b.a11 + a.a21 * b.a12 + a.a31 * b.a13
+        a21: a.a11 * b.a21 + a.a21 * b.a22 + a.a31 * b.a23
+        a31: a.a11 * b.a31 + a.a21 * b.a32 + a.a31 * b.a33
+        a12: a.a12 * b.a11 + a.a22 * b.a12 + a.a32 * b.a13
+        a22: a.a12 * b.a21 + a.a22 * b.a22 + a.a32 * b.a23
+        a32: a.a12 * b.a31 + a.a22 * b.a32 + a.a32 * b.a33
+        a13: a.a13 * b.a11 + a.a23 * b.a12 + a.a33 * b.a13
+        a23: a.a13 * b.a21 + a.a23 * b.a22 + a.a33 * b.a23
+        a33: a.a13 * b.a31 + a.a23 * b.a32 + a.a33 * b.a33
+    }
+}
+
+priv fn quad_to_quad(
+    x0: Pt, x1: Pt, x2: Pt, x3: Pt,
+    y0: Pt, y1: Pt, y2: Pt, y3: Pt,
+) -> Homography {
+    let q_to_s = homography_adjoint(square_to_quad(x0, x1, x2, x3))
+    let s_to_q = square_to_quad(y0, y1, y2, y3)
+    homography_times(s_to_q, q_to_s)
+}
+
+priv fn homography_map(h: Homography, x: f64, y: f64) -> Pt {
+    let d = h.a13 * x + h.a23 * y + h.a33
+    if abs_f64(d) < 1e-12 {
+        Pt { x: -1.0, y: -1.0 }
+    } else {
+        Pt {
+            x: (h.a11 * x + h.a21 * y + h.a31) / d
+            y: (h.a12 * x + h.a22 * y + h.a32) / d
+        }
+    }
+}
+
+// --- Finder pattern detection (1:1:3:1:1) ---
+
+priv fn found_ratio_cross(counts: [u32; 5]) -> bool {
+    let total: u32 = 0u32
+    for i in 0..5u64 {
+        if counts[i] == 0u32 { return false }
+        total = total + counts[i]
+    }
+    if total < 7u32 { return false }
+    let mod_f = total.to_f64() / 7.0
+    let max_var = mod_f * 0.6
+    abs_f64(mod_f - counts[0].to_f64()) < max_var
+        && abs_f64(mod_f - counts[1].to_f64()) < max_var
+        && abs_f64(3.0 * mod_f - counts[2].to_f64()) < 3.0 * max_var
+        && abs_f64(mod_f - counts[3].to_f64()) < max_var
+        && abs_f64(mod_f - counts[4].to_f64()) < max_var
+}
+
+priv fn found_ratio_diag(counts: [u32; 5]) -> bool {
+    let total: u32 = 0u32
+    for i in 0..5u64 {
+        if counts[i] == 0u32 { return false }
+        total = total + counts[i]
+    }
+    if total < 7u32 { return false }
+    let mod_f = total.to_f64() / 7.0
+    let max_var = mod_f * 0.75
+    abs_f64(mod_f - counts[0].to_f64()) < max_var
+        && abs_f64(mod_f - counts[1].to_f64()) < max_var
+        && abs_f64(3.0 * mod_f - counts[2].to_f64()) < 3.0 * max_var
+        && abs_f64(mod_f - counts[3].to_f64()) < max_var
+        && abs_f64(mod_f - counts[4].to_f64()) < max_var
+}
+
+priv fn center_from_end(counts: [u32; 5], end: i32) -> f64 {
+    (end - counts[4].to_i32() - counts[3].to_i32()).to_f64() - counts[2].to_f64() * 0.5
+}
+
+priv fn cross_check_vertical(bm: BitMatrix, start_y: i32, cx: i32, max_count: u32, orig_total: u32) -> Option<f64> {
+    if cx < 0i32 || cx >= bm.w.to_i32() { return .None }
+    let h = bm.h.to_i32()
+    let sc: [u32; 5] = [0u32; 5]
+    let y = start_y
+    while y >= 0i32 && bm.get(cx.to_u32(), y.to_u32()) { sc[2] = sc[2] + 1u32; y = y - 1i32 }
+    if y < 0i32 { return .None }
+    while y >= 0i32 && !bm.get(cx.to_u32(), y.to_u32()) && sc[1] <= max_count { sc[1] = sc[1] + 1u32; y = y - 1i32 }
+    if y < 0i32 || sc[1] > max_count { return .None }
+    while y >= 0i32 && bm.get(cx.to_u32(), y.to_u32()) && sc[0] <= max_count { sc[0] = sc[0] + 1u32; y = y - 1i32 }
+    if sc[0] > max_count { return .None }
+
+    y = start_y + 1i32
+    while y < h && bm.get(cx.to_u32(), y.to_u32()) { sc[2] = sc[2] + 1u32; y = y + 1i32 }
+    if y >= h { return .None }
+    while y < h && !bm.get(cx.to_u32(), y.to_u32()) && sc[3] < max_count { sc[3] = sc[3] + 1u32; y = y + 1i32 }
+    if y >= h || sc[3] >= max_count { return .None }
+    while y < h && bm.get(cx.to_u32(), y.to_u32()) && sc[4] < max_count { sc[4] = sc[4] + 1u32; y = y + 1i32 }
+    if sc[4] >= max_count { return .None }
+
+    let total = sc[0] + sc[1] + sc[2] + sc[3] + sc[4]
+    if 5u32 * (if total > orig_total { total - orig_total } else { orig_total - total }) >= 2u32 * orig_total {
+        return .None
+    }
+    if found_ratio_cross(sc) { .Some(center_from_end(sc, y)) } else { .None }
+}
+
+priv fn cross_check_horizontal(bm: BitMatrix, start_x: i32, cy: i32, max_count: u32, orig_total: u32) -> Option<f64> {
+    if cy < 0i32 || cy >= bm.h.to_i32() { return .None }
+    let w = bm.w.to_i32()
+    let sc: [u32; 5] = [0u32; 5]
+    let x = start_x
+    while x >= 0i32 && bm.get(x.to_u32(), cy.to_u32()) { sc[2] = sc[2] + 1u32; x = x - 1i32 }
+    if x < 0i32 { return .None }
+    while x >= 0i32 && !bm.get(x.to_u32(), cy.to_u32()) && sc[1] <= max_count { sc[1] = sc[1] + 1u32; x = x - 1i32 }
+    if x < 0i32 || sc[1] > max_count { return .None }
+    while x >= 0i32 && bm.get(x.to_u32(), cy.to_u32()) && sc[0] <= max_count { sc[0] = sc[0] + 1u32; x = x - 1i32 }
+    if sc[0] > max_count { return .None }
+
+    x = start_x + 1i32
+    while x < w && bm.get(x.to_u32(), cy.to_u32()) { sc[2] = sc[2] + 1u32; x = x + 1i32 }
+    if x >= w { return .None }
+    while x < w && !bm.get(x.to_u32(), cy.to_u32()) && sc[3] < max_count { sc[3] = sc[3] + 1u32; x = x + 1i32 }
+    if x >= w || sc[3] >= max_count { return .None }
+    while x < w && bm.get(x.to_u32(), cy.to_u32()) && sc[4] < max_count { sc[4] = sc[4] + 1u32; x = x + 1i32 }
+    if sc[4] >= max_count { return .None }
+
+    let total = sc[0] + sc[1] + sc[2] + sc[3] + sc[4]
+    if 5u32 * (if total > orig_total { total - orig_total } else { orig_total - total }) >= orig_total {
+        return .None
+    }
+    if found_ratio_cross(sc) { .Some(center_from_end(sc, x)) } else { .None }
+}
+
+priv fn cross_check_diagonal(bm: BitMatrix, cy: i32, cx: i32) -> bool {
+    let w = bm.w.to_i32()
+    let h = bm.h.to_i32()
+    let sc: [u32; 5] = [0u32; 5]
+    let i: i32 = 0i32
+    while cy >= i && cx >= i && bm.get((cx - i).to_u32(), (cy - i).to_u32()) { sc[2] = sc[2] + 1u32; i = i + 1i32 }
+    if sc[2] == 0u32 { return false }
+    while cy >= i && cx >= i && !bm.get((cx - i).to_u32(), (cy - i).to_u32()) { sc[1] = sc[1] + 1u32; i = i + 1i32 }
+    if sc[1] == 0u32 { return false }
+    while cy >= i && cx >= i && bm.get((cx - i).to_u32(), (cy - i).to_u32()) { sc[0] = sc[0] + 1u32; i = i + 1i32 }
+    if sc[0] == 0u32 { return false }
+
+    let j: i32 = 1i32
+    while cy + j < h && cx + j < w && bm.get((cx + j).to_u32(), (cy + j).to_u32()) { sc[2] = sc[2] + 1u32; j = j + 1i32 }
+    while cy + j < h && cx + j < w && !bm.get((cx + j).to_u32(), (cy + j).to_u32()) { sc[3] = sc[3] + 1u32; j = j + 1i32 }
+    if sc[3] == 0u32 { return false }
+    while cy + j < h && cx + j < w && bm.get((cx + j).to_u32(), (cy + j).to_u32()) { sc[4] = sc[4] + 1u32; j = j + 1i32 }
+    if sc[4] == 0u32 { return false }
+    found_ratio_diag(sc)
+}
+
+priv fn same_finder(f: Finder, mod_size: f64, y: f64, x: f64) -> bool {
+    if abs_f64(y - f.y) <= mod_size && abs_f64(x - f.x) <= mod_size {
+        let diff = abs_f64(mod_size - f.mod_size)
+        return diff <= 1.0 || diff <= f.mod_size * 0.5
+    }
+    false
+}
+
+priv fn register_finder(mut finders: Vec<Finder>, cx: f64, cy: f64, mod_size: f64) {
+    for i in 0..finders.len() {
+        let f = finders[i]
+        if same_finder(f, mod_size, cy, cx) {
+            let n = (f.count + 1u32).to_f64()
+            let nc = f.count.to_f64()
+            finders[i] = Finder {
+                x: (nc * f.x + cx) / n
+                y: (nc * f.y + cy) / n
+                mod_size: (nc * f.mod_size + mod_size) / n
+                count: f.count + 1u32
+            }
+            return
+        }
+    }
+    if finders.len() < MAX_FINDERS * 2u64 {
+        finders.push(Finder { x: cx, y: cy, mod_size, count: 1u32 })
+    }
+}
+
+priv fn handle_possible_center(bm: BitMatrix, sc: [u32; 5], row: i32, end_x: i32, mut finders: Vec<Finder>) {
+    let total = sc[0] + sc[1] + sc[2] + sc[3] + sc[4]
+    let cx = center_from_end(sc, end_x)
+    if cross_check_vertical(bm, row, cx.to_i32(), sc[2], total) is .Some(cy) {
+        if cross_check_horizontal(bm, cx.to_i32(), cy.to_i32(), sc[2], total) is .Some(cx2) {
+            if cross_check_diagonal(bm, cy.to_i32(), cx2.to_i32()) {
+                register_finder(mut finders, cx2, cy, total.to_f64() / 7.0)
+            }
+        }
+    }
+}
+
+priv fn detect_finders(bm: BitMatrix) -> Vec<Finder> {
+    let finders: Vec<Finder> = Vec.new()
+    if bm.w < 14u32 || bm.h < 14u32 { return finders }
+    // Fine stride so even small QR codes in large images are caught.
+    let skip_raw = bm.h / 240u32
+    let y_skip = if skip_raw < 1u32 { 1u32 } else { skip_raw }
+
+    let y = y_skip - 1u32
+    while y < bm.h {
+        let sc: [u32; 5] = [0u32; 5]
+        let cur: u64 = 0u64
+        let x: u32 = 0u32
+        while x < bm.w {
+            if bm.get(x, y) {
+                if (cur & 1u64) == 1u64 { cur = cur + 1u64 }
+                sc[cur] = sc[cur] + 1u32
+            } else {
+                if (cur & 1u64) == 0u64 {
+                    if cur == 4u64 {
+                        if found_ratio_cross(sc) {
+                            handle_possible_center(bm, sc, y.to_i32(), x.to_i32(), mut finders)
+                        }
+                        sc[0] = sc[2]; sc[1] = sc[3]; sc[2] = sc[4]
+                        sc[3] = 1u32; sc[4] = 0u32
+                        cur = 3u64
+                    } else {
+                        cur = cur + 1u64
+                        sc[cur] = sc[cur] + 1u32
+                    }
+                } else {
+                    sc[cur] = sc[cur] + 1u32
+                }
+            }
+            x = x + 1u32
+        }
+        if cur == 4u64 && found_ratio_cross(sc) {
+            handle_possible_center(bm, sc, y.to_i32(), bm.w.to_i32(), mut finders)
+        }
+        y = y + y_skip
+    }
+
+    // Sort strongest clusters first and cap at MAX_FINDERS.
+    finders.sort_by(|a: Finder, b: Finder| b.count.cmp(a.count))
+    while finders.len() > MAX_FINDERS {
+        let _ = try { finders.pop()? } catch { std.NotFound { .. } => break }
+    }
+    finders
+}
+
+// --- Alignment pattern search (1:1:1 dark-light-dark) ---
+
+priv fn find_alignment(bm: BitMatrix, est_x: f64, est_y: f64, mod_size: f64) -> Option<Pt> {
+    let allowance = (mod_size * 4.0).to_i32()
+    let rad = if allowance < 6i32 { 6i32 } else { allowance }
+    let ex = est_x.to_i32()
+    let ey = est_y.to_i32()
+    let w = bm.w.to_i32()
+    let h = bm.h.to_i32()
+
+    let best: Option<Pt> = .None
+    let best_dist: f64 = 1e9
+    let dy = -rad
+    while dy <= rad {
+        let y = ey + dy
+        if y >= 0i32 && y < h {
+            let x_start = if ex - rad < 0i32 { 0i32 } else { ex - rad }
+            let x_end = if ex + rad >= w { w - 1i32 } else { ex + rad }
+            let sc: [u32; 3] = [0u32; 3]
+            let state: u64 = 0u64
+            let x = x_start
+            while x <= x_end {
+                if bm.get(x.to_u32(), y.to_u32()) {
+                    if state == 1u64 { state = 2u64 }
+                    sc[state] = sc[state] + 1u32
+                } else {
+                    if state == 0u64 {
+                        if sc[0] > 0u32 { state = 1u64; sc[1] = 1u32 }
+                    } else if state == 1u64 {
+                        sc[1] = sc[1] + 1u32
+                    } else {
+                        if align_ratio(sc, mod_size) {
+                            let cx = (x - sc[2].to_i32()).to_f64() - sc[1].to_f64() * 0.5
+                            if align_check_v(bm, cx.to_i32(), y, mod_size) is .Some(cy) {
+                                let d = dist_pts(Pt { x: cx, y: cy }, Pt { x: est_x, y: est_y })
+                                if d < best_dist {
+                                    best_dist = d
+                                    best = .Some(Pt { x: cx, y: cy })
+                                }
+                            }
+                        }
+                        sc[0] = sc[2]; sc[1] = 1u32; sc[2] = 0u32
+                        state = 1u64
+                    }
+                }
+                x = x + 1i32
+            }
+        }
+        dy = dy + 1i32
+    }
+    best
+}
+
+priv fn align_ratio(sc: [u32; 3], mod_size: f64) -> bool {
+    let max_v = mod_size * 0.75
+    sc[0] > 0u32 && sc[1] > 0u32 && sc[2] > 0u32
+        && abs_f64(mod_size - sc[0].to_f64()) < max_v
+        && abs_f64(mod_size - sc[1].to_f64()) < max_v
+        && abs_f64(mod_size - sc[2].to_f64()) < max_v
+}
+
+priv fn align_check_v(bm: BitMatrix, cx: i32, sy: i32, mod_size: f64) -> Option<f64> {
+    if cx < 0i32 || cx >= bm.w.to_i32() { return .None }
+    let h = bm.h.to_i32()
+    let sc: [u32; 3] = [0u32; 3]
+    let y = sy
+    while y >= 0i32 && !bm.get(cx.to_u32(), y.to_u32()) { sc[1] = sc[1] + 1u32; y = y - 1i32 }
+    if y < 0i32 { return .None }
+    while y >= 0i32 && bm.get(cx.to_u32(), y.to_u32()) { sc[0] = sc[0] + 1u32; y = y - 1i32 }
+    y = sy + 1i32
+    while y < h && !bm.get(cx.to_u32(), y.to_u32()) { sc[1] = sc[1] + 1u32; y = y + 1i32 }
+    if y >= h { return .None }
+    while y < h && bm.get(cx.to_u32(), y.to_u32()) { sc[2] = sc[2] + 1u32; y = y + 1i32 }
+    if align_ratio(sc, mod_size) {
+        .Some((y - sc[2].to_i32()).to_f64() - sc[1].to_f64() * 0.5)
+    } else {
+        .None
+    }
+}
+
+// --- Geometry ordering & sampling ---
+
+/// Orders 3 finder centers into `(bottom_left, top_left, top_right)` using distance + cross product.
+priv fn order_finders(a: Finder, b: Finder, c: Finder) -> (Finder, Finder, Finder) {
+    let ab = dist_pts(Pt { x: a.x, y: a.y }, Pt { x: b.x, y: b.y })
+    let bc = dist_pts(Pt { x: b.x, y: b.y }, Pt { x: c.x, y: c.y })
+    let ac = dist_pts(Pt { x: a.x, y: a.y }, Pt { x: c.x, y: c.y })
+    let (p_a, tl, p_c): (Finder, Finder, Finder) =
+        if bc >= ab && bc >= ac { (b, a, c) }
+        else if ac >= bc && ac >= ab { (a, b, c) }
+        else { (a, c, b) }
+    // Ensure (p_c - tl) x (p_a - tl) < 0 in image coords (+y down) so p_a is bottom-left, p_c is top-right.
+    let cross = (p_c.x - tl.x) * (p_a.y - tl.y) - (p_c.y - tl.y) * (p_a.x - tl.x)
+    if cross < 0.0 {
+        (p_c, tl, p_a)
+    } else {
+        (p_a, tl, p_c)
+    }
+}
+
+/// Walks from `start` along the unit vector toward `other` and measures the finder pattern's
+/// `dark + light + dark + light + dark` span (7 modules) at the actual QR rotation angle.
+priv fn measure_finder_along(bm: BitMatrix, start: Pt, other: Pt) -> Option<f64> {
+    let dx = other.x - start.x
+    let dy = other.y - start.y
+    let len = sqrt_f64(dx * dx + dy * dy)
+    if len < 10.0 { return .None }
+    let ux = dx / len
+    let uy = dy / len
+    let w = bm.w.to_i32()
+    let h = bm.h.to_i32()
+    let max_step = len * 0.45
+
+    // Start inside the dark 3x3 center, trace outward in both +u and -u directions.
+    let fwd_outer: f64 = 0.0
+    let state: u32 = 0u32
+    let t: f64 = 0.0
+    while t < max_step {
+        let px = (start.x + ux * t).to_i32()
+        let py = (start.y + uy * t).to_i32()
+        if px < 0i32 || py < 0i32 || px >= w || py >= h { return .None }
+        let dark = bm.get(px.to_u32(), py.to_u32())
+        if state == 0u32 {
+            if !dark { state = 1u32 }
+        } else if state == 1u32 {
+            if dark { state = 2u32; fwd_outer = t }
+        } else {
+            if dark { fwd_outer = t } else { break }
+        }
+        t = t + 0.5
+    }
+    if state < 2u32 { return .None }
+
+    let bwd_outer: f64 = 0.0
+    state = 0u32
+    t = 0.0
+    while t < max_step {
+        let px = (start.x - ux * t).to_i32()
+        let py = (start.y - uy * t).to_i32()
+        if px < 0i32 || py < 0i32 || px >= w || py >= h { return .None }
+        let dark = bm.get(px.to_u32(), py.to_u32())
+        if state == 0u32 {
+            if !dark { state = 1u32 }
+        } else if state == 1u32 {
+            if dark { state = 2u32; bwd_outer = t }
+        } else {
+            if dark { bwd_outer = t } else { break }
+        }
+        t = t + 0.5
+    }
+    if state < 2u32 { return .None }
+    let span = fwd_outer + bwd_outer + 0.5
+    if span < 5.0 { .None } else { .Some(span / 7.0) }
+}
+
+priv fn estimate_dimension(bm: BitMatrix, bl: Finder, tl: Finder, tr: Finder) -> Option<(u32, f64)> {
+    let tl_p = Pt { x: tl.x, y: tl.y }
+    let tr_p = Pt { x: tr.x, y: tr.y }
+    let bl_p = Pt { x: bl.x, y: bl.y }
+    let fallback_mod = (bl.mod_size + tl.mod_size + tr.mod_size) / 3.0
+    let mod_size: f64 = match (measure_finder_along(bm, tl_p, tr_p), measure_finder_along(bm, tl_p, bl_p)) {
+        (.Some(m1), .Some(m2)) => (m1 + m2) * 0.5
+        (.Some(m1), .None) => m1
+        (.None, .Some(m2)) => m2
+        (.None, .None) => fallback_mod
+    }
+    if mod_size < 0.8 { return .None }
+    let d1 = dist_pts(tl_p, tr_p)
+    let d2 = dist_pts(tl_p, bl_p)
+    let avg = (d1 + d2) * 0.5
+    let raw = (avg / mod_size + 7.5).to_i32()
+    let rem = raw & 3i32
+    let dim = if rem == 0i32 { raw + 1i32 }
+        else if rem == 2i32 { raw - 1i32 }
+        else if rem == 3i32 { raw - 2i32 }
+        else { raw }
+    if dim < 21i32 || dim > 177i32 { .None } else { .Some((dim.to_u32(), mod_size)) }
+}
+
+priv fn sample_grid(bm: BitMatrix, bl: Finder, tl: Finder, tr: Finder, dim: u32, align: Option<Pt>) -> BitMatrix {
+    let dim_f = dim.to_f64() - 3.5
+    let (src_br_x, src_br_y, dst_br): (f64, f64, Pt) = match align {
+        .Some(ap) => (dim_f - 3.0, dim_f - 3.0, ap)
+        .None => (dim_f, dim_f, Pt { x: tr.x - tl.x + bl.x, y: tr.y - tl.y + bl.y })
+    }
+    let h = quad_to_quad(
+        Pt { x: 3.5, y: 3.5 },
+        Pt { x: dim_f, y: 3.5 },
+        Pt { x: src_br_x, y: src_br_y },
+        Pt { x: 3.5, y: dim_f },
+        Pt { x: tl.x, y: tl.y },
+        Pt { x: tr.x, y: tr.y },
+        dst_br,
+        Pt { x: bl.x, y: bl.y },
+    )
+    let out = bit_matrix_new(dim, dim)
+    for y in 0..dim {
+        let yf = y.to_f64() + 0.5
+        for x in 0..dim {
+            let p = homography_map(h, x.to_f64() + 0.5, yf)
+            let ix = (p.x).to_i32()
+            let iy = (p.y).to_i32()
+            if ix >= 0i32 && iy >= 0i32 && ix < bm.w.to_i32() && iy < bm.h.to_i32() {
+                if bm.get(ix.to_u32(), iy.to_u32()) {
+                    out.set(x, y, true)
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Format info, version info, unmask, codeword extraction ---
+
+priv fn decode_format_info(bits: BitMatrix) -> Option<(EcLevel, u32)> {
+    let dim = bits.w
+    let fmt1: u32 = 0u32
+    let fmt2: u32 = 0u32
+    for i in 0..15u32 {
+        let (x1, y1): (u32, u32) = match i {
+            0u32 => (8u32, 0u32)
+            1u32 => (8u32, 1u32)
+            2u32 => (8u32, 2u32)
+            3u32 => (8u32, 3u32)
+            4u32 => (8u32, 4u32)
+            5u32 => (8u32, 5u32)
+            6u32 => (8u32, 7u32)
+            7u32 => (8u32, 8u32)
+            8u32 => (7u32, 8u32)
+            9u32 => (5u32, 8u32)
+            10u32 => (4u32, 8u32)
+            11u32 => (3u32, 8u32)
+            12u32 => (2u32, 8u32)
+            13u32 => (1u32, 8u32)
+            _ => (0u32, 8u32)
+        }
+        if bits.get(x1, y1) { fmt1 = fmt1 | (1u32 << i) }
+        let (x2, y2): (u32, u32) = if i < 8u32 {
+            (dim - i - 1u32, 8u32)
+        } else {
+            (8u32, dim - 7u32 + (i - 8u32))
+        }
+        if bits.get(x2, y2) { fmt2 = fmt2 | (1u32 << i) }
+    }
+
+    let best_dist: u32 = 4u32
+    let best_ec: EcLevel = .L
+    let best_mask: u32 = 0u32
+    for ec_i in 0..4u32 {
+        let ec: EcLevel = match ec_i { 0u32 => .L, 1u32 => .M, 2u32 => .Q, _ => .H }
+        for m in 0..8u32 {
+            let expected = make_format_bits(ec, m)
+            let d1 = bit_distance(fmt1, expected)
+            if d1 < best_dist {
+                best_dist = d1; best_ec = ec; best_mask = m
+            }
+            let d2 = bit_distance(fmt2, expected)
+            if d2 < best_dist {
+                best_dist = d2; best_ec = ec; best_mask = m
+            }
+        }
+    }
+    if best_dist <= 3u32 { .Some((best_ec, best_mask)) } else { .None }
+}
+
+priv fn decode_version_info(bits: BitMatrix) -> Option<u32> {
+    let dim = bits.w
+    let prov = (dim - 17u32) / 4u32
+    if prov <= 6u32 { return .Some(prov) }
+    if prov > 40u32 { return .None }
+
+    let v1: u32 = 0u32
+    let v2: u32 = 0u32
+    // Match embed_version_info: bit 0 (LSB) at (0, dim-11), advancing j then i.
+    let bit_idx: u32 = 0u32
+    for i in 0..6u32 {
+        for j in 0..3u32 {
+            if bits.get(i, dim - 11u32 + j) { v1 = v1 | (1u32 << bit_idx) }
+            if bits.get(dim - 11u32 + j, i) { v2 = v2 | (1u32 << bit_idx) }
+            bit_idx = bit_idx + 1u32
+        }
+    }
+    let best_dist: u32 = 4u32
+    let best_v: u32 = prov
+    for v in 7..41u32 {
+        let exp = make_version_bits(v)
+        let d1 = bit_distance(v1, exp)
+        if d1 < best_dist { best_dist = d1; best_v = v }
+        let d2 = bit_distance(v2, exp)
+        if d2 < best_dist { best_dist = d2; best_v = v }
+    }
+    if best_dist <= 3u32 { .Some(best_v) } else { .None }
+}
+
+priv fn build_function_pattern(version: u32) -> BitMatrix {
+    let dim = version_dimension(version)
+    let fp = bit_matrix_new(dim, dim)
+    // Top-left finder + separator + format info
+    for y in 0..9u32 { for x in 0..9u32 { fp.set(x, y, true) } }
+    // Top-right finder + separator + format info
+    for y in 0..9u32 { for x in (dim - 8u32)..dim { fp.set(x, y, true) } }
+    // Bottom-left finder + separator + format info + dark module
+    for y in (dim - 8u32)..dim { for x in 0..9u32 { fp.set(x, y, true) } }
+    // Timing patterns
+    for i in 0..dim { fp.set(i, 6u32, true); fp.set(6u32, i, true) }
+    // Alignment patterns
+    let centers = alignment_centers(version)
+    for i in 0..centers.len() {
+        for j in 0..centers.len() {
+            let cx = centers[j]
+            let cy = centers[i]
+            let in_tl = cx < 9u32 && cy < 9u32
+            let in_tr = cx > dim - 9u32 && cy < 9u32
+            let in_bl = cx < 9u32 && cy > dim - 9u32
+            if !in_tl && !in_tr && !in_bl {
+                for dy in 0..5u32 {
+                    for dx in 0..5u32 {
+                        fp.set(cx - 2u32 + dx, cy - 2u32 + dy, true)
+                    }
+                }
+            }
+        }
+    }
+    // Version info
+    if version >= 7u32 {
+        for i in 0..6u32 {
+            for j in 0..3u32 {
+                fp.set(i, dim - 11u32 + j, true)
+                fp.set(dim - 11u32 + j, i, true)
+            }
+        }
+    }
+    fp
+}
+
+priv fn read_codewords(bits: BitMatrix, version: u32, mask: u32) -> Vec<u8> {
+    let dim = version_dimension(version)
+    let fp = build_function_pattern(version)
+    let cw: Vec<u8> = Vec.with_capacity_u8(ec_info(version, .L).total_codewords().to_u64() + 4u64)
+    let cur_byte: u8 = 0u8
+    let bits_read: u32 = 0u32
+    let reading_up = true
+
+    let j: i32 = dim.to_i32() - 1i32
+    while j > 0i32 {
+        if j == 6i32 { j = j - 1i32 }
+        for count in 0..dim.to_i32() {
+            let i = if reading_up { dim.to_i32() - 1i32 - count } else { count }
+            for col in 0..2i32 {
+                let x = (j - col).to_u32()
+                let y = i.to_u32()
+                if !fp.get(x, y) {
+                    let dark = bits.get(x, y)
+                    let unmasked = if mask_bit(mask, x, y) { !dark } else { dark }
+                    cur_byte = (cur_byte << 1u8) | (if unmasked { 1u8 } else { 0u8 })
+                    bits_read = bits_read + 1u32
+                    if bits_read == 8u32 {
+                        cw.push(cur_byte)
+                        cur_byte = 0u8
+                        bits_read = 0u32
+                    }
+                }
+            }
+        }
+        reading_up = !reading_up
+        j = j - 2i32
+    }
+    cw
+}
+
+priv fn deinterleave_and_correct(gf: Gf256, raw: [u8], version: u32, ec: EcLevel) -> Option<Vec<u8>> {
+    let info = ec_info(version, ec)
+    let total_cw = info.total_codewords().to_u64()
+    if raw.len() < total_cw { return .None }
+    let num_blocks = info.total_blocks().to_u64()
+    let ec_len = info.ec_per_block.to_u64()
+    let g1_b = info.g1_blocks.to_u64()
+    let g1_d = info.g1_data.to_u64()
+    let g2_d = info.g2_data.to_u64()
+    let max_d = if g2_d > g1_d { g2_d } else { g1_d }
+
+    let blocks: Vec<Vec<u8>> = Vec.with_capacity(num_blocks)
+    let data_lens: Vec<u64> = Vec.with_capacity(num_blocks)
+    for b in 0..num_blocks {
+        let dl = if b < g1_b { g1_d } else { g2_d }
+        data_lens.push(dl)
+        let buf: Vec<u8> = Vec.with_capacity_u8(dl + ec_len)
+        for _ in 0..(dl + ec_len) { buf.push(0u8) }
+        blocks.push(move buf)
+    }
+
+    let raw_off: u64 = 0u64
+    for i in 0..max_d {
+        for b in 0..num_blocks {
+            if i < data_lens[b] {
+                blocks[b][i] = raw[raw_off]
+                raw_off = raw_off + 1u64
+            }
+        }
+    }
+    for i in 0..ec_len {
+        for b in 0..num_blocks {
+            blocks[b][data_lens[b] + i] = raw[raw_off]
+            raw_off = raw_off + 1u64
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity_u8(info.total_data().to_u64())
+    for b in 0..num_blocks {
+        if !rs_decode(gf, mut blocks[b], ec_len) {
+            return .None
+        }
+        let dl = data_lens[b]
+        for i in 0..dl {
+            out.push(blocks[b][i])
+        }
+    }
+    .Some(move out)
+}
+
+// --- Bitstream reader & payload decoder ---
+
+@derive(Copy)
+priv struct BitReader {
+    data: [u8]
+    byte_off: u64
+    bit_off: u32
+}
+
+priv fn BitReader.available(r: BitReader) -> u64 {
+    if r.byte_off >= r.data.len() { 0u64 }
+    else { (r.data.len() - r.byte_off) * 8u64 - r.bit_off.to_u64() }
+}
+
+priv fn BitReader.read(mut r: BitReader, num_bits: u32) -> Option<u32> {
+    if num_bits > 32u32 || r.available() < num_bits.to_u64() {
+        return .None
+    }
+    let val: u32 = 0u32
+    let left = num_bits
+    while left > 0u32 {
+        let bits_in_byte = 8u32 - r.bit_off
+        let take = if left < bits_in_byte { left } else { bits_in_byte }
+        let shift = bits_in_byte - take
+        let mask = ((1u32 << take) - 1u32) << shift
+        let chunk = (r.data[r.byte_off].to_u32() & mask) >> shift
+        val = (val << take) | chunk
+        left = left - take
+        r.bit_off = r.bit_off + take
+        if r.bit_off == 8u32 {
+            r.bit_off = 0u32
+            r.byte_off = r.byte_off + 1u64
+        }
+    }
+    .Some(val)
+}
+
+priv fn alpha_char(code: u32) -> u8 {
+    let table = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+    if code.to_u64() < 45u64 { table.byte(code.to_u64()) } else { '?' }
+}
+
+priv fn decode_payload(data: [u8], version: u32) -> Option<str> {
+    let r = BitReader { data, byte_off: 0u64, bit_off: 0u32 }
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + 16u64)
+    let eci_utf8 = false
+    let eci_set = false
+    let eci_val: u32 = 0u32
+
+    while r.available() >= 4u64 {
+        let mode = r.read(4u32)?
+        if mode == 0u32 { break } // Terminator
+        if mode == 1u32 {
+            // Numeric
+            let count = r.read(char_count_bits(version, .Numeric))?
+            let rem = count
+            while rem >= 3u32 {
+                let v = r.read(10u32)?
+                if v >= 1000u32 { return .None }
+                out.push('0' + (v / 100u32).to_u8())
+                out.push('0' + ((v / 10u32) % 10u32).to_u8())
+                out.push('0' + (v % 10u32).to_u8())
+                rem = rem - 3u32
+            }
+            if rem == 2u32 {
+                let v = r.read(7u32)?
+                if v >= 100u32 { return .None }
+                out.push('0' + (v / 10u32).to_u8())
+                out.push('0' + (v % 10u32).to_u8())
+            } else if rem == 1u32 {
+                let v = r.read(4u32)?
+                if v >= 10u32 { return .None }
+                out.push('0' + v.to_u8())
+            }
+        } else if mode == 2u32 {
+            // Alphanumeric
+            let count = r.read(char_count_bits(version, .Alphanumeric))?
+            let rem = count
+            while rem >= 2u32 {
+                let v = r.read(11u32)?
+                out.push(alpha_char(v / 45u32))
+                out.push(alpha_char(v % 45u32))
+                rem = rem - 2u32
+            }
+            if rem == 1u32 {
+                let v = r.read(6u32)?
+                out.push(alpha_char(v))
+            }
+        } else if mode == 4u32 {
+            // Byte
+            let count = r.read(char_count_bits(version, .Byte))?
+            let raw_bytes: Vec<u8> = Vec.with_capacity_u8(count.to_u64())
+            for _ in 0..count {
+                raw_bytes.push(r.read(8u32)?.to_u8())
+            }
+            if eci_val == 20u32 {
+                // Shift-JIS table not yet implemented; refuse rather than emit garbled text.
+                return .None
+            }
+            if eci_utf8 || !eci_set {
+                // Default to UTF-8 when valid, otherwise fall back to ISO-8859-1 widening.
+                if std.bytes.is_valid_utf8(raw_bytes.view_of()) {
+                    out.push_bytes(raw_bytes.view_of())
+                } else {
+                    for i in 0..raw_bytes.len() {
+                        let b = raw_bytes[i]
+                        if b < 0x80u8 {
+                            out.push(b)
+                        } else {
+                            out.push(0xc0u8 | (b >> 6u8))
+                            out.push(0x80u8 | (b & 0x3fu8))
+                        }
+                    }
+                }
+            } else if eci_val == 1u32 || eci_val == 3u32 {
+                // Explicit ISO-8859-1: widen each byte directly to UTF-8.
+                for i in 0..raw_bytes.len() {
+                    let b = raw_bytes[i]
+                    if b < 0x80u8 {
+                        out.push(b)
+                    } else {
+                        out.push(0xc0u8 | (b >> 6u8))
+                        out.push(0x80u8 | (b & 0x3fu8))
+                    }
+                }
+            } else {
+                // Other non-UTF-8 ECI encodings are not yet supported.
+                return .None
+            }
+        } else if mode == 7u32 {
+            // ECI assignment value
+            let first = r.read(8u32)?
+            let parsed_eci: u32 = if (first & 0x80u32) == 0u32 {
+                first & 0x7fu32
+            } else if (first & 0xc0u32) == 0x80u32 {
+                let second = r.read(8u32)?
+                ((first & 0x3fu32) << 8u32) | second
+            } else if (first & 0xe0u32) == 0xc0u32 {
+                let second = r.read(8u32)?
+                let third = r.read(8u32)?
+                ((first & 0x1fu32) << 16u32) | (second << 8u32) | third
+            } else {
+                return .None
+            }
+            eci_set = true
+            eci_val = parsed_eci
+            eci_utf8 = parsed_eci == 26u32
+        } else if mode == 5u32 || mode == 9u32 {
+            // FNC1 in first/second position: skip marker like ZXing.
+        } else if mode == 3u32 {
+            // Structured append header: skip 16 bits.
+            let _ = r.read(16u32)?
+        } else {
+            return .None
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn try_decode_triple(gf: Gf256, bm: BitMatrix, f0: Finder, f1: Finder, f2: Finder) -> Option<(str, Pt)> {
+    // Module sizes must be reasonably compatible.
+    let s0 = f0.mod_size
+    let s1 = f1.mod_size
+    let s2 = f2.mod_size
+    let min_s = if s0 < s1 { if s0 < s2 { s0 } else { s2 } } else { if s1 < s2 { s1 } else { s2 } }
+    let max_s = if s0 > s1 { if s0 > s2 { s0 } else { s2 } } else { if s1 > s2 { s1 } else { s2 } }
+    if min_s <= 0.5 || max_s > min_s * 2.2 { return .None }
+
+    let (bl, tl, tr) = order_finders(f0, f1, f2)
+    let v1x = tr.x - tl.x; let v1y = tr.y - tl.y
+    let v2x = bl.x - tl.x; let v2y = bl.y - tl.y
+    let l1 = sqrt_f64(v1x * v1x + v1y * v1y)
+    let l2 = sqrt_f64(v2x * v2x + v2y * v2y)
+    if l1 < 10.0 || l2 < 10.0 { return .None }
+    if l1 > l2 * 1.65 || l2 > l1 * 1.65 { return .None }
+    let cos_ang = (v1x * v2x + v1y * v2y) / (l1 * l2)
+    if abs_f64(cos_ang) > 0.45 { return .None }
+
+    let (dim, avg_mod) = estimate_dimension(bm, bl, tl, tr)?
+
+    // Try with alignment pattern first for version >= 2, then parallelogram fallback.
+    let est_br_x = tr.x - tl.x + bl.x
+    let est_br_y = tr.y - tl.y + bl.y
+    let scale = (dim.to_f64() - 10.0) / (dim.to_f64() - 7.0)
+    let align_est_x = tl.x + (est_br_x - tl.x) * scale
+    let align_est_y = tl.y + (est_br_y - tl.y) * scale
+
+    let align_opt: Option<Pt> = if dim >= 25u32 {
+        find_alignment(bm, align_est_x, align_est_y, avg_mod)
+    } else {
+        .None
+    }
+
+    let center = Pt { x: (bl.x + tr.x) * 0.5, y: (bl.y + tr.y) * 0.5 }
+    if try_decode_oriented(gf, bm, bl, tl, tr, dim, align_opt) is .Some(txt) {
+        return .Some((move txt, center))
+    }
+    // Mirrored QR codes swap bottom-left and top-right relative to the diagonal through top-left.
+    if try_decode_oriented(gf, bm, tr, tl, bl, dim, align_opt) is .Some(txt) {
+        return .Some((move txt, center))
+    }
+    .None
+}
+
+priv fn try_decode_oriented(gf: Gf256, bm: BitMatrix, bl: Finder, tl: Finder, tr: Finder, dim: u32, align_opt: Option<Pt>) -> Option<str> {
+    if align_opt is .Some(ap) {
+        if decode_from_grid(gf, bm, bl, tl, tr, dim, .Some(ap)) is .Some(txt) {
+            return .Some(move txt)
+        }
+    }
+    if decode_from_grid(gf, bm, bl, tl, tr, dim, .None) is .Some(txt) {
+        return .Some(move txt)
+    }
+    // Try adjacent valid dimensions if module estimation was off by 1.
+    if dim >= 25u32 {
+        if decode_from_grid(gf, bm, bl, tl, tr, dim - 4u32, .None) is .Some(txt) {
+            return .Some(move txt)
+        }
+    }
+    if dim <= 173u32 {
+        if decode_from_grid(gf, bm, bl, tl, tr, dim + 4u32, .None) is .Some(txt) {
+            return .Some(move txt)
+        }
+    }
+    .None
+}
+
+priv fn decode_from_grid(gf: Gf256, bm: BitMatrix, bl: Finder, tl: Finder, tr: Finder, dim: u32, align: Option<Pt>) -> Option<str> {
+    let grid = sample_grid(bm, bl, tl, tr, dim, align)
+    let (ec, mask) = decode_format_info(grid)?
+    let version = decode_version_info(grid)?
+    if version < 1u32 || version > 40u32 { return .None }
+    let cw = read_codewords(grid, version, mask)
+    let data = deinterleave_and_correct(gf, cw.view_of(), version, ec)?
+    decode_payload(data.view_of(), version)
+}
+
+priv fn contains_text(list: [str], text: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == text { return true }
+    }
+    false
+}
+
+priv fn scan_bitmap(gf: Gf256, bm: BitMatrix, mut results: Vec<str>) {
+    let finders = detect_finders(bm)
+    let n = finders.len()
+    if n < 3u64 { return }
+
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        let j = i + 1u64
+        while j + 1u64 < n {
+            let k = j + 1u64
+            while k < n {
+                if try_decode_triple(gf, bm, finders[i], finders[j], finders[k]) is .Some((txt, _)) {
+                    if txt.len > 0u64 && !contains_text(results.view_of(), txt) {
+                        results.push(move txt)
+                    }
+                }
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Canary `scan(image)`: returns all unique non-empty QR Code Model 2 texts found in `img`
+/// (normal + inverted, HybridBinarizer + GlobalHistogramBinarizer fallback), in first-seen order.
+pub fn scan(img: image.Image) -> Vec<str> {
+    let results: Vec<str> = Vec.new()
+    if img.w == 0u32 || img.h == 0u32 {
+        return results
+    }
+    let luma = image_to_luma(img)
+    let gf = gf_new()
+
+    let hybrid = binarize_hybrid(luma.view_of(), img.w, img.h)
+    scan_bitmap(gf, hybrid, mut results)
+    let inv_h = bit_matrix_invert(hybrid)
+    scan_bitmap(gf, inv_h, mut results)
+    if results.len() == 0u64 {
+        let global = binarize_global(luma.view_of(), img.w, img.h)
+        scan_bitmap(gf, global, mut results)
+        if results.len() == 0u64 {
+            let inv_g = bit_matrix_invert(global)
+            scan_bitmap(gf, inv_g, mut results)
+        }
+    }
+    results
+}

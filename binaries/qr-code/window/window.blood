@@ -1,0 +1,502 @@
+/// Standalone window entry point and `ui.app.Runner` event loop for `qr-code`.
+/// Enforces single-instance lock (`QRCode.window.lock`) per personal folder and persists `QRCode.json`.
+namespace qr_code.window
+
+priv struct Runtime {
+    state: State
+    pending_quit: bool = false
+}
+
+pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+    let claimed: Option<std.os.Fd> = try {
+        claim_window(personal)?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Stdio.eprintln("qr-code: $ALREADY_OPEN")
+            return 0u8
+        }
+        std.sys.IoError { .. } => .None
+    }
+    let code = run_with_host(personal)
+    if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    code
+}
+
+priv fn claim_window(personal: std.path.OsPath) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder: str = try { personal.to_str()? } catch {
+        std.Malformed { .. } => return .None
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let fd = std.sys.Fs.open("$folder/${qr_code.qr.WINDOW_LOCK_FILE}", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let refused: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if refused is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    .Some(move fd)
+}
+
+priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    let settings = qr_code.qr.load_settings(personal)
+    let home = home_dir()
+    let rt = Runtime { state: initial_state(personal, settings, home) }
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    defer {
+        let handle = r.window_handle(ui.app.MAIN)
+        if handle != 0u64 && !rt.state.preview_image.is_none() {
+            let _ = ui.WindowHost.release_image(handle, rt.state.preview_image.raw.to_u64())
+            rt.state.preview_image = ui.ImageId.none()
+        }
+        if !clean { r.abort_turn() }
+    }
+
+    while !r.should_exit() && !rt.pending_quit {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.viewport_w = info.w
+            rt.state.viewport_h = info.h
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() || rt.pending_quit { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    sync_preview_image(mut rt.state, handle)
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg, handle, mut sink)
+                    sync_preview_image(mut rt.state, handle)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn sync_preview_image(mut s: State, host_handle: u64) needs { ui.WindowHost } {
+    if !s.preview_dirty || host_handle == 0u64 { return }
+    match s.matrix {
+        .Some(m) => {
+            let img = preview_image_for_matrix(m)
+            let raw = ui.WindowHost.image(
+                host_handle,
+                s.preview_image.raw.to_u64(),
+                img.pixels.view_of(),
+                img.w.to_u64(),
+                img.h.to_u64(),
+            )
+            s.preview_image = ui.ImageId { raw: raw.to_u32() }
+        }
+        .None => {
+            if !s.preview_image.is_none() {
+                let _ = ui.WindowHost.release_image(host_handle, s.preview_image.raw.to_u64())
+                s.preview_image = ui.ImageId.none()
+            }
+        }
+    }
+    s.preview_dirty = false
+}
+
+priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: blood_sheet.host_theme(state.theme)
+        capacity: 4096u64
+    }
+    sh.window_with(ui.app.MAIN, "ShareX - QR Code", spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h })
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    match move msg {
+        .Noop => ()
+        .ToggleTheme { mode } => rt.state.theme = mode
+        .SetPane { pane } => rt.state.active_pane = pane
+        .Resize { w, h } => {
+            if w > 0.0 { rt.state.viewport_w = w }
+            if h > 0.0 { rt.state.viewport_h = h }
+        }
+        .EditorClick { x, y } => {
+            rt.state.content_editor.click_at(x, y, 7.0)
+        }
+        .EditorFocus { on } => {
+            rt.state.content_editor.focused = on
+        }
+        .EditorText { text } => {
+            rt.state.content_editor.insert_text(text)
+            rt.state.scanned_results = Vec.new()
+            regenerate_state(mut rt.state)
+        }
+        .EditorKey { key, mods } => {
+            handle_editor_key(mut rt, key, mods, host_handle)
+        }
+        .EditorScroll { delta } => {
+            rt.state.content_editor.scroll_by(delta, EDITOR_VISIBLE_LINES)
+        }
+        .SizeChanged { change } => {
+            let _ = rt.state.size_field.apply_change(change)
+            if parse_size(rt.state.size_field.value.trim()) is .Some(n) {
+                let clamped = if n > qr_code.qr.MAX_SIZE { qr_code.qr.MAX_SIZE } else { n }
+                rt.state.qr_size = clamped
+                save_size_setting(rt.state)
+            }
+        }
+        .SizeStep { delta } => {
+            let next: i32 = rt.state.qr_size.to_i32() + delta
+            let clamped: u32 = if next < 0i32 { 0u32 } else if next > qr_code.qr.MAX_SIZE.to_i32() { qr_code.qr.MAX_SIZE } else { next.to_u32() }
+            rt.state.qr_size = clamped
+            rt.state.size_field.set("$clamped")
+            save_size_setting(rt.state)
+        }
+        .ClearContent => {
+            rt.state.content_editor.set("")
+            rt.state.scanned_results = Vec.new()
+            regenerate_state(mut rt.state)
+        }
+        .PasteText => {
+            match ui.engine.host_clipboard_read(host_handle) {
+                .Some(text) => {
+                    rt.state.content_editor.set(text)
+                    rt.state.scanned_results = Vec.new()
+                    regenerate_state(mut rt.state)
+                }
+                .None => {
+                    rt.state.status_is_error = false
+                    rt.state.status = "Clipboard is empty or has no text."
+                }
+            }
+        }
+        .CopyText => {
+            let text = rt.state.content_editor.value
+            if text.len > 0u64 {
+                if ui.engine.host_clipboard_write(host_handle, text) {
+                    rt.state.status_is_error = false
+                    rt.state.status = "Copied text to clipboard."
+                } else {
+                    rt.state.status_is_error = true
+                    rt.state.status = "Could not copy text to clipboard."
+                }
+            }
+        }
+        .OpenImagePicker => {
+            rt.state.confirm_replace = .None
+            rt.state.browser_error = ""
+            rt.state.browser_mode = .OpenImage
+            refresh_browser(mut rt.state)
+        }
+        .OpenSavePicker => {
+            if rt.state.matrix is .Some(_) {
+                let suggested = qr_code.qr.suggested_file_name(rt.state.content_editor.value)
+                let with_fmt = replace_extension(suggested, rt.state.save_format)
+                rt.state.save_name_field.set(with_fmt)
+                rt.state.confirm_replace = .None
+                rt.state.browser_error = ""
+                rt.state.browser_mode = .SaveFile
+                refresh_browser(mut rt.state)
+            }
+        }
+        .SaveFormatChanged { fmt } => {
+            rt.state.save_format = fmt
+            rt.state.browser_error = ""
+            let next_name = replace_extension(rt.state.save_name_field.value, fmt)
+            rt.state.save_name_field.set(next_name)
+        }
+        .SaveNameChanged { change } => {
+            let _ = rt.state.save_name_field.apply_change(change)
+            rt.state.browser_error = ""
+        }
+        .BrowserHome => {
+            rt.state.browser_dir = home_dir()
+            refresh_browser(mut rt.state)
+        }
+        .BrowserUp => {
+            rt.state.browser_dir = parent_of(rt.state.browser_dir)
+            refresh_browser(mut rt.state)
+        }
+        .BrowserToggleHidden => {
+            rt.state.browser_show_hidden = !rt.state.browser_show_hidden
+            refresh_browser(mut rt.state)
+        }
+        .BrowserSelect { row } => {
+            if row < rt.state.browser_entries.len() {
+                let entry = rt.state.browser_entries[row].clone()
+                if rt.state.browser_mode is .SaveFile && !entry.is_dir {
+                    rt.state.browser_selected = row
+                    rt.state.browser_error = ""
+                    rt.state.save_name_field.set(entry.name_display)
+                } else if rt.state.browser_selected == row {
+                    activate_browser_row(mut rt)
+                } else {
+                    rt.state.browser_selected = row
+                }
+            }
+        }
+        .BrowserMove { delta } => browser_move(mut rt.state, delta),
+        .BrowserScroll { delta } => {
+            let next: i64 = rt.state.browser_scroll.to_i64() + delta
+            let wanted: u64 = if next < 0i64 { 0u64 } else { next.to_u64() }
+            rt.state.browser_scroll = clamp_browser_scroll(wanted, rt.state.browser_entries.len())
+        }
+        .BrowserActivate => activate_browser_row(mut rt),
+        .BrowserConfirmSave => {
+            confirm_save(mut rt)
+        }
+        .ConfirmReplace => {
+            if rt.state.confirm_replace.clone() is .Some(target) {
+                rt.state.confirm_replace = .None
+                write_qr_to(mut rt, target)
+            }
+        }
+        .CancelReplace => {
+            rt.state.confirm_replace = .None
+        }
+        .BrowserClose => {
+            rt.state.confirm_replace = .None
+            rt.state.browser_error = ""
+            rt.state.browser_mode = .Closed
+        }
+        .ZoomToggle => rt.state.zoomed = !rt.state.zoomed
+        .Quit => rt.pending_quit = true
+    }
+}
+
+priv fn handle_editor_key(mut rt: Runtime, key: ui.KeyIn, mods: ui.Mods, host_handle: u64) needs { ui.WindowHost } {
+    let changed = false
+    if mods.cmd {
+        match key {
+            .Char { ch } if ch == 'a' => rt.state.content_editor.select_all()
+            .Char { ch } if ch == 'c' => {
+                let txt = if rt.state.content_editor.has_selection() {
+                    rt.state.content_editor.selected_text()
+                } else {
+                    rt.state.content_editor.value
+                }
+                if txt.len > 0u64 {
+                    let _ = ui.engine.host_clipboard_write(host_handle, txt)
+                }
+            }
+            .Char { ch } if ch == 'x' => {
+                if rt.state.content_editor.has_selection() {
+                    let txt = rt.state.content_editor.selected_text()
+                    let _ = ui.engine.host_clipboard_write(host_handle, txt)
+                    rt.state.content_editor.backspace()
+                    changed = true
+                }
+            }
+            .Char { ch } if ch == 'v' => {
+                if ui.engine.host_clipboard_read(host_handle) is .Some(txt) {
+                    rt.state.content_editor.insert_text(txt)
+                    changed = true
+                }
+            }
+            _ => ()
+        }
+    } else {
+        let extend = mods.shift
+        match key {
+            .Enter => { rt.state.content_editor.insert_newline(); changed = true }
+            .Space => { rt.state.content_editor.insert_text(" "); changed = true }
+            .Backspace => { rt.state.content_editor.backspace(); changed = true }
+            .Delete => { rt.state.content_editor.delete_forward(); changed = true }
+            .Left => rt.state.content_editor.move_left(extend)
+            .Right => rt.state.content_editor.move_right(extend)
+            .Up => rt.state.content_editor.move_up(extend)
+            .Down => rt.state.content_editor.move_down(extend)
+            .Home => rt.state.content_editor.move_home(extend)
+            .End => rt.state.content_editor.move_end(extend)
+            _ => ()
+        }
+    }
+    if changed {
+        rt.state.scanned_results = Vec.new()
+        regenerate_state(mut rt.state)
+    }
+}
+
+priv fn activate_browser_row(mut rt: Runtime) needs { std.sys.Fs } {
+    let row = rt.state.browser_selected
+    if row >= rt.state.browser_entries.len() { return }
+    let entry = rt.state.browser_entries[row].clone()
+    let target = rt.state.browser_dir.join(entry.name_raw.view_of())
+    if entry.is_dir {
+        rt.state.browser_dir = target
+        refresh_browser(mut rt.state)
+    } else if rt.state.browser_mode is .OpenImage {
+        rt.state.browser_error = ""
+        rt.state.browser_mode = .Closed
+        scan_file_into_state(mut rt.state, target)
+    } else {
+        rt.state.browser_error = ""
+        rt.state.save_name_field.set(entry.name_display)
+    }
+}
+
+priv fn confirm_save(mut rt: Runtime) needs { std.sys.Fs } {
+    let name: str = match qr_code.qr.check_save_name(rt.state.save_name_field.value, rt.state.save_format) {
+        .Valid { name } => name
+        .Invalid { message } => {
+            rt.state.browser_error = message.clone()
+            rt.state.status_is_error = true
+            rt.state.status = message
+            return
+        }
+    }
+    let target = rt.state.browser_dir.join(name)
+    if qr_code.qr.path_is_dir(target) {
+        let msg = "'$name' is a folder, not a file."
+        rt.state.browser_error = msg.clone()
+        rt.state.status_is_error = true
+        rt.state.status = msg
+        return
+    }
+    if qr_code.qr.path_exists(target) {
+        rt.state.browser_error = ""
+        rt.state.confirm_replace = .Some(target)
+        return
+    }
+    write_qr_to(mut rt, target)
+}
+
+priv fn write_qr_to(mut rt: Runtime, target: std.path.OsPath) needs { std.sys.Fs } {
+    let eff = effective_preview_size(rt.state)
+    let err_msg: Option<str> = try {
+        let (_, img) = qr_code.qr.generate(rt.state.content_editor.value, eff)?
+        let bytes = qr_code.qr.encode_image_bytes(img, rt.state.save_format)?
+        qr_code.qr.save_bytes(target, bytes.view_of())?
+        .None
+    } catch {
+        f => .Some(qr_code.qr.fault_message(f))
+    }
+    rt.state.confirm_replace = .None
+    match err_msg {
+        .None => {
+            rt.state.browser_error = ""
+            rt.state.browser_mode = .Closed
+            rt.state.status_is_error = false
+            rt.state.status = "Saved ${target.display_safe()}"
+        }
+        .Some(msg) => {
+            rt.state.browser_error = msg.clone()
+            rt.state.status_is_error = true
+            rt.state.status = msg
+        }
+    }
+}
+
+priv fn refresh_browser(mut s: State) needs { std.sys.Fs } {
+    let images_only = s.browser_mode is .OpenImage
+    s.browser_selected = 0u64
+    s.browser_scroll = 0u64
+    s.browser_error = ""
+    let entries: Vec<BrowserEntry> = try {
+        list_dir(s.browser_dir, DirFilter { images_only, show_hidden: s.browser_show_hidden })?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.browser_error = "Cannot open this folder: $kind"
+            Vec.new()
+        }
+    }
+    s.browser_entries = move entries
+}
+
+priv fn scan_file_into_state(mut s: State, path: std.path.OsPath) needs { std.sys.Fs } {
+    let img = try {
+        qr_code.qr.load_image_file(path)?
+    } catch {
+        f => {
+            s.status_is_error = true
+            s.status = qr_code.qr.fault_message(f)
+            return
+        }
+    }
+    let found = qr_code.qr.scan(img)
+    let count = found.len()
+    let joined = std.bytes.Bytes.new()
+    for i in 0..count {
+        if i > 0u64 { joined.push_str("\n\n") }
+        joined.push_str(found[i])
+    }
+    let full = std.text.from_utf8_lossy(joined.view_of())
+    s.scanned_results = move found
+    s.content_editor.set(full)
+    if count == 0u64 {
+        s.matrix = .None
+        s.preview_dirty = true
+        s.status_is_error = false
+        s.status = "No QR code found in ${path.display_safe()}."
+    } else {
+        regenerate_state(mut s)
+        s.status_is_error = false
+        s.status = "Found $count QR code(s) in ${path.display_safe()}."
+    }
+}
+
+priv fn save_size_setting(s: State) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        qr_code.qr.save_settings(s.personal, qr_code.qr.Settings { qr_code_size: s.qr_size })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn parse_size(s: str) -> Option<u32> {
+    if s.len == 0u64 { return .Some(0u32) }
+    let acc: u64 = 0u64
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 99999u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}

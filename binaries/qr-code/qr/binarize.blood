@@ -1,0 +1,233 @@
+/// Image binarization matching ZXing/rxing: `HybridBinarizer` (8x8 local adaptive threshold)
+/// plus `GlobalHistogramBinarizer` fallback and in-place inversion (`AlsoInverted`).
+namespace qr_code.qr
+
+/// Row-major packed 1-bit image (`1` = black/dark, `0` = white/light).
+pub struct BitMatrix {
+    pub w: u32
+    pub h: u32
+    pub bits: Vec<u8>
+}
+
+pub fn bit_matrix_new(w: u32, h: u32) -> BitMatrix {
+    let n = w.to_u64() * h.to_u64()
+    let bits: Vec<u8> = Vec.with_capacity_u8(n)
+    for _ in 0..n { bits.push(0u8) }
+    BitMatrix { w, h, bits }
+}
+
+pub fn BitMatrix.get(bm: BitMatrix, x: u32, y: u32) -> bool {
+    if x >= bm.w || y >= bm.h { return false }
+    bm.bits[(y.to_u64() * bm.w.to_u64() + x.to_u64())] != 0u8
+}
+
+pub fn BitMatrix.set(mut bm: BitMatrix, x: u32, y: u32, black: bool) {
+    if x < bm.w && y < bm.h {
+        bm.bits[(y.to_u64() * bm.w.to_u64() + x.to_u64())] = if black { 1u8 } else { 0u8 }
+    }
+}
+
+pub fn bit_matrix_invert(bm: BitMatrix) -> BitMatrix {
+    let n = bm.bits.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let src = bm.bits.view_of()
+    for i in 0..n {
+        out.push(if src[i] == 0u8 { 1u8 } else { 0u8 })
+    }
+    BitMatrix { w: bm.w, h: bm.h, bits: move out }
+}
+
+priv const BLOCK_SIZE_POWER: u32 = 3u32
+priv const BLOCK_SIZE: u32 = 8u32
+priv const MIN_DYNAMIC_RANGE: u32 = 24u32
+priv const MINIMUM_DIMENSION: u32 = 40u32
+
+/// ZXing `GlobalHistogramBinarizer`: 32-bin luma histogram with two-peak valley black point.
+pub fn binarize_global(luma: [u8], w: u32, h: u32) -> BitMatrix {
+    let bm = bit_matrix_new(w, h)
+    if w == 0u32 || h == 0u32 || luma.len() < w.to_u64() * h.to_u64() {
+        return bm
+    }
+    let buckets: [u32; 32] = [0u32; 32]
+    // Sample rows evenly (up to 4 rows, like ZXing's GlobalHistogramBinarizer)
+    let wu = w.to_u64()
+    for y_step in 1..5u32 {
+        let row = (h * y_step) / 5u32
+        let row_off = row.to_u64() * wu
+        let right = (w * 4u32) / 5u32
+        let x = w / 5u32
+        while x < right {
+            let b = (luma[row_off + x.to_u64()] >> 3u8).to_u64()
+            buckets[b] = buckets[b] + 1u32
+            x = x + 1u32
+        }
+    }
+    // Fallback to full-image histogram if the sample had almost no spread.
+    let bp = estimate_black_point(buckets)
+    if bp is .None {
+        let full: [u32; 32] = [0u32; 32]
+        for i in 0..(wu * h.to_u64()) {
+            let b = (luma[i] >> 3u8).to_u64()
+            full[b] = full[b] + 1u32
+        }
+        bp = estimate_black_point(full)
+    }
+    let threshold: u8 = match bp {
+        .Some(t) => t.to_u8()
+        .None => 127u8
+    }
+    for i in 0..(wu * h.to_u64()) {
+        bm.bits[i] = if luma[i] < threshold { 1u8 } else { 0u8 }
+    }
+    bm
+}
+
+priv fn estimate_black_point(buckets: [u32; 32]) -> Option<u32> {
+    let max_bucket: u32 = 0u32
+    let first_peak: u64 = 0u64
+    let first_peak_size: u32 = 0u32
+    for x in 0..32u64 {
+        if buckets[x] > first_peak_size {
+            first_peak = x
+            first_peak_size = buckets[x]
+        }
+        if buckets[x] > max_bucket {
+            max_bucket = buckets[x]
+        }
+    }
+    let second_peak: u64 = 0u64
+    let second_peak_score: u64 = 0u64
+    for x in 0..32u64 {
+        let dist = if x > first_peak { x - first_peak } else { first_peak - x }
+        let score = buckets[x].to_u64() * dist * dist
+        if score > second_peak_score {
+            second_peak = x
+            second_peak_score = score
+        }
+    }
+    if first_peak > second_peak {
+        let tmp = first_peak
+        first_peak = second_peak
+        second_peak = tmp
+    }
+    if second_peak - first_peak <= 2u64 {
+        return .None
+    }
+    let best_valley = second_peak - 1u64
+    let best_valley_score: i64 = -1i64
+    let x = second_peak - 1u64
+    while x > first_peak {
+        let from_first = (x - first_peak).to_i64()
+        let score = from_first * from_first * (second_peak - x).to_i64() * (max_bucket - buckets[x]).to_i64()
+        if score > best_valley_score {
+            best_valley = x
+            best_valley_score = score
+        }
+        x = x - 1u64
+    }
+    .Some((best_valley.to_u32() << 3u32))
+}
+
+/// ZXing `HybridBinarizer`: computes per-8x8-block black points, smooths over a 5x5 block
+/// neighbourhood, and thresholds pixels locally. Falls back to `binarize_global` for tiny images.
+pub fn binarize_hybrid(luma: [u8], w: u32, h: u32) -> BitMatrix {
+    if w < MINIMUM_DIMENSION || h < MINIMUM_DIMENSION {
+        return binarize_global(luma, w, h)
+    }
+    let wu = w.to_u64()
+    if luma.len() < wu * h.to_u64() {
+        return bit_matrix_new(w, h)
+    }
+    let sub_w = (w + BLOCK_SIZE - 1u32) >> BLOCK_SIZE_POWER
+    let sub_h = (h + BLOCK_SIZE - 1u32) >> BLOCK_SIZE_POWER
+    let sub_wu = sub_w.to_u64()
+    let max_y_off = h - BLOCK_SIZE
+    let max_x_off = w - BLOCK_SIZE
+
+    let bp_len = sub_wu * sub_h.to_u64()
+    let black_points: Vec<u32> = Vec.with_capacity(bp_len)
+    for _ in 0..bp_len { black_points.push(0u32) }
+
+    for y in 0..sub_h {
+        let y_off = y << BLOCK_SIZE_POWER
+        if y_off > max_y_off { y_off = max_y_off }
+        for x in 0..sub_w {
+            let x_off = x << BLOCK_SIZE_POWER
+            if x_off > max_x_off { x_off = max_x_off }
+            let sum: u32 = 0u32
+            let min_v: u32 = 255u32
+            let max_v: u32 = 0u32
+            let yy: u32 = 0u32
+            while yy < BLOCK_SIZE {
+                let row_off = (y_off + yy).to_u64() * wu + x_off.to_u64()
+                let xx: u32 = 0u32
+                while xx < BLOCK_SIZE {
+                    let p = luma[row_off + xx.to_u64()].to_u32()
+                    sum = sum + p
+                    if p < min_v { min_v = p }
+                    if p > max_v { max_v = p }
+                    xx = xx + 1u32
+                }
+                if max_v - min_v > MIN_DYNAMIC_RANGE {
+                    // Finish remaining rows fast without re-checking min/max thresholds unnecessarily
+                }
+                yy = yy + 1u32
+            }
+            let average = sum >> (BLOCK_SIZE_POWER * 2u32)
+            if max_v - min_v <= MIN_DYNAMIC_RANGE {
+                average = min_v >> 1u32
+                if y > 0u32 && x > 0u32 {
+                    let up = black_points[((y - 1u32).to_u64() * sub_wu + x.to_u64())]
+                    let left = black_points[(y.to_u64() * sub_wu + (x - 1u32).to_u64())]
+                    let diag = black_points[((y - 1u32).to_u64() * sub_wu + (x - 1u32).to_u64())]
+                    let nbr = (up + left * 2u32 + diag) >> 2u32
+                    if min_v < nbr {
+                        average = nbr
+                    }
+                }
+            }
+            black_points[(y.to_u64() * sub_wu + x.to_u64())] = average
+        }
+    }
+
+    let bm = bit_matrix_new(w, h)
+    for y in 0..sub_h {
+        let y_off = y << BLOCK_SIZE_POWER
+        if y_off > max_y_off { y_off = max_y_off }
+        let top = cap_range(y, 2u32, sub_h - 3u32)
+        for x in 0..sub_w {
+            let x_off = x << BLOCK_SIZE_POWER
+            if x_off > max_x_off { x_off = max_x_off }
+            let left = cap_range(x, 2u32, sub_w - 3u32)
+            let sum: u32 = 0u32
+            let dy: u32 = 0u32
+            while dy < 5u32 {
+                let row = (top + dy - 2u32).to_u64() * sub_wu
+                let col = (left - 2u32).to_u64()
+                sum = sum + black_points[row + col]
+                    + black_points[row + col + 1u64]
+                    + black_points[row + col + 2u64]
+                    + black_points[row + col + 3u64]
+                    + black_points[row + col + 4u64]
+                dy = dy + 1u32
+            }
+            let threshold = (sum / 25u32).to_u8()
+            let yy: u32 = 0u32
+            while yy < BLOCK_SIZE {
+                let row_off = (y_off + yy).to_u64() * wu + x_off.to_u64()
+                let xx: u32 = 0u32
+                while xx < BLOCK_SIZE {
+                    let idx = row_off + xx.to_u64()
+                    bm.bits[idx] = if luma[idx] <= threshold { 1u8 } else { 0u8 }
+                    xx = xx + 1u32
+                }
+                yy = yy + 1u32
+            }
+        }
+    }
+    bm
+}
+
+priv fn cap_range(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}

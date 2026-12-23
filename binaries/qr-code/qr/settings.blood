@@ -1,0 +1,160 @@
+/// Personal folder settings (`QRCode.json`), bounded untrusted image loading, and atomic QR saving.
+namespace qr_code.qr
+
+pub const SETTINGS_FILE: str = "QRCode.json"
+pub const WINDOW_LOCK_FILE: str = "QRCode.window.lock"
+
+/// Shared settings persisted in `QRCode.json`.
+@derive(Copy, Eq, std.Json)
+pub struct Settings {
+    @std.Json(rename: "QRCodeSize") pub qr_code_size: u32 = 0u32
+}
+
+/// Reads up to `max_bytes` from a regular file at `path` safely.
+/// Checks `stat_follow_os` before `open_os` so named pipes, sockets, and devices never hang `open()`.
+priv fn read_bounded_os(path: std.path.OsPath, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_follow_os(path)?
+    if !(st.kind is .File) {
+        fail std.sys.io(.Invalid, path.display_safe())
+    }
+    let fd = std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let out = std.bytes.Bytes.new()
+    let left = max_bytes
+    while left > 0u64 {
+        let chunk: u64 = if left > 65536u64 { 65536u64 } else { left }
+        let n = std.sys.Fs.read_some_max(fd, mut out, chunk)?
+        if n == 0u64 { break }
+        left = left - n
+    }
+    out
+}
+
+/// Returns true if `path` already exists on disk (file, symlink, or folder).
+pub fn path_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists_os(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Returns true if `path` exists and is a directory.
+pub fn path_is_dir(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(path)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Resolves ShareX's personal folder (matching `folder-indexer`: `PersonalPath.cfg`, else `Documents/ShareX`).
+pub fn personal_folder(chosen: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Fs, std.sys.Env } {
+    if chosen is .Some(p) { return p.clone() }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len == 0u64 { return std.path.OsPath.from_str(".") }
+    let base = std.path.OsPath.from_str("$home/Documents/ShareX")
+    let cfg = base.join("PersonalPath.cfg")
+    // An absent or unreadable PersonalPath.cfg means the default folder.
+    let text: Option<str> = try {
+        let bytes = read_bounded_os(cfg, 4096u64)?
+        .Some(std.text.from_utf8_lossy(bytes.view_of()).trim().clone())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match text {
+        .Some(t) if t.len > 0u64 => std.path.OsPath.from_str(t)
+        _ => base
+    }
+}
+
+/// Loads `QRCode.json` from `personal`, returning defaults if missing or unreadable.
+pub fn load_settings(personal: std.path.OsPath) -> Settings needs { std.sys.Fs } {
+    let path = personal.join(SETTINGS_FILE)
+    let raw: std.bytes.Bytes = try {
+        read_bounded_os(path, 65536u64)?
+    } catch {
+        std.sys.IoError { .. } => return Settings {}
+    }
+    try {
+        std.json.decode_bytes<Settings>(raw)?
+    } catch {
+        std.json.Bad { .. } => Settings {}
+    }
+}
+
+/// Atomically writes `QRCode.json` (UTF-8, no BOM).
+pub fn save_settings(personal: std.path.OsPath, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if personal.is_valid_utf8() {
+        std.sys.Fs.make_dir_all(personal.to_str_lossy())?
+    }
+    let path = personal.join(SETTINGS_FILE)
+    let json = "${std.json.encode<Settings>(settings)}\n"
+    std.sys.Fs.write_atomic_os(path, std.bytes.of_str(json).view_of())?
+}
+
+/// Safely loads and decodes an untrusted image file with strict byte and pixel caps.
+pub fn load_image_file(path: std.path.OsPath) -> image.Image needs { std.sys.Fs } fails { Fault } {
+    let display = path.display_safe()
+    let st = try {
+        std.sys.Fs.stat_follow_os(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Fault.ImageNotFound { path: display },
+        std.sys.IoError { kind, .. } => fail Fault.ImageInvalid { message: "Could not read '$display': $kind" },
+    }
+    if st.kind is .Dir {
+        fail Fault.ImageInvalid { message: "'$display' is a folder, not an image" }
+    }
+    if !(st.kind is .File) {
+        fail Fault.ImageInvalid { message: "'$display' is not a regular file" }
+    }
+    if st.len > MAX_IMAGE_BYTES {
+        fail Fault.ImageTooLarge { message: "'$display' exceeds the 32 MiB limit (${st.len} bytes)" }
+    }
+    let bytes = try {
+        read_bounded_os(path, MAX_IMAGE_BYTES + 1u64)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Fault.ImageNotFound { path: display },
+        std.sys.IoError { kind, .. } => fail Fault.ImageInvalid { message: "Could not read '$display': $kind" },
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        fail Fault.ImageTooLarge { message: "'$display' exceeds the 32 MiB limit" }
+    }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: 4096u64 }
+    let img = try {
+        image.decode(bytes.view_of(), caps)?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail Fault.ImageTooLarge { message: "Image dimensions ${w}x${h} exceed the 16M pixel limit" },
+        _ => fail Fault.ImageInvalid { message: "Could not decode image '$display' (damaged or unsupported format)" },
+    }
+    img
+}
+
+/// Encodes a rendered RGBA8 QR image to PNG, JPEG (quality 95), BMP, or SVG bytes.
+pub fn encode_image_bytes(img: image.Image, fmt: ImageFormat) -> Vec<u8> fails { Fault } {
+    match fmt {
+        .Svg => {
+            let svg = svg_of_image(img)
+            let b = std.bytes.of_str(svg)
+            b
+        }
+        .Png => try { image.png_encode(img)? } catch {
+            _ => fail Fault.EncodeFailed { message: "PNG encoding failed" }
+        }
+        .Jpeg => try { image.jpeg_encode(img, 95u32)? } catch {
+            _ => fail Fault.EncodeFailed { message: "JPEG encoding failed" }
+        }
+        .Bmp => try { image.bmp_encode(img)? } catch {
+            _ => fail Fault.EncodeFailed { message: "BMP encoding failed" }
+        }
+    }
+}
+
+/// Atomically writes encoded QR image bytes to `path`.
+pub fn save_bytes(path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.write_atomic_os(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.WriteFailed { path: path.display_safe(), message: "$kind" },
+    }
+}

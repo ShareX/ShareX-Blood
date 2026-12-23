@@ -1,0 +1,198 @@
+/// Pure UI state and messages for the standalone Blood Sheet QR Code window.
+namespace qr_code.window
+
+pub const DEFAULT_W: f32 = 960.0
+pub const DEFAULT_H: f32 = 640.0
+pub const MIN_W: f32 = 740.0
+pub const MIN_H: f32 = 520.0
+pub const COMPACT_W_BREAKPOINT: f32 = 840.0
+pub const RAIL_W_WIDE: f32 = 340.0
+pub const RAIL_W_NARROW: f32 = 290.0
+/// Visible rows in the scrolling file browser (fits comfortably at 740x540 including save controls).
+pub const BROWSER_ROWS: u64 = 8u64
+pub const BROWSER_ROW_H: f32 = 26.0
+
+pub const ALREADY_OPEN: str = "QR Code window is already open."
+
+@derive(Copy, Eq, Show)
+pub enum PaneTab { Editor, Preview }
+
+@derive(Copy, Eq, Show)
+pub enum BrowserMode { Closed, OpenImage, SaveFile }
+
+pub struct BrowserEntry {
+    pub name_raw: std.bytes.Bytes
+    pub name_display: str
+    pub is_dir: bool
+    pub size: u64
+}
+
+pub enum Msg {
+    Noop
+    ToggleTheme { mode: blood_sheet.ThemeMode }
+    SetPane { pane: PaneTab }
+    Resize { w: f32, h: f32 }
+    EditorClick { x: f32, y: f32 }
+    EditorFocus { on: bool }
+    EditorText { text: str }
+    EditorKey { key: ui.KeyIn, mods: ui.Mods }
+    EditorScroll { delta: i64 }
+    SizeChanged { change: ui.FieldChange }
+    SizeStep { delta: i32 }
+    ClearContent
+    PasteText
+    CopyText
+    OpenImagePicker
+    OpenSavePicker
+    SaveFormatChanged { fmt: qr_code.qr.ImageFormat }
+    SaveNameChanged { change: ui.FieldChange }
+    BrowserHome
+    BrowserUp
+    BrowserToggleHidden
+    BrowserSelect { row: u64 }
+    BrowserMove { delta: i64 }
+    BrowserScroll { delta: i64 }
+    BrowserActivate
+    BrowserConfirmSave
+    BrowserClose
+    ConfirmReplace
+    CancelReplace
+    ZoomToggle
+    Quit
+}
+
+pub struct State {
+    pub personal: std.path.OsPath
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub viewport_w: f32 = DEFAULT_W
+    pub viewport_h: f32 = DEFAULT_H
+    pub active_pane: PaneTab = .Editor
+    pub zoomed: bool = false
+    /// Multi-line editor storing exact UTF-8 content (preserves `\n` and `\r\n` verbatim).
+    pub content_editor: MultiLineEditor
+    pub scanned_results: Vec<str> = Vec.new()
+    pub qr_size: u32 = 0u32
+    pub size_field: ui.TextField
+    pub matrix: Option<qr_code.qr.QrMatrix> = .None
+    /// Uploaded GPU preview texture handle (rendered as one quad so no module is ever dropped).
+    pub preview_image: ui.ImageId = ui.ImageId.none()
+    pub preview_dirty: bool = false
+    pub status: str = "Enter text or open an image to scan."
+    pub status_is_error: bool = false
+    pub browser_mode: BrowserMode = .Closed
+    pub browser_dir: std.path.OsPath
+    pub browser_entries: Vec<BrowserEntry> = Vec.new()
+    pub browser_selected: u64 = 0u64
+    pub browser_scroll: u64 = 0u64
+    pub browser_show_hidden: bool = false
+    pub browser_error: str = ""
+    pub confirm_replace: Option<std.path.OsPath> = .None
+    pub save_format: qr_code.qr.ImageFormat = .Png
+    pub save_name_field: ui.TextField
+}
+
+pub fn make_field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+pub fn initial_state(personal: std.path.OsPath, settings: qr_code.qr.Settings, home: std.path.OsPath) -> State {
+    let qr_size = if settings.qr_code_size > qr_code.qr.MAX_SIZE { qr_code.qr.MAX_SIZE } else { settings.qr_code_size }
+    State {
+        personal: personal.clone()
+        content_editor: MultiLineEditor.new("")
+        qr_size
+        size_field: make_field("$qr_size")
+        browser_dir: home.clone()
+        save_name_field: make_field("qr-code.png")
+    }
+}
+
+/// Builds an exact integer-module RGBA preview image for `m` (at least 3 px/module even for V40,
+/// with a 1-module quiet zone on every side). Avoids `ui.canvas`'s 128-triangle limit completely.
+pub fn preview_image_for_matrix(m: qr_code.qr.QrMatrix) -> image.Image {
+    let qr_w = m.modules + qr_code.qr.DEFAULT_MARGIN * 2u32
+    let raw_mult = 540u32 / qr_w
+    let mult = if raw_mult < 1u32 { 1u32 } else { raw_mult }
+    qr_code.qr.render_matrix(m, qr_w * mult, qr_code.qr.DEFAULT_MARGIN)
+}
+
+pub fn regenerate_state(mut s: State) {
+    let text = s.content_editor.value
+    if text.len == 0u64 {
+        s.matrix = .None
+        s.preview_dirty = true
+        s.status_is_error = false
+        s.status = "Enter text or open an image to scan."
+        return
+    }
+    if !qr_code.qr.check_content(text) {
+        s.matrix = .None
+        s.preview_dirty = true
+        s.status_is_error = true
+        s.status = "Text exceeds ${qr_code.qr.MAX_CONTENT_BYTES} UTF-8 bytes (${text.len} bytes)."
+        return
+    }
+    let built: Option<qr_code.qr.QrMatrix> = try {
+        .Some(qr_code.qr.encode_matrix(text)?)
+    } catch {
+        // The `.None` arm below shows the failure in the status line.
+        qr_code.qr.Fault.InvalidContent { .. } => .None
+        qr_code.qr.Fault.EncodeFailed { .. } => .None
+        qr_code.qr.Fault.ImageNotFound { .. } => .None
+        qr_code.qr.Fault.ImageTooLarge { .. } => .None
+        qr_code.qr.Fault.ImageInvalid { .. } => .None
+        qr_code.qr.Fault.WriteFailed { .. } => .None
+    }
+    match move built {
+        .Some(m) => {
+            s.status_is_error = false
+            s.status = "Version ${m.version} (${m.modules}x${m.modules}), mask ${m.mask}, EC L, margin 1."
+            s.matrix = .Some(move m)
+            s.preview_dirty = true
+        }
+        .None => {
+            s.matrix = .None
+            s.preview_dirty = true
+            s.status_is_error = true
+            s.status = "Could not encode text as a QR code."
+        }
+    }
+}
+
+pub fn effective_preview_size(s: State) -> u32 {
+    if s.qr_size > 0u32 {
+        qr_code.qr.effective_size(s.qr_size)
+    } else {
+        qr_code.qr.DEFAULT_SIZE
+    }
+}
+
+pub fn replace_extension(name: str, fmt: qr_code.qr.ImageFormat) -> str {
+    let ext = qr_code.qr.format_ext(fmt)
+    let dot: Option<u64> = try { .Some(name.rfind(".")?) } catch { std.NotFound { .. } => .None }
+    let stem: str = match dot {
+        .Some(ix) => if ix > 0u64 { name[0u64..ix].clone() } else { "qr-code" }
+        .None => if name.len > 0u64 { name.clone() } else { "qr-code" }
+    }
+    "$stem.$ext"
+}
+
+pub fn clamp_browser_scroll(scroll: u64, total: u64) -> u64 {
+    if total <= BROWSER_ROWS { 0u64 } else { std.num.min<u64>(scroll, total - BROWSER_ROWS) }
+}
+
+/// Moves the file browser selection by `delta` rows and scrolls to keep it visible.
+pub fn browser_move(mut s: State, delta: i64) {
+    let total = s.browser_entries.len()
+    if total == 0u64 { return }
+    let next: i64 = s.browser_selected.to_i64() + delta
+    s.browser_selected = if next < 0i64 { 0u64 } else { std.num.min<u64>(next.to_u64(), total - 1u64) }
+    if s.browser_selected < s.browser_scroll {
+        s.browser_scroll = s.browser_selected
+    }
+    if s.browser_selected >= s.browser_scroll + BROWSER_ROWS {
+        s.browser_scroll = s.browser_selected + 1u64 - BROWSER_ROWS
+    }
+}

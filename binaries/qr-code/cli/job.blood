@@ -1,0 +1,223 @@
+/// `--job`: one JSON request on stdin, one JSON response on stdout (plain UTF-8, no BOM).
+namespace qr_code.cli
+
+priv const MAX_REQUEST: u64 = 1048576u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "Text") text: str = ""
+    @std.Json(rename: "Size") size: u32 = 0u32
+    @std.Json(rename: "Format") format: str = ""
+    @std.Json(rename: "OutputPath") output_path: str = ""
+    @std.Json(rename: "ImagePath") image_path: str = ""
+}
+
+@derive(std.Json)
+priv struct GenDone {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "Format") format: str
+    @std.Json(rename: "Width") width: u32
+    @std.Json(rename: "Height") height: u32
+    @std.Json(rename: "Version") version: u32
+    @std.Json(rename: "Modules") modules: u32
+    @std.Json(rename: "Mask") mask: u32
+    @std.Json(rename: "ErrorCorrection") error_correction: str
+    @std.Json(rename: "Margin") margin: u32
+    @std.Json(rename: "SuggestedName") suggested_name: str
+    @std.Json(rename: "OutputPath", omit_empty) output_path: str
+    @std.Json(rename: "Content", omit_empty) content: str
+    @std.Json(rename: "ContentBase64", omit_empty) content_base64: str
+}
+
+@derive(std.Json)
+priv struct ScanDone {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "Results") results: Vec<str>
+    @std.Json(rename: "Count") count: u64
+}
+
+@derive(std.Json)
+priv struct CheckDone {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "Valid") valid: bool
+    @std.Json(rename: "ByteLength") byte_length: u64
+    @std.Json(rename: "MaxBytes") max_bytes: u64
+}
+
+@derive(std.Json)
+priv struct JobFailure {
+    @std.Json(rename: "Code") code: str
+    @std.Json(rename: "Message") message: str
+}
+
+@derive(std.Json)
+priv struct JobFailed {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Error") error: JobFailure
+}
+
+priv fn job() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(MAX_REQUEST)?
+    } catch {
+        std.sys.IoError { .. } => return job_failed(2u8, "bad-request", "The request could not be read"),
+    }
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if asked != "${qr_code.CONTRACT}" {
+            return job_failed(2u8, "unsupported-contract", "This qr-code speaks contract ${qr_code.CONTRACT}, not $asked")
+        }
+    } catch {
+        std.json.Bad { .. } => return job_failed(2u8, "bad-request", "The request is not a JSON object"),
+        std.NotFound { .. } => return job_failed(2u8, "bad-request", "The request has no Contract"),
+    }
+    let req: JobRequest = try {
+        std.json.decode_bytes<JobRequest>(raw)?
+    } catch {
+        std.json.Bad { .. } => return job_failed(2u8, "bad-request", "The request has a missing, unknown or mistyped field"),
+    }
+    if req.action == "check" {
+        let valid = qr_code.qr.check_content(req.text)
+        let answer = std.json.encode<CheckDone>(CheckDone {
+            contract: qr_code.CONTRACT,
+            ok: true,
+            action: "check",
+            valid,
+            byte_length: req.text.len,
+            max_bytes: qr_code.qr.MAX_CONTENT_BYTES,
+        })
+        return write_out("$answer\n")
+    }
+    if req.action == "generate" {
+        return job_generate(req)
+    }
+    if req.action == "scan" {
+        return job_scan(req)
+    }
+    job_failed(2u8, "unsupported-action", "Unknown action '${req.action}' (expected generate, scan or check)")
+}
+
+priv fn job_generate(req: JobRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fmt: qr_code.qr.ImageFormat = if req.format.len > 0u64 {
+        match qr_code.qr.parse_format(req.format) {
+            .Some(f) => f
+            .None => return job_failed(2u8, "unsupported-format", "Unsupported format '${req.format}'"),
+        }
+    } else if req.output_path.len > 0u64 {
+        qr_code.qr.format_from_path(req.output_path)
+    } else {
+        .Png
+    }
+    let eff = qr_code.qr.effective_size(req.size)
+    let (mat, img) = try {
+        qr_code.qr.generate(req.text, eff)?
+    } catch {
+        f => return job_failed(1u8, qr_code.qr.fault_code(f), qr_code.qr.fault_message(f)),
+    }
+    let bytes = try {
+        qr_code.qr.encode_image_bytes(img, fmt)?
+    } catch {
+        f => return job_failed(1u8, qr_code.qr.fault_code(f), qr_code.qr.fault_message(f)),
+    }
+    if req.output_path.len > 0u64 {
+        if qr_code.qr.explicit_format_from_name(req.output_path) is .Some(ext_fmt) {
+            if req.format.len > 0u64 && ext_fmt != fmt {
+                return job_failed(2u8, "unsupported-format", "OutputPath extension disagrees with Format '${req.format}'")
+            }
+        }
+        try {
+            qr_code.qr.save_bytes(std.path.OsPath.from_str(req.output_path), bytes.view_of())?
+        } catch {
+            f => return job_failed(1u8, qr_code.qr.fault_code(f), qr_code.qr.fault_message(f)),
+        }
+    }
+    let is_svg = fmt is .Svg
+    let content: str = if req.output_path.len == 0u64 && is_svg {
+        std.text.from_utf8_lossy(bytes.view_of())
+    } else { "" }
+    let content_b64: str = if req.output_path.len == 0u64 && !is_svg {
+        base64_encode(bytes.view_of())
+    } else { "" }
+    let done = GenDone {
+        contract: qr_code.CONTRACT,
+        ok: true,
+        action: "generate",
+        format: qr_code.qr.format_ext(fmt),
+        width: img.w,
+        height: img.h,
+        version: mat.version,
+        modules: mat.modules,
+        mask: mat.mask,
+        error_correction: qr_code.qr.ec_name(mat.ec),
+        margin: qr_code.qr.DEFAULT_MARGIN,
+        suggested_name: qr_code.qr.suggested_file_name(req.text),
+        output_path: req.output_path.clone(),
+        content,
+        content_base64: content_b64,
+    }
+    let answer = std.json.encode<GenDone>(done)
+    write_out("$answer\n")
+}
+
+priv fn job_scan(req: JobRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if req.image_path.len == 0u64 {
+        return job_failed(2u8, "bad-request", "scan requires ImagePath")
+    }
+    let img = try {
+        qr_code.qr.load_image_file(std.path.OsPath.from_str(req.image_path))?
+    } catch {
+        f => return job_failed(1u8, qr_code.qr.fault_code(f), qr_code.qr.fault_message(f)),
+    }
+    let results = qr_code.qr.scan(img)
+    let count = results.len()
+    let answer = std.json.encode<ScanDone>(ScanDone {
+        contract: qr_code.CONTRACT,
+        ok: true,
+        action: "scan",
+        results: move results,
+        count,
+    })
+    write_out("$answer\n")
+}
+
+priv fn job_failed(exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qr-code: $message")
+    let answer = std.json.encode<JobFailed>(JobFailed {
+        contract: qr_code.CONTRACT,
+        ok: false,
+        error: JobFailure { code: code.clone(), message: message.clone() },
+    })
+    let _ = write_out("$answer\n")
+    exit
+}
+
+priv fn base64_encode(bytes: [u8]) -> str {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = Vec.with_capacity_u8(((bytes.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < bytes.len()
+        let has2 = i + 2u64 < bytes.len()
+        let b1 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let n = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(table.byte(((n >> 18u32) & 63u32).to_u64()))
+        out.push(table.byte(((n >> 12u32) & 63u32).to_u64()))
+        out.push(if has1 { table.byte(((n >> 6u32) & 63u32).to_u64()) } else { '=' })
+        out.push(if has2 { table.byte((n & 63u32).to_u64()) } else { '=' })
+        i = i + 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

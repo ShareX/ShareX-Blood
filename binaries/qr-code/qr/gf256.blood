@@ -1,0 +1,266 @@
+/// GF(256) arithmetic with QR primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11d`),
+/// plus Reed-Solomon encoding and decoding for QR Code Model 2.
+namespace qr_code.qr
+
+/// Lookup tables for GF(256) exp and log.
+pub struct Gf256 {
+    pub exp: [u8; 512]
+    pub log: [u8; 256]
+}
+
+/// Builds the QR GF(256) log/exp tables (primitive polynomial `0x11d`, alpha = 2).
+pub fn gf_new() -> Gf256 {
+    let exp: [u8; 512] = [0u8; 512]
+    let log: [u8; 256] = [0u8; 256]
+    let x: u32 = 1u32
+    for i in 0..255u64 {
+        exp[i] = x.to_u8()
+        exp[i + 255u64] = x.to_u8()
+        log[x.to_u64()] = i.to_u8()
+        x = x << 1u32
+        if x >= 256u32 {
+            x = x ^ 0x11du32
+        }
+    }
+    exp[510] = exp[0]
+    exp[511] = exp[1]
+    Gf256 { exp, log }
+}
+
+pub fn gf_mul(gf: Gf256, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        0u8
+    } else {
+        gf.exp[(gf.log[a.to_u64()].to_u64() + gf.log[b.to_u64()].to_u64())]
+    }
+}
+
+pub fn gf_inv(gf: Gf256, a: u8) -> u8 {
+    if a == 0u8 {
+        0u8
+    } else {
+        gf.exp[255u64 - gf.log[a.to_u64()].to_u64()]
+    }
+}
+
+pub fn gf_exp(gf: Gf256, power: u32) -> u8 {
+    gf.exp[(power % 255u32).to_u64()]
+}
+
+/// Computes `ec_len` Reed-Solomon parity bytes for `data` (QR generator roots `alpha^0 .. alpha^(ec_len-1)`).
+pub fn rs_encode(gf: Gf256, data: [u8], ec_len: u64) -> Vec<u8> {
+    // Build generator polynomial: prod_{i=0}^{ec_len-1} (x - alpha^i).
+    // Stored highest-degree first, length ec_len + 1, leading coeff always 1.
+    let gen: Vec<u8> = Vec.with_capacity_u8(ec_len + 1u64)
+    gen.push(1u8)
+    for i in 0..ec_len {
+        let root = gf.exp[i]
+        let next: Vec<u8> = Vec.with_capacity_u8(gen.len() + 1u64)
+        for _ in 0..(gen.len() + 1u64) { next.push(0u8) }
+        for j in 0..gen.len() {
+            next[j] = next[j] ^ gen[j]
+            next[j + 1u64] = next[j + 1u64] ^ gf_mul(gf, gen[j], root)
+        }
+        gen = move next
+    }
+
+    let rem: Vec<u8> = Vec.with_capacity_u8(ec_len)
+    for _ in 0..ec_len { rem.push(0u8) }
+    for i in 0..data.len() {
+        let factor = data[i] ^ rem[0]
+        for j in 0..(ec_len - 1u64) {
+            rem[j] = rem[j + 1u64] ^ gf_mul(gf, gen[j + 1u64], factor)
+        }
+        rem[ec_len - 1u64] = gf_mul(gf, gen[ec_len], factor)
+    }
+    rem
+}
+
+// --- Polynomial helpers (stored highest-degree first, stripped of leading zeros) ---
+
+priv fn poly_trim(p: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < p.len() && p[start] == 0u8 {
+        start = start + 1u64
+    }
+    if start == p.len() {
+        let z: Vec<u8> = Vec.new()
+        z.push(0u8)
+        return z
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(p.len() - start)
+    for i in start..p.len() { out.push(p[i]) }
+    out
+}
+
+priv fn poly_is_zero(p: [u8]) -> bool {
+    for i in 0..p.len() {
+        if p[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn poly_deg(p: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < p.len() && p[i] == 0u8 { i = i + 1u64 }
+    if i >= p.len() { 0u64 } else { p.len() - 1u64 - i }
+}
+
+priv fn poly_coeff(p: [u8], deg: u64) -> u8 {
+    if deg >= p.len() { 0u8 } else { p[p.len() - 1u64 - deg] }
+}
+
+priv fn poly_add(a: [u8], b: [u8]) -> Vec<u8> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        let deg = n - 1u64 - i
+        out.push(poly_coeff(a, deg) ^ poly_coeff(b, deg))
+    }
+    poly_trim(out.view_of())
+}
+
+priv fn poly_mul_term(gf: Gf256, a: [u8], deg: u64, coeff: u8) -> Vec<u8> {
+    if coeff == 0u8 || poly_is_zero(a) {
+        let z: Vec<u8> = Vec.new()
+        z.push(0u8)
+        return z
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(a.len() + deg)
+    for i in 0..a.len() { out.push(gf_mul(gf, a[i], coeff)) }
+    for _ in 0..deg { out.push(0u8) }
+    poly_trim(out.view_of())
+}
+
+priv fn poly_mul(gf: Gf256, a: [u8], b: [u8]) -> Vec<u8> {
+    if poly_is_zero(a) || poly_is_zero(b) {
+        let z: Vec<u8> = Vec.new()
+        z.push(0u8)
+        return z
+    }
+    let n = a.len() + b.len() - 1u64
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for _ in 0..n { out.push(0u8) }
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            out[i + j] = out[i + j] ^ gf_mul(gf, a[i], b[j])
+        }
+    }
+    poly_trim(out.view_of())
+}
+
+priv fn poly_eval(gf: Gf256, p: [u8], x: u8) -> u8 {
+    if x == 0u8 { return poly_coeff(p, 0u64) }
+    let res: u8 = 0u8
+    for i in 0..p.len() {
+        res = gf_mul(gf, res, x) ^ p[i]
+    }
+    res
+}
+
+priv fn poly_scale(gf: Gf256, p: [u8], s: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(p.len())
+    for i in 0..p.len() { out.push(gf_mul(gf, p[i], s)) }
+    poly_trim(out.view_of())
+}
+
+/// Decodes and corrects a QR Reed-Solomon block in place (`codeword` = data ++ ec_len parity bytes).
+/// Returns `true` if valid/corrected, `false` if uncorrectable.
+pub fn rs_decode(gf: Gf256, mut codeword: Vec<u8>, ec_len: u64) -> bool {
+    let n = codeword.len()
+    if ec_len == 0u64 || ec_len >= n || n > 255u64 {
+        return false
+    }
+
+    // Compute syndromes S_i = codeword(alpha^i) for i = 0..ec_len.
+    // Stored highest degree first: syn[ec_len - 1 - i] = S_i.
+    let syn: Vec<u8> = Vec.with_capacity_u8(ec_len)
+    for _ in 0..ec_len { syn.push(0u8) }
+    let no_error = true
+    for i in 0..ec_len {
+        let ev = poly_eval(gf, codeword.view_of(), gf.exp[i])
+        syn[ec_len - 1u64 - i] = ev
+        if ev != 0u8 { no_error = false }
+    }
+    if no_error { return true }
+
+    // Extended Euclidean Algorithm matching ZXing's ReedSolomonDecoder.runEuclideanAlgorithm.
+    let r_last: Vec<u8> = Vec.with_capacity_u8(ec_len + 1u64)
+    r_last.push(1u8)
+    for _ in 0..ec_len { r_last.push(0u8) }
+    let r = poly_trim(syn.view_of())
+
+    let t_last: Vec<u8> = Vec.new()
+    t_last.push(0u8)
+    let t: Vec<u8> = Vec.new()
+    t.push(1u8)
+
+    let threshold = ec_len / 2u64
+    while !poly_is_zero(r.view_of()) && poly_deg(r.view_of()) >= threshold {
+        let r_prev = r_last
+        let t_prev = t_last
+        r_last = r
+        t_last = t
+        if poly_is_zero(r_last.view_of()) { return false }
+
+        let d_last = poly_deg(r_last.view_of())
+        let lead_last = poly_coeff(r_last.view_of(), d_last)
+        let lead_inv = gf_inv(gf, lead_last)
+        let q: Vec<u8> = Vec.new()
+        q.push(0u8)
+        let r_cur = r_prev
+        while !poly_is_zero(r_cur.view_of()) && poly_deg(r_cur.view_of()) >= d_last {
+            let d_diff = poly_deg(r_cur.view_of()) - d_last
+            let scale = gf_mul(gf, poly_coeff(r_cur.view_of(), poly_deg(r_cur.view_of())), lead_inv)
+            let term: Vec<u8> = Vec.with_capacity_u8(d_diff + 1u64)
+            term.push(scale)
+            for _ in 0..d_diff { term.push(0u8) }
+            q = poly_add(q.view_of(), term.view_of())
+            let sub = poly_mul_term(gf, r_last.view_of(), d_diff, scale)
+            r_cur = poly_add(r_cur.view_of(), sub.view_of())
+        }
+        r = r_cur
+        let qt = poly_mul(gf, q.view_of(), t_last.view_of())
+        t = poly_add(qt.view_of(), t_prev.view_of())
+        if !poly_is_zero(r.view_of()) && poly_deg(r.view_of()) >= d_last {
+            return false
+        }
+    }
+
+    let sigma_tilde_zero = poly_coeff(t.view_of(), 0u64)
+    if sigma_tilde_zero == 0u8 { return false }
+    let inv = gf_inv(gf, sigma_tilde_zero)
+    let sigma = poly_scale(gf, t.view_of(), inv)
+    let omega = poly_scale(gf, r.view_of(), inv)
+
+    // Chien search for error locator roots.
+    let num_errors = poly_deg(sigma.view_of())
+    let locators: Vec<u8> = Vec.with_capacity_u8(num_errors)
+    for i in 1..256u32 {
+        if locators.len() >= num_errors { break }
+        if poly_eval(gf, sigma.view_of(), i.to_u8()) == 0u8 {
+            locators.push(gf_inv(gf, i.to_u8()))
+        }
+    }
+    if locators.len() != num_errors { return false }
+
+    // Forney's formula for error magnitudes (QR generator fcr = 0).
+    for i in 0..num_errors {
+        let xi_inv = gf_inv(gf, locators[i])
+        let denom: u8 = 1u8
+        for j in 0..num_errors {
+            if i != j {
+                let term = gf_mul(gf, locators[j], xi_inv)
+                let factor = if (term & 1u8) == 0u8 { term | 1u8 } else { term & 0xfeu8 }
+                denom = gf_mul(gf, denom, factor)
+            }
+        }
+        if denom == 0u8 { return false }
+        let mag = gf_mul(gf, poly_eval(gf, omega.view_of(), xi_inv), gf_inv(gf, denom))
+        let pos_from_end = gf.log[locators[i].to_u64()].to_u64()
+        if pos_from_end >= n { return false }
+        let idx = n - 1u64 - pos_from_end
+        codeword[idx] = codeword[idx] ^ mag
+    }
+    true
+}
