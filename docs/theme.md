@@ -1,6 +1,6 @@
 # ShareX Blood visual theme: Blood Sheet
 
-Status: design spec (ready for `binaries/folder-indexer/window/theme.blood`)
+Status: design spec (ready for `pkg/blood_sheet`)
 
 A blood-inspired visual theme for ShareX Blood desktop windows, built for long reading sessions and crisp hierarchy. It uses a quiet monochrome grid punctuated by Blood crimson, parchment sand numerals, and warm stone labels.
 
@@ -115,7 +115,7 @@ Source syntax mapping (matches `blood-lang.org` `.tk-*` roles):
 
 ## Implementing in Blood today
 
-Keep the theme definitions in **`binaries/folder-indexer/window/theme.blood`** for now (while `folder-indexer` is the only GUI binary). Extract to `pkg/theme/` only when the second binary needs the same palette.
+The palette, fonts and shared controls live in **`pkg/blood_sheet`**, used by every windowed binary. App-only geometry stays in the binary.
 
 - **Use `ui.Style` directly** for the window frame, title strip, rail, hairline dividers, fields, tree rows, source pane, footer progress hairline, and `SAVE` stamp button. Every token above maps cleanly to `ui.Color.from_rgb(0xRRGGBBu32, 1.0)`.
 - **Blood's `pkg/ui/kit` limitation:** `kit_theme(theme: ui.tokens.Theme)` in `pkg/ui/kit/surface.blood` currently only returns the hard-coded `ui.Theme.dark()` (`#111113` bg, `#18181b` surface, `#27272a` border, `#dc2626` accent) or `ui.Theme.light()` (`#ffffff` bg, `#f4f4f5` surface, `#e4e4e7` border, `#dc2626` accent). Mixing unpatched kit cards/surfaces next to `#0a0a0a` Obsidian or `#f7f3ef` Parchment will show slight cool-grey mismatch.
