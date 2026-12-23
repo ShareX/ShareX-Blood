@@ -1,0 +1,863 @@
+/// Pure-Blood CSS subset parser for Folder Indexer's live HTML preview.
+/// Strips comments, parses comma-separated selectors in source order (later rules override earlier),
+/// and extracts colors, borders, radii, spacing, font sizes, font weights, and `display: none`.
+namespace folder_indexer.window
+
+/// Box edge lengths in logical points (`top`, `right`, `bottom`, `left`).
+@derive(Copy)
+pub struct CssEdges {
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+    pub left: f32 = 0.0
+}
+
+/// Corner radii in logical points (`tl`, `tr`, `br`, `bl`).
+@derive(Copy)
+pub struct CssRadii {
+    pub tl: f32 = 0.0
+    pub tr: f32 = 0.0
+    pub br: f32 = 0.0
+    pub bl: f32 = 0.0
+}
+
+/// Resolved visual properties extracted for one selector bucket (borrowed by default).
+pub struct CssRuleStyle {
+    pub bg: Option<ui.Color> = .None
+    pub color: Option<ui.Color> = .None
+    pub border_color: Option<ui.Color> = .None
+    pub border_width: CssEdges = CssEdges {}
+    pub has_border_width: bool = false
+    pub border_hidden: bool = false
+    pub has_border_style: bool = false
+    pub radii: CssRadii = CssRadii {}
+    pub has_radii: bool = false
+    pub padding: CssEdges = CssEdges {}
+    pub has_padding: bool = false
+    pub margin: CssEdges = CssEdges {}
+    pub has_margin: bool = false
+    pub font_size: f32 = 0.0
+    pub font_weight: u16 = 0u16
+    pub display_none: bool = false
+}
+
+/// Stylesheet rules resolved for the elements emitted by Folder Indexer's HTML output (borrowed by default).
+pub struct HtmlStyles {
+    pub body: CssRuleStyle = CssRuleStyle {}
+    pub h1: CssRuleStyle = CssRuleStyle {}
+    pub h2: CssRuleStyle = CssRuleStyle {}
+    pub h3: CssRuleStyle = CssRuleStyle {}
+    pub h4: CssRuleStyle = CssRuleStyle {}
+    pub h5: CssRuleStyle = CssRuleStyle {}
+    pub h6: CssRuleStyle = CssRuleStyle {}
+    pub main_border: CssRuleStyle = CssRuleStyle {}
+    pub folder_border: CssRuleStyle = CssRuleStyle {}
+    pub folder_info: CssRuleStyle = CssRuleStyle {}
+    pub file_size: CssRuleStyle = CssRuleStyle {}
+    pub ul: CssRuleStyle = CssRuleStyle {}
+    pub li: CssRuleStyle = CssRuleStyle {}
+    pub a: CssRuleStyle = CssRuleStyle {}
+    pub a_link: CssRuleStyle = CssRuleStyle {}
+    pub a_visited: CssRuleStyle = CssRuleStyle {}
+    pub div: CssRuleStyle = CssRuleStyle {}
+}
+
+priv const BASE_FONT_PT: f32 = 12.5
+
+/// Returns the heading rule for HTML heading level `1..=6` (clamped).
+pub fn heading_style(styles: HtmlStyles, level: u8) -> CssRuleStyle {
+    match level {
+        1u8 => styles.h1
+        2u8 => styles.h2
+        3u8 => styles.h3
+        4u8 => styles.h4
+        5u8 => styles.h5
+        _ => styles.h6
+    }
+}
+
+/// Parses CSS text into `HtmlStyles` without crashing on invalid, truncated, or empty stylesheets.
+pub fn parse_css(raw: str) -> HtmlStyles {
+    let styles = HtmlStyles {}
+    let clean = strip_css_comments(raw)
+    let len = clean.len
+    let pos: u64 = 0u64
+
+    while pos < len {
+        // Find opening `{`.
+        let open = find_byte_from(clean, pos, '{')
+        if open >= len { break }
+        let selector_raw = clean[pos..open].clone()
+        // Find matching closing `}` (skipping nested blocks like `@media { ... }` safely).
+        let depth: u64 = 1u64
+        let i = open + 1u64
+        while i < len && depth > 0u64 {
+            let b = clean.byte(i)
+            if b == '{' { depth += 1u64 }
+            else if b == '}' { depth -= 1u64 }
+            else if b == '"' || b == '\'' {
+                i = skip_quoted(clean, i, b)
+                continue
+            }
+            i += 1u64
+        }
+        let close = if depth == 0u64 && i > open { i - 1u64 } else { len }
+        let body_raw = clean[open + 1u64..close].clone()
+        let sel_trim = ascii_trim(selector_raw)
+        if sel_trim.len > 0 && !sel_trim.starts_with("@") {
+            let decls = parse_declarations(body_raw)
+            apply_to_selectors(mut styles, sel_trim, decls)
+        }
+        pos = i
+    }
+    styles
+}
+
+/// Strips `/* ... */` comments (including an unclosed trailing comment), preserving UTF-8 verbatim.
+pub fn strip_css_comments(raw: str) -> str {
+    let out: str = ""
+    let len = raw.len
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let b = raw.byte(i)
+        if b == '/' && i + 1u64 < len && raw.byte(i + 1u64) == '*' {
+            if i > run_start { out.push(raw[run_start..i].clone()) }
+            i += 2u64
+            while i < len {
+                if raw.byte(i) == '*' && i + 1u64 < len && raw.byte(i + 1u64) == '/' {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            out.push_byte(' ')
+            run_start = i
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = skip_quoted(raw, i, b)
+            i = if end < len { end + 1u64 } else { len }
+            continue
+        }
+        i += 1u64
+    }
+    if run_start < len { out.push(raw[run_start..len].clone()) }
+    out
+}
+
+priv fn skip_quoted(text: str, start: u64, quote: u8) -> u64 {
+    let i = start + 1u64
+    let len = text.len
+    while i < len {
+        let b = text.byte(i)
+        if b == '\\' && i + 1u64 < len {
+            i += 2u64
+            continue
+        }
+        if b == quote { return i }
+        i += 1u64
+    }
+    len
+}
+
+priv fn find_byte_from(text: str, start: u64, target: u8) -> u64 {
+    let i = start
+    let len = text.len
+    while i < len {
+        let b = text.byte(i)
+        if b == '"' || b == '\'' {
+            let end = skip_quoted(text, i, b)
+            i = if end < len { end + 1u64 } else { len }
+            continue
+        }
+        if b == target { return i }
+        i += 1u64
+    }
+    len
+}
+
+priv fn ascii_lower_str(text: str) -> str {
+    let out: str = ""
+    let run_start: u64 = 0u64
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > run_start { out.push(text[run_start..i].clone()) }
+            out.push_byte(b + 32u8)
+            run_start = i + 1u64
+        }
+    }
+    if run_start == 0u64 { return text.clone() }
+    if run_start < text.len { out.push(text[run_start..text.len].clone()) }
+    out
+}
+
+priv struct Decl {
+    prop: str
+    value: str
+}
+
+priv fn parse_declarations(body: str) -> Vec<Decl> {
+    let decls: Vec<Decl> = Vec.new()
+    let len = body.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let paren_depth: u64 = 0u64
+    while i <= len {
+        let at_end = i == len
+        if !at_end {
+            let b = body.byte(i)
+            if b == '"' || b == '\'' {
+                let end = skip_quoted(body, i, b)
+                i = if end < len { end + 1u64 } else { len }
+                continue
+            }
+            if b == '(' { paren_depth += 1u64; i += 1u64; continue }
+            if b == ')' && paren_depth > 0u64 { paren_depth -= 1u64; i += 1u64; continue }
+            if b != ';' || paren_depth > 0u64 { i += 1u64; continue }
+        }
+        let seg = ascii_trim(body[start..i].clone())
+        if seg.len > 0 {
+            let colon = find_byte_from(seg, 0u64, ':')
+            if colon > 0u64 && colon < seg.len {
+                let prop = ascii_lower_str(ascii_trim(seg[0u64..colon].clone()))
+                let val_raw = ascii_trim(seg[colon + 1u64..seg.len].clone())
+                let val = strip_important(val_raw)
+                if prop.len > 0 && val.len > 0 {
+                    decls.push(Decl { prop, value: val })
+                }
+            }
+        }
+        i += 1u64
+        start = i
+    }
+    decls
+}
+
+priv fn strip_important(val: str) -> str {
+    let low = ascii_lower_str(val)
+    if low.ends_with("!important") && val.len >= 10u64 {
+        ascii_trim(val[0u64..val.len - 10u64].clone())
+    } else {
+        val
+    }
+}
+
+priv fn apply_to_selectors(mut styles: HtmlStyles, selector_list: str, decls: Vec<Decl>) {
+    if decls.len() == 0 { return }
+    let len = selector_list.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= len {
+        let at_end = i == len
+        if !at_end && selector_list.byte(i) != ',' {
+            i += 1u64
+            continue
+        }
+        let sel = ascii_lower_str(ascii_trim(selector_list[start..i].clone()))
+        if sel.len > 0 {
+            apply_selector_decls(mut styles, sel, decls)
+        }
+        i += 1u64
+        start = i
+    }
+}
+
+priv fn apply_selector_decls(mut styles: HtmlStyles, sel: str, decls: Vec<Decl>) {
+    match sel {
+        "body" => apply_decls(mut styles.body, decls)
+        "h1" => apply_decls(mut styles.h1, decls)
+        "h2" => apply_decls(mut styles.h2, decls)
+        "h3" => apply_decls(mut styles.h3, decls)
+        "h4" => apply_decls(mut styles.h4, decls)
+        "h5" => apply_decls(mut styles.h5, decls)
+        "h6" => apply_decls(mut styles.h6, decls)
+        ".mainfolderborder" | "div.mainfolderborder" => apply_decls(mut styles.main_border, decls)
+        ".folderborder" | "div.folderborder" => apply_decls(mut styles.folder_border, decls)
+        ".folderinfo" | "span.folderinfo" => apply_decls(mut styles.folder_info, decls)
+        ".filesize" | "span.filesize" => apply_decls(mut styles.file_size, decls)
+        "ul" => apply_decls(mut styles.ul, decls)
+        "li" => apply_decls(mut styles.li, decls)
+        "a" => apply_decls(mut styles.a, decls)
+        "a:link" => apply_decls(mut styles.a_link, decls)
+        "a:visited" => apply_decls(mut styles.a_visited, decls)
+        "div" => apply_decls(mut styles.div, decls)
+        _ => ()
+    }
+}
+
+priv fn apply_decls(mut st: CssRuleStyle, decls: Vec<Decl>) {
+    for i in 0..decls.len() {
+        let d = decls[i]
+        match d.prop {
+            "background-color" => {
+                if parse_css_color(d.value) is .Some(c) { st.bg = .Some(c) }
+            }
+            "background" => {
+                if parse_background_color(d.value) is .Some(c) { st.bg = .Some(c) }
+            }
+            "color" => {
+                if parse_css_color(d.value) is .Some(c) { st.color = .Some(c) }
+            }
+            "border" => apply_border_shorthand(mut st, d.value)
+            "border-color" => {
+                if first_color_token(d.value) is .Some(c) { st.border_color = .Some(c) }
+            }
+            "border-width" => {
+                if parse_edges(d.value) is .Some(e) {
+                    st.border_width = e
+                    st.has_border_width = true
+                }
+            }
+            "border-top-width" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.border_width.top = nonneg(v)
+                    st.has_border_width = true
+                }
+            }
+            "border-right-width" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.border_width.right = nonneg(v)
+                    st.has_border_width = true
+                }
+            }
+            "border-bottom-width" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.border_width.bottom = nonneg(v)
+                    st.has_border_width = true
+                }
+            }
+            "border-left-width" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.border_width.left = nonneg(v)
+                    st.has_border_width = true
+                }
+            }
+            "border-style" => {
+                let low = ascii_lower_str(d.value)
+                st.has_border_style = true
+                if low == "none" || low == "hidden" {
+                    st.border_hidden = true
+                } else {
+                    st.border_hidden = false
+                }
+            }
+            "border-radius" => {
+                if parse_radii(d.value) is .Some(r) {
+                    st.radii = r
+                    st.has_radii = true
+                }
+            }
+            "border-top-left-radius" => {
+                if first_length_token(d.value) is .Some(v) {
+                    st.radii.tl = nonneg(v)
+                    st.has_radii = true
+                }
+            }
+            "border-top-right-radius" => {
+                if first_length_token(d.value) is .Some(v) {
+                    st.radii.tr = nonneg(v)
+                    st.has_radii = true
+                }
+            }
+            "border-bottom-right-radius" => {
+                if first_length_token(d.value) is .Some(v) {
+                    st.radii.br = nonneg(v)
+                    st.has_radii = true
+                }
+            }
+            "border-bottom-left-radius" => {
+                if first_length_token(d.value) is .Some(v) {
+                    st.radii.bl = nonneg(v)
+                    st.has_radii = true
+                }
+            }
+            "padding" => {
+                if parse_edges(d.value) is .Some(e) {
+                    st.padding = e
+                    st.has_padding = true
+                }
+            }
+            "padding-top" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.padding.top = nonneg(v)
+                    st.has_padding = true
+                }
+            }
+            "padding-right" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.padding.right = nonneg(v)
+                    st.has_padding = true
+                }
+            }
+            "padding-bottom" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.padding.bottom = nonneg(v)
+                    st.has_padding = true
+                }
+            }
+            "padding-left" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.padding.left = nonneg(v)
+                    st.has_padding = true
+                }
+            }
+            "margin" => {
+                if parse_edges(d.value) is .Some(e) {
+                    st.margin = e
+                    st.has_margin = true
+                }
+            }
+            "margin-top" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.margin.top = v
+                    st.has_margin = true
+                }
+            }
+            "margin-right" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.margin.right = v
+                    st.has_margin = true
+                }
+            }
+            "margin-bottom" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.margin.bottom = v
+                    st.has_margin = true
+                }
+            }
+            "margin-left" => {
+                if parse_css_length(d.value, BASE_FONT_PT) is .Some(v) {
+                    st.margin.left = v
+                    st.has_margin = true
+                }
+            }
+            "font-size" => {
+                if parse_font_size(d.value) is .Some(v) { st.font_size = v }
+            }
+            "font-weight" => {
+                if parse_font_weight(d.value) is .Some(w) { st.font_weight = w }
+            }
+            "display" => {
+                let low = ascii_lower_str(d.value)
+                st.display_none = low == "none"
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn nonneg(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+priv fn split_ws_tokens(text: str) -> Vec<str> {
+    let tokens: Vec<str> = Vec.new()
+    let len = text.len
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && is_space(text.byte(i)) { i += 1u64 }
+        if i >= len { break }
+        let start = i
+        let paren: u64 = 0u64
+        while i < len {
+            let b = text.byte(i)
+            if b == '(' { paren += 1u64 }
+            else if b == ')' && paren > 0u64 { paren -= 1u64 }
+            else if is_space(b) && paren == 0u64 { break }
+            i += 1u64
+        }
+        tokens.push(text[start..i].clone())
+    }
+    tokens
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn apply_border_shorthand(mut st: CssRuleStyle, value: str) {
+    let tokens = split_ws_tokens(value)
+    if tokens.len() == 0 { return }
+    let saw_width = false
+    let saw_none = false
+    for i in 0..tokens.len() {
+        let tok = ascii_lower_str(tokens[i])
+        if tok == "none" || tok == "hidden" {
+            saw_none = true
+            st.border_hidden = true
+            st.has_border_style = true
+        } else if tok == "solid" || tok == "dashed" || tok == "dotted" || tok == "double" || tok == "groove" || tok == "ridge" || tok == "inset" || tok == "outset" {
+            st.border_hidden = false
+            st.has_border_style = true
+        } else if tok == "thin" {
+            st.border_width = CssEdges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 }
+            st.has_border_width = true
+            saw_width = true
+        } else if tok == "medium" {
+            st.border_width = CssEdges { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 }
+            st.has_border_width = true
+            saw_width = true
+        } else if tok == "thick" {
+            st.border_width = CssEdges { top: 3.0, right: 3.0, bottom: 3.0, left: 3.0 }
+            st.has_border_width = true
+            saw_width = true
+        } else if parse_css_color(tok) is .Some(c) {
+            st.border_color = .Some(c)
+        } else if parse_css_length(tok, BASE_FONT_PT) is .Some(w) {
+            let nw = nonneg(w)
+            st.border_width = CssEdges { top: nw, right: nw, bottom: nw, left: nw }
+            st.has_border_width = true
+            saw_width = true
+        }
+    }
+    if saw_none && !saw_width {
+        st.border_width = CssEdges {}
+        st.has_border_width = true
+    }
+}
+
+priv fn parse_background_color(value: str) -> Option<ui.Color> {
+    if parse_css_color(value) is .Some(c) { return .Some(c) }
+    first_color_token(value)
+}
+
+priv fn first_color_token(value: str) -> Option<ui.Color> {
+    let tokens = split_ws_tokens(value)
+    for i in 0..tokens.len() {
+        if parse_css_color(tokens[i]) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn first_length_token(value: str) -> Option<f32> {
+    let tokens = split_ws_tokens(value)
+    if tokens.len() == 0 { return .None }
+    parse_css_length(tokens[0], BASE_FONT_PT)
+}
+
+priv fn parse_edges(value: str) -> Option<CssEdges> {
+    let tokens = split_ws_tokens(value)
+    let count = tokens.len()
+    if count == 0 { return .None }
+    let vals: Vec<f32> = Vec.new()
+    for i in 0..count {
+        if i >= 4u64 { break }
+        match parse_css_length(tokens[i], BASE_FONT_PT) {
+            .Some(v) => vals.push(v)
+            .None => return .None
+        }
+    }
+    match vals.len() {
+        1u64 => .Some(CssEdges { top: vals[0], right: vals[0], bottom: vals[0], left: vals[0] })
+        2u64 => .Some(CssEdges { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] })
+        3u64 => .Some(CssEdges { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] })
+        _ => .Some(CssEdges { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] })
+    }
+}
+
+priv fn parse_radii(value: str) -> Option<CssRadii> {
+    let tokens = split_ws_tokens(value)
+    if tokens.len() == 0 { return .None }
+    let vals: Vec<f32> = Vec.new()
+    for i in 0..tokens.len() {
+        if tokens[i] == "/" || i >= 4u64 { break }
+        match parse_css_length(tokens[i], BASE_FONT_PT) {
+            .Some(v) => vals.push(nonneg(v))
+            .None => return .None
+        }
+    }
+    match vals.len() {
+        0u64 => .None
+        1u64 => .Some(CssRadii { tl: vals[0], tr: vals[0], br: vals[0], bl: vals[0] })
+        2u64 => .Some(CssRadii { tl: vals[0], tr: vals[1], br: vals[0], bl: vals[1] })
+        3u64 => .Some(CssRadii { tl: vals[0], tr: vals[1], br: vals[2], bl: vals[1] })
+        _ => .Some(CssRadii { tl: vals[0], tr: vals[1], br: vals[2], bl: vals[3] })
+    }
+}
+
+priv fn parse_font_size(value: str) -> Option<f32> {
+    let low = ascii_lower_str(ascii_trim(value))
+    match low {
+        "xx-small" => .Some(8.0)
+        "x-small" => .Some(9.5)
+        "small" => .Some(11.0)
+        "medium" => .Some(12.5)
+        "large" => .Some(14.0)
+        "x-large" => .Some(16.0)
+        "xx-large" => .Some(19.0)
+        "smaller" => .Some(11.0)
+        "larger" => .Some(14.0)
+        _ => {
+            if parse_css_length(low, BASE_FONT_PT) is .Some(v) && v > 0.0 {
+                .Some(v.clamp(7.0, 32.0))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn parse_font_weight(value: str) -> Option<u16> {
+    let low = ascii_lower_str(ascii_trim(value))
+    match low {
+        "normal" => .Some(400u16)
+        "bold" => .Some(700u16)
+        "bolder" => .Some(700u16)
+        "lighter" => .Some(300u16)
+        _ => {
+            if parse_number(low) is .Some(n) && n >= 100.0 && n <= 900.0 {
+                .Some(n.to_u16())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Maps a CSS numeric font weight (`100..=900`, or `0` for default) to a Blood `ui.FACE_*` constant.
+pub fn css_weight_face(weight: u16, default_face: u8) -> u8 {
+    if weight == 0u16 { return default_face }
+    if weight <= 300u16 { ui.FACE_LIGHT }
+    else if weight <= 450u16 { ui.FACE_REGULAR }
+    else if weight <= 550u16 { ui.FACE_MEDIUM }
+    else if weight <= 650u16 { ui.FACE_SEMIBOLD }
+    else { ui.FACE_BOLD }
+}
+
+/// Parses a CSS length (`px`, `pt`, `em`, `rem`, `%`, or unitless number) relative to `base_pt`.
+pub fn parse_css_length(raw: str, base_pt: f32) -> Option<f32> {
+    let s = ascii_lower_str(ascii_trim(raw))
+    if s.len == 0 { return .None }
+    let i: u64 = 0u64
+    if s.byte(i) == '-' || s.byte(i) == '+' { i += 1u64 }
+    let digits: u64 = 0u64
+    while i < s.len && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64; digits += 1u64 }
+    if i < s.len && s.byte(i) == '.' {
+        i += 1u64
+        while i < s.len && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64; digits += 1u64 }
+    }
+    if digits == 0u64 { return .None }
+    let num = match parse_number(s[0u64..i].clone()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let unit = s[i..s.len].clone()
+    match unit {
+        "" | "px" => .Some(num)
+        "pt" => .Some(num * 1.3333)
+        "em" | "rem" => .Some(num * base_pt)
+        "%" => .Some(num * 0.01 * base_pt)
+        _ => .None
+    }
+}
+
+priv fn parse_number(raw: str) -> Option<f32> {
+    let s = ascii_trim(raw)
+    if s.len == 0 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if s.byte(i) == '-' { neg = true; i += 1u64 }
+    else if s.byte(i) == '+' { i += 1u64 }
+    let whole: f64 = 0.0
+    let digits: u64 = 0u64
+    while i < s.len && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        whole = whole * 10.0 + (s.byte(i) - '0').to_f64()
+        i += 1u64
+        digits += 1u64
+    }
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    if i < s.len && s.byte(i) == '.' {
+        i += 1u64
+        while i < s.len && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            frac = frac * 10.0 + (s.byte(i) - '0').to_f64()
+            scale *= 10.0
+            i += 1u64
+            digits += 1u64
+        }
+    }
+    if digits == 0u64 || i != s.len { return .None }
+    let val = whole + (frac / scale)
+    .Some((if neg { -val } else { val }).to_f32())
+}
+
+/// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`, `transparent`, and common named colors.
+pub fn parse_css_color(raw: str) -> Option<ui.Color> {
+    let s = ascii_lower_str(ascii_trim(raw))
+    if s.len == 0 { return .None }
+    if s == "transparent" { return .Some(ui.Color.clear()) }
+    if s.starts_with("#") { return parse_hex_color(s[1u64..s.len].clone()) }
+    if s.starts_with("rgb(") && s.ends_with(")") {
+        return parse_rgb_func(s[4u64..s.len - 1u64].clone(), false)
+    }
+    if s.starts_with("rgba(") && s.ends_with(")") {
+        return parse_rgb_func(s[5u64..s.len - 1u64].clone(), true)
+    }
+    parse_named_color(s)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn hex_pair(s: str, at: u64) -> Option<u8> {
+    let hi = match hex_digit(s.byte(at)) { .Some(v) => v, .None => return .None }
+    let lo = match hex_digit(s.byte(at + 1u64)) { .Some(v) => v, .None => return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+priv fn hex_dup(s: str, at: u64) -> Option<u8> {
+    let d = match hex_digit(s.byte(at)) { .Some(v) => v, .None => return .None }
+    .Some(d * 17u8)
+}
+
+priv fn parse_hex_color(hex: str) -> Option<ui.Color> {
+    match hex.len {
+        3u64 => {
+            let r = match hex_dup(hex, 0u64) { .Some(v) => v, .None => return .None }
+            let g = match hex_dup(hex, 1u64) { .Some(v) => v, .None => return .None }
+            let b = match hex_dup(hex, 2u64) { .Some(v) => v, .None => return .None }
+            .Some(ui.Color.srgb(r, g, b, 1.0))
+        }
+        4u64 => {
+            let r = match hex_dup(hex, 0u64) { .Some(v) => v, .None => return .None }
+            let g = match hex_dup(hex, 1u64) { .Some(v) => v, .None => return .None }
+            let b = match hex_dup(hex, 2u64) { .Some(v) => v, .None => return .None }
+            let a = match hex_dup(hex, 3u64) { .Some(v) => v, .None => return .None }
+            .Some(ui.Color.srgb(r, g, b, a.to_f32() / 255.0))
+        }
+        6u64 => {
+            let r = match hex_pair(hex, 0u64) { .Some(v) => v, .None => return .None }
+            let g = match hex_pair(hex, 2u64) { .Some(v) => v, .None => return .None }
+            let b = match hex_pair(hex, 4u64) { .Some(v) => v, .None => return .None }
+            .Some(ui.Color.srgb(r, g, b, 1.0))
+        }
+        8u64 => {
+            let r = match hex_pair(hex, 0u64) { .Some(v) => v, .None => return .None }
+            let g = match hex_pair(hex, 2u64) { .Some(v) => v, .None => return .None }
+            let b = match hex_pair(hex, 4u64) { .Some(v) => v, .None => return .None }
+            let a = match hex_pair(hex, 6u64) { .Some(v) => v, .None => return .None }
+            .Some(ui.Color.srgb(r, g, b, a.to_f32() / 255.0))
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_rgb_func(inner: str, allow_alpha: bool) -> Option<ui.Color> {
+    let parts: Vec<str> = Vec.new()
+    let len = inner.len
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (is_space(inner.byte(i)) || inner.byte(i) == ',' || inner.byte(i) == '/') { i += 1u64 }
+        if i >= len { break }
+        let start = i
+        while i < len && !is_space(inner.byte(i)) && inner.byte(i) != ',' && inner.byte(i) != '/' { i += 1u64 }
+        parts.push(inner[start..i].clone())
+    }
+    if parts.len() < 3u64 { return .None }
+    if parts.len() > 4u64 { return .None }
+    if !allow_alpha && parts.len() > 4u64 { return .None }
+    let r = match parse_channel(parts[0]) { .Some(v) => v, .None => return .None }
+    let g = match parse_channel(parts[1]) { .Some(v) => v, .None => return .None }
+    let b = match parse_channel(parts[2]) { .Some(v) => v, .None => return .None }
+    let a: f32 = if parts.len() == 4u64 {
+        match parse_alpha(parts[3]) { .Some(v) => v, .None => return .None }
+    } else {
+        1.0
+    }
+    .Some(ui.Color.srgb(r, g, b, a))
+}
+
+priv fn parse_channel(tok: str) -> Option<u8> {
+    if tok.ends_with("%") && tok.len > 1u64 {
+        let n = match parse_number(tok[0u64..tok.len - 1u64].clone()) { .Some(v) => v, .None => return .None }
+        .Some((n.clamp(0.0, 100.0) * 2.55 + 0.5).to_u8())
+    } else {
+        let n = match parse_number(tok) { .Some(v) => v, .None => return .None }
+        .Some((n.clamp(0.0, 255.0) + 0.5).to_u8())
+    }
+}
+
+priv fn parse_alpha(tok: str) -> Option<f32> {
+    if tok.ends_with("%") && tok.len > 1u64 {
+        let n = match parse_number(tok[0u64..tok.len - 1u64].clone()) { .Some(v) => v, .None => return .None }
+        .Some((n * 0.01).clamp(0.0, 1.0))
+    } else {
+        let n = match parse_number(tok) { .Some(v) => v, .None => return .None }
+        .Some(n.clamp(0.0, 1.0))
+    }
+}
+
+priv fn hex_rgb(rgb: u32) -> Option<ui.Color> {
+    .Some(ui.Color.from_rgb(rgb, 1.0))
+}
+
+priv fn parse_named_color(name: str) -> Option<ui.Color> {
+    match name {
+        "white" => hex_rgb(0xFFFFFFu32)
+        "black" => hex_rgb(0x000000u32)
+        "red" => hex_rgb(0xFF0000u32)
+        "green" => hex_rgb(0x008000u32)
+        "lime" => hex_rgb(0x00FF00u32)
+        "blue" => hex_rgb(0x0000FFu32)
+        "gray" | "grey" => hex_rgb(0x808080u32)
+        "darkgray" | "darkgrey" => hex_rgb(0xA9A9A9u32)
+        "lightgray" | "lightgrey" => hex_rgb(0xD3D3D3u32)
+        "dimgray" | "dimgrey" => hex_rgb(0x696969u32)
+        "silver" => hex_rgb(0xC0C0C0u32)
+        "navy" => hex_rgb(0x000080u32)
+        "teal" => hex_rgb(0x008080u32)
+        "orange" => hex_rgb(0xFFA500u32)
+        "darkorange" => hex_rgb(0xFF8C00u32)
+        "yellow" => hex_rgb(0xFFFF00u32)
+        "gold" => hex_rgb(0xFFD700u32)
+        "purple" => hex_rgb(0x800080u32)
+        "indigo" => hex_rgb(0x4B0082u32)
+        "violet" => hex_rgb(0xEE82EEu32)
+        "maroon" => hex_rgb(0x800000u32)
+        "crimson" => hex_rgb(0xDC143Cu32)
+        "darkred" => hex_rgb(0x8B0000u32)
+        "firebrick" => hex_rgb(0xB22222u32)
+        "cyan" | "aqua" => hex_rgb(0x00FFFFu32)
+        "magenta" | "fuchsia" => hex_rgb(0xFF00FFu32)
+        "olive" => hex_rgb(0x808000u32)
+        "brown" => hex_rgb(0xA52A2Au32)
+        "pink" => hex_rgb(0xFFC0CBu32)
+        "coral" => hex_rgb(0xFF7F50u32)
+        "salmon" => hex_rgb(0xFA8072u32)
+        "tomato" => hex_rgb(0xFF6347u32)
+        "plum" => hex_rgb(0xDDA0DDu32)
+        "orchid" => hex_rgb(0xDA70D6u32)
+        "khaki" => hex_rgb(0xF0E68Cu32)
+        "wheat" => hex_rgb(0xF5DEB3u32)
+        "tan" => hex_rgb(0xD2B48Cu32)
+        "beige" => hex_rgb(0xF5F5DCu32)
+        "ivory" => hex_rgb(0xFFFFF0u32)
+        "linen" => hex_rgb(0xFAF0E6u32)
+        "whitesmoke" => hex_rgb(0xF5F5F5u32)
+        "gainsboro" => hex_rgb(0xDCDCCCu32)
+        "aliceblue" => hex_rgb(0xF0F8FFu32)
+        "azure" => hex_rgb(0xF0FFFFu32)
+        "snow" => hex_rgb(0xFFFAFAu32)
+        "lavender" => hex_rgb(0xE6E6FAu32)
+        "mintcream" => hex_rgb(0xF5FFFAu32)
+        "honeydew" => hex_rgb(0xF0FFF0u32)
+        "steelblue" => hex_rgb(0x4682B4u32)
+        "dodgerblue" => hex_rgb(0x1E90FFu32)
+        "royalblue" => hex_rgb(0x4169E1u32)
+        "skyblue" => hex_rgb(0x87CEEBu32)
+        "lightblue" => hex_rgb(0xADD8E6u32)
+        "darkblue" => hex_rgb(0x00008Bu32)
+        "darkgreen" => hex_rgb(0x006400u32)
+        "slategray" | "slategrey" => hex_rgb(0x708090u32)
+        "chocolate" => hex_rgb(0xD2691Eu32)
+        "peru" => hex_rgb(0xCD853Fu32)
+        "sienna" => hex_rgb(0xA0522Du32)
+        _ => .None
+    }
+}

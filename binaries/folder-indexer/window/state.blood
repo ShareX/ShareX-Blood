@@ -18,7 +18,10 @@ pub const DEFAULT_VISIBLE_SOURCE_ROWS: u64 = 26u64
 pub const DEFAULT_VISIBLE_BROWSER_ROWS: u64 = 12u64
 
 @derive(Copy, Eq, Show)
-pub enum ActivePane { Tree, Source }
+pub enum ActivePane { Tree, Preview, Source }
+
+@derive(Copy, Eq, Show)
+pub enum RightTab { Preview, Source }
 
 @derive(Copy, Eq, Show)
 pub enum BrowserMode { PickFolder, SaveFile, PickCss }
@@ -43,6 +46,7 @@ pub enum Msg {
     Noop
     ToggleTheme { mode: ThemeMode }
     SetPane { pane: ActivePane }
+    SetRightTab { tab: RightTab }
 
     FolderTextChanged { change: ui.FieldChange }
     DepthTextChanged { change: ui.FieldChange }
@@ -77,6 +81,11 @@ pub enum Msg {
     SourceScroll { delta_rows: i64 }
     SourceJump { to_end: bool }
     SourceKey { key: ui.KeyIn }
+
+    PreviewScroll { delta_rows: i64 }
+    PreviewJump { to_end: bool }
+    PreviewKey { key: ui.KeyIn }
+    OpenInBrowser
 
     OpenFolderBrowser
     OpenCssBrowser
@@ -180,6 +189,7 @@ pub struct State {
     pub close_after_save: bool = false
     pub theme: ThemeMode = .Dark
     pub active_pane: ActivePane = .Tree
+    pub right_tab: RightTab = .Preview
     pub phase: ScanPhase = .Empty
     pub scan_gen: u64 = 0u64
     pub rendered_output: folder_indexer.index.Output = .Html
@@ -188,6 +198,9 @@ pub struct State {
     pub tree_selected: u64 = 0u64
     pub tree_scroll: u64 = 0u64
     pub source: SourcePreview
+    pub html_preview: HtmlPreview = HtmlPreview {}
+    pub current_css: str = ""
+    pub footer_time: str = ""
     pub browser: BrowserState
     pub status_text: str
     pub status_tone: ToastTone = .Info
@@ -587,6 +600,21 @@ pub fn build_source_preview(move full_text: str) -> SourcePreview {
     }
 }
 
+/// Moves HTML preview scroll position using arrow/PageUp/PageDown/Home/End keys.
+pub fn handle_preview_key(mut s: State, key: ui.KeyIn) {
+    let total = s.html_preview.rows.len()
+    let page = visible_preview_rows(s.viewport_h)
+    match key {
+        .Down => { s.html_preview.scroll = clamp_scroll(s.html_preview.scroll.saturating_add(1u64), total, page) }
+        .Up => { s.html_preview.scroll = s.html_preview.scroll.saturating_sub(1u64) }
+        .PageDown => { s.html_preview.scroll = clamp_scroll(s.html_preview.scroll.saturating_add(page), total, page) }
+        .PageUp => { s.html_preview.scroll = s.html_preview.scroll.saturating_sub(page) }
+        .Home => { s.html_preview.scroll = 0u64 }
+        .End => { s.html_preview.scroll = clamp_scroll(total, total, page) }
+        _ => ()
+    }
+}
+
 /// Advances `scan_gen` to begin a new scan and invalidates any in-flight scan tick.
 pub fn begin_scan_state(mut s: State) -> u64 {
     s.scan_gen += 1u64
@@ -596,6 +624,7 @@ pub fn begin_scan_state(mut s: State) -> u64 {
     s.tree_selected = 0u64
     s.tree_scroll = 0u64
     s.source = SourcePreview {}
+    s.html_preview = HtmlPreview {}
     s.phase = .Scanning { progress: folder_indexer.index.Progress {} }
     s.status_text = SCANNING_TITLE.clone()
     s.status_tone = .Info
@@ -610,16 +639,31 @@ pub fn accept_scan_progress(mut s: State, gen: u64, progress: folder_indexer.ind
     true
 }
 
-/// Commits a finished tree for `gen`; returns false and ignores if `gen` is stale.
-pub fn accept_scan_done(mut s: State, gen: u64, move root: folder_indexer.index.Folder, move rendered: str, out: folder_indexer.index.Output) -> bool {
+/// Commits a finished tree for `gen` with the exact resolved CSS stylesheet and footer timestamp.
+pub fn accept_scan_done_with_css(
+    mut s: State,
+    gen: u64,
+    move root: folder_indexer.index.Folder,
+    move rendered: str,
+    out: folder_indexer.index.Output,
+    move css: str,
+    move time: str,
+) -> bool {
     if gen != s.scan_gen { return false }
     let flat = build_flat_tree(root)
+    s.html_preview = if out is .Html {
+        build_html_preview(root, s.settings, time, css)
+    } else {
+        HtmlPreview {}
+    }
     s.tree = move flat
     s.tree_selected = 0u64
     s.tree_scroll = 0u64
     s.root = .Some(move root)
     s.source = build_source_preview(move rendered)
     s.rendered_output = out
+    s.current_css = move css
+    s.footer_time = move time
     s.phase = .Ready
     s.status_text = STATUS_READY.clone()
     s.status_tone = .Ok
@@ -657,6 +701,9 @@ pub fn stop_scan(mut s: State) -> bool {
 pub fn apply_output(mut s: State, output: folder_indexer.index.Output) -> bool {
     if s.settings.output == output { return false }
     s.settings.output = output
+    if !(output is .Html) && s.active_pane is .Preview {
+        s.active_pane = .Source
+    }
     true
 }
 
@@ -669,10 +716,27 @@ pub fn apply_depth_input(mut s: State, change: ui.FieldChange) -> bool {
     true
 }
 
-/// Updates preview source text from an already-scanned tree without triggering a rescan.
-pub fn apply_rendered_source(mut s: State, move rendered: str, output: folder_indexer.index.Output) {
+/// Updates both source preview and native HTML preview from an already-scanned tree without rescanning.
+pub fn apply_rendered_output(mut s: State, move rendered: str, output: folder_indexer.index.Output, move css: str, move time: str) {
     s.source = build_source_preview(move rendered)
     s.rendered_output = output
+    s.current_css = move css
+    s.footer_time = move time
+    if output is .Html {
+        match s.root {
+            .Some(root) => {
+                let prev_scroll = s.html_preview.scroll
+                let next = build_html_preview(root, s.settings, s.footer_time, s.current_css)
+                let total = next.rows.len()
+                let page = visible_preview_rows(s.viewport_h)
+                s.html_preview = move next
+                s.html_preview.scroll = clamp_scroll(prev_scroll, total, page)
+            }
+            .None => { s.html_preview = HtmlPreview {} }
+        }
+    } else {
+        s.html_preview = HtmlPreview {}
+    }
     if s.phase is .Ready {
         s.status_text = STATUS_READY.clone()
         s.status_tone = .Ok

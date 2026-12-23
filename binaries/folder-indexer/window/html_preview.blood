@@ -1,0 +1,438 @@
+/// Virtualized native HTML Preview model and `ui.View` renderer for Folder Indexer.
+/// Flattens a scanned `Folder` iteratively (safe on deep trees and 100,000+ files) into styled
+/// header, file, closing-cap, and footer rows driven by the parsed active CSS stylesheet.
+namespace folder_indexer.window
+
+/// Maximum nested border rails drawn on any row so deep trees never overflow the node slab or crush text width.
+pub const MAX_PREVIEW_RAILS: u16 = 10u16
+/// Default row heights in logical points for scrolling calculations and crisp preview density.
+pub const PREVIEW_ROW_H: f32 = 22.0
+pub const PREVIEW_H1_ROW_H: f32 = 30.0
+pub const PREVIEW_HEADER_ROW_H: f32 = 28.0
+pub const PREVIEW_FILE_ROW_H: f32 = 20.0
+pub const PREVIEW_CAP_ROW_H: f32 = 14.0
+pub const PREVIEW_FOOTER_ROW_H: f32 = 26.0
+
+/// One virtualized display row inside the native HTML preview list.
+pub enum PreviewRowKind {
+    FolderHeader { level: u8, title: str, info: str }
+    FileItem { name: str, size_text: str }
+    FolderCap { is_main: bool }
+    Footer { prefix: str, link: str, suffix: str }
+}
+
+/// Flattened row with enclosing border box count for vertical ancestor rail drawing.
+pub struct PreviewRow {
+    pub kind: PreviewRowKind
+    pub border_depth: u16
+    pub last_in_files: bool = false
+}
+
+/// Precomputed virtualized HTML preview state rebuilt from memory whenever settings or CSS change.
+pub struct HtmlPreview {
+    pub rows: Vec<PreviewRow> = Vec.new()
+    pub styles: HtmlStyles = HtmlStyles {}
+    pub scroll: u64 = 0u64
+}
+
+priv enum PreviewFrame {
+    OpenFolder { path: Vec<u64>, level: u32, border_depth: u16 }
+    CloseFolder { is_main: bool, border_depth: u16 }
+}
+
+/// Builds an `HtmlPreview` iteratively from `root`, `settings`, `footer_time`, and `css_text`.
+pub fn build_html_preview(
+    root: folder_indexer.index.Folder,
+    settings: folder_indexer.index.Settings,
+    footer_time: str,
+    css_text: str,
+) -> HtmlPreview {
+    let styles = parse_css(css_text)
+    let rows: Vec<PreviewRow> = Vec.new()
+    let trim_at = folder_indexer.index.html_trim_at(root.path)
+    let hide_info = styles.folder_info.display_none
+    let hide_file_size = styles.file_size.display_none
+    let hide_files = styles.ul.display_none || styles.li.display_none
+
+    let stack: Vec<PreviewFrame> = Vec.new()
+    stack.push(.CloseFolder { is_main: true, border_depth: 0u16 })
+    stack.push(.OpenFolder { path: Vec.new(), level: 0u32, border_depth: 0u16 })
+
+    while stack.len() > 0 {
+        let frame = match stack.try_pop() { .Some(f) => f, .None => break }
+        match move frame {
+            .CloseFolder { is_main, border_depth } => {
+                rows.push(PreviewRow {
+                    kind: .FolderCap { is_main }
+                    border_depth
+                })
+            }
+            .OpenFolder { path, level, border_depth } => {
+                with_preview_folder_at(root, path.view_of(), 0u64, |cur| {
+                    let display_name = if level == 0u32 {
+                        folder_indexer.index.file_name(cur.path)
+                    } else {
+                        cur.name.clone()
+                    }
+                    let title = folder_indexer.index.html_folder_title(cur.path, display_name, settings, trim_at)
+                    let info = if hide_info {
+                        ""
+                    } else {
+                        folder_indexer.index.html_folder_summary(cur.size, cur.file_count, cur.folder_count, settings)
+                    }
+                    let heading_lvl: u8 = if level < 5u32 { (level + 1u32).to_u8() } else { 6u8 }
+                    rows.push(PreviewRow {
+                        kind: .FolderHeader { level: heading_lvl, title, info }
+                        border_depth
+                    })
+
+                    let inner_depth: u16 = border_depth.saturating_add(1u16)
+                    if !hide_files && cur.files.len() > 0 {
+                        let file_count = cur.files.len()
+                        for i in 0..file_count {
+                            let f = cur.files[i]
+                            let sz_txt = if settings.show_size_info && !hide_file_size {
+                                folder_indexer.index.size_text(f.size, settings.binary_units)
+                            } else {
+                                ""
+                            }
+                            rows.push(PreviewRow {
+                                kind: .FileItem { name: f.name.clone(), size_text: sz_txt }
+                                border_depth: inner_depth
+                                last_in_files: i + 1u64 == file_count
+                            })
+                        }
+                    }
+
+                    // Push children in reverse order so the first child renders right after the files.
+                    let child_count = cur.folders.len()
+                    let ci = child_count
+                    while ci > 0u64 {
+                        ci -= 1u64
+                        let next_path = path.clone()
+                        next_path.push(ci)
+                        stack.push(.CloseFolder { is_main: false, border_depth: inner_depth })
+                        stack.push(.OpenFolder {
+                            path: move next_path
+                            level: level.saturating_add(1u32)
+                            border_depth: inner_depth
+                        })
+                    }
+                })
+            }
+        }
+    }
+
+    if settings.add_footer {
+        rows.push(PreviewRow {
+            kind: .Footer {
+                prefix: PREVIEW_FOOTER_PREFIX.clone()
+                link: PREVIEW_FOOTER_LINK.clone()
+                suffix: "$PREVIEW_FOOTER_MID$footer_time"
+            }
+            border_depth: 0u16
+        })
+    }
+
+    HtmlPreview {
+        rows: move rows
+        styles
+        scroll: 0u64
+    }
+}
+
+priv fn with_preview_folder_at(
+    cur: folder_indexer.index.Folder,
+    path: [u64],
+    at: u64,
+    body: |folder_indexer.index.Folder| -> (),
+) {
+    if at >= path.len {
+        body(cur)
+    } else {
+        with_preview_folder_at(cur.folders[path[at]], path, at + 1u64, body)
+    }
+}
+
+/// Computes the approximate visible row count for HTML preview inside the current viewport height.
+pub fn visible_preview_rows(viewport_h: f32) -> u64 {
+    let overhead = TITLE_H + PANE_HEADER_H + FOOTER_H + 16.0
+    let avail = viewport_h - overhead
+    if avail < PREVIEW_ROW_H { 1u64 } else { (avail / PREVIEW_ROW_H).to_u64() }
+}
+
+/// Renders the virtualized native HTML Preview pane inside `v`.
+pub fn draw_html_preview_body(s: State, vh: f32, pal: Palette, mut v: ui.View<Msg>) {
+    let styles = s.html_preview.styles
+    let body_bg = match styles.body.bg { .Some(c) => c, .None => ui.Color.from_rgb(0xFFFFFFu32, 1.0) }
+    let body_fg = match styles.body.color { .Some(c) => c, .None => ui.Color.from_rgb(0x000000u32, 1.0) }
+    let total = s.html_preview.rows.len()
+
+    if total == 0 {
+        draw_empty_state(LABEL_GENERATED_OUTPUT, EMPTY_PREVIEW_HINT, pal, false, mut v)
+        return
+    }
+
+    let page = visible_preview_rows(vh)
+    let first = clamp_scroll(s.html_preview.scroll, total, page)
+    let end = std.num.min<u64>(total, first.saturating_add(page))
+    let at = ui.ListAt { first, end, anchor: first, top: 0.0, sticky: .None, count: total }
+    let canvas_st = v.style(ui.Style { bg: .Some(body_bg), corners: .Sharp })
+
+    v.row("prev_wrap", ui.Box { w: .Fill, h: .Fill, style: canvas_st }, |mut v| {
+        v.col("prev_input", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0) }, |mut v| {
+            v.describe(0u8, A11Y_HTML_PREVIEW_PANE)
+            v.list("prev_list", ui.Box.fill(), at, |mut v| {
+                for row_ix in first..end {
+                    draw_preview_row(row_ix, s.html_preview.rows[row_ix], styles, body_bg, body_fg, mut v)
+                }
+            })
+        })
+        v.on_input(|move ev| match ev.kind {
+            .Wheel { dy, .. } => {
+                let rows: i64 = if dy > 0.0 { 3i64 } else if dy < 0.0 { -3i64 } else { 0i64 }
+                if rows == 0i64 { .Pass } else { .Send(.PreviewScroll { delta_rows: rows }) }
+            }
+            .Key { key, .. } => match key {
+                .Up | .Down | .PageUp | .PageDown | .Home | .End => .Send(.PreviewKey { key })
+                _ => .Pass
+            }
+            _ => .Pass
+        })
+        scroll_indicator(mut v, "prev_bar", first, total, page, pal)
+    })
+}
+
+priv fn effective_border_color(st: CssRuleStyle, fallback: ui.Color) -> ui.Color {
+    match st.border_color {
+        .Some(c) => c
+        .None => match st.color {
+            .Some(c) => c
+            .None => fallback
+        }
+    }
+}
+
+priv fn box_style_for(styles: HtmlStyles, level_idx: u16) -> CssRuleStyle {
+    if level_idx == 0u16 { styles.main_border } else { styles.folder_border }
+}
+
+priv fn box_margin_left(st: CssRuleStyle, is_main: bool) -> f32 {
+    if st.has_margin { st.margin.left.clamp(0.0, 24.0) } else if is_main { 0.0 } else { 10.0 }
+}
+
+priv fn box_margin_right(st: CssRuleStyle, is_main: bool) -> f32 {
+    if st.has_margin { st.margin.right.clamp(0.0, 24.0) } else if is_main { 0.0 } else { 10.0 }
+}
+
+priv fn box_side_border_w(st: CssRuleStyle, right_side: bool) -> f32 {
+    if st.border_hidden { return 0.0 }
+    if st.has_border_width {
+        let w = if right_side { st.border_width.right } else { st.border_width.left }
+        w.clamp(0.0, 4.0)
+    } else if st.has_border_style {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+priv fn box_bottom_border_w(st: CssRuleStyle) -> f32 {
+    if st.border_hidden { return 0.0 }
+    if st.has_border_width {
+        st.border_width.bottom.clamp(0.0, 4.0)
+    } else if st.has_border_style {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+priv fn draw_left_rails(vis_depth: u16, styles: HtmlStyles, body_fg: ui.Color, mut v: ui.View<Msg>) {
+    for k in 0..vis_depth {
+        let is_main = k == 0u16
+        let b_st = box_style_for(styles, k)
+        let ml = box_margin_left(b_st, is_main)
+        if ml > 0.0 {
+            v.spacer("lm_$k", .Fixed { pt: ml }, .Fill)
+        }
+        let bw = box_side_border_w(b_st, false)
+        if bw > 0.0 {
+            let col = effective_border_color(b_st, body_fg)
+            let rail_st = v.style(ui.Style { bg: .Some(col), corners: .Sharp })
+            v.rect("lb_$k", ui.Box { w: .Fixed { pt: bw }, h: .Fill, style: rail_st })
+        }
+    }
+}
+
+priv fn draw_right_rails(vis_depth: u16, styles: HtmlStyles, body_fg: ui.Color, mut v: ui.View<Msg>) {
+    let k = vis_depth
+    while k > 0u16 {
+        k -= 1u16
+        let is_main = k == 0u16
+        let b_st = box_style_for(styles, k)
+        let bw = box_side_border_w(b_st, true)
+        if bw > 0.0 {
+            let col = effective_border_color(b_st, body_fg)
+            let rail_st = v.style(ui.Style { bg: .Some(col), corners: .Sharp })
+            v.rect("rb_$k", ui.Box { w: .Fixed { pt: bw }, h: .Fill, style: rail_st })
+        }
+        let mr = box_margin_right(b_st, is_main)
+        if mr > 0.0 {
+            v.spacer("rm_$k", .Fixed { pt: mr }, .Fill)
+        }
+    }
+}
+
+priv fn draw_preview_row(
+    row_ix: u64,
+    row: PreviewRow,
+    styles: HtmlStyles,
+    body_bg: ui.Color,
+    body_fg: ui.Color,
+    mut v: ui.View<Msg>,
+) {
+    let vis_depth = if row.border_depth > MAX_PREVIEW_RAILS { MAX_PREVIEW_RAILS } else { row.border_depth }
+    match row.kind {
+        .FolderHeader { level, title, info } => {
+            let h_st = heading_style(styles, level)
+            let is_main = level == 1u8
+            let row_h = if is_main { PREVIEW_H1_ROW_H } else { PREVIEW_HEADER_ROW_H }
+            let top_gap: f32 = if row.border_depth == 0u16 { 0.0 } else { 4.0 }
+            let ml = if h_st.has_margin { h_st.margin.left.clamp(0.0, 24.0) } else if is_main { 0.0 } else { 10.0 }
+            let mr = if h_st.has_margin { h_st.margin.right.clamp(0.0, 24.0) } else if is_main { 0.0 } else { 10.0 }
+            let pl = if h_st.has_padding { h_st.padding.left.clamp(2.0, 24.0) } else { 10.0 }
+            let pr = if styles.folder_info.has_margin { styles.folder_info.margin.right.clamp(2.0, 24.0) } else { 10.0 }
+            let bg = match h_st.bg { .Some(c) => c, .None => ui.Color.clear() }
+            let fg = match h_st.color { .Some(c) => c, .None => body_fg }
+            let info_fg = match styles.folder_info.color { .Some(c) => c, .None => fg }
+            let bw: f32 = if h_st.border_hidden {
+                0.0
+            } else if h_st.has_border_width {
+                h_st.border_width.top.clamp(0.0, 4.0)
+            } else {
+                0.0
+            }
+            let bcol = effective_border_color(h_st, body_fg)
+            let tl = if h_st.has_radii { h_st.radii.tl.clamp(0.0, 12.0) } else { 0.0 }
+            let tr = if h_st.has_radii { h_st.radii.tr.clamp(0.0, 12.0) } else { 0.0 }
+            let fsize = if h_st.font_size > 0.0 { h_st.font_size.clamp(9.0, 22.0) } else if is_main { 15.0 } else { 13.0 }
+            let fface = css_weight_face(h_st.font_weight, if is_main { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            let bar_st = v.style(ui.Style {
+                bg: .Some(bg)
+                border_w: bw
+                border: .Some(bcol)
+                radii: .Some(ui.CornerRadii.new(tl, tr, 0.0, 0.0))
+                corners: .Rounded
+                pad: ui.Insets { left: pl, top: 0.0, right: pr, bottom: 0.0, specified: true }
+            })
+            let title_st = v.style(ui.Style { font: ui_font(fsize, fface), color: .Some(fg) })
+            let info_st = v.style(ui.Style { font: ui_font(std.num.max<f32>(9.5, fsize - 1.5), ui.FACE_REGULAR), color: .Some(info_fg) })
+
+            v.row_ix(row_ix, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Start }, |mut v| {
+                draw_left_rails(vis_depth, styles, body_fg, mut v)
+                if ml > 0.0 { v.spacer("hml", .Fixed { pt: ml }, .Fill) }
+                v.col("hbar_col", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    if top_gap > 0.0 { v.spacer("htop", .Fill, .Fixed { pt: top_gap }) }
+                    v.row("hbar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: bar_st }, |mut v| {
+                        v.text_box("ht", title, .Fill, .Hug, title_st)
+                        if info.len > 0 {
+                            v.text("hi", info, info_st)
+                        }
+                    })
+                })
+                if mr > 0.0 { v.spacer("hmr", .Fixed { pt: mr }, .Fill) }
+                draw_right_rails(vis_depth, styles, body_fg, mut v)
+            })
+        }
+        .FileItem { name, size_text } => {
+            let ul_pad = if styles.ul.has_padding { styles.ul.padding.left.clamp(2.0, 28.0) } else { 10.0 }
+            let li_fg = match styles.li.color {
+                .Some(c) => c
+                .None => match styles.ul.color { .Some(c) => c, .None => body_fg }
+            }
+            let sz_fg = match styles.file_size.color { .Some(c) => c, .None => li_fg }
+            let fsize = if styles.li.font_size > 0.0 {
+                styles.li.font_size.clamp(9.0, 18.0)
+            } else if styles.body.font_size > 0.0 {
+                styles.body.font_size.clamp(9.0, 18.0)
+            } else {
+                12.0
+            }
+            let fface = css_weight_face(styles.li.font_weight, ui.FACE_REGULAR)
+            let name_st = v.style(ui.Style { font: ui_font(fsize, fface), color: .Some(li_fg) })
+            let sz_st = v.style(ui.Style { font: ui_font(std.num.max<f32>(9.0, fsize - 0.5), ui.FACE_REGULAR), color: .Some(sz_fg) })
+            let row_h = if row.last_in_files { PREVIEW_FILE_ROW_H + 3.0 } else { PREVIEW_FILE_ROW_H }
+
+            v.row_ix(row_ix, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Start }, |mut v| {
+                draw_left_rails(vis_depth, styles, body_fg, mut v)
+                v.row("file_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(ul_pad, 0.0) }, |mut v| {
+                    v.text("fn", name, name_st)
+                    if size_text.len > 0 {
+                        v.text("fs", size_text, sz_st)
+                    }
+                    v.space()
+                })
+                draw_right_rails(vis_depth, styles, body_fg, mut v)
+            })
+        }
+        .FolderCap { is_main } => {
+            let b_st = if is_main { styles.main_border } else { styles.folder_border }
+            let ml = box_margin_left(b_st, is_main)
+            let mr = box_margin_right(b_st, is_main)
+            let bw = box_bottom_border_w(b_st)
+            let bcol = effective_border_color(b_st, body_fg)
+            let br = if b_st.has_radii { b_st.radii.br.clamp(0.0, 12.0) } else { 0.0 }
+            let bl = if b_st.has_radii { b_st.radii.bl.clamp(0.0, 12.0) } else { 0.0 }
+            let cap_h: f32 = 6.0
+
+            v.row_ix(row_ix, ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_CAP_ROW_H }, align: .Start }, |mut v| {
+                draw_left_rails(vis_depth, styles, body_fg, mut v)
+                if ml > 0.0 { v.spacer("cml", .Fixed { pt: ml }, .Fill) }
+                v.col("cap_col", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    if bw > 0.0 {
+                        let box_st = v.style(ui.Style {
+                            bg: .Some(body_bg)
+                            border_w: bw
+                            border: .Some(bcol)
+                            radii: .Some(ui.CornerRadii.new(0.0, 0.0, br, bl))
+                            corners: .Rounded
+                        })
+                        let mask_st = v.style(ui.Style { bg: .Some(body_bg), corners: .Sharp })
+                        v.stack("cap_stk", ui.Box { w: .Fill, h: .Fixed { pt: cap_h } }, |mut v| {
+                            v.rect("cap_box", ui.Box { w: .Fill, h: .Fill, style: box_st })
+                            // Erase only the top stroke inside the side borders so left/right rails join seamlessly.
+                            v.row("cap_mask", ui.Box { w: .Fill, h: .Fixed { pt: bw } }, |mut v| {
+                                v.spacer("mkl", .Fixed { pt: bw }, .Fill)
+                                v.rect("mkm", ui.Box { w: .Fill, h: .Fill, style: mask_st })
+                                v.spacer("mkr", .Fixed { pt: bw }, .Fill)
+                            })
+                        })
+                    } else {
+                        v.spacer("cap_sp", .Fill, .Fixed { pt: cap_h })
+                    }
+                    v.space()
+                })
+                if mr > 0.0 { v.spacer("cmr", .Fixed { pt: mr }, .Fill) }
+                draw_right_rails(vis_depth, styles, body_fg, mut v)
+            })
+        }
+        .Footer { prefix, link, suffix } => {
+            let link_fg = match styles.a_link.color {
+                .Some(c) => c
+                .None => match styles.a.color {
+                    .Some(c) => c
+                    .None => ui.Color.from_rgb(0x0000EEu32, 1.0)
+                }
+            }
+            let txt_st = v.style(ui.Style { font: ui_font(11.5, ui.FACE_REGULAR), color: .Some(body_fg) })
+            let link_st = v.style(ui.Style { font: ui_font(11.5, ui.FACE_REGULAR), color: .Some(link_fg) })
+            v.row_ix(row_ix, ui.Box { w: .Fill, h: .Fixed { pt: PREVIEW_FOOTER_ROW_H }, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }, |mut v| {
+                v.text("fp", prefix, txt_st)
+                v.text("fl", link, link_st)
+                v.text("fs", suffix, txt_st)
+                v.space()
+            })
+        }
+    }
+}

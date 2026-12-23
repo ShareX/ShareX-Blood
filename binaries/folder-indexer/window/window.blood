@@ -13,7 +13,7 @@ priv struct Runtime {
 
 /// Opens the Folder Indexer window and returns the exit code once it is closed. Settings live in `personal`.
 /// One window per personal folder: a second one says so and ends at once.
-pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let claimed: Option<std.os.Fd> = try {
         claim_window(personal)?
     } catch {
@@ -49,7 +49,7 @@ priv fn claim_window(personal: std.path.OsPath) -> Option<std.os.Fd> needs { std
     .Some(move fd)
 }
 
-priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let saved = folder_indexer.index.load_settings(personal)
     let home = home_dir()
     let rt = Runtime {
@@ -140,11 +140,12 @@ priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_change(|info| .Resize { w: info.w, h: info.h })
 }
 
-priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     match move msg {
         .Noop => ()
         .ToggleTheme { mode } => { rt.state.theme = mode }
         .SetPane { pane } => { rt.state.active_pane = pane }
+        .SetRightTab { tab } => { rt.state.right_tab = tab }
         .Resize { w, h } => {
             if w > 0.0 { rt.state.viewport_w = w }
             if h > 0.0 { rt.state.viewport_h = h }
@@ -322,6 +323,55 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: u
             }
         }
 
+        .PreviewScroll { delta_rows } => {
+            let total = rt.state.html_preview.rows.len()
+            let page = visible_preview_rows(rt.state.viewport_h)
+            let next: i64 = rt.state.html_preview.scroll.to_i64() + delta_rows
+            let clamped = if next < 0i64 { 0u64 } else { next.to_u64() }
+            rt.state.html_preview.scroll = clamp_scroll(clamped, total, page)
+        }
+        .PreviewJump { to_end } => {
+            let total = rt.state.html_preview.rows.len()
+            let page = visible_preview_rows(rt.state.viewport_h)
+            rt.state.html_preview.scroll = if to_end && total > page { total - page } else { 0u64 }
+        }
+        .PreviewKey { key } => {
+            handle_preview_key(mut rt.state, key)
+        }
+        .OpenInBrowser => {
+            if !(rt.state.rendered_output is .Html) || rt.state.source.full_text.len == 0 {
+                rt.state.status_text = STATUS_BROWSER_EMPTY.clone()
+                rt.state.status_tone = .Warn
+            } else {
+                match open_html_in_browser(rt.state.source.full_text) {
+                    .Opened { .. } => {
+                        rt.state.status_text = STATUS_OPENED_BROWSER.clone()
+                        rt.state.status_tone = .Ok
+                    }
+                    .Launched { .. } => {
+                        rt.state.status_text = STATUS_LAUNCHED_BROWSER.clone()
+                        rt.state.status_tone = .Info
+                    }
+                    .EmptyHtml => {
+                        rt.state.status_text = STATUS_BROWSER_EMPTY.clone()
+                        rt.state.status_tone = .Warn
+                    }
+                    .WriteFailed => {
+                        rt.state.status_text = STATUS_BROWSER_WRITE_FAILED.clone()
+                        rt.state.status_tone = .Danger
+                    }
+                    .LaunchFailed => {
+                        rt.state.status_text = STATUS_BROWSER_LAUNCH_FAILED.clone()
+                        rt.state.status_tone = .Danger
+                    }
+                    .UnsupportedOs => {
+                        rt.state.status_text = STATUS_BROWSER_UNSUPPORTED.clone()
+                        rt.state.status_tone = .Warn
+                    }
+                }
+            }
+        }
+
         .OpenFolderBrowser => {
             let start = if !rt.state.folder.is_empty() { rt.state.folder.clone() } else { home_dir() }
             open_browser(mut rt, .PickFolder, start, "")
@@ -470,8 +520,8 @@ priv fn step_active_scan(mut rt: Runtime, gen: u64, mut cmds: ui.Cmds<Msg>) need
     if done {
         let root = scan.finish()
         rt.active_scan = .None
-        let (rendered, warn) = render_tree(root, rt.state.settings)
-        let _ = accept_scan_done(mut rt.state, gen, move root, move rendered, rt.state.settings.output)
+        let (rendered, css, time, warn) = render_tree(root, rt.state.settings)
+        let _ = accept_scan_done_with_css(mut rt.state, gen, move root, move rendered, rt.state.settings.output, move css, move time)
         if warn {
             rt.state.status_text = STATUS_STALE_CSS_WARN.clone()
             rt.state.status_tone = .Warn
@@ -486,8 +536,8 @@ priv fn step_active_scan(mut rt: Runtime, gen: u64, mut cmds: ui.Cmds<Msg>) need
 
 priv fn rerender_from_memory(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
     if rt.state.root is .Some(root) {
-        let (rendered, warn) = render_tree(root, rt.state.settings)
-        apply_rendered_source(mut rt.state, move rendered, rt.state.settings.output)
+        let (rendered, css, time, warn) = render_tree(root, rt.state.settings)
+        apply_rendered_output(mut rt.state, move rendered, rt.state.settings.output, move css, move time)
         if warn {
             rt.state.status_text = STATUS_STALE_CSS_WARN.clone()
             rt.state.status_tone = .Warn
@@ -495,7 +545,7 @@ priv fn rerender_from_memory(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock 
     }
 }
 
-priv fn render_tree(root: folder_indexer.index.Folder, settings: folder_indexer.index.Settings) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn render_tree(root: folder_indexer.index.Folder, settings: folder_indexer.index.Settings) -> (str, str, str, bool) needs { std.sys.Fs, std.sys.Clock } {
     let warn = false
     let css: str = try {
         folder_indexer.index.style(settings)?
@@ -511,7 +561,7 @@ priv fn render_tree(root: folder_indexer.index.Folder, settings: folder_indexer.
         }
     }
     let time = folder_indexer.index.footer_time()
-    (folder_indexer.index.render(root, settings, css, time), warn)
+    (folder_indexer.index.render(root, settings, css, time), css, time, warn)
 }
 
 priv fn open_browser(mut rt: Runtime, mode: BrowserMode, dir: std.path.OsPath, file_name: str) needs { std.sys.Fs } {

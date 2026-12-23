@@ -36,7 +36,7 @@
 | `SkipFiles` | `false` | all |
 | `MaxDepthLevel` | `0` (no limit) | all |
 | `ShowSizeInfo` | `true` | all but simple JSON |
-| `BinaryUnits` | `false` | all but simple JSON |
+| `BinaryUnits` | `true` | all but simple JSON |
 | `AddFooter` | `true` | HTML, text |
 | `IndentationText` | <code>&#124;___</code> | text |
 | `AddEmptyLineAfterFolders` | `false` | text |
@@ -95,7 +95,14 @@ one prints a line to stderr and exits with 0. Jobs and command lines are not lim
 Output bytes, settings and defaults follow ShareX Canary (`fixtures/folder-indexer`). The command
 line, `--job`, `--version`, the settings file and the counts in the response are new here.
 
-Two results differ from Canary on purpose:
+Four results differ from Canary on purpose:
 
+- `BinaryUnits` defaults to `true` (`KiB`, `MiB`, `GiB`) instead of Canary's `false`. Pass
+  `BinaryUnits: false`, `--binary-units=false`, or turn off the toggle in the window for decimal
+  units.
+- HTML output embeds the Blood Sheet default stylesheet (`binaries/folder-indexer/assets/BloodSheet.css`)
+  instead of ShareX's. ShareX's classic stylesheet still ships at
+  `binaries/folder-indexer/assets/IndexerDefault.css` for use with `UseCustomCSSFile` and
+  `CustomCSSFilePath` (whose behaviour is unchanged).
 - A folder name that is not UTF-8 is indexed. In Canary it ends the whole index with an error.
 - Names the collation calls equal are ordered by their bytes. In Canary the order is the disk's.

@@ -93,3 +93,88 @@ priv fn ends_with_css(name: str) -> bool {
 priv fn ascii_lower(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
+
+/// Outcome of writing the generated HTML to a temp file and launching the system browser.
+pub enum BrowserLaunchResult {
+    Opened { path: str }
+    Launched { path: str }
+    EmptyHtml
+    WriteFailed
+    LaunchFailed
+    UnsupportedOs
+}
+
+/// Writes `html` to a safe temporary `.html` file and opens it with the OS browser launcher.
+/// Waits briefly (up to 300 ms) to reap fast-exiting openers like `xdg-open` and catch immediate
+/// launch errors; detaches if the opener stays alive.
+pub fn open_html_in_browser(html: str) -> BrowserLaunchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if html.len == 0 { return .EmptyHtml }
+    let opener: str = match std.os.target() {
+        .Linux => "xdg-open"
+        .MacOs => "open"
+        _ => return .UnsupportedOs
+    }
+    let tmp_env = std.sys.Env.var("TMPDIR") ?? ""
+    let tmp_dir = if tmp_env.starts_with("/") { tmp_env } else { "/tmp" }
+    let dir_clean = if tmp_dir.len > 1u64 && tmp_dir.ends_with("/") {
+        tmp_dir[0u64..tmp_dir.len - 1u64].clone()
+    } else {
+        tmp_dir
+    }
+    let path_str = "$dir_clean/sharex-folder-indexer-preview.html"
+    let path = std.path.OsPath.from_str(path_str)
+    let wrote: bool = try {
+        folder_indexer.index.save_index(path, html)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote { return .WriteFailed }
+
+    let cmd = std.sys.command(opener)
+    cmd.args.push(path_str.clone())
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.wait_within(mut child, 300_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if waited is .Some(_) {
+                let exit: Option<std.sys.Exit> = try {
+                    .Some(std.sys.IoChild.close_exit(move child)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match exit {
+                    .Some(std.sys.Exit.Code { code: 0u8 }) => .Opened { path: path_str }
+                    _ => .LaunchFailed
+                }
+            } else {
+                match std.sys.IoChild.detach(move child) {
+                    .Ok { .. } => .Launched { path: path_str }
+                    .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+                        std.sys.IoChild.abort(move leftover)
+                        .LaunchFailed
+                    }
+                }
+            }
+        }
+        .None => .LaunchFailed
+    }
+}

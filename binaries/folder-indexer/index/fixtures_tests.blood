@@ -5,6 +5,10 @@ namespace folder_indexer.index
 
 priv const FIXTURES: str = "fixtures/folder-indexer"
 priv const ROOT: str = "/tmp/sharex-indexer"
+priv const CLASSIC_CSS_ASSET: str = "binaries/folder-indexer/assets/IndexerDefault.css"
+priv const BLOOD_SHEET_ASSET: str = "binaries/folder-indexer/assets/BloodSheet.css"
+priv const STYLE_START: str = "<style type=\"text/css\">\r\n"
+priv const STYLE_END: str = "\r\n</style>\n"
 
 @derive(std.Json)
 priv struct Entry {
@@ -99,6 +103,7 @@ test "every captured Canary run comes out byte for byte" {
     provide { std.sys.SystemFs } {
     let cases = std.json.decode_value_bytes(std.bytes.of_str(read_fixture("cases.json")?).view_of(), std.json.MAX_DEPTH)?
     let trees = std.json.decode<Trees>(read_fixture("trees.json")?)?
+    let classic_css = std.sys.Fs.read_text_os(std.path.OsPath.from_str(CLASSIC_CSS_ASSET))?
     let time: str = text_of(cases, "maskedTime") ?? ""
     let css: str = text_of(cases, "customCss") ?? ""
     let rows: std.json.Value = cases.get("cases")?.clone()
@@ -129,7 +134,7 @@ test "every captured Canary run comes out byte for byte" {
         remove_planted("order", there_order)
         remove_planted("order-folders", there_folders)
     }
-    run_rows(rows, wanted, true, time, mut failures)?
+    run_rows(rows, wanted, classic_css, true, time, mut failures)?
     provide { std.sys.MemFs } {
         let sizes: Vec<Sized> = Vec.new()
         let locked: Vec<str> = Vec.new()
@@ -141,7 +146,7 @@ test "every captured Canary run comes out byte for byte" {
         plant("sizes", trees.sizes, mut sizes, mut locked)?
         std.sys.Fs.write_os(std.path.OsPath.from_str("$ROOT/custom.css"), std.bytes.of_str(css))?
         provide { FixtureFs(sizes, locked) } {
-            run_rows(rows, wanted, false, time, mut failures)?
+            run_rows(rows, wanted, classic_css, false, time, mut failures)?
         }
     }
     assert failures == ""
@@ -176,7 +181,7 @@ priv fn remove_planted(name: str, there: bool) needs { std.sys.Fs } {
 }
 
 /// Runs the cases of the real-disk tree, or all the others, and adds the names that differ.
-priv fn run_rows(rows: std.json.Value, wanted: Vec<str>, real: bool, time: str, mut failures: str) needs { std.sys.Fs } fails { std.json.Bad, std.NotFound } {
+priv fn run_rows(rows: std.json.Value, wanted: Vec<str>, classic_css: str, real: bool, time: str, mut failures: str) needs { std.sys.Fs } fails { std.json.Bad, std.NotFound } {
     match rows {
         .List { items } => {
             for i in 0..items.len() {
@@ -187,10 +192,12 @@ priv fn run_rows(rows: std.json.Value, wanted: Vec<str>, real: bool, time: str, 
                 let settings = std.json.decode<Settings>(std.json.encode<std.json.Value>(given.clone()))?
                 let footer = try { let _ = given.get("AddFooter")?; true } catch { std.NotFound { .. } => false }
                 if !footer { settings.add_footer = false }
+                let binary_units = try { let _ = given.get("BinaryUnits")?; true } catch { std.NotFound { .. } => false }
+                if !binary_units { settings.binary_units = false }
                 let folder = std.path.OsPath.from_str(text_of(row, "folder") ?? "")
                 let got = produce(folder, settings, time, 3)
                 let name = text_of(row, "name") ?? ""
-                if got != wanted[i] { failures.push(" $name") }
+                if !matches_expected(settings.output, got, wanted[i], classic_css) { failures.push(" $name") }
                 let offered = suggested_name(folder, settings.output)
                 let expected_name = "${text_of(row, "suggestedName") ?? ""}.${extension(settings.output)}"
                 if offered != expected_name { failures.push(" $name(name)") }
@@ -198,6 +205,44 @@ priv fn run_rows(rows: std.json.Value, wanted: Vec<str>, real: bool, time: str, 
         },
         _ => assert false,
     }
+}
+
+/// Finds `needle` in `haystack` starting at byte offset `from`.
+priv fn find_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0 { return .Some(from) }
+    if from + needle.len > haystack.len { return .None }
+    let last = haystack.len - needle.len + 1
+    for i in from..last {
+        let ok = true
+        for k in 0..needle.len {
+            if haystack.byte(i + k) != needle.byte(k) { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Byte offsets `(css_start, css_end)` inside the `<style type="text/css">` block, if present.
+priv fn style_block_span(html: str) -> Option<(u64, u64)> {
+    let open = find_from(html, STYLE_START, 0)?
+    let css_start = open + STYLE_START.len
+    let css_end = find_from(html, STYLE_END, css_start)?
+    .Some((css_start, css_end))
+}
+
+/// Matches Canary byte for byte, except HTML fixtures embedding ShareX's classic sheet must embed
+/// `DEFAULT_CSS` in that `<style>` block and match everywhere else byte for byte.
+priv fn matches_expected(output: Output, got: str, wanted: str, classic_css: str) -> bool {
+    if !(output is .Html) { return got == wanted }
+    if style_block_span(wanted) is .Some(ws) {
+        if wanted[ws.0..ws.1] == classic_css {
+            let .Some(gs) = style_block_span(got) else { return false }
+            return got[0..gs.0] == wanted[0..ws.0]
+                && got[gs.0..gs.1] == DEFAULT_CSS
+                && got[gs.1..got.len] == wanted[ws.1..wanted.len]
+        }
+    }
+    got == wanted
 }
 
 priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
@@ -213,7 +258,37 @@ priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
 
 test "the built-in style sheet is the asset, byte for byte" {
     provide { std.sys.SystemFs } {
-        let asset = std.sys.Fs.read_text_os(std.path.OsPath.from_str("binaries/folder-indexer/assets/IndexerDefault.css"))?
+        let asset = std.sys.Fs.read_text_os(std.path.OsPath.from_str(BLOOD_SHEET_ASSET))?
         assert DEFAULT_CSS == asset
+    }
+}
+
+test "the classic ShareX style sheet matches the Canary HTML fixtures" {
+    provide { std.sys.SystemFs } {
+        let classic = std.sys.Fs.read_text_os(std.path.OsPath.from_str(CLASSIC_CSS_ASSET))?
+        let cases = std.json.decode_value_bytes(std.bytes.of_str(read_fixture("cases.json")?).view_of(), std.json.MAX_DEPTH)?
+        let rows: std.json.Value = cases.get("cases")?.clone()
+        let classic_count: u64 = 0
+        let custom_count: u64 = 0
+        match rows {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row: std.json.Value = items[i].clone()
+                    let .Some(file) = text_of(row, "expected") else { continue }
+                    if !file.ends_with(".html") { continue }
+                    let html = read_fixture("expected/$file")?
+                    let .Some(span) = style_block_span(html) else { assert false }
+                    if html[span.0..span.1] == classic {
+                        classic_count += 1
+                    } else {
+                        custom_count += 1
+                        assert file == "basic-css.html"
+                    }
+                }
+            },
+            _ => assert false,
+        }
+        assert classic_count == 23
+        assert custom_count == 1
     }
 }
