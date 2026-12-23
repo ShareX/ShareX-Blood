@@ -1,0 +1,677 @@
+/// Full Blood Sheet view declaration for the Folder Indexer window:
+/// title strip, left configuration rail, split or tabbed virtual Tree and Source panes,
+/// footer with live progress hairline and actions, in-window folder browser, and replace dialog.
+namespace folder_indexer.window
+
+/// Top-level draw entry called by `ui.app.Runner` and headless render tests.
+pub fn draw_window(s: State, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let pal = palette(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(pal.ground) })
+    let wide = is_wide_layout(vw)
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        // Window-level keyboard shortcuts (ignored when modals are open by overlay isolation).
+        v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .OpenFolderBrowser)
+        v.key(.Char { ch: 's' }, ui.Mods { ctrl: true }, .OpenSaveBrowser)
+        // Use Ctrl+Shift+C so Ctrl+C still copies selected text inside input fields.
+        v.key(.Char { ch: 'c' }, ui.Mods { ctrl: true, shift: true }, .CopySource)
+        v.key(.Char { ch: 't' }, ui.Mods { ctrl: true, shift: true }, .ToggleTheme {
+            mode: if s.theme is .Dark { .Light } else { .Dark }
+        })
+        // Each dialog declares its own Escape, because an open dialog blocks every key declared here.
+        if !s.browser.open && s.phase is .Scanning { .. } {
+            v.key(.Escape, ui.Mods {}, .StopScan)
+        }
+
+        v.col("shell", ui.Box.fill(), |mut v| {
+            draw_title_strip(s, pal, mut v)
+            rule_h(mut v, "title_rule", pal.rule)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                let rail_w = if wide { RAIL_W_WIDE } else { RAIL_W_NARROW }
+                draw_rail(s, rail_w, pal, mut v)
+                rule_v(mut v, "rail_rule", pal.rule)
+                draw_workspace(s, wide, vh, pal, mut v)
+            })
+            draw_footer(s, pal, mut v)
+        })
+
+        if s.browser.open {
+            draw_browser_modal(s, pal, mut v)
+        }
+        if s.browser.confirm_replace is .Some(target) {
+            draw_replace_modal(target, pal, mut v)
+        }
+    })
+}
+
+priv fn draw_title_strip(s: State, pal: Palette, mut v: ui.View<Msg>) {
+    let strip_st = v.style(ui.Style { bg: .Some(pal.ground) })
+    let bookmark_st = v.style(ui.Style { bg: .Some(pal.red), corners: .Sharp })
+    let title_st = v.style(ui.Style { font: ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let sub_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let folder_st = v.style(ui.Style { font: mono_font(11.5), color: .Some(pal.stone) })
+
+    v.row("title_strip", ui.Box { w: .Fill, h: .Fixed { pt: TITLE_H }, align: .Center, style: strip_st }, |mut v| {
+        v.rect("bookmark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bookmark_st })
+        v.spacer("gap_mark", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+        blood_drop(mut v, "drop_mark", pal.red)
+        v.spacer("gap_title", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        v.text("app_title", APP_TITLE, title_st)
+        v.spacer("gap_sub", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        v.text("app_sub", APP_SUBTITLE, sub_st)
+        let suffix = folder_title_suffix(s.folder)
+        if suffix.len > 0 {
+            v.spacer("gap_suf", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+            v.text("folder_suf", suffix, folder_st)
+        }
+        v.space()
+        v.row("theme_tabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }, |mut v| {
+            underline_tab(mut v, "dark", THEME_DARK, s.theme is .Dark, pal, .ToggleTheme { mode: .Dark })
+            underline_tab(mut v, "light", THEME_LIGHT, s.theme is .Light, pal, .ToggleTheme { mode: .Light })
+        })
+        v.spacer("gap_end", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+    })
+}
+
+priv fn draw_rail(s: State, rail_w: f32, pal: Palette, mut v: ui.View<Msg>) {
+    let hint_st = v.style(ui.Style { font: ui_font(11.0, ui.FACE_REGULAR), color: .Some(pal.faint) })
+    let warn_hint_st = v.style(ui.Style { font: ui_font(11.0, ui.FACE_MEDIUM), color: .Some(pal.amber) })
+    let lbl_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.text) })
+    let scanning = s.phase is .Scanning { .. }
+    let has_folder = !s.folder.is_empty() || ascii_trim(s.folder_input.value).len > 0
+
+    v.scroll("rail_scroll", ui.Box { w: .Fixed { pt: rail_w }, h: .Fill }, |mut v| {
+        v.col("rail_pad", ui.Box { w: .Fill, h: .Hug, gap: 14.0, pad: ui.Insets.all(14.0) }, |mut v| {
+            // FOLDER
+            v.col("sec_folder", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                section_label(mut v, "h_folder", SECTION_FOLDER, pal)
+                v.row("folder_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    styled_field(mut v, "folder_in", A11Y_FOLDER_PATH, s.folder_input, .Fill, CONTROL_H, .{}, pal, |move c| .FolderTextChanged { change: move c })
+                    v.on_key(.Enter, ui.Mods {}, .StartScan)
+                    ghost_button(mut v, "browse_btn", LABEL_BROWSE, LABEL_SELECT_FOLDER_DIALOG, CONTROL_H, .Hug, true, pal, .OpenFolderBrowser)
+                })
+                v.row("scan_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    if scanning {
+                        ghost_button(mut v, "stop_btn", LABEL_STOP, LABEL_STOP, FOOTER_BTN_H, .Fill, true, pal, .StopScan)
+                    } else {
+                        let scan_lbl = if s.root is .Some(_) || s.phase is .Stopped { .. } { LABEL_RESCAN } else { LABEL_SCAN }
+                        ghost_button(mut v, "scan_btn", scan_lbl, scan_lbl, FOOTER_BTN_H, .Fill, has_folder, pal, .StartScan)
+                    }
+                })
+            })
+
+            rule_h(mut v, "r_out", pal.rule)
+
+            // OUTPUT
+            v.col("sec_output", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                section_label(mut v, "h_out", SECTION_OUTPUT, pal)
+                output_segments(mut v, s.settings.output, pal)
+            })
+
+            rule_h(mut v, "r_scan", pal.rule)
+
+            // SCAN OPTIONS
+            v.col("sec_scan", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                section_label(mut v, "h_scan", SECTION_SCAN, pal)
+                v.spacer("sp_s", .Fill, .Fixed { pt: 4.0 })
+                switch_row(mut v, "skip_hf", LABEL_SKIP_HIDDEN_FOLDERS, .{ checked: s.settings.skip_hidden_folders }, pal, .ToggleSkipHiddenFolders)
+                switch_row(mut v, "skip_hfiles", LABEL_SKIP_HIDDEN_FILES, .{ checked: s.settings.skip_hidden_files }, pal, .ToggleSkipHiddenFiles)
+                switch_row(mut v, "skip_files", LABEL_FOLDERS_ONLY, .{ checked: s.settings.skip_files }, pal, .ToggleSkipFiles)
+                v.spacer("sp_d", .Fill, .Fixed { pt: 4.0 })
+                v.row("depth_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("depth_lbl", LABEL_MAX_DEPTH, lbl_st)
+                    v.space()
+                    styled_field(mut v, "depth_in", A11Y_DEPTH_FIELD, s.depth_input, .Fixed { pt: 68.0 }, 28.0, .{}, pal, |move c| .DepthTextChanged { change: move c })
+                })
+                if is_invalid_depth_text(s.depth_input.value) {
+                    v.text("depth_warn", HINT_INVALID_DEPTH, warn_hint_st)
+                } else {
+                    v.text("depth_hint", HINT_DEPTH_UNLIMITED, hint_st)
+                }
+            })
+
+            rule_h(mut v, "r_opts", pal.rule)
+
+            // OUTPUT OPTIONS (strictly filtered to the selected output)
+            v.col("sec_opts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                section_label(mut v, "h_opts", SECTION_OUTPUT_OPTIONS, pal)
+                v.spacer("sp_o", .Fill, .Fixed { pt: 4.0 })
+
+                if shows_size_options(s.settings) {
+                    switch_row(mut v, "show_sizes", LABEL_SHOW_SIZES, .{ checked: s.settings.show_size_info }, pal, .ToggleShowSizes)
+                    switch_row(mut v, "bin_units", LABEL_BINARY_UNITS, .{ checked: s.settings.binary_units, enabled: s.settings.show_size_info }, pal, .ToggleBinaryUnits)
+                }
+                if shows_footer_option(s.settings) {
+                    switch_row(mut v, "add_footer", LABEL_ADD_FOOTER, .{ checked: s.settings.add_footer }, pal, .ToggleAddFooter)
+                }
+
+                match s.settings.output {
+                    .Html => {
+                        switch_row(mut v, "disp_path", LABEL_DISPLAY_PATHS, .{ checked: s.settings.display_path }, pal, .ToggleDisplayPath)
+                        if s.settings.display_path {
+                            switch_row(mut v, "limit_path", LABEL_LIMIT_PATHS, .{ checked: s.settings.display_path_limited }, pal, .ToggleDisplayPathLimited)
+                        }
+                        switch_row(mut v, "use_css", LABEL_USE_CUSTOM_CSS, .{ checked: s.settings.use_custom_css_file }, pal, .ToggleUseCustomCss)
+                        if s.settings.use_custom_css_file {
+                            v.spacer("sp_css", .Fill, .Fixed { pt: 2.0 })
+                            v.row("css_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                styled_field(mut v, "css_in", A11Y_CSS_FIELD, s.css_input, .Fill, 28.0, .{}, pal, |move c| .CssTextChanged { change: move c })
+                                ghost_button(mut v, "css_browse", LABEL_BROWSE, LABEL_SELECT_CSS_DIALOG, 28.0, .Hug, true, pal, .OpenCssBrowser)
+                            })
+                        }
+                    }
+                    .Txt => {
+                        v.spacer("sp_ind", .Fill, .Fixed { pt: 2.0 })
+                        v.row("indent_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("indent_lbl", LABEL_INDENTATION, lbl_st)
+                            v.space()
+                            styled_field(mut v, "indent_in", A11Y_INDENT_FIELD, s.indent_input, .Fixed { pt: 92.0 }, 28.0, .{}, pal, |move c| .IndentTextChanged { change: move c })
+                        })
+                        switch_row(mut v, "empty_after", LABEL_EMPTY_LINE_AFTER_FOLDERS, .{ checked: s.settings.add_empty_line_after_folders }, pal, .ToggleEmptyLineAfterFolders)
+                    }
+                    .Xml => {
+                        switch_row(mut v, "use_attr", LABEL_WRITE_ATTRIBUTES, .{ checked: s.settings.use_attribute }, pal, .ToggleUseAttribute)
+                    }
+                    .Json => {
+                        switch_row(mut v, "parse_json", LABEL_PARSEABLE_JSON, .{ checked: s.settings.create_parseable_json }, pal, .ToggleCreateParseableJson)
+                    }
+                }
+            })
+
+            rule_h(mut v, "r_win", pal.rule)
+            switch_row(mut v, "close_after", LABEL_CLOSE_AFTER_SAVE, .{ checked: s.close_after_save }, pal, .ToggleCloseAfterSave)
+        })
+    })
+}
+
+priv fn draw_workspace(s: State, wide: bool, vh: f32, pal: Palette, mut v: ui.View<Msg>) {
+    v.col("workspace", ui.Box.fill(), |mut v| {
+        if wide {
+            v.row("split", ui.Box.fill(), |mut v| {
+                draw_tree_pane(s, vh, pal, mut v)
+                rule_v(mut v, "pane_rule", pal.rule)
+                draw_source_pane(s, vh, pal, mut v)
+            })
+        } else {
+            v.row("pane_tabs", ui.Box { w: .Fill, h: .Fixed { pt: PANE_HEADER_H }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                underline_tab(mut v, "tab_tree", SECTION_TREE, s.active_pane is .Tree, pal, .SetPane { pane: .Tree })
+                underline_tab(mut v, "tab_src", SECTION_SOURCE, s.active_pane is .Source, pal, .SetPane { pane: .Source })
+            })
+            rule_h(mut v, "pane_tab_rule", pal.rule)
+            match s.active_pane {
+                .Tree => draw_tree_pane(s, vh, pal, mut v)
+                .Source => draw_source_pane(s, vh, pal, mut v)
+            }
+        }
+    })
+}
+
+priv fn draw_tree_pane(s: State, vh: f32, pal: Palette, mut v: ui.View<Msg>) {
+    let huge = s.tree.nodes.len() > HUGE_FOLDER_THRESHOLD
+    let header_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let count_st = v.style(ui.Style { font: tabular_font(11.0), color: .Some(pal.quiet) })
+    let banner_st = v.style(ui.Style { bg: .Some(pal.s1), pad: ui.Insets.xy(12.0, 5.0) })
+    let banner_txt_st = v.style(ui.Style { font: ui_font(11.0, ui.FACE_MEDIUM), color: .Some(pal.amber) })
+
+    v.col("tree_pane", ui.Box.fill(), |mut v| {
+        v.row("tree_head", ui.Box { w: .Fill, h: .Fixed { pt: PANE_HEADER_H }, align: .Center, style: header_st }, |mut v| {
+            section_label(mut v, "t_lbl", SECTION_TREE, pal)
+            v.space()
+            if s.tree.visible.len() > 0 {
+                v.text("t_cnt", "${format_count(s.tree.visible.len())} $LABEL_SHOWN_SUFFIX", count_st)
+            }
+        })
+        rule_h(mut v, "tree_head_rule", pal.rule)
+
+        if huge {
+            v.row("huge_banner", ui.Box { w: .Fill, h: .Hug, style: banner_st }, |mut v| {
+                v.text("huge_txt", HUGE_FOLDER_NOTICE, banner_txt_st)
+            })
+            rule_h(mut v, "huge_rule", pal.rule)
+        }
+
+        match s.phase {
+            .Empty => draw_empty_state(EMPTY_TITLE, EMPTY_TREE_HINT, pal, true, mut v)
+            .Error { message } => draw_error_state(message, pal, mut v)
+            .Scanning { progress } => draw_scanning_state(progress, pal, mut v)
+            .Stopped { progress } => {
+                if s.tree.visible.len() == 0 {
+                    draw_stopped_state(progress, pal, mut v)
+                } else {
+                    draw_tree_list(s, vh, huge, pal, mut v)
+                }
+            }
+            .Ready => {
+                if s.tree.visible.len() == 0 {
+                    draw_empty_state(SOURCE_EMPTY_NOTICE, EMPTY_TREE_HINT, pal, false, mut v)
+                } else {
+                    draw_tree_list(s, vh, huge, pal, mut v)
+                }
+            }
+        }
+    })
+}
+
+priv fn draw_tree_list(s: State, vh: f32, has_banner: bool, pal: Palette, mut v: ui.View<Msg>) {
+    let total = s.tree.visible.len()
+    let page = visible_tree_rows(vh, has_banner)
+    let first = clamp_scroll(s.tree_scroll, total, page)
+    let end = std.num.min<u64>(total, first.saturating_add(page))
+    let at = ui.ListAt { first, end, anchor: first, top: 0.0, sticky: .None, count: total }
+
+    v.row("tree_wrap", ui.Box.fill(), |mut v| {
+        v.col("tree_input", ui.Box.fill(), |mut v| {
+            v.describe(0u8, A11Y_TREE_PANE)
+            v.list("tree_list", ui.Box.fill(), at, |mut v| {
+                for row_ix in first..end {
+                    let node_id = s.tree.visible[row_ix]
+                    let node = s.tree.nodes[node_id]
+                    let selected = row_ix == s.tree_selected
+                    draw_tree_row(row_ix, node_id, node, selected, s.settings.binary_units, pal, mut v)
+                }
+            })
+        })
+        v.on_input(|move ev| match ev.kind {
+            .Wheel { dy, .. } => {
+                let rows: i64 = if dy > 0.0 { 3i64 } else if dy < 0.0 { -3i64 } else { 0i64 }
+                if rows == 0i64 { .Pass } else { .Send(.TreeScroll { delta_rows: rows }) }
+            }
+            .Key { key, .. } => match key {
+                .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End | .Enter | .Space => .Send(.TreeKey { key })
+                _ => .Pass
+            }
+            _ => .Pass
+        })
+        scroll_indicator(mut v, "tree_bar", first, total, page, pal)
+    })
+}
+
+priv fn draw_tree_row(row_ix: u64, node_id: u64, node: FlatNode, selected: bool, binary: bool, pal: Palette, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { pal.burgundy } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { pal.burgundy_2 } else { pal.s2 })
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let sel_bar_st = v.style(ui.Style { bg: .Some(if selected { pal.red } else { ui.Color.clear() }), corners: .Sharp })
+    let name_color = if node.unreadable { pal.danger_text } else if node.is_dir { pal.ink } else { pal.text }
+    let name_face = if node.is_dir { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    let name_st = v.style(ui.Style { font: ui_font(12.0, name_face), color: .Some(name_color) })
+    let size_st = v.style(ui.Style { font: tabular_font(11.0), color: .Some(pal.sand) })
+    let meta_st = v.style(ui.Style { font: ui_font(10.5, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let warn_st = v.style(ui.Style { font: ui_font(10.5, ui.FACE_SEMIBOLD), color: .Some(pal.danger_text) })
+    let indent_w = (node.depth.to_f32() * 14.0).clamp(0.0, 140.0)
+    let caret = if !node.is_dir || node.child_count == 0 {
+        "  "
+    } else if node.expanded {
+        "v "
+    } else {
+        "> "
+    }
+    let caret_st = v.style(ui.Style { font: mono_font(11.0), color: .Some(pal.quiet) })
+
+    v.row_ix(row_ix, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_H }, align: .Center, style: row_st }, |mut v| {
+        // Declared before any child: afterwards these would attach to the last child instead of the row.
+        let desc = if node.is_dir { a11y_folder_row(node, binary) } else { a11y_file_row(node.name, node.size, binary) }
+        let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        v.describe(if node.is_dir && node.expanded { flags | ui.EXPANDED } else { flags }, desc)
+        v.on_click(if node.is_dir && node.child_count > 0 {
+            .TreeToggle { node_id }
+        } else {
+            .TreeSelect { visible_ix: row_ix }
+        })
+        v.rect("sel_bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: sel_bar_st })
+        v.spacer("bar_gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        if indent_w > 0.0 {
+            v.spacer("ind", .Fixed { pt: indent_w }, .Fixed { pt: 1.0 })
+        }
+        v.text("caret", caret, caret_st)
+        v.text("name", node.name, name_st)
+        v.space()
+        if node.unreadable {
+            v.text("unr", BADGE_UNREADABLE, warn_st)
+            v.spacer("sp_u", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        } else if node.is_dir && (node.file_count > 0 || node.folder_count > 0) {
+            v.text("cnt", "${format_count(node.file_count)}f/${format_count(node.folder_count)}d", meta_st)
+            v.spacer("sp_c", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        }
+        if node.size > 0 || !node.is_dir {
+            v.text("sz", format_size_ui(node.size, binary), size_st)
+        }
+    })
+}
+
+priv fn draw_source_pane(s: State, vh: f32, pal: Palette, mut v: ui.View<Msg>) {
+    let header_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let count_st = v.style(ui.Style { font: tabular_font(11.0), color: .Some(pal.quiet) })
+    let banner_st = v.style(ui.Style { bg: .Some(pal.s1), pad: ui.Insets.xy(12.0, 5.0) })
+    let banner_txt_st = v.style(ui.Style { font: ui_font(11.0, ui.FACE_MEDIUM), color: .Some(pal.amber) })
+    let total = s.source.lines.len()
+
+    v.col("source_pane", ui.Box.fill(), |mut v| {
+        v.row("src_head", ui.Box { w: .Fill, h: .Fixed { pt: PANE_HEADER_H }, align: .Center, style: header_st }, |mut v| {
+            section_label(mut v, "s_lbl", SECTION_SOURCE, pal)
+            v.space()
+            if s.source.total_bytes > 0 {
+                v.text("s_cnt", "${format_count(s.source.total_lines)} $LABEL_LINES_UNIT · ${format_size_ui(s.source.total_bytes, false)}", count_st)
+            }
+        })
+        rule_h(mut v, "src_head_rule", pal.rule)
+
+        if s.source.truncated {
+            v.row("trunc_banner", ui.Box { w: .Fill, h: .Hug, style: banner_st }, |mut v| {
+                v.text("trunc_txt", source_truncated_banner(total, s.source.total_lines, s.source.shown_bytes, s.source.total_bytes), banner_txt_st)
+            })
+            rule_h(mut v, "trunc_rule", pal.rule)
+        }
+
+        if total == 0 {
+            draw_empty_state(LABEL_GENERATED_OUTPUT, EMPTY_SOURCE_HINT, pal, false, mut v)
+        } else {
+            let page = visible_source_rows(vh, s.source.truncated)
+            let first = clamp_scroll(s.source.scroll, total, page)
+            let end = std.num.min<u64>(total, first.saturating_add(page))
+            let at = ui.ListAt { first, end, anchor: first, top: 0.0, sticky: .None, count: total }
+            let gutter_w = 4.0 + 7.0 * std.num.max<u64>(2, "$total".len).to_f32()
+
+            v.row("src_wrap", ui.Box.fill(), |mut v| {
+                v.col("src_input", ui.Box.fill(), |mut v| {
+                    v.describe(0u8, A11Y_SOURCE_PANE)
+                    v.list("src_list", ui.Box.fill(), at, |mut v| {
+                        let ln_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(pal.faint) })
+                        for ix in first..end {
+                            let span = s.source.lines[ix]
+                            let line_txt = if span.end <= s.source.full_text.len && span.start <= span.end {
+                                s.source.full_text[span.start..span.end].clone()
+                            } else {
+                                ""
+                            }
+                            let tok_color = source_line_color(line_txt, s.rendered_output, pal)
+                            let code_st = v.style(ui.Style { font: mono_font(11.5), color: .Some(tok_color) })
+                            v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: SOURCE_ROW_H }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+                                v.text_box("ln", "${ix + 1u64}", .Fixed { pt: gutter_w }, .Fill, ln_st)
+                                v.text("code", line_txt, code_st)
+                            })
+                        }
+                    })
+                })
+                v.on_input(|move ev| match ev.kind {
+                    .Wheel { dy, .. } => {
+                        let rows: i64 = if dy > 0.0 { 4i64 } else if dy < 0.0 { -4i64 } else { 0i64 }
+                        if rows == 0i64 { .Pass } else { .Send(.SourceScroll { delta_rows: rows }) }
+                    }
+                    .Key { key, .. } => match key {
+                        .Up | .Down | .PageUp | .PageDown | .Home | .End => .Send(.SourceKey { key })
+                        _ => .Pass
+                    }
+                    _ => .Pass
+                })
+                scroll_indicator(mut v, "src_bar", first, total, page, pal)
+            })
+        }
+    })
+}
+
+priv fn draw_empty_state(title: str, hint: str, pal: Palette, show_button: bool, mut v: ui.View<Msg>) {
+    let t_st = v.style(ui.Style { font: ui_font(13.5, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let h_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }, |mut v| {
+        if show_button { blood_drop(mut v, "empty_drop", pal.red) }
+        v.text("et", title, t_st)
+        v.text("eh", hint, h_st)
+        if show_button {
+            v.spacer("eg", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+            ghost_button(mut v, "empty_browse", LABEL_BROWSE, LABEL_SELECT_FOLDER_DIALOG, CONTROL_H, .Hug, true, pal, .OpenFolderBrowser)
+        }
+    })
+}
+
+priv fn draw_scanning_state(progress: folder_indexer.index.Progress, pal: Palette, mut v: ui.View<Msg>) {
+    let t_st = v.style(ui.Style { font: ui_font(13.5, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let n_st = v.style(ui.Style { font: tabular_font(12.5), color: .Some(pal.sand) })
+    v.col("scanning", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(24.0) }, |mut v| {
+        v.text("st", SCANNING_TITLE, t_st)
+        v.text("sn", "${format_count(progress.folders)} $STAT_FOLDER_MANY · ${format_count(progress.files)} $STAT_FILE_MANY · ${format_size_ui(progress.size, false)}", n_st)
+        ghost_button(mut v, "stop_mid", LABEL_STOP, LABEL_STOP, CONTROL_H, .Hug, true, pal, .StopScan)
+    })
+}
+
+priv fn draw_stopped_state(progress: folder_indexer.index.Progress, pal: Palette, mut v: ui.View<Msg>) {
+    let t_st = v.style(ui.Style { font: ui_font(13.5, ui.FACE_SEMIBOLD), color: .Some(pal.amber) })
+    let h_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let n_st = v.style(ui.Style { font: tabular_font(12.0), color: .Some(pal.sand) })
+    v.col("stopped", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }, |mut v| {
+        v.text("st", SCANNING_STOPPED, t_st)
+        v.text("sn", "${format_count(progress.folders)} $STAT_FOLDER_MANY · ${format_count(progress.files)} $STAT_FILE_MANY", n_st)
+        v.text("sh", STATUS_STOPPED_HINT, h_st)
+        ghost_button(mut v, "rescan", LABEL_RESCAN, LABEL_RESCAN, CONTROL_H, .Hug, true, pal, .StartScan)
+    })
+}
+
+priv fn draw_error_state(message: str, pal: Palette, mut v: ui.View<Msg>) {
+    let t_st = v.style(ui.Style { font: ui_font(13.5, ui.FACE_SEMIBOLD), color: .Some(pal.danger_text) })
+    let h_st = v.style(ui.Style { font: mono_font(11.5), color: .Some(pal.text) })
+    v.col("error", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }, |mut v| {
+        v.text("ert", ERROR_TITLE, t_st)
+        v.text("erm", message, h_st)
+        v.row("er_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }, |mut v| {
+            ghost_button(mut v, "retry", LABEL_RETRY, LABEL_RETRY, CONTROL_H, .Hug, true, pal, .StartScan)
+            ghost_button(mut v, "pick", LABEL_BROWSE, LABEL_SELECT_FOLDER_DIALOG, CONTROL_H, .Hug, true, pal, .OpenFolderBrowser)
+        })
+    })
+}
+
+priv fn draw_footer(s: State, pal: Palette, mut v: ui.View<Msg>) {
+    let bar_bg_st = v.style(ui.Style { bg: .Some(pal.rule), corners: .Sharp })
+    let bar_fill_st = v.style(ui.Style { bg: .Some(pal.red), corners: .Sharp })
+    let foot_st = v.style(ui.Style { bg: .Some(pal.ground), pad: ui.Insets.xy(14.0, 0.0) })
+    let num_st = v.style(ui.Style { font: tabular_font(12.5), color: .Some(pal.sand) })
+    let unit_st = v.style(ui.Style { font: ui_font(11.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let danger_st = v.style(ui.Style { font: tabular_font(11.5), color: .Some(pal.danger_text) })
+    let status_color = match s.status_tone {
+        .Ok => pal.sage
+        .Warn => pal.amber
+        .Danger => pal.danger_text
+        .Info => pal.quiet
+    }
+    let status_st = v.style(ui.Style { font: ui_font(11.5, ui.FACE_REGULAR), color: .Some(status_color) })
+    let reason_st = v.style(ui.Style { font: ui_font(10.0, ui.FACE_REGULAR), color: .Some(pal.faint) })
+    let has_source = s.source.full_text.len > 0
+    let scanning = s.phase is .Scanning { .. }
+    let prog = current_progress(s)
+    let unreadable = if s.phase is .Ready { tree_unreadable_count(s.tree) } else { prog.unreadable }
+
+    v.col("footer_wrap", ui.Box { w: .Fill, h: .Fixed { pt: FOOTER_H } }, |mut v| {
+        // 2 pt Blood crimson progress hairline sitting directly on top of the footer.
+        v.row("prog_line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bar_bg_st }, |mut v| {
+            v.decorative()
+            if scanning {
+                let frac = if prog.folders + prog.files == 0 { 0.15 } else { 0.58 }
+                v.rect("fill", ui.Box { w: .Fixed { pt: s.viewport_w * frac }, h: .Fill, style: bar_fill_st })
+                v.space()
+            } else if has_source {
+                v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: bar_fill_st })
+            }
+        })
+        v.row("footer", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, style: foot_st }, |mut v| {
+            v.col("stats_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                if scanning || s.phase is .Ready || s.phase is .Stopped { .. } {
+                    v.row("nums", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text("fc", format_count(prog.files), num_st)
+                        v.text("fu", if prog.files == 1 { STAT_FILE_ONE } else { STAT_FILE_MANY }, unit_st)
+                        v.text("dc", format_count(prog.folders), num_st)
+                        v.text("du", if prog.folders == 1 { STAT_FOLDER_ONE } else { STAT_FOLDER_MANY }, unit_st)
+                        v.text("sc", format_size_ui(prog.size, s.settings.binary_units), num_st)
+                        v.text("su", STAT_TOTAL, unit_st)
+                        if unreadable > 0 {
+                            v.text("uc", "${format_count(unreadable)} $STAT_UNREADABLE", danger_st)
+                        }
+                    })
+                }
+                v.text("status", s.status_text, status_st)
+            })
+            v.space()
+            v.text("upload_why", UPLOAD_DISABLED_REASON, reason_st)
+            ghost_button(mut v, "upload_btn", LABEL_UPLOAD, A11Y_UPLOAD_DISABLED, FOOTER_BTN_H, .Hug, false, pal, .Noop)
+            ghost_button(mut v, "copy_btn", LABEL_COPY, LABEL_COPY, FOOTER_BTN_H, .Hug, has_source, pal, .CopySource)
+            ghost_button(mut v, "save_as_btn", LABEL_SAVE_AS, LABEL_SAVE_DIALOG, FOOTER_BTN_H, .Hug, has_source, pal, .OpenSaveBrowser)
+            stamp_button(mut v, "save_stamp", LABEL_SAVE, LABEL_SAVE_DIALOG, FOOTER_BTN_H, has_source, pal, .OpenSaveBrowser)
+        })
+    })
+}
+
+priv fn draw_browser_modal(s: State, pal: Palette, mut v: ui.View<Msg>) {
+    let b = s.browser
+    let title = match b.mode {
+        .PickFolder => LABEL_SELECT_FOLDER_DIALOG
+        .SaveFile => LABEL_SAVE_DIALOG
+        .PickCss => LABEL_SELECT_CSS_DIALOG
+    }
+    let confirm_label = match b.mode {
+        .PickFolder => LABEL_SELECT_THIS_FOLDER
+        .SaveFile => LABEL_SAVE
+        .PickCss => LABEL_SELECT_FILE
+    }
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pal.scrim) })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.ground)
+        border_w: 1.0
+        border: .Some(pal.rule_strong)
+        radius: 4.0
+        pad: ui.Insets.all(16.0)
+    })
+    let title_st = v.style(ui.Style { font: ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let path_st = v.style(ui.Style { font: mono_font(11.5), color: .Some(pal.stone) })
+    let err_st = v.style(ui.Style { font: ui_font(11.5, ui.FACE_MEDIUM), color: .Some(pal.danger_text) })
+    let note_st = v.style(ui.Style { font: ui_font(10.5, ui.FACE_REGULAR), color: .Some(pal.faint) })
+    let total = b.entries.len()
+    let first = clamp_scroll(b.scroll, total, DEFAULT_VISIBLE_BROWSER_ROWS)
+    let end = std.num.min<u64>(total, first.saturating_add(DEFAULT_VISIBLE_BROWSER_ROWS))
+    let at = ui.ListAt { first, end, anchor: first, top: 0.0, sticky: .None, count: total }
+
+    v.stack("browser_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .CloseBrowser)
+        v.col("b_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.col("b_panel", ui.Box { w: .Fixed { pt: 620.0 }, max_w: s.viewport_w - 40.0, h: .Hug, gap: 10.0, style: panel_st }, |mut v| {
+                v.describe_dialog()
+                v.row("b_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    v.text("b_title", title, title_st)
+                    v.space()
+                    ghost_button(mut v, "b_home", LABEL_HOME, LABEL_HOME, 26.0, .Hug, true, pal, .BrowserHome)
+                    ghost_button(mut v, "b_parent", LABEL_PARENT, LABEL_PARENT, 26.0, .Hug, true, pal, .BrowserParent)
+                    ghost_button(mut v, "b_hidden", if b.show_hidden { LABEL_HIDE_HIDDEN } else { LABEL_SHOW_HIDDEN }, "", 26.0, .Hug, true, pal, .BrowserToggleHidden)
+                })
+                v.text("b_path", b.dir_display, path_st)
+                rule_h(mut v, "b_rule_t", pal.rule)
+
+                v.row("b_list_wrap", ui.Box { w: .Fill, h: .Fixed { pt: DEFAULT_VISIBLE_BROWSER_ROWS.to_f32() * BROWSER_ROW_H } }, |mut v| {
+                    if total == 0 {
+                        let empty_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+                        v.col("b_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                            v.text("be", BROWSER_EMPTY_DIR, empty_st)
+                        })
+                    } else {
+                        v.col("b_in", ui.Box.fill(), |mut v| {
+                            v.describe(0u8, A11Y_BROWSER_LIST)
+                            v.list("b_list", ui.Box.fill(), at, |mut v| {
+                                for ix in first..end {
+                                    let e = b.entries[ix]
+                                    let sel = ix == b.selected
+                                    let row_st = v.style(ui.Style {
+                                        bg: .Some(if sel { pal.burgundy } else { ui.Color.clear() })
+                                        hover_bg: .Some(if sel { pal.burgundy_2 } else { pal.s2 })
+                                        pad: ui.Insets.xy(10.0, 0.0)
+                                    })
+                                    let n_st = v.style(ui.Style {
+                                        font: mono_font(12.0)
+                                        color: .Some(if e.unreadable { pal.danger_text } else if e.is_dir { pal.ink } else { pal.text })
+                                    })
+                                    let s_st = v.style(ui.Style { font: tabular_font(11.0), color: .Some(pal.sand) })
+                                    let tag_st = v.style(ui.Style { font: mono_font(10.5), color: .Some(pal.stone) })
+                                    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: BROWSER_ROW_H }, align: .Center, gap: 8.0, style: row_st }, |mut v| {
+                                        v.describe(if sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, e.name_display)
+                                        v.on_click(if e.is_dir { .BrowserActivate { row: ix } } else { .BrowserSelect { row: ix } })
+                                        v.text("kind", if e.is_dir { TAG_BROWSER_DIR } else { TAG_BROWSER_FILE }, tag_st)
+                                        v.text("nm", e.name_display, n_st)
+                                        v.space()
+                                        if e.unreadable {
+                                            v.text("u", BADGE_UNREADABLE, err_st)
+                                        } else if !e.is_dir {
+                                            v.text("sz", format_size_ui(e.size, s.settings.binary_units), s_st)
+                                        }
+                                    })
+                                }
+                            })
+                        })
+                        v.on_input(|move ev| match ev.kind {
+                            .Wheel { dy, .. } => {
+                                let rows: i64 = if dy > 0.0 { 3i64 } else if dy < 0.0 { -3i64 } else { 0i64 }
+                                if rows == 0i64 { .Pass } else { .Send(.BrowserScroll { delta_rows: rows }) }
+                            }
+                            _ => .Pass
+                        })
+                        scroll_indicator(mut v, "b_bar", first, total, DEFAULT_VISIBLE_BROWSER_ROWS, pal)
+                    }
+                })
+
+                if b.mode is .SaveFile {
+                    rule_h(mut v, "b_rule_s", pal.rule)
+                    v.row("b_name_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                        let lbl_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.text) })
+                        v.text("fn_lbl", LABEL_FILE_NAME, lbl_st)
+                        styled_field(mut v, "fn_in", A11Y_SAVE_NAME, b.file_name_field, .Fill, CONTROL_H, .{}, pal, |move c| .BrowserFileNameChanged { change: move c })
+                        v.on_key(.Enter, ui.Mods {}, .BrowserConfirm)
+                    })
+                }
+
+                if b.error.len > 0 {
+                    v.text("b_err", b.error, err_st)
+                }
+                v.text("b_note", BROWSER_NON_UTF8_NOTE, note_st)
+                rule_h(mut v, "b_rule_f", pal.rule)
+                v.row("b_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    v.space()
+                    ghost_button(mut v, "b_cancel", LABEL_CANCEL, LABEL_CANCEL, FOOTER_BTN_H, .Hug, true, pal, .CloseBrowser)
+                    if b.mode is .PickFolder && b.selected < b.entries.len() && b.entries[b.selected].is_dir {
+                        ghost_button(mut v, "b_open_sel", LABEL_OPEN_FOLDER, LABEL_OPEN_FOLDER, FOOTER_BTN_H, .Hug, true, pal, .BrowserActivate { row: b.selected })
+                    }
+                    stamp_button(mut v, "b_ok", confirm_label, confirm_label, FOOTER_BTN_H, true, pal, .BrowserConfirm)
+                })
+            })
+        })
+    })
+}
+
+priv fn draw_replace_modal(target: std.path.OsPath, pal: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pal.scrim) })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.ground)
+        border_w: 1.0
+        border: .Some(pal.red)
+        radius: 4.0
+        pad: ui.Insets.all(18.0)
+    })
+    let title_st = v.style(ui.Style { font: ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let body_st = v.style(ui.Style { font: ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.text) })
+
+    v.stack("replace_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .CancelReplace)
+        v.col("r_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.col("r_panel", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: panel_st }, |mut v| {
+                v.describe_dialog()
+                v.text("r_title", CONFIRM_REPLACE_TITLE, title_st)
+                v.text("r_body", "$CONFIRM_REPLACE_BODY_PREFIX${target.to_str_lossy()}$CONFIRM_REPLACE_BODY_SUFFIX", body_st)
+                v.row("r_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                    v.space()
+                    ghost_button(mut v, "r_cancel", LABEL_CANCEL, LABEL_CANCEL, FOOTER_BTN_H, .Hug, true, pal, .CancelReplace)
+                    stamp_button(mut v, "r_yes", LABEL_REPLACE, LABEL_REPLACE, FOOTER_BTN_H, true, pal, .ConfirmReplace)
+                })
+            })
+        })
+    })
+}

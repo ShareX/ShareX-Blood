@@ -1,0 +1,216 @@
+/// Reads a folder into a tree a slice at a time, so a window stays live and can stop it.
+namespace folder_indexer.index
+
+/// How far a scan has come.
+@derive(Copy, Eq)
+pub struct Progress {
+    pub folders: u64 = 0
+    pub files: u64 = 0
+    pub size: u64 = 0
+    /// Folders that could not be opened and entries that could not be read.
+    pub unreadable: u64 = 0
+}
+
+/// A scan under way. Dropping it stops the work.
+pub struct Scan {
+    priv settings: Settings
+    /// The folders being read, the root first: a work stack in place of recursion.
+    priv stack: Vec<Frame>
+    priv root: Folder
+    pub progress: Progress
+}
+
+/// One open folder: what is left to read in it, and which folder of the disk it is.
+priv struct Frame {
+    path: std.path.OsPath
+    node: Folder
+    /// Names still to read, the next one last.
+    names: Vec<std.bytes.Bytes>
+    device: u64
+    inode: u64
+}
+
+/// Starts on `folder`; nothing below its first level is read yet.
+pub fn Scan.start(folder: std.path.OsPath, settings: Settings) -> Scan needs { std.sys.Fs } fails { Fault } {
+    let html = settings.output is .Html
+    let path: std.path.OsPath = if html && !folder.is_empty() { full_path(folder) } else { folder.clone() }
+    // ShareX names the HTML page after the folder as it was asked for, not after its full path.
+    let title = file_name(folder.to_str_lossy())
+    let scan = Scan { settings: settings.clone(), stack: Vec.new(), root: empty_folder("", ""), progress: Progress {} }
+    let frame = open_folder(mut scan, move path, title)?
+    scan.stack.push(move frame)
+    scan
+}
+
+/// Reads up to `entries` more entries. True when the whole tree is read.
+pub fn Scan.step(mut s: Scan, entries: u64) -> bool needs { std.sys.Fs } fails { Fault } {
+    let left: u64 = if entries == 0 { 1 } else { entries }
+    loop {
+        match s.stack.try_pop() {
+            .None => { return true },
+            .Some(frame) => {
+                if frame.names.len() == 0 {
+                    close_folder(mut s, move frame)
+                } else if left == 0 {
+                    s.stack.push(move frame)
+                    return false
+                } else {
+                    left -= 1
+                    read_entry(mut s, move frame)?
+                }
+            },
+        }
+    }
+}
+
+/// The finished tree. Call it once `step` has answered true.
+pub fn Scan.finish(move s: Scan) -> Folder {
+    s.root
+}
+
+priv fn empty_folder(path: str, name: str) -> Folder {
+    Folder { path: path.clone(), name: name.clone(), folders: Vec.new(), files: Vec.new(), size: 0, folder_count: 0, file_count: 0, unreadable: false }
+}
+
+/// Opens one folder. Its names are read only above the depth limit.
+priv fn open_folder(mut s: Scan, move path: std.path.OsPath, name: str) -> Frame needs { std.sys.Fs } fails { Fault } {
+    let shown = path.to_str_lossy()
+    let node = empty_folder(shown, name)
+    let names: Vec<std.bytes.Bytes> = Vec.new()
+    let depth = s.stack.len()
+    if s.settings.max_depth_level == 0 || depth < s.settings.max_depth_level.to_u64() {
+        try {
+            names = names_of(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Denied {
+                    node.unreadable = true
+                    s.progress.unreadable += 1
+                } else if kind is .NotFound {
+                    fail Fault.FolderNotFound { path: shown.clone() }
+                } else {
+                    fail Fault.ScanFailed { path: shown.clone() }
+                }
+            },
+        }
+    }
+    let (device, inode): (u64, u64) = try {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        (st.dev, st.inode)
+    } catch {
+        std.sys.IoError { .. } => (0, 0),
+    }
+    Frame { path: move path, node: move node, names: move names, device, inode }
+}
+
+/// Reads the next entry of `frame` and puts the frame, or a deeper one, back on the stack.
+priv fn read_entry(mut s: Scan, move frame: Frame) -> () needs { std.sys.Fs } fails { Fault } {
+    let raw: std.bytes.Bytes = match frame.names.try_pop() {
+        .Some(n) => n,
+        .None => {
+            s.stack.push(move frame)
+            return
+        },
+    }
+    let child = frame.path.join(raw.view_of())
+    let name = std.text.from_utf8_lossy(raw.view_of())
+    let (is_dir, len, device, inode): (bool, u64, u64, u64) = try {
+        let st = std.sys.Fs.stat_follow_os(child)?
+        (st.kind is .Dir, st.len, st.dev, st.inode)
+    } catch {
+        std.sys.IoError { .. } => {
+            // A broken link, or an entry that went away: ShareX leaves it out.
+            s.progress.unreadable += 1
+            s.stack.push(move frame)
+            return
+        },
+    }
+    let hidden = name.starts_with(".")
+    if !is_dir {
+        if !s.settings.skip_files && !(s.settings.skip_hidden_files && hidden) {
+            frame.node.files.push(File { name: name.clone(), size: len })
+            s.progress.files += 1
+            s.progress.size = s.progress.size.saturating_add(len)
+        }
+        s.stack.push(move frame)
+        return
+    }
+    if s.settings.skip_hidden_folders && hidden {
+        s.stack.push(move frame)
+        return
+    }
+    s.progress.folders += 1
+    // A link back to a folder being read is listed and not entered, so a loop ends.
+    let looped = inode != 0 && (is_same(frame, device, inode) || for i in 0..s.stack.len() {
+        if is_same(s.stack[i], device, inode) { break true }
+    } else { false })
+    if looped {
+        let shown = child.to_str_lossy()
+        frame.node.folders.push(empty_folder(shown, name))
+        s.stack.push(move frame)
+        return
+    }
+    s.stack.push(move frame)
+    let below = open_folder(mut s, move child, name)?
+    s.stack.push(move below)
+}
+
+priv fn is_same(frame: Frame, device: u64, inode: u64) -> bool {
+    frame.device == device && frame.inode == inode
+}
+
+/// Sorts and sums a folder that is read, and hands it to its parent.
+priv fn close_folder(mut s: Scan, move frame: Frame) {
+    let node: Folder = frame.node
+    // Both lists were read in byte order, which a stable sort keeps for names that collate equal.
+    node.files.sort_by(|a: File, b: File| collation.compare(a.name, b.name))
+    node.folders.sort_by(|a: Folder, b: Folder| collation.compare(a.name, b.name))
+    let size: u64 = 0
+    let files: u64 = node.files.len()
+    let folders: u64 = node.folders.len()
+    for i in 0..node.files.len() { size = size.saturating_add(node.files[i].size) }
+    for i in 0..node.folders.len() {
+        size = size.saturating_add(node.folders[i].size)
+        files += node.folders[i].file_count
+        folders += node.folders[i].folder_count
+    }
+    node.size = size
+    node.file_count = files
+    node.folder_count = folders
+    match s.stack.try_pop() {
+        .None => { s.root = move node },
+        .Some(parent) => {
+            parent.node.folders.push(move node)
+            s.stack.push(move parent)
+        },
+    }
+}
+
+/// The names in `dir` as raw bytes, the first in byte order last.
+priv fn names_of(dir: std.path.OsPath) -> Vec<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<std.bytes.Bytes> = Vec.new()
+    if dir.is_valid_utf8() {
+        list_names(dir.to_str_lossy(), mut names)?
+    } else {
+        // `std.sys.Fs` lists only UTF-8 paths, so an open handle stands in for this one (Linux).
+        let handle = std.sys.Fs.open_os(dir, std.sys.OpenHow.Read)?
+        defer {
+            let _ = try { std.sys.Fs.close(move handle)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        list_names("/proc/self/fd/${handle.borrow().raw_fd()}", mut names)?
+    }
+    names.sort_by(|a: std.bytes.Bytes, b: std.bytes.Bytes| std.bytes.cmp(b.view_of(), a.view_of()))
+    names
+}
+
+priv fn list_names(dir: str, mut names: Vec<std.bytes.Bytes>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    for i in 0..listing.entries.len() {
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        name.push_str(listing.entries[i].name)
+        names.push(move name)
+    }
+    for i in 0..listing.invalid.len() {
+        names.push(std.bytes.Bytes.from_vec(listing.invalid[i].clone()))
+    }
+}

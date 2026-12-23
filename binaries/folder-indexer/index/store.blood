@@ -1,0 +1,132 @@
+/// The settings file the window and the command line share, and the files an index needs.
+namespace folder_indexer.index
+
+pub const SETTINGS_FILE: str = "FolderIndexer.json"
+
+/// Where ShareX keeps its files: `given` when a caller named it, else the user's own choice, else the default.
+pub fn personal_folder(given: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Fs, std.sys.Env } {
+    if given is .Some(p) { return p.clone() }
+    let default = documents_dir().join_str("ShareX")
+    let chosen: str = read_optional_text(default.join_str("PersonalPath.cfg")) ?? ""
+    let path = std.text.trim(without_bom(chosen))
+    if path.len == 0 { default } else { std.path.OsPath.from_str(path) }
+}
+
+priv fn read_optional_text(path: std.path.OsPath) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text_os(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn without_bom(text: str) -> str {
+    let skip: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    text[skip..text.len].clone()
+}
+
+/// `Documents` where .NET finds it on Linux: the XDG setting, else `~/Documents`.
+priv fn documents_dir() -> std.path.OsPath needs { std.sys.Fs, std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if std.sys.Env.var("XDG_DOCUMENTS_DIR") is .Some(dir) {
+        if dir.starts_with("/") { return std.path.OsPath.from_str(dir) }
+    }
+    let config: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let config_dir = if config.starts_with("/") { std.path.OsPath.from_str(config) } else { std.path.OsPath.from_str(home).join_str(".config") }
+    let dirs: str = read_optional_text(config_dir.join_str("user-dirs.dirs")) ?? ""
+    for line in dirs.split("\n") {
+        if xdg_value(line) is .Some(value) {
+            return if value.starts_with("/") {
+                std.path.OsPath.from_str(value)
+            } else {
+                std.path.OsPath.from_str("$home/$value")
+            }
+        }
+    }
+    std.path.OsPath.from_str(home).join_str("Documents")
+}
+
+/// The folder a `XDG_DOCUMENTS_DIR="..."` line names: absolute, or relative to home for `$HOME/...`.
+priv fn xdg_value(line: str) -> Option<str> {
+    let parts: Vec<str> = Vec.new()
+    for part in line.split("\"") { parts.push(part.clone()) }
+    if parts.len() < 3 { return .None }
+    let key = std.text.trim(parts[0])
+    if !key.starts_with("XDG_DOCUMENTS_DIR") || !key.ends_with("=") { return .None }
+    let value = parts[1].clone()
+    if value.starts_with("/") { return .Some(value) }
+    if !value.starts_with("$$HOME/") || value.len == 6 { return .None }
+    .Some(value[6..value.len].clone())
+}
+
+/// The saved settings; the defaults when none are saved or the file cannot be read.
+pub fn load_settings(personal: std.path.OsPath) -> Settings needs { std.sys.Fs } {
+    match read_settings(personal.join_str(SETTINGS_FILE)) { .Some(s) => s, .None => Settings {} }
+}
+
+priv fn read_settings(file: std.path.OsPath) -> Option<Settings> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text_os(file)?
+        .Some(std.json.decode<Settings>(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Saves whole or not at all, under a lock. A file that cannot be read back is kept beside the
+/// new one, as `FolderIndexer.damaged.json` (then `.damaged-2.json` and so on).
+pub fn save_settings(personal: std.path.OsPath, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder: str = try { personal.to_str()? } catch {
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, personal.display_safe()),
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.with_lock<()>("$folder/$SETTINGS_FILE.lock", std.os.FlockMode.Exclusive, || {
+        let file = personal.join_str(SETTINGS_FILE)
+        if std.sys.Fs.exists_os(file)? {
+            if read_settings(file) is .None { keep_damaged(personal, file)? }
+        }
+        let text = std.json.encode_pretty<Settings>(settings.clone())
+        text.push("\n")
+        std.sys.Fs.write_atomic_os(file, text)?
+    })?
+}
+
+priv fn keep_damaged(personal: std.path.OsPath, file: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = personal.join_str("FolderIndexer.damaged.json")
+    let n: u64 = 1
+    while std.sys.Fs.exists_os(kept)? {
+        n += 1
+        kept = personal.join_str("FolderIndexer.damaged-$n.json")
+    }
+    std.sys.Fs.rename_os(file, kept)?
+}
+
+/// The style sheet to put in an HTML index; ShareX's own when the custom one is off or missing.
+pub fn style(settings: Settings) -> str needs { std.sys.Fs } fails { Fault } {
+    if settings.output is .Html && settings.use_custom_css_file && settings.custom_css_file_path.len > 0 {
+        let file = std.path.OsPath.from_str(settings.custom_css_file_path)
+        let present: bool = try { std.sys.Fs.stat_follow_os(file)?.kind is .File } catch { std.sys.IoError { .. } => false }
+        if present {
+            return try {
+                std.sys.Fs.read_text_os(file)?
+            } catch {
+                std.sys.IoError { .. } => fail Fault.StyleFailed { path: settings.custom_css_file_path.clone() },
+                std.Malformed { .. } => fail Fault.StyleFailed { path: settings.custom_css_file_path.clone() },
+            }
+        }
+    }
+    DEFAULT_CSS.clone()
+}
+
+/// The time as the footer writes it, such as `2000-01-02 at 03:04:05 UTC`.
+pub fn footer_time() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d at %H:%M:%S UTC")
+}
+
+/// Writes the index whole or not at all: UTF-8 without a byte order mark.
+pub fn save_index(path: std.path.OsPath, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic_os(path, text)?
+}

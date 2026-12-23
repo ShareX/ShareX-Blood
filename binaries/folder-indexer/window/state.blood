@@ -1,0 +1,758 @@
+/// Pure window state, messages, tree flattening, source preview slicing, and transition rules.
+/// Every state transition here is pure (zero I/O) so tests cover all behaviors deterministically.
+namespace folder_indexer.window
+
+/// Maximum lines rendered in the live source preview pane. Saving and Copy always use the full text.
+pub const SOURCE_PREVIEW_MAX_LINES: u64 = 2000u64
+/// Maximum bytes rendered in the live source preview pane (256 KiB).
+pub const SOURCE_PREVIEW_MAX_BYTES: u64 = 262_144u64
+/// Threshold above which the window shows the huge-folder notice.
+pub const HUGE_FOLDER_THRESHOLD: u64 = 10_000u64
+/// Entries scanned per UI slice so scanning stays responsive and Stop reacts immediately.
+pub const SCAN_SLICE_ENTRIES: u64 = 64u64
+/// Scan slice interval in milliseconds.
+pub const SCAN_SLICE_MS: i64 = 1i64
+/// Maximum rows shown inside the tree / source / browser virtual viewports (bounded fallback).
+pub const DEFAULT_VISIBLE_TREE_ROWS: u64 = 20u64
+pub const DEFAULT_VISIBLE_SOURCE_ROWS: u64 = 26u64
+pub const DEFAULT_VISIBLE_BROWSER_ROWS: u64 = 12u64
+
+@derive(Copy, Eq, Show)
+pub enum ActivePane { Tree, Source }
+
+@derive(Copy, Eq, Show)
+pub enum BrowserMode { PickFolder, SaveFile, PickCss }
+
+@derive(Copy, Eq, Show)
+pub enum ToastTone { Info, Ok, Warn, Danger }
+
+@derive(Eq)
+pub enum ScanPhase {
+    Empty
+    Scanning { progress: folder_indexer.index.Progress }
+    Ready
+    Stopped { progress: folder_indexer.index.Progress }
+    Error { message: str }
+}
+
+/// Sentinel parent id for the root node of `FlatTree`.
+pub const NO_PARENT: u64 = 18446744073709551615u64
+
+/// One message dispatched by controls, keyboard shortcuts, or scan timer ticks.
+pub enum Msg {
+    Noop
+    ToggleTheme { mode: ThemeMode }
+    SetPane { pane: ActivePane }
+
+    FolderTextChanged { change: ui.FieldChange }
+    DepthTextChanged { change: ui.FieldChange }
+    IndentTextChanged { change: ui.FieldChange }
+    CssTextChanged { change: ui.FieldChange }
+
+    SetOutput { output: folder_indexer.index.Output }
+    ToggleSkipHiddenFolders
+    ToggleSkipHiddenFiles
+    ToggleSkipFiles
+    ToggleShowSizes
+    ToggleBinaryUnits
+    ToggleAddFooter
+    ToggleEmptyLineAfterFolders
+    ToggleDisplayPath
+    ToggleDisplayPathLimited
+    ToggleUseCustomCss
+    ToggleUseAttribute
+    ToggleCreateParseableJson
+    ToggleCloseAfterSave
+
+    StartScan
+    StopScan
+    ScanTick { gen: u64 }
+
+    TreeSelect { visible_ix: u64 }
+    TreeToggle { node_id: u64 }
+    TreeScroll { delta_rows: i64 }
+    TreeJump { to_end: bool }
+    TreeKey { key: ui.KeyIn }
+
+    SourceScroll { delta_rows: i64 }
+    SourceJump { to_end: bool }
+    SourceKey { key: ui.KeyIn }
+
+    OpenFolderBrowser
+    OpenCssBrowser
+    OpenSaveBrowser
+    CloseBrowser
+    BrowserHome
+    BrowserParent
+    BrowserToggleHidden
+    BrowserSelect { row: u64 }
+    BrowserActivate { row: u64 }
+    BrowserScroll { delta_rows: i64 }
+    BrowserFileNameChanged { change: ui.FieldChange }
+    BrowserConfirm
+    CancelReplace
+    ConfirmReplace
+
+    CopySource
+    Resize { w: f32, h: f32 }
+}
+
+/// One directory or file entry shown in the in-window browser. Raw bytes stay intact for non-UTF-8 paths.
+pub struct BrowserEntry {
+    pub name_raw: std.bytes.Bytes
+    pub name_display: str
+    pub is_dir: bool
+    pub size: u64
+    pub unreadable: bool
+}
+
+/// State of the in-window folder/file browser modal and replace confirmation modal.
+pub struct BrowserState {
+    pub open: bool = false
+    pub mode: BrowserMode = .PickFolder
+    pub dir: std.path.OsPath
+    pub dir_display: str = ""
+    pub show_hidden: bool = false
+    pub entries: Vec<BrowserEntry> = Vec.new()
+    pub selected: u64 = 0u64
+    pub scroll: u64 = 0u64
+    pub file_name_field: ui.TextField = ui.TextField {}
+    pub error: str = ""
+    pub confirm_replace: Option<std.path.OsPath> = .None
+}
+
+/// One flattened node in the virtualized tree preview.
+pub struct FlatNode {
+    pub name: str
+    pub size: u64
+    pub file_count: u64
+    pub folder_count: u64
+    pub depth: u32
+    pub is_dir: bool
+    pub unreadable: bool
+    pub expanded: bool
+    pub parent: u64
+    pub first_child: u64
+    pub child_count: u64
+}
+
+/// Iterative flat representation of a scanned `folder_indexer.index.Folder` tree.
+/// Expanding or collapsing updates `visible` without recursive calls or cloning subtrees.
+pub struct FlatTree {
+    pub nodes: Vec<FlatNode> = Vec.new()
+    pub visible: Vec<u64> = Vec.new()
+}
+
+/// Slice bounds of one previewed source line inside `full_text`.
+@derive(Copy, Eq)
+pub struct LineSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Holds both the exact full generated source (for Save and Copy) and a bounded preview folder_indexer.index.
+pub struct SourcePreview {
+    pub full_text: str = ""
+    pub lines: Vec<LineSpan> = Vec.new()
+    pub truncated: bool = false
+    pub total_lines: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub shown_bytes: u64 = 0u64
+    pub scroll: u64 = 0u64
+}
+
+/// Result of attempting to confirm a Save path.
+pub enum SaveDecision {
+    Write { path: std.path.OsPath }
+    ConfirmReplace { path: std.path.OsPath }
+    Error { message: str }
+}
+
+/// Complete UI state for the Folder Indexer window.
+pub struct State {
+    pub personal: std.path.OsPath
+    pub settings: folder_indexer.index.Settings
+    pub folder: std.path.OsPath
+    pub folder_input: ui.TextField
+    pub depth_input: ui.TextField
+    pub indent_input: ui.TextField
+    pub css_input: ui.TextField
+    pub close_after_save: bool = false
+    pub theme: ThemeMode = .Dark
+    pub active_pane: ActivePane = .Tree
+    pub phase: ScanPhase = .Empty
+    pub scan_gen: u64 = 0u64
+    pub rendered_output: folder_indexer.index.Output = .Html
+    pub root: Option<folder_indexer.index.Folder> = .None
+    pub tree: FlatTree
+    pub tree_selected: u64 = 0u64
+    pub tree_scroll: u64 = 0u64
+    pub source: SourcePreview
+    pub browser: BrowserState
+    pub status_text: str
+    pub status_tone: ToastTone = .Info
+    pub copy_available: bool = true
+    pub viewport_w: f32 = DEFAULT_W
+    pub viewport_h: f32 = DEFAULT_H
+}
+
+/// Creates a `ui.TextField` initialized with `text`.
+pub fn make_field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+/// Constructs initial window state from saved `settings` and `home`.
+pub fn initial_state(personal: std.path.OsPath, settings: folder_indexer.index.Settings, home: std.path.OsPath) -> State {
+    let depth_text = "${settings.max_depth_level}"
+    State {
+        personal: personal.clone()
+        settings: settings.clone()
+        folder: std.path.OsPath.new()
+        folder_input: make_field("")
+        depth_input: make_field(depth_text)
+        indent_input: make_field(settings.indentation_text)
+        css_input: make_field(settings.custom_css_file_path)
+        rendered_output: settings.output
+        tree: FlatTree {}
+        source: SourcePreview {}
+        browser: BrowserState {
+            dir: home.clone()
+            dir_display: home.to_str_lossy()
+        }
+        status_text: STATUS_EMPTY.clone()
+    }
+}
+
+/// Parses the depth text box. Empty, negative, non-numeric, or overflowing input counts as `0`.
+pub fn parse_depth_text(text: str) -> u32 {
+    let trimmed = ascii_trim(text)
+    if trimmed.len == 0 { return 0u32 }
+    let value: u64 = 0u64
+    for i in 0..trimmed.len {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return 0u32 }
+        let digit = (b - '0').to_u64()
+        let next = value.saturating_mul(10u64).saturating_add(digit)
+        if next > 1_000_000u64 { return 1_000_000u32 }
+        value = next
+    }
+    value.to_u32()
+}
+
+/// True when `text` is non-empty and not a valid non-negative whole number.
+pub fn is_invalid_depth_text(text: str) -> bool {
+    let trimmed = ascii_trim(text)
+    if trimmed.len == 0 { return false }
+    for i in 0..trimmed.len {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return true }
+    }
+    false
+}
+
+/// Trims leading and trailing ASCII whitespace.
+pub fn ascii_trim(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end && is_ascii_ws(text.byte(start)) { start += 1u64 }
+    while end > start && is_ascii_ws(text.byte(end - 1u64)) { end -= 1u64 }
+    text[start..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Formats an integer with ASCII thousands separators (for example `4,210`).
+pub fn format_count(count: u64) -> str {
+    let digits = "$count"
+    let out: str = ""
+    for i in 0..digits.len {
+        if i > 0 && (digits.len - i) % 3 == 0 { out.push(",") }
+        let b = digits.byte(i)
+        if b < 128u8 { out.push_byte(b) }
+    }
+    out
+}
+
+/// Formats a byte count cleanly for UI rows and footer stats (never used for index file output).
+pub fn format_size_ui(size: u64, binary: bool) -> str {
+    let unit: u64 = if binary { 1024u64 } else { 1000u64 }
+    if size < unit { return "$size B" }
+    let value: f64 = size.to_f64()
+    let step: f64 = unit.to_f64()
+    let place: u64 = 0u64
+    while place < 6u64 && value >= step {
+        value /= step
+        place += 1u64
+    }
+    let suffix: str = match place {
+        1 => if binary { "KiB" } else { "KB" }
+        2 => if binary { "MiB" } else { "MB" }
+        3 => if binary { "GiB" } else { "GB" }
+        4 => if binary { "TiB" } else { "TB" }
+        5 => if binary { "PiB" } else { "PB" }
+        _ => if binary { "EiB" } else { "EB" }
+    }
+    let tenths: u64 = (value * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64} $suffix"
+}
+
+/// Whether `ShowSizeInfo` and `BinaryUnits` apply to `settings`.
+pub fn shows_size_options(settings: folder_indexer.index.Settings) -> bool {
+    !(settings.output is .Json && !settings.create_parseable_json)
+}
+
+/// Whether `AddFooter` applies to `settings`.
+pub fn shows_footer_option(settings: folder_indexer.index.Settings) -> bool {
+    settings.output is .Html || settings.output is .Txt
+}
+
+/// True when the viewport is wide enough to show Tree and Source side by side.
+pub fn is_wide_layout(viewport_w: f32) -> bool {
+    viewport_w >= COMPACT_W_BREAKPOINT
+}
+
+/// Clamps a scroll offset so the last page fills the viewport when possible.
+pub fn clamp_scroll(scroll: u64, total: u64, visible: u64) -> u64 {
+    if total <= visible { return 0u64 }
+    let max_top = total - visible
+    if scroll > max_top { max_top } else { scroll }
+}
+
+/// Computes the number of visible tree rows that fit inside the current viewport height.
+pub fn visible_tree_rows(viewport_h: f32, has_banner: bool) -> u64 {
+    let overhead = TITLE_H + PANE_HEADER_H + FOOTER_H + (if has_banner { 28.0 } else { 0.0 })
+    let avail = viewport_h - overhead
+    if avail < TREE_ROW_H { 1u64 } else { (avail / TREE_ROW_H).to_u64() }
+}
+
+/// Computes the number of visible source lines that fit inside the current viewport height.
+pub fn visible_source_rows(viewport_h: f32, has_banner: bool) -> u64 {
+    let overhead = TITLE_H + PANE_HEADER_H + FOOTER_H + (if has_banner { 28.0 } else { 0.0 })
+    let avail = viewport_h - overhead
+    if avail < SOURCE_ROW_H { 1u64 } else { (avail / SOURCE_ROW_H).to_u64() }
+}
+
+/// Total scanned entries currently in `root` (folders + files).
+pub fn total_entries(root: folder_indexer.index.Folder) -> u64 {
+    root.folder_count.saturating_add(root.file_count).saturating_add(1u64)
+}
+
+/// Current progress counts from `phase` or the finished `root`.
+pub fn current_progress(s: State) -> folder_indexer.index.Progress {
+    match s.phase {
+        .Scanning { progress } => progress
+        .Stopped { progress } => progress
+        .Ready => match s.root {
+            .Some(r) => folder_indexer.index.Progress {
+                folders: r.folder_count
+                files: r.file_count
+                size: r.size
+                unreadable: tree_unreadable_count(s.tree)
+            }
+            .None => folder_indexer.index.Progress {}
+        }
+        _ => folder_indexer.index.Progress {}
+    }
+}
+
+/// Returns total unreadable folders counted inside a `FlatTree` (O(N), iterative).
+pub fn tree_unreadable_count(tree: FlatTree) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].unreadable { total += 1u64 }
+    }
+    total
+}
+
+/// Flattens an `folder_indexer.index.Folder` tree iteratively (safe for deep trees and 100,000+ entries).
+/// Only the root folder starts expanded so huge trees render instantly and stay browsable.
+pub fn build_flat_tree(root: folder_indexer.index.Folder) -> FlatTree {
+    let nodes: Vec<FlatNode> = Vec.new()
+    let root_node = FlatNode {
+        name: if root.name.len > 0 { root.name.clone() } else { root.path.clone() }
+        size: root.size
+        file_count: root.file_count
+        folder_count: root.folder_count
+        depth: 0u32
+        is_dir: true
+        unreadable: root.unreadable
+        expanded: true
+        parent: NO_PARENT
+        first_child: 1u64
+        child_count: root.folders.len().saturating_add(root.files.len())
+    }
+    nodes.push(move root_node)
+    flatten_children(mut nodes, root, 0u64, 1u32)
+    let tree = FlatTree { nodes: move nodes, visible: Vec.new() }
+    rebuild_visible(mut tree)
+    tree
+}
+
+priv struct PendingFolder {
+    node_id: u64
+    depth: u32
+    path: Vec<u64>
+}
+
+/// Iterative breadth/depth-safe flattening using index paths into `root` so folders are never cloned.
+priv fn flatten_children(mut nodes: Vec<FlatNode>, root: folder_indexer.index.Folder, root_id: u64, start_depth: u32) {
+    let stack: Vec<PendingFolder> = Vec.new()
+    stack.push(PendingFolder { node_id: root_id, depth: start_depth, path: Vec.new() })
+    while stack.len() > 0 {
+        let item = match stack.try_pop() { .Some(p) => p, .None => break }
+        with_folder_at(root, item.path.view_of(), 0u64, |cur| {
+            let first = nodes.len()
+            let count = cur.folders.len().saturating_add(cur.files.len())
+            nodes[item.node_id].first_child = first
+            nodes[item.node_id].child_count = count
+            for i in 0..cur.folders.len() {
+                let child_id = nodes.len()
+                let f = cur.folders[i]
+                nodes.push(FlatNode {
+                    name: f.name.clone()
+                    size: f.size
+                    file_count: f.file_count
+                    folder_count: f.folder_count
+                    depth: item.depth
+                    is_dir: true
+                    unreadable: f.unreadable
+                    expanded: false
+                    parent: item.node_id
+                    first_child: 0u64
+                    child_count: f.folders.len().saturating_add(f.files.len())
+                })
+                if f.folders.len() > 0 || f.files.len() > 0 {
+                    let next_path = item.path.clone()
+                    next_path.push(i)
+                    stack.push(PendingFolder { node_id: child_id, depth: item.depth + 1u32, path: move next_path })
+                }
+            }
+            for i in 0..cur.files.len() {
+                let file = cur.files[i]
+                nodes.push(FlatNode {
+                    name: file.name.clone()
+                    size: file.size
+                    file_count: 0u64
+                    folder_count: 0u64
+                    depth: item.depth
+                    is_dir: false
+                    unreadable: false
+                    expanded: false
+                    parent: item.node_id
+                    first_child: 0u64
+                    child_count: 0u64
+                })
+            }
+        })
+    }
+}
+
+priv fn with_folder_at(cur: folder_indexer.index.Folder, path: [u64], at: u64, body: |folder_indexer.index.Folder| -> ()) {
+    if at >= path.len {
+        body(cur)
+    } else {
+        with_folder_at(cur.folders[path[at]], path, at + 1u64, body)
+    }
+}
+
+/// Recomputes `tree.visible` iteratively in display order. Fast even at 100,000+ nodes.
+pub fn rebuild_visible(mut tree: FlatTree) {
+    tree.visible.clear()
+    if tree.nodes.len() == 0 { return }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0u64)
+    while stack.len() > 0 {
+        let id = match stack.try_pop() { .Some(v) => v, .None => break }
+        tree.visible.push(id)
+        let node = tree.nodes[id]
+        if node.is_dir && node.expanded && node.child_count > 0 {
+            let end = node.first_child + node.child_count
+            let i = end
+            while i > node.first_child {
+                i -= 1u64
+                stack.push(i)
+            }
+        }
+    }
+}
+
+/// Toggles expand/collapse state for folder `node_id` and refreshes `visible`.
+pub fn toggle_tree_node(mut tree: FlatTree, node_id: u64) -> bool {
+    if node_id >= tree.nodes.len() { return false }
+    if !tree.nodes[node_id].is_dir || tree.nodes[node_id].child_count == 0 { return false }
+    tree.nodes[node_id].expanded = !tree.nodes[node_id].expanded
+    rebuild_visible(mut tree)
+    true
+}
+
+/// Moves tree selection and handles arrow/Enter/PageUp/PageDown/Home/End keys.
+pub fn handle_tree_key(mut s: State, key: ui.KeyIn) {
+    let total = s.tree.visible.len()
+    if total == 0 { return }
+    let page = visible_tree_rows(s.viewport_h, s.tree.nodes.len() > HUGE_FOLDER_THRESHOLD)
+    match key {
+        .Down => { if s.tree_selected + 1u64 < total { s.tree_selected += 1u64 } }
+        .Up => { if s.tree_selected > 0u64 { s.tree_selected -= 1u64 } }
+        .PageDown => {
+            let next = s.tree_selected.saturating_add(page)
+            s.tree_selected = if next >= total { total - 1u64 } else { next }
+        }
+        .PageUp => { s.tree_selected = s.tree_selected.saturating_sub(page) }
+        .Home => { s.tree_selected = 0u64 }
+        .End => { s.tree_selected = total - 1u64 }
+        .Right => {
+            let node_id = s.tree.visible[s.tree_selected]
+            let n = s.tree.nodes[node_id]
+            if n.is_dir && n.child_count > 0 && !n.expanded {
+                let _ = toggle_tree_node(mut s.tree, node_id)
+            } else if n.is_dir && n.expanded && s.tree_selected + 1u64 < total {
+                s.tree_selected += 1u64
+            }
+        }
+        .Left => {
+            let node_id = s.tree.visible[s.tree_selected]
+            let n = s.tree.nodes[node_id]
+            if n.is_dir && n.expanded && n.child_count > 0 {
+                let _ = toggle_tree_node(mut s.tree, node_id)
+            } else if n.parent != NO_PARENT {
+                for i in 0..s.tree.visible.len() {
+                    if s.tree.visible[i] == n.parent {
+                        s.tree_selected = i
+                        break
+                    }
+                }
+            }
+        }
+        .Enter | .Space => {
+            let node_id = s.tree.visible[s.tree_selected]
+            let _ = toggle_tree_node(mut s.tree, node_id)
+        }
+        _ => ()
+    }
+    ensure_tree_selected_visible(mut s, page)
+}
+
+/// Adjusts `tree_scroll` so `tree_selected` remains inside the visible window.
+pub fn ensure_tree_selected_visible(mut s: State, page: u64) {
+    let total = s.tree.visible.len()
+    if s.tree_selected < s.tree_scroll {
+        s.tree_scroll = s.tree_selected
+    } else if page > 0 && s.tree_selected >= s.tree_scroll + page {
+        s.tree_scroll = s.tree_selected + 1u64 - page
+    }
+    s.tree_scroll = clamp_scroll(s.tree_scroll, total, page)
+}
+
+/// Builds a bounded preview index over `full_text` without modifying or dropping the full text.
+pub fn build_source_preview(move full_text: str) -> SourcePreview {
+    let total_bytes = full_text.len
+    let lines: Vec<LineSpan> = Vec.new()
+    let total_lines: u64 = 0u64
+    let shown_bytes: u64 = 0u64
+    let truncated = false
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= total_bytes {
+        let at_end = i == total_bytes
+        let is_nl = !at_end && full_text.byte(i) == '\n'
+        if at_end || is_nl {
+            let line_end = if i > line_start && full_text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            total_lines += 1u64
+            if !truncated {
+                let next_bytes = shown_bytes.saturating_add(line_end - line_start).saturating_add(1u64)
+                if lines.len() < SOURCE_PREVIEW_MAX_LINES && shown_bytes < SOURCE_PREVIEW_MAX_BYTES {
+                    lines.push(LineSpan { start: line_start, end: line_end })
+                    shown_bytes = next_bytes
+                } else {
+                    truncated = true
+                }
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if shown_bytes > total_bytes { shown_bytes = total_bytes }
+    SourcePreview {
+        full_text: move full_text
+        lines: move lines
+        truncated
+        total_lines
+        total_bytes
+        shown_bytes
+        scroll: 0u64
+    }
+}
+
+/// Advances `scan_gen` to begin a new scan and invalidates any in-flight scan tick.
+pub fn begin_scan_state(mut s: State) -> u64 {
+    s.scan_gen += 1u64
+    // The old result goes at once: saving it now would put it under the new folder's name.
+    s.root = .None
+    s.tree = FlatTree {}
+    s.tree_selected = 0u64
+    s.tree_scroll = 0u64
+    s.source = SourcePreview {}
+    s.phase = .Scanning { progress: folder_indexer.index.Progress {} }
+    s.status_text = SCANNING_TITLE.clone()
+    s.status_tone = .Info
+    s.scan_gen
+}
+
+/// Records live progress for `gen`; returns false and ignores if `gen` is stale.
+pub fn accept_scan_progress(mut s: State, gen: u64, progress: folder_indexer.index.Progress) -> bool {
+    if gen != s.scan_gen { return false }
+    if !(s.phase is .Scanning { .. }) { return false }
+    s.phase = .Scanning { progress }
+    true
+}
+
+/// Commits a finished tree for `gen`; returns false and ignores if `gen` is stale.
+pub fn accept_scan_done(mut s: State, gen: u64, move root: folder_indexer.index.Folder, move rendered: str, out: folder_indexer.index.Output) -> bool {
+    if gen != s.scan_gen { return false }
+    let flat = build_flat_tree(root)
+    s.tree = move flat
+    s.tree_selected = 0u64
+    s.tree_scroll = 0u64
+    s.root = .Some(move root)
+    s.source = build_source_preview(move rendered)
+    s.rendered_output = out
+    s.phase = .Ready
+    s.status_text = STATUS_READY.clone()
+    s.status_tone = .Ok
+    true
+}
+
+/// Commits a scan fault for `gen`; returns false and ignores if `gen` is stale.
+pub fn accept_scan_error(mut s: State, gen: u64, fault: folder_indexer.index.Fault) -> bool {
+    if gen != s.scan_gen { return false }
+    if fault is .Stopped {
+        let _ = stop_scan(mut s)
+        return true
+    }
+    let msg = folder_indexer.index.message(fault)
+    s.phase = .Error { message: msg.clone() }
+    s.status_text = msg
+    s.status_tone = .Danger
+    true
+}
+
+/// Cancels an active scan immediately and preserves its latest progress counts.
+pub fn stop_scan(mut s: State) -> bool {
+    let progress: folder_indexer.index.Progress = match s.phase {
+        .Scanning { progress } => progress
+        _ => return false
+    }
+    s.scan_gen += 1u64
+    s.phase = .Stopped { progress }
+    s.status_text = STATUS_STOPPED_HINT.clone()
+    s.status_tone = .Warn
+    true
+}
+
+/// Updates output format in state; returns true when the output actually changed (re-render only, no rescan).
+pub fn apply_output(mut s: State, output: folder_indexer.index.Output) -> bool {
+    if s.settings.output == output { return false }
+    s.settings.output = output
+    true
+}
+
+/// Applies newly typed depth text; returns true if the parsed numeric depth changed (needs rescan).
+pub fn apply_depth_input(mut s: State, change: ui.FieldChange) -> bool {
+    let _ = s.depth_input.apply_change(change)
+    let next = parse_depth_text(s.depth_input.value)
+    if next == s.settings.max_depth_level { return false }
+    s.settings.max_depth_level = next
+    true
+}
+
+/// Updates preview source text from an already-scanned tree without triggering a rescan.
+pub fn apply_rendered_source(mut s: State, move rendered: str, output: folder_indexer.index.Output) {
+    s.source = build_source_preview(move rendered)
+    s.rendered_output = output
+    if s.phase is .Ready {
+        s.status_text = STATUS_READY.clone()
+        s.status_tone = .Ok
+    }
+}
+
+/// Ensures `name` has the chosen output format's extension when the user typed none.
+pub fn ensure_output_extension(name: str, output: folder_indexer.index.Output) -> str {
+    let trimmed = ascii_trim(name)
+    if trimmed.len == 0 { return "" }
+    let ext = folder_indexer.index.extension(output)
+    let dot: Option<u64> = .None
+    for k in 0..trimmed.len {
+        let i = trimmed.len - 1u64 - k
+        let b = trimmed.byte(i)
+        if b == '/' { break }
+        if b == '.' { dot = .Some(i); break }
+    }
+    match dot {
+        .Some(_) => trimmed
+        .None => "$trimmed.$ext"
+    }
+}
+
+/// Evaluates whether saving to the browser's current folder and file name should write or confirm replace.
+pub fn evaluate_save(mut b: BrowserState, output: folder_indexer.index.Output, exists: bool) -> SaveDecision {
+    let raw_name = ascii_trim(b.file_name_field.value)
+    if raw_name.len == 0 {
+        b.error = BROWSER_NO_PATH_ERROR.clone()
+        return .Error { message: BROWSER_NO_PATH_ERROR.clone() }
+    }
+    let final_name = ensure_output_extension(raw_name, output)
+    let target = b.dir.join_str(final_name)
+    b.error = ""
+    if exists {
+        b.confirm_replace = .Some(target.clone())
+        .ConfirmReplace { path: target }
+    } else {
+        b.confirm_replace = .None
+        .Write { path: target }
+    }
+}
+
+/// Returns the parent directory preserving non-UTF-8 raw bytes (POSIX `/`).
+pub fn browser_parent_path(path: std.path.OsPath) -> std.path.OsPath {
+    let raw: [u8] = path.view_of()
+    let end = raw.len
+    while end > 1u64 && raw[end - 1u64] == '/' { end -= 1u64 }
+    while end > 1u64 && raw[end - 1u64] != '/' { end -= 1u64 }
+    if end <= 1u64 {
+        return std.path.OsPath.from_str("/")
+    }
+    let trimmed = end
+    while trimmed > 1u64 && raw[trimmed - 1u64] == '/' { trimmed -= 1u64 }
+    std.path.OsPath.from_bytes(raw[0u64..trimmed])
+}
+
+/// Selects a folder in state while keeping raw `OsPath` bytes intact for non-UTF-8 names.
+pub fn set_selected_folder(mut s: State, path: std.path.OsPath) {
+    s.folder = path.clone()
+    s.folder_input.set(path.to_str_lossy())
+}
+
+/// Returns a short readable title for the window header, e.g. `Index for Pictures`.
+pub fn folder_title_suffix(folder: std.path.OsPath) -> str {
+    if folder.is_empty() { return "" }
+    let shown = folder.to_str_lossy()
+    let end = shown.len
+    while end > 0 && shown.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == 0 { return "$INDEX_FOR_PREFIX/" }
+    let at: u64 = 0u64
+    for k in 0..end {
+        let i = end - k
+        if shown.byte(i - 1u64) == '/' { at = i; break }
+    }
+    "$INDEX_FOR_PREFIX${shown[at..end].clone()}"
+}
+
+/// Returns the OS window title matching Canary's pattern when a folder is chosen.
+pub fn window_title(folder: std.path.OsPath) -> str {
+    let suffix = folder_title_suffix(folder)
+    if suffix.len == 0 { WINDOW_TITLE.clone() } else { "$WINDOW_TITLE - $suffix" }
+}

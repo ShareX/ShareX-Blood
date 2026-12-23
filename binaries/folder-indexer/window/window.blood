@@ -1,0 +1,605 @@
+/// The Folder Indexer's window entry point and `ui.app.Runner` event loop.
+/// Keeps all I/O (settings load/save, sliced folder scanning, rendering, saving, clipboard) here at the edge.
+namespace folder_indexer.window
+
+/// Mutable runtime context holding the active in-flight scan alongside pure UI state.
+priv struct Runtime {
+    state: State
+    active_scan: Option<folder_indexer.index.Scan> = .None
+    active_scan_gen: u64 = 0u64
+    folder_text_edited: bool = false
+    pending_quit: bool = false
+}
+
+/// Opens the Folder Indexer window and returns the exit code once it is closed. Settings live in `personal`.
+/// One window per personal folder: a second one says so and ends at once.
+pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let claimed: Option<std.os.Fd> = try {
+        claim_window(personal)?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Stdio.eprintln("folder-indexer: $ALREADY_OPEN")
+            return 0u8
+        }
+        // A folder that cannot hold a lock must not keep the window shut.
+        std.sys.IoError { .. } => .None
+    }
+    let code = run_with_host(personal)
+    if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    code
+}
+
+/// Holds the window's lock until the returned file is closed; the system drops it if the program dies.
+priv fn claim_window(personal: std.path.OsPath) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder: str = try { personal.to_str()? } catch {
+        std.Malformed { .. } => return .None
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let fd = std.sys.Fs.open("$folder/FolderIndexer.window.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let refused: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if refused is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    .Some(move fd)
+}
+
+priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    let saved = folder_indexer.index.load_settings(personal)
+    let home = home_dir()
+    let rt = Runtime {
+        state: initial_state(personal, saved, home)
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() && !rt.pending_quit {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.viewport_w = info.w
+            rt.state.viewport_h = info.h
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    // A message handled before drawing holds the drawing step back; run it now and redeclare next turn.
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) {
+                            pump = move step
+                            continue
+                        }
+                    }
+                    if r.check_quit_after_step() || rt.pending_quit { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg, handle, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    // Must be answered: an unanswered change is queued again forever and nothing is ever drawn.
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Declares the one window and its resize message. Used for each turn and again to answer a size change.
+priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: host_theme(state.theme)
+        capacity: 4096u64
+    }
+    sh.window_with(ui.app.MAIN, window_title(state.folder), spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h })
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    match move msg {
+        .Noop => ()
+        .ToggleTheme { mode } => { rt.state.theme = mode }
+        .SetPane { pane } => { rt.state.active_pane = pane }
+        .Resize { w, h } => {
+            if w > 0.0 { rt.state.viewport_w = w }
+            if h > 0.0 { rt.state.viewport_h = h }
+        }
+
+        .FolderTextChanged { change } => {
+            let _ = rt.state.folder_input.apply_change(change)
+            rt.folder_text_edited = true
+        }
+        .DepthTextChanged { change } => {
+            if apply_depth_input(mut rt.state, change) {
+                persist_settings(mut rt)
+                if has_active_folder(rt) { start_new_scan(mut rt, mut cmds) }
+            }
+        }
+        .IndentTextChanged { change } => {
+            let _ = rt.state.indent_input.apply_change(change)
+            rt.state.settings.indentation_text = rt.state.indent_input.value.clone()
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .CssTextChanged { change } => {
+            let _ = rt.state.css_input.apply_change(change)
+            rt.state.settings.custom_css_file_path = rt.state.css_input.value.clone()
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+
+        .SetOutput { output } => {
+            if apply_output(mut rt.state, output) {
+                persist_settings(mut rt)
+                rerender_from_memory(mut rt)
+            }
+        }
+        .ToggleSkipHiddenFolders => {
+            rt.state.settings.skip_hidden_folders = !rt.state.settings.skip_hidden_folders
+            persist_settings(mut rt)
+            if has_active_folder(rt) { start_new_scan(mut rt, mut cmds) }
+        }
+        .ToggleSkipHiddenFiles => {
+            rt.state.settings.skip_hidden_files = !rt.state.settings.skip_hidden_files
+            persist_settings(mut rt)
+            if has_active_folder(rt) { start_new_scan(mut rt, mut cmds) }
+        }
+        .ToggleSkipFiles => {
+            rt.state.settings.skip_files = !rt.state.settings.skip_files
+            persist_settings(mut rt)
+            if has_active_folder(rt) { start_new_scan(mut rt, mut cmds) }
+        }
+        .ToggleShowSizes => {
+            rt.state.settings.show_size_info = !rt.state.settings.show_size_info
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleBinaryUnits => {
+            rt.state.settings.binary_units = !rt.state.settings.binary_units
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleAddFooter => {
+            rt.state.settings.add_footer = !rt.state.settings.add_footer
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleEmptyLineAfterFolders => {
+            rt.state.settings.add_empty_line_after_folders = !rt.state.settings.add_empty_line_after_folders
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleDisplayPath => {
+            rt.state.settings.display_path = !rt.state.settings.display_path
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleDisplayPathLimited => {
+            rt.state.settings.display_path_limited = !rt.state.settings.display_path_limited
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleUseCustomCss => {
+            rt.state.settings.use_custom_css_file = !rt.state.settings.use_custom_css_file
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleUseAttribute => {
+            rt.state.settings.use_attribute = !rt.state.settings.use_attribute
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleCreateParseableJson => {
+            rt.state.settings.create_parseable_json = !rt.state.settings.create_parseable_json
+            persist_settings(mut rt)
+            rerender_from_memory(mut rt)
+        }
+        .ToggleCloseAfterSave => {
+            rt.state.close_after_save = !rt.state.close_after_save
+        }
+
+        .StartScan => {
+            if rt.folder_text_edited {
+                let typed = ascii_trim(rt.state.folder_input.value)
+                rt.state.folder = std.path.OsPath.from_str(typed)
+                rt.folder_text_edited = false
+            }
+            if rt.state.folder.is_empty() {
+                rt.state.status_text = STATUS_FOLDER_REQUIRED.clone()
+                rt.state.status_tone = .Warn
+            } else {
+                start_new_scan(mut rt, mut cmds)
+            }
+        }
+        .StopScan => {
+            if stop_scan(mut rt.state) {
+                rt.active_scan = .None
+            }
+        }
+        .ScanTick { gen } => {
+            step_active_scan(mut rt, gen, mut cmds)
+        }
+
+        .TreeSelect { visible_ix } => {
+            if visible_ix < rt.state.tree.visible.len() {
+                rt.state.tree_selected = visible_ix
+            }
+        }
+        .TreeToggle { node_id } => {
+            let _ = toggle_tree_node(mut rt.state.tree, node_id)
+            for i in 0..rt.state.tree.visible.len() {
+                if rt.state.tree.visible[i] == node_id {
+                    rt.state.tree_selected = i
+                    break
+                }
+            }
+        }
+        .TreeScroll { delta_rows } => {
+            let total = rt.state.tree.visible.len()
+            let page = visible_tree_rows(rt.state.viewport_h, rt.state.tree.nodes.len() > HUGE_FOLDER_THRESHOLD)
+            let next: i64 = rt.state.tree_scroll.to_i64() + delta_rows
+            let clamped = if next < 0i64 { 0u64 } else { next.to_u64() }
+            rt.state.tree_scroll = clamp_scroll(clamped, total, page)
+        }
+        .TreeJump { to_end } => {
+            let total = rt.state.tree.visible.len()
+            let page = visible_tree_rows(rt.state.viewport_h, rt.state.tree.nodes.len() > HUGE_FOLDER_THRESHOLD)
+            rt.state.tree_selected = if to_end && total > 0 { total - 1u64 } else { 0u64 }
+            ensure_tree_selected_visible(mut rt.state, page)
+        }
+        .TreeKey { key } => {
+            handle_tree_key(mut rt.state, key)
+        }
+
+        .SourceScroll { delta_rows } => {
+            let total = rt.state.source.lines.len()
+            let page = visible_source_rows(rt.state.viewport_h, rt.state.source.truncated)
+            let next: i64 = rt.state.source.scroll.to_i64() + delta_rows
+            let clamped = if next < 0i64 { 0u64 } else { next.to_u64() }
+            rt.state.source.scroll = clamp_scroll(clamped, total, page)
+        }
+        .SourceJump { to_end } => {
+            let total = rt.state.source.lines.len()
+            let page = visible_source_rows(rt.state.viewport_h, rt.state.source.truncated)
+            rt.state.source.scroll = if to_end && total > page { total - page } else { 0u64 }
+        }
+        .SourceKey { key } => {
+            let total = rt.state.source.lines.len()
+            let page = visible_source_rows(rt.state.viewport_h, rt.state.source.truncated)
+            match key {
+                .Down => { rt.state.source.scroll = clamp_scroll(rt.state.source.scroll.saturating_add(1u64), total, page) }
+                .Up => { rt.state.source.scroll = rt.state.source.scroll.saturating_sub(1u64) }
+                .PageDown => { rt.state.source.scroll = clamp_scroll(rt.state.source.scroll.saturating_add(page), total, page) }
+                .PageUp => { rt.state.source.scroll = rt.state.source.scroll.saturating_sub(page) }
+                .Home => { rt.state.source.scroll = 0u64 }
+                .End => { rt.state.source.scroll = clamp_scroll(total, total, page) }
+                _ => ()
+            }
+        }
+
+        .OpenFolderBrowser => {
+            let start = if !rt.state.folder.is_empty() { rt.state.folder.clone() } else { home_dir() }
+            open_browser(mut rt, .PickFolder, start, "")
+        }
+        .OpenCssBrowser => {
+            let start = if rt.state.settings.custom_css_file_path.len > 0 {
+                browser_parent_path(std.path.OsPath.from_str(rt.state.settings.custom_css_file_path))
+            } else if !rt.state.folder.is_empty() {
+                rt.state.folder.clone()
+            } else {
+                home_dir()
+            }
+            open_browser(mut rt, .PickCss, start, "")
+        }
+        .OpenSaveBrowser => {
+            if rt.state.source.full_text.len == 0 { return }
+            let start = if !rt.state.folder.is_empty() { rt.state.folder.clone() } else { home_dir() }
+            let name = folder_indexer.index.suggested_name(rt.state.folder, rt.state.rendered_output)
+            open_browser(mut rt, .SaveFile, start, name)
+        }
+        .CloseBrowser => {
+            rt.state.browser.open = false
+            rt.state.browser.confirm_replace = .None
+            rt.state.browser.error = ""
+        }
+        .BrowserHome => {
+            let h = home_dir()
+            load_browser_dir(mut rt.state.browser, h)
+        }
+        .BrowserParent => {
+            let p = browser_parent_path(rt.state.browser.dir)
+            load_browser_dir(mut rt.state.browser, p)
+        }
+        .BrowserToggleHidden => {
+            rt.state.browser.show_hidden = !rt.state.browser.show_hidden
+            let cur = rt.state.browser.dir.clone()
+            load_browser_dir(mut rt.state.browser, cur)
+        }
+        .BrowserSelect { row } => {
+            if row < rt.state.browser.entries.len() {
+                rt.state.browser.selected = row
+                let entry = rt.state.browser.entries[row]
+                if !entry.is_dir && rt.state.browser.mode is .SaveFile {
+                    rt.state.browser.file_name_field.set(entry.name_display)
+                }
+            }
+        }
+        .BrowserActivate { row } => {
+            if row < rt.state.browser.entries.len() {
+                let entry = rt.state.browser.entries[row]
+                if entry.is_dir {
+                    let next = rt.state.browser.dir.join(entry.name_raw.view_of())
+                    load_browser_dir(mut rt.state.browser, next)
+                } else {
+                    rt.state.browser.selected = row
+                    confirm_browser(mut rt, mut cmds)
+                }
+            }
+        }
+        .BrowserScroll { delta_rows } => {
+            let total = rt.state.browser.entries.len()
+            let next: i64 = rt.state.browser.scroll.to_i64() + delta_rows
+            let clamped = if next < 0i64 { 0u64 } else { next.to_u64() }
+            rt.state.browser.scroll = clamp_scroll(clamped, total, DEFAULT_VISIBLE_BROWSER_ROWS)
+        }
+        .BrowserFileNameChanged { change } => {
+            let _ = rt.state.browser.file_name_field.apply_change(change)
+            rt.state.browser.error = ""
+        }
+        .BrowserConfirm => {
+            confirm_browser(mut rt, mut cmds)
+        }
+        .CancelReplace => {
+            rt.state.browser.confirm_replace = .None
+        }
+        .ConfirmReplace => {
+            if std.mem.replace(mut rt.state.browser.confirm_replace, .None) is .Some(target) {
+                write_index_to(mut rt, target, mut cmds)
+            }
+        }
+
+        .CopySource => {
+            if rt.state.source.full_text.len == 0 {
+                rt.state.status_text = STATUS_COPY_EMPTY.clone()
+                rt.state.status_tone = .Warn
+            } else if ui.engine.host_clipboard_write(host_handle, rt.state.source.full_text) {
+                rt.state.copy_available = true
+                rt.state.status_text = STATUS_COPIED.clone()
+                rt.state.status_tone = .Ok
+            } else {
+                rt.state.copy_available = false
+                rt.state.status_text = STATUS_COPY_UNAVAILABLE.clone()
+                rt.state.status_tone = .Warn
+            }
+        }
+    }
+}
+
+priv fn has_active_folder(rt: Runtime) -> bool {
+    !rt.state.folder.is_empty()
+}
+
+priv fn persist_settings(mut rt: Runtime) needs { std.sys.Fs } {
+    try {
+        folder_indexer.index.save_settings(rt.state.personal, rt.state.settings)?
+    } catch {
+        std.sys.IoError { .. } => {
+            rt.state.status_text = STATUS_SETTINGS_SAVE_FAILED.clone()
+            rt.state.status_tone = .Warn
+        }
+    }
+}
+
+priv fn start_new_scan(mut rt: Runtime, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let gen = begin_scan_state(mut rt.state)
+    rt.active_scan = .None
+    rt.active_scan_gen = gen
+    let started: folder_indexer.index.Scan = try {
+        folder_indexer.index.Scan.start(rt.state.folder, rt.state.settings)?
+    } catch {
+        fault => {
+            let _ = accept_scan_error(mut rt.state, gen, fault)
+            return
+        }
+    }
+    rt.active_scan = .Some(move started)
+    cmds.after(std.time.Duration { ns: SCAN_SLICE_MS * 1_000_000i64 }, .ScanTick { gen })
+}
+
+priv fn step_active_scan(mut rt: Runtime, gen: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if gen != rt.state.scan_gen || gen != rt.active_scan_gen { return }
+    let taken = std.mem.replace(mut rt.active_scan, .None)
+    let scan = match move taken {
+        .Some(s) => s
+        .None => return
+    }
+    let done: bool = try {
+        scan.step(SCAN_SLICE_ENTRIES)?
+    } catch {
+        fault => {
+            rt.active_scan = .None
+            let _ = accept_scan_error(mut rt.state, gen, fault)
+            return
+        }
+    }
+    if done {
+        let root = scan.finish()
+        rt.active_scan = .None
+        let (rendered, warn) = render_tree(root, rt.state.settings)
+        let _ = accept_scan_done(mut rt.state, gen, move root, move rendered, rt.state.settings.output)
+        if warn {
+            rt.state.status_text = STATUS_STALE_CSS_WARN.clone()
+            rt.state.status_tone = .Warn
+        }
+    } else {
+        let prog = scan.progress
+        rt.active_scan = .Some(move scan)
+        let _ = accept_scan_progress(mut rt.state, gen, prog)
+        cmds.after(std.time.Duration { ns: SCAN_SLICE_MS * 1_000_000i64 }, .ScanTick { gen })
+    }
+}
+
+priv fn rerender_from_memory(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
+    if rt.state.root is .Some(root) {
+        let (rendered, warn) = render_tree(root, rt.state.settings)
+        apply_rendered_source(mut rt.state, move rendered, rt.state.settings.output)
+        if warn {
+            rt.state.status_text = STATUS_STALE_CSS_WARN.clone()
+            rt.state.status_tone = .Warn
+        }
+    }
+}
+
+priv fn render_tree(root: folder_indexer.index.Folder, settings: folder_indexer.index.Settings) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let warn = false
+    let css: str = try {
+        folder_indexer.index.style(settings)?
+    } catch {
+        folder_indexer.index.Fault.StyleFailed { .. } => {
+            warn = true
+            folder_indexer.index.DEFAULT_CSS.clone()
+        }
+        fault => {
+            warn = true
+            let _ = folder_indexer.index.message(fault)
+            folder_indexer.index.DEFAULT_CSS.clone()
+        }
+    }
+    let time = folder_indexer.index.footer_time()
+    (folder_indexer.index.render(root, settings, css, time), warn)
+}
+
+priv fn open_browser(mut rt: Runtime, mode: BrowserMode, dir: std.path.OsPath, file_name: str) needs { std.sys.Fs } {
+    rt.state.browser.open = true
+    rt.state.browser.mode = mode
+    rt.state.browser.confirm_replace = .None
+    rt.state.browser.error = ""
+    rt.state.browser.file_name_field.set(file_name)
+    load_browser_dir(mut rt.state.browser, dir)
+}
+
+priv fn load_browser_dir(mut b: BrowserState, dir: std.path.OsPath) needs { std.sys.Fs } {
+    let filter = BrowserFilter {
+        show_hidden: b.show_hidden
+        folders_only: b.mode is .PickFolder
+        css_filter: b.mode is .PickCss
+    }
+    let entries: Vec<BrowserEntry> = try {
+        list_browser_dir(dir, filter)?
+    } catch {
+        std.sys.IoError { .. } => {
+            b.error = BROWSER_OPEN_ERROR.clone()
+            return
+        }
+    }
+    b.dir = dir.clone()
+    b.dir_display = dir.to_str_lossy()
+    b.entries = move entries
+    b.selected = 0u64
+    b.scroll = 0u64
+    b.error = ""
+}
+
+priv fn confirm_browser(mut rt: Runtime, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    match rt.state.browser.mode {
+        .PickFolder => {
+            let chosen = rt.state.browser.dir.clone()
+            set_selected_folder(mut rt.state, chosen)
+            rt.folder_text_edited = false
+            rt.state.browser.open = false
+            start_new_scan(mut rt, mut cmds)
+        }
+        .PickCss => {
+            if rt.state.browser.selected < rt.state.browser.entries.len() {
+                let entry = rt.state.browser.entries[rt.state.browser.selected]
+                if entry.is_dir {
+                    let next = rt.state.browser.dir.join(entry.name_raw.view_of())
+                    load_browser_dir(mut rt.state.browser, next)
+                    return
+                }
+                let picked = rt.state.browser.dir.join(entry.name_raw.view_of())
+                let shown = picked.to_str_lossy()
+                rt.state.settings.custom_css_file_path = shown.clone()
+                rt.state.css_input.set(shown)
+                rt.state.browser.open = false
+                persist_settings(mut rt)
+                rerender_from_memory(mut rt)
+            }
+        }
+        .SaveFile => {
+            let candidate_name = ensure_output_extension(rt.state.browser.file_name_field.value, rt.state.rendered_output)
+            let candidate_path = rt.state.browser.dir.join_str(candidate_name)
+            let exists = candidate_name.len > 0 && path_exists(candidate_path)
+            match evaluate_save(mut rt.state.browser, rt.state.rendered_output, exists) {
+                .Write { path } => write_index_to(mut rt, path, mut cmds)
+                .ConfirmReplace { .. } => ()
+                .Error { .. } => ()
+            }
+        }
+    }
+}
+
+priv fn write_index_to(mut rt: Runtime, path: std.path.OsPath, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    try {
+        folder_indexer.index.save_index(path, rt.state.source.full_text)?
+        rt.state.browser.confirm_replace = .None
+        rt.state.browser.open = false
+        rt.state.status_text = "$STATUS_SAVED_PREFIX${path.to_str_lossy()}"
+        rt.state.status_tone = .Ok
+        if rt.state.close_after_save {
+            rt.pending_quit = true
+            cmds.quit()
+        }
+    } catch {
+        err => {
+            rt.state.browser.confirm_replace = .None
+            rt.state.status_text = "$STATUS_SAVE_FAILED_PREFIX${err.path}"
+            rt.state.status_tone = .Danger
+        }
+    }
+}

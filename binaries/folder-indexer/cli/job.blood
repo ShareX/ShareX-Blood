@@ -1,0 +1,107 @@
+/// `--job`: one JSON request on stdin, one JSON response on stdout.
+namespace folder_indexer.cli
+
+priv const CONTRACT: u32 = 1
+
+/// The largest request read; a real one is a few hundred bytes.
+priv const MAX_REQUEST: u64 = 1048576
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Folder") folder: str
+    @std.Json(rename: "Settings") settings: folder_indexer.index.Settings = folder_indexer.index.Settings {}
+    @std.Json(rename: "OutputPath") output_path: str = ""
+}
+
+@derive(std.Json)
+priv struct Done {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Output") output: folder_indexer.index.Output
+    @std.Json(rename: "Extension") extension: str
+    @std.Json(rename: "SuggestedName") suggested_name: str
+    @std.Json(rename: "Folders") folders: u64
+    @std.Json(rename: "Files") files: u64
+    @std.Json(rename: "Size") size: u64
+    @std.Json(rename: "Unreadable") unreadable: u64
+    @std.Json(rename: "OutputPath", omit_empty) output_path: str
+    /// Left out only when `OutputPath` is there: an index is never empty.
+    @std.Json(rename: "Content", omit_empty) content: str
+}
+
+@derive(std.Json)
+priv struct Failure {
+    @std.Json(rename: "Code") code: str
+    @std.Json(rename: "Message") message: str
+}
+
+@derive(std.Json)
+priv struct Failed {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Error") error: Failure
+}
+
+/// Answers the request on stdin and returns the exit code.
+priv fn job() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let raw: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return failed(2, "bad-request", "The request could not be read"),
+    }
+    // The contract number is checked first, so a newer request is not called a bad one.
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if asked != "$CONTRACT" {
+            return failed(2, "unsupported-contract", "This folder-indexer speaks contract $CONTRACT, not $asked")
+        }
+    } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request is not a JSON object"),
+        std.NotFound { .. } => return failed(2, "bad-request", "The request has no Contract"),
+    }
+    let request: Request = try { std.json.decode_bytes<Request>(raw)? } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request has a missing, unknown or mistyped field"),
+    }
+    let folder = std.path.OsPath.from_str(request.folder)
+    let index: Index = try { build(folder, request.settings)? } catch {
+        f => {
+            let code: str = match f {
+                .FolderNotFound { .. } => "folder-not-found",
+                .StyleFailed { .. } => "style-failed",
+                .ScanFailed { .. } => "scan-failed",
+                .Stopped => "scan-failed",
+            }
+            return failed(1, code, folder_indexer.index.message(f))
+        },
+    }
+    let done = Done {
+        contract: CONTRACT,
+        ok: true,
+        output: request.settings.output,
+        extension: folder_indexer.index.extension(request.settings.output).clone(),
+        suggested_name: folder_indexer.index.suggested_name(folder, request.settings.output),
+        folders: index.folders,
+        files: index.files,
+        size: index.size,
+        unreadable: index.unreadable,
+        output_path: request.output_path.clone(),
+        content: if request.output_path.len == 0 { index.text.clone() } else { "" },
+    }
+    if request.output_path.len > 0 {
+        try {
+            folder_indexer.index.save_index(std.path.OsPath.from_str(request.output_path), index.text)?
+        } catch {
+            std.sys.IoError { kind, .. } => return failed(1, "write-failed", "Could not write '${request.output_path}': $kind"),
+        }
+    }
+    let answer = std.json.encode<Done>(done)
+    write_out("$answer\n")
+}
+
+priv fn failed(exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("folder-indexer: $message")
+    let answer = std.json.encode<Failed>(Failed { contract: CONTRACT, ok: false, error: Failure { code: code.clone(), message: message.clone() } })
+    let _ = write_out("$answer\n")
+    exit
+}

@@ -1,0 +1,410 @@
+/// Pure state tests and headless render checks for the Folder Indexer window.
+/// Covers output switching, stale scan rejection, Stop, replace confirmation,
+/// invalid depth, browser navigation (including non-UTF-8 paths), huge trees,
+/// truncated source preview, and drawing every state at 960x680 and 740x540.
+namespace folder_indexer.window
+
+priv fn sample_folder(name: str, files: u64, sub_unreadable: bool) -> folder_indexer.index.Folder {
+    let sub_files: Vec<folder_indexer.index.File> = Vec.new()
+    for i in 0..files {
+        sub_files.push(folder_indexer.index.File { name: "item_$i.txt", size: 1024u64 * (i + 1u64) })
+    }
+    let sub = folder_indexer.index.Folder {
+        path: "/tmp/$name/sub"
+        name: "sub"
+        folders: Vec.new()
+        files: sub_files
+        size: files * 1024u64
+        folder_count: 0u64
+        file_count: files
+        unreadable: sub_unreadable
+    }
+    let folders: Vec<folder_indexer.index.Folder> = Vec.new()
+    folders.push(move sub)
+    let root_files: Vec<folder_indexer.index.File> = Vec.new()
+    root_files.push(folder_indexer.index.File { name: "readme.md", size: 512u64 })
+    folder_indexer.index.Folder {
+        path: "/tmp/$name"
+        name: name.clone()
+        folders: move folders
+        files: move root_files
+        size: 512u64 + files * 1024u64
+        folder_count: 1u64
+        file_count: files + 1u64
+        unreadable: false
+    }
+}
+
+priv fn make_test_state() -> State {
+    let personal = std.path.OsPath.from_str("/tmp/sharex-test")
+    let home = std.path.OsPath.from_str("/home/tester")
+    initial_state(personal, folder_indexer.index.Settings {}, home)
+}
+
+test "invalid depth input parses as zero and flags warning" {
+    assert parse_depth_text("") == 0u32
+    assert !is_invalid_depth_text("")
+    assert parse_depth_text("abc") == 0u32
+    assert is_invalid_depth_text("abc")
+    assert parse_depth_text("-5") == 0u32
+    assert is_invalid_depth_text("-5")
+    assert parse_depth_text("3.5") == 0u32
+    assert is_invalid_depth_text("3.5")
+    assert parse_depth_text("  4  ") == 4u32
+    assert !is_invalid_depth_text("  4  ")
+    assert parse_depth_text("0") == 0u32
+    assert !is_invalid_depth_text("0")
+}
+
+test "switching outputs tracks rendered format and applicable settings" {
+    let s = make_test_state()
+    assert s.settings.output is .Html
+    assert shows_size_options(s.settings)
+    assert shows_footer_option(s.settings)
+
+    assert apply_output(mut s, .Txt)
+    assert !apply_output(mut s, .Txt)
+    assert shows_size_options(s.settings)
+    assert shows_footer_option(s.settings)
+
+    assert apply_output(mut s, .Xml)
+    assert shows_size_options(s.settings)
+    assert !shows_footer_option(s.settings)
+
+    assert apply_output(mut s, .Json)
+    assert shows_size_options(s.settings)
+    assert !shows_footer_option(s.settings)
+
+    s.settings.create_parseable_json = false
+    assert !shows_size_options(s.settings)
+    assert !shows_footer_option(s.settings)
+
+    let root = sample_folder("Photos", 2u64, false)
+    let gen = begin_scan_state(mut s)
+    assert accept_scan_done(mut s, gen, move root, "<h1>Photos</h1>", .Html)
+    assert s.rendered_output is .Html
+    apply_rendered_source(mut s, "{ \"Photos\": [] }", .Json)
+    assert s.rendered_output is .Json
+}
+
+test "stale scan progress, completion, and errors are ignored" {
+    let s = make_test_state()
+    let g1 = begin_scan_state(mut s)
+    let g2 = begin_scan_state(mut s)
+    assert g2 > g1
+
+    // Old scan generation g1 must never overwrite g2.
+    assert !accept_scan_progress(mut s, g1, folder_indexer.index.Progress { folders: 99u64, files: 99u64, size: 99u64, unreadable: 0u64 })
+    assert !accept_scan_done(mut s, g1, sample_folder("Old", 1u64, false), "old", .Txt)
+    assert !accept_scan_error(mut s, g1, folder_indexer.index.Fault.FolderNotFound { path: "/old" })
+    assert s.phase is .Scanning { .. }
+
+    // Current scan generation g2 succeeds.
+    assert accept_scan_progress(mut s, g2, folder_indexer.index.Progress { folders: 2u64, files: 5u64, size: 4096u64, unreadable: 0u64 })
+    assert accept_scan_done(mut s, g2, sample_folder("New", 3u64, false), "new", .Html)
+    assert s.phase is .Ready
+    assert s.tree.nodes[0].name == "New"
+}
+
+test "stop cancels active scan, preserves live counts, and invalidates late ticks" {
+    let s = make_test_state()
+    let g1 = begin_scan_state(mut s)
+    assert accept_scan_progress(mut s, g1, folder_indexer.index.Progress { folders: 3u64, files: 42u64, size: 8192u64, unreadable: 1u64 })
+    assert stop_scan(mut s)
+    assert !stop_scan(mut s)
+    match s.phase {
+        .Stopped { progress } => {
+            assert progress.folders == 3u64
+            assert progress.files == 42u64
+            assert progress.unreadable == 1u64
+        }
+        _ => assert false
+    }
+    assert !accept_scan_done(mut s, g1, sample_folder("Late", 1u64, false), "late", .Html)
+    assert s.phase is .Stopped { .. }
+}
+
+test "save asks before replacing an existing file and appends missing extension" {
+    let s = make_test_state()
+    s.browser.dir = std.path.OsPath.from_str("/tmp/out")
+    s.browser.file_name_field.set("Index for Photos")
+    match evaluate_save(mut s.browser, .Html, false) {
+        .Write { path } => assert path.to_str_lossy() == "/tmp/out/Index for Photos.html"
+        _ => assert false
+    }
+    match evaluate_save(mut s.browser, .Html, true) {
+        .ConfirmReplace { path } => {
+            assert path.to_str_lossy() == "/tmp/out/Index for Photos.html"
+            assert s.browser.confirm_replace is .Some(_)
+        }
+        _ => assert false
+    }
+    s.browser.file_name_field.set("custom.txt")
+    match evaluate_save(mut s.browser, .Html, false) {
+        .Write { path } => assert path.to_str_lossy() == "/tmp/out/custom.txt"
+        _ => assert false
+    }
+    s.browser.file_name_field.set("   ")
+    match evaluate_save(mut s.browser, .Html, false) {
+        .Error { .. } => assert s.browser.error.len > 0
+        _ => assert false
+    }
+}
+
+test "browser parent navigation preserves raw non-UTF-8 path bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("/tmp/")
+    raw.push_byte(0xffu8)
+    raw.push_str("/child")
+    let path = std.path.OsPath.from_owned_bytes(move raw)
+    let parent = browser_parent_path(path)
+    assert !parent.is_valid_utf8()
+    let pbytes = parent.view_of()
+    assert pbytes.len == 6u64
+    assert pbytes[5] == 0xffu8
+    let root = browser_parent_path(std.path.OsPath.from_str("/single"))
+    assert root.to_str_lossy() == "/"
+    assert browser_parent_path(std.path.OsPath.from_str("/")).to_str_lossy() == "/"
+
+    let s = make_test_state()
+    set_selected_folder(mut s, parent)
+    assert !s.folder.is_valid_utf8()
+    assert s.folder_input.value.len > 0
+}
+
+test "very large source preview truncates display while keeping full text intact" {
+    let big: str = ""
+    for i in 0..2500u64 {
+        big.push("line $i sample content\n")
+    }
+    let full_len = big.len
+    let preview = build_source_preview(move big)
+    assert preview.truncated
+    assert preview.lines.len() == SOURCE_PREVIEW_MAX_LINES
+    assert preview.total_lines == 2501u64
+    assert preview.full_text.len == full_len
+}
+
+test "flat tree expands, collapses, and handles 100k nodes iteratively" {
+    let folders: Vec<folder_indexer.index.Folder> = Vec.new()
+    for d in 0..100u64 {
+        let sub_files: Vec<folder_indexer.index.File> = Vec.new()
+        for i in 0..1000u64 {
+            sub_files.push(folder_indexer.index.File { name: "f$i.dat", size: i })
+        }
+        folders.push(folder_indexer.index.Folder {
+            path: "/huge/dir_$d"
+            name: "dir_$d"
+            folders: Vec.new()
+            files: sub_files
+            size: 499500u64
+            folder_count: 0u64
+            file_count: 1000u64
+            unreadable: d == 0u64
+        })
+    }
+    let root = folder_indexer.index.Folder {
+        path: "/huge"
+        name: "huge"
+        folders: move folders
+        files: Vec.new()
+        size: 49950000u64
+        folder_count: 100u64
+        file_count: 100000u64
+        unreadable: false
+    }
+    let tree = build_flat_tree(root)
+    assert tree.nodes.len() == 100101u64
+    assert tree.visible.len() == 101u64
+    assert tree_unreadable_count(tree) == 1u64
+    // Expand `dir_0` -> its 1000 files appear without recursion or scanning siblings.
+    assert toggle_tree_node(mut tree, 1u64)
+    assert tree.visible.len() == 1101u64
+    assert toggle_tree_node(mut tree, 1u64)
+    assert tree.visible.len() == 101u64
+
+    // Drawing the huge tree must only realize the visible viewport slice.
+    let s = make_test_state()
+    s.tree = move tree
+    s.phase = .Ready
+    s.viewport_w = 960.0
+    s.viewport_h = 680.0
+    let scene = ui.Scene.open<Msg>(4096u64, 960.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = sh
+    let v = scene.slab.v
+    v.begin()
+    draw_window(s, mut v)
+    v.finish_build()
+    assert v.decl.len() < 1200u64
+}
+
+priv fn draw_headless_check(mut s: State, w: f32, h: f32, theme: ThemeMode) {
+    s.theme = theme
+    s.viewport_w = w
+    s.viewport_h = h
+    let scene = ui.Scene.open<Msg>(4096u64, w, h)
+    let sh = ui.Window.headless(host_theme(theme))
+    let _ = sh
+    let v = scene.slab.v
+    v.begin()
+    draw_window(s, mut v)
+    v.finish_build()
+    assert v.decl.len() > 0u64
+    let laid = ui.engine.Laid.new(4096u64)
+    ui.engine.place(v.decl, w, h, ui.OutlineText {}, mut laid)
+    assert laid.target.len() == v.decl.len()
+}
+
+test "every window state renders cleanly at 960x680 and 740x540 in dark and light themes" {
+    let sizes: [(f32, f32); 2] = [(960.0, 680.0), (740.0, 540.0)]
+    let themes: [ThemeMode; 2] = [.Dark, .Light]
+
+    for sz in sizes {
+        for th in themes {
+            // Empty
+            let empty = make_test_state()
+            draw_headless_check(mut empty, sz.0, sz.1, th)
+
+            // Scanning
+            let scanning = make_test_state()
+            let g = begin_scan_state(mut scanning)
+            let _ = accept_scan_progress(mut scanning, g, folder_indexer.index.Progress { folders: 4u64, files: 128u64, size: 65536u64, unreadable: 1u64 })
+            draw_headless_check(mut scanning, sz.0, sz.1, th)
+
+            // Ready (with unreadable folder)
+            let ready = make_test_state()
+            set_selected_folder(mut ready, std.path.OsPath.from_str("/tmp/Photos"))
+            let gr = begin_scan_state(mut ready)
+            let _ = accept_scan_done(mut ready, gr, sample_folder("Photos", 12u64, true), "<!DOCTYPE html>\n<html>\n<body>Photos</body>\n</html>", .Html)
+            draw_headless_check(mut ready, sz.0, sz.1, th)
+
+            // Stopped
+            let stopped = make_test_state()
+            let gs = begin_scan_state(mut stopped)
+            let _ = accept_scan_progress(mut stopped, gs, folder_indexer.index.Progress { folders: 2u64, files: 20u64, size: 1024u64, unreadable: 0u64 })
+            let _ = stop_scan(mut stopped)
+            draw_headless_check(mut stopped, sz.0, sz.1, th)
+
+            // Error
+            let errored = make_test_state()
+            let ge = begin_scan_state(mut errored)
+            let _ = accept_scan_error(mut errored, ge, folder_indexer.index.Fault.FolderNotFound { path: "/missing" })
+            draw_headless_check(mut errored, sz.0, sz.1, th)
+
+            // Browser modal + Replace confirmation modal
+            let modal = make_test_state()
+            modal.browser.open = true
+            modal.browser.mode = .SaveFile
+            modal.browser.file_name_field.set("Index for Photos.html")
+            let braw = std.bytes.Bytes.new()
+            braw.push_str("sub")
+            modal.browser.entries.push(BrowserEntry { name_raw: move braw, name_display: "sub", is_dir: true, size: 0u64, unreadable: false })
+            draw_headless_check(mut modal, sz.0, sz.1, th)
+
+            modal.browser.confirm_replace = .Some(std.path.OsPath.from_str("/tmp/Index for Photos.html"))
+            draw_headless_check(mut modal, sz.0, sz.1, th)
+        }
+    }
+}
+
+priv struct ClickApp {
+    state: State
+    toggled: u64 = 0u64
+    entered: u64 = 0u64
+    closed: u64 = 0u64
+    kept: u64 = 0u64
+    confirmed: u64 = 0u64
+}
+
+priv fn click_draw(app: ClickApp, mut v: ui.View<Msg>) {
+    draw_window(app.state, mut v)
+}
+
+priv fn click_on(mut app: ClickApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .TreeToggle { node_id } => {
+            app.toggled += 1u64
+            let _ = toggle_tree_node(mut app.state.tree, node_id)
+        }
+        .BrowserActivate { .. } => { app.entered += 1u64 }
+        .BrowserConfirm => { app.confirmed += 1u64 }
+        .CloseBrowser => { app.closed += 1u64; app.state.browser.open = false }
+        .CancelReplace => { app.kept += 1u64; app.state.browser.confirm_replace = .None }
+        _ => ()
+    }
+    cmds
+}
+
+priv fn label_starts(w: ui.Scene<Msg>, node: u64, label: str) -> bool {
+    let from = w.a11y.curr.nodes[node].value_at.to_u64()
+    if w.a11y.curr.nodes[node].value_len.to_u64() < label.len { return false }
+    for i in 0..label.len {
+        if w.a11y.curr.bytes[from + i] != label.byte(i) { return false }
+    }
+    true
+}
+
+/// Presses near the left end of the first drawn node whose accessible description starts with `label`.
+priv fn press_row(mut w: ui.Scene<Msg>, mut app: ClickApp, label: str) {
+    for i in 0..w.a11y.curr.nodes.len() {
+        if !label_starts(w, i, label) { continue }
+        let .Some(ix) = w.slab.shown.find(w.a11y.curr.nodes[i].id) else { continue }
+        let at = w.slab.shown.presented[ix]
+        let x = at.x + 30.0
+        let y = at.y + at.h * 0.5
+        w.input_with(mut app, .Move { x, y }, click_draw, click_on)
+        w.input_with(mut app, .Down { x, y }, click_draw, click_on)
+        w.input_with(mut app, .Up { x, y }, click_draw, click_on)
+        return
+    }
+    assert false
+}
+
+test "a tree folder folds and a browser folder opens when its name is pressed, and Escape closes the top dialog" {
+    let app = ClickApp { state: make_test_state() }
+    set_selected_folder(mut app.state, std.path.OsPath.from_str("/tmp/Photos"))
+    let gen = begin_scan_state(mut app.state)
+    assert accept_scan_done(mut app.state, gen, sample_folder("Photos", 3u64, false), "<html>\n</html>", .Html)
+    let w = ui.Scene.open<Msg>(4096u64, 960.0, 680.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, click_draw)
+
+    let shown = app.state.tree.visible.len()
+    assert shown > 1u64
+    press_row(mut w, mut app, "Folder sub")
+    assert app.toggled == 1u64
+    assert app.state.tree.visible.len() != shown
+
+    app.state.browser.open = true
+    app.state.browser.mode = .SaveFile
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("inner")
+    app.state.browser.entries.push(BrowserEntry { name_raw: move raw, name_display: "inner", is_dir: true, size: 0u64, unreadable: false })
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, click_draw)
+    press_row(mut w, mut app, "inner")
+    assert app.entered == 1u64
+
+    app.state.browser.confirm_replace = .Some(std.path.OsPath.from_str("/tmp/index.html"))
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, click_draw)
+    w.input_with(mut app, .Key { key: .Escape }, click_draw, click_on)
+    assert app.kept == 1u64 && app.closed == 0u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, click_draw)
+    w.input_with(mut app, .Key { key: .Escape }, click_draw, click_on)
+    assert app.closed == 1u64
+    assert app.confirmed == 0u64
+}
+
+test "a new scan drops the old result so it cannot be saved under the new folder's name" {
+    let s = make_test_state()
+    let gen = begin_scan_state(mut s)
+    assert accept_scan_done(mut s, gen, sample_folder("Old", 2u64, false), "old index", .Txt)
+    assert s.source.full_text == "old index"
+    let _ = begin_scan_state(mut s)
+    assert s.source.full_text == ""
+    assert s.root is .None
+    assert s.tree.visible.len() == 0u64
+}

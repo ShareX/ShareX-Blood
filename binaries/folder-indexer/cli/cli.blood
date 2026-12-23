@@ -1,0 +1,185 @@
+/// The command line: `FOLDER` and one option per setting, `--job` and `--version`.
+/// Contract: `contracts/folder-indexer.md`.
+namespace folder_indexer.cli
+
+/// What the command line asks `main` to do next.
+pub enum Next {
+    Exit { code: u8 }
+    /// No folder and no job: open the window on this personal folder.
+    Window { personal: std.path.OsPath }
+}
+
+priv const ABOUT: str = "Writes an index of FOLDER as HTML, text, XML or JSON. Without arguments it opens its window.\nSettings not given here come from FolderIndexer.json in the personal folder.\nA switch is turned off with =false, as in --skip-hidden-files=false."
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(positional: true, value_name: "FOLDER", help: "the folder to index") folder: Option<cli.RawOperand>,
+    @cli.Command(value_name: "FILE", help: "write the index to FILE instead of stdout") output: Option<std.path.OsPath>,
+    @cli.Command(value_name: "KIND", help: "html, txt, xml or json") format: Option<str>,
+    skip_hidden_folders: Option<cli.Toggle>,
+    skip_hidden_files: Option<cli.Toggle>,
+    @cli.Command(help: "list folders only") skip_files: Option<cli.Toggle>,
+    @cli.Command(value_name: "N", help: "folder levels to read, 0 for all") max_depth_level: Option<u32>,
+    show_size_info: Option<cli.Toggle>,
+    @cli.Command(help: "count 1024 to a KiB") binary_units: Option<cli.Toggle>,
+    @cli.Command(help: "HTML and text") add_footer: Option<cli.Toggle>,
+    @cli.Command(value_name: "TEXT", help: "text: repeated once per level") indentation_text: Option<str>,
+    @cli.Command(help: "text") add_empty_line_after_folders: Option<cli.Toggle>,
+    @cli.Command(help: "HTML") use_custom_css_file: Option<cli.Toggle>,
+    @cli.Command(value_name: "PATH", help: "HTML") custom_css_file_path: Option<str>,
+    @cli.Command(help: "HTML: headings show paths") display_path: Option<cli.Toggle>,
+    @cli.Command(help: "HTML") display_path_limited: Option<cli.Toggle>,
+    @cli.Command(help: "XML") use_attribute: Option<cli.Toggle>,
+    @cli.Command(help: "JSON") create_parseable_json: Option<cli.Toggle>,
+    @cli.Command(help: "read one JSON request on stdin, answer on stdout") job: bool,
+    @cli.Command(value_name: "DIR", help: "where FolderIndexer.json is") personal_folder: Option<std.path.OsPath>,
+}
+
+priv fn spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root("folder-indexer", ABOUT.clone())
+    cli.Command.spec<Args>(mut spec, cli.ROOT_CMD)
+    cli.with_version(move spec, folder_indexer.VERSION)
+}
+
+/// Does what the arguments after the program's name ask.
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args: Args = try {
+        let matches: cli.Matches = cli.matches_bytes(spec(), raw)?
+        cli.Command.decode<Args>(matches, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => return Next.Exit { code: match kind {
+            .Version => write_out("folder-indexer ${folder_indexer.VERSION} contract 1\n"),
+            .Help { .. } => write_out(cli.help(spec(), cli.ROOT_CMD, cli.HelpLevel.Long)),
+            .Completion { .. } => write_out(message),
+            .Error { .. } => refuse(message),
+        } },
+    }
+    let overridden = overrides(args, folder_indexer.index.Settings {})
+    let has_settings: bool = overridden != folder_indexer.index.Settings {} || args.format is .Some(_) || args.max_depth_level is .Some(_) || any_switch(args)
+    if args.job {
+        if args.folder is .Some(_) || args.output is .Some(_) || has_settings {
+            return Next.Exit { code: refuse("folder-indexer: --job takes its folder and settings from the request") }
+        }
+        return Next.Exit { code: job() }
+    }
+    let personal: Option<std.path.OsPath> = match args.personal_folder { .Some(p) => .Some(p.clone()), .None => .None }
+    match args.folder {
+        .None => {
+            if args.output is .Some(_) || has_settings {
+                return Next.Exit { code: refuse("folder-indexer: name the FOLDER to index") }
+            }
+            Next.Window { personal: folder_indexer.index.personal_folder(personal) }
+        },
+        .Some(operand) => {
+            if args.format is .Some(kind) {
+                if format_of(kind) is .None {
+                    return Next.Exit { code: refuse("folder-indexer: --format is html, txt, xml or json, not '$kind'") }
+                }
+            }
+            let folder = folder_indexer.index.personal_folder(personal)
+            let settings = overrides(args, folder_indexer.index.load_settings(folder))
+            Next.Exit { code: index_to(operand.path, settings, args.output) }
+        },
+    }
+}
+
+priv fn any_switch(args: Args) -> bool {
+    args.skip_hidden_folders is .Some(_) || args.skip_hidden_files is .Some(_) || args.skip_files is .Some(_)
+        || args.show_size_info is .Some(_) || args.binary_units is .Some(_) || args.add_footer is .Some(_)
+        || args.indentation_text is .Some(_) || args.add_empty_line_after_folders is .Some(_)
+        || args.use_custom_css_file is .Some(_) || args.custom_css_file_path is .Some(_)
+        || args.display_path is .Some(_) || args.display_path_limited is .Some(_)
+        || args.use_attribute is .Some(_) || args.create_parseable_json is .Some(_)
+}
+
+priv fn format_of(kind: str) -> Option<folder_indexer.index.Output> {
+    if kind == "html" { .Some(.Html) }
+    else if kind == "txt" { .Some(.Txt) }
+    else if kind == "xml" { .Some(.Xml) }
+    else if kind == "json" { .Some(.Json) }
+    else { .None }
+}
+
+/// `base` with every setting the command line named.
+priv fn overrides(args: Args, move base: folder_indexer.index.Settings) -> folder_indexer.index.Settings {
+    let s: folder_indexer.index.Settings = move base
+    if args.format is .Some(kind) { if format_of(kind) is .Some(output) { s.output = output } }
+    if args.skip_hidden_folders is .Some(v) { s.skip_hidden_folders = v.on }
+    if args.skip_hidden_files is .Some(v) { s.skip_hidden_files = v.on }
+    if args.skip_files is .Some(v) { s.skip_files = v.on }
+    if args.max_depth_level is .Some(v) { s.max_depth_level = v }
+    if args.show_size_info is .Some(v) { s.show_size_info = v.on }
+    if args.binary_units is .Some(v) { s.binary_units = v.on }
+    if args.add_footer is .Some(v) { s.add_footer = v.on }
+    if args.indentation_text is .Some(v) { s.indentation_text = v.clone() }
+    if args.add_empty_line_after_folders is .Some(v) { s.add_empty_line_after_folders = v.on }
+    if args.use_custom_css_file is .Some(v) { s.use_custom_css_file = v.on }
+    if args.custom_css_file_path is .Some(v) { s.custom_css_file_path = v.clone() }
+    if args.display_path is .Some(v) { s.display_path = v.on }
+    if args.display_path_limited is .Some(v) { s.display_path_limited = v.on }
+    if args.use_attribute is .Some(v) { s.use_attribute = v.on }
+    if args.create_parseable_json is .Some(v) { s.create_parseable_json = v.on }
+    s
+}
+
+/// A finished index and what the scan counted.
+priv struct Index {
+    text: str
+    folders: u64
+    files: u64
+    size: u64
+    unreadable: u64
+}
+
+/// The one path from a folder to its index, shared by the command line and the job.
+priv fn build(folder: std.path.OsPath, settings: folder_indexer.index.Settings) -> Index needs { std.sys.Fs, std.sys.Clock } fails { folder_indexer.index.Fault } {
+    let scan = folder_indexer.index.Scan.start(folder, settings)?
+    while !scan.step(4096)? {}
+    let progress: folder_indexer.index.Progress = scan.progress
+    let root: folder_indexer.index.Folder = scan.finish()
+    let css = folder_indexer.index.style(settings)?
+    let text = folder_indexer.index.render(root, settings, css, folder_indexer.index.footer_time())
+    Index { text: move text, folders: root.folder_count, files: root.file_count, size: root.size, unreadable: progress.unreadable }
+}
+
+priv fn index_to(folder: std.path.OsPath, settings: folder_indexer.index.Settings, output: Option<std.path.OsPath>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let index: Index = try { build(folder, settings)? } catch {
+        f => {
+            std.sys.Stdio.eprintln("folder-indexer: ${folder_indexer.index.message(f)}")
+            return 1
+        },
+    }
+    if index.unreadable > 0 {
+        std.sys.Stdio.eprintln("folder-indexer: ${index.unreadable} folders or entries could not be read")
+    }
+    match output {
+        .None => write_out(index.text),
+        .Some(file) => try {
+            folder_indexer.index.save_index(file, index.text)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("folder-indexer: could not write '${file.display_safe()}': $kind")
+                1
+            },
+        },
+    }
+}
+
+/// Writes to stdout. A reader that has gone away is not an error.
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("folder-indexer: could not write to stdout: $kind")
+            1
+        },
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message.trim_end())
+    2
+}

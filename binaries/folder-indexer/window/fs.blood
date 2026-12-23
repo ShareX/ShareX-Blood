@@ -1,0 +1,95 @@
+/// Edge filesystem helpers for the in-window folder/file browser.
+/// Keeps raw non-UTF-8 bytes in `OsPath` and `Bytes` so non-UTF-8 folders open cleanly.
+namespace folder_indexer.window
+
+/// Returns the user's home directory, falling back to `/` when `$HOME` is unset.
+pub fn home_dir() -> std.path.OsPath needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len == 0 { std.path.OsPath.from_str("/") } else { std.path.OsPath.from_str(home) }
+}
+
+/// Returns true when `path` currently exists on disk.
+pub fn path_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists_os(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Filtering choices for `list_browser_dir`.
+@derive(Copy)
+pub struct BrowserFilter {
+    pub show_hidden: bool = false
+    pub folders_only: bool = false
+    pub css_filter: bool = false
+}
+
+/// Lists entries inside `dir` without dropping non-UTF-8 names.
+/// Directories come first, then files; both groups sorted case-insensitively with `collation.compare`.
+pub fn list_browser_dir(
+    dir: std.path.OsPath,
+    filter: BrowserFilter,
+) -> Vec<BrowserEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<std.bytes.Bytes> = Vec.new()
+    if dir.is_valid_utf8() {
+        collect_lossless(dir.to_str_lossy(), mut names)?
+    } else {
+        let handle = std.sys.Fs.open_os(dir, std.sys.OpenHow.Read)?
+        defer {
+            let _closed: bool = try { std.sys.Fs.close(move handle)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        collect_lossless("/proc/self/fd/${handle.borrow().raw_fd()}", mut names)?
+    }
+    let dirs: Vec<BrowserEntry> = Vec.new()
+    let files: Vec<BrowserEntry> = Vec.new()
+    for i in 0..names.len() {
+        let raw = names[i].clone()
+        let display = std.text.from_utf8_lossy(raw.view_of())
+        if !filter.show_hidden && display.starts_with(".") { continue }
+        let full = dir.join(raw.view_of())
+        let (is_dir, size, unreadable): (bool, u64, bool) = try {
+            let st = std.sys.Fs.stat_follow_os(full)?
+            (st.kind is .Dir, st.len, false)
+        } catch {
+            std.sys.IoError { .. } => (false, 0u64, true)
+        }
+        if is_dir {
+            dirs.push(BrowserEntry { name_raw: move raw, name_display: move display, is_dir: true, size: 0u64, unreadable })
+        } else if !filter.folders_only {
+            if filter.css_filter && !ends_with_css(display) { continue }
+            files.push(BrowserEntry { name_raw: move raw, name_display: move display, is_dir: false, size, unreadable })
+        }
+    }
+    dirs.sort_by(|a: BrowserEntry, b: BrowserEntry| collation.compare(a.name_display, b.name_display))
+    files.sort_by(|a: BrowserEntry, b: BrowserEntry| collation.compare(a.name_display, b.name_display))
+    for i in 0..files.len() {
+        dirs.push(files[i].clone())
+    }
+    dirs
+}
+
+priv fn collect_lossless(dir: str, mut names: Vec<std.bytes.Bytes>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    for i in 0..listing.entries.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_str(listing.entries[i].name)
+        names.push(move b)
+    }
+    for i in 0..listing.invalid.len() {
+        names.push(std.bytes.Bytes.from_vec(listing.invalid[i].clone()))
+    }
+}
+
+priv fn ends_with_css(name: str) -> bool {
+    if name.len < 4u64 { return false }
+    let tail = name[name.len - 4u64..name.len]
+    tail.byte(0) == '.'
+        && ascii_lower(tail.byte(1)) == 'c'
+        && ascii_lower(tail.byte(2)) == 's'
+        && ascii_lower(tail.byte(3)) == 's'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}

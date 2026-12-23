@@ -1,0 +1,219 @@
+/// The 91 captured Canary runs in `fixtures/folder-indexer`, byte for byte. Trees are built in
+/// memory where `MemFs` can hold them: a layer over it adds sizes too large to hold and folders
+/// nobody may read.
+namespace folder_indexer.index
+
+priv const FIXTURES: str = "fixtures/folder-indexer"
+priv const ROOT: str = "/tmp/sharex-indexer"
+
+@derive(std.Json)
+priv struct Entry {
+    path: str
+    kind: str
+    size: u64 = 0
+    target: str = ""
+}
+
+@derive(std.Json)
+priv struct Trees {
+    empty: Vec<Entry>
+    basic: Vec<Entry>
+    special: Vec<Entry>
+    links: Vec<Entry>
+    locked: Vec<Entry>
+    counts: Vec<Entry>
+    sizes: Vec<Entry>
+    order: Vec<Entry>
+    @std.Json(rename: "order-folders") order_folders: Vec<Entry>
+}
+
+/// The size a file, found by its inode so that links to it agree, is to report.
+@derive(Copy)
+priv struct Sized {
+    inode: u64
+    size: u64
+}
+
+priv layer FixtureFs(sizes: Vec<Sized>, locked: Vec<str>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        for i in 0..sizes.len() {
+            if sizes[i].inode == st.inode { st.len = sizes[i].size }
+        }
+        st
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        for i in 0..locked.len() {
+            if locked[i] == dir { fail std.sys.io(std.sys.IoKind.Denied, dir) }
+        }
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+priv fn plant(name: str, entries: Vec<Entry>, mut sizes: Vec<Sized>, mut locked: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$ROOT/$name"
+    std.sys.Fs.make_dir_all(root)?
+    for i in 0..entries.len() {
+        let e: Entry = entries[i]
+        let path = "$root/${e.path}"
+        std.sys.Fs.make_dir_all(path[0..last_slash(path)].clone())?
+        if e.kind == "folder" {
+            std.sys.Fs.make_dir_all(path)?
+        } else if e.kind == "locked" {
+            std.sys.Fs.make_dir_all(path)?
+            locked.push(path.clone())
+        } else if e.kind == "link" {
+            std.sys.Fs.symlink(e.target, path)?
+        } else {
+            std.sys.Fs.write_os(std.path.OsPath.from_str(path), Vec.new())?
+            sizes.push(Sized { inode: std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.inode, size: e.size })
+        }
+    }
+}
+
+priv fn last_slash(path: str) -> u64 {
+    for k in 0..path.len {
+        let i = path.len - k
+        if path.byte(i - 1) == '/' { break i - 1 }
+    } else { 0 }
+}
+
+/// What a case produces: the index, or the message of the fault that stopped it.
+priv fn produce(folder: std.path.OsPath, settings: Settings, time: str, slice: u64) -> str needs { std.sys.Fs } {
+    try {
+        let scan = Scan.start(folder, settings)?
+        while !scan.step(slice)? {}
+        let root = scan.finish()
+        render(root, settings, style(settings)?, time)
+    } catch {
+        f => message(f),
+    }
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text_os(std.path.OsPath.from_str("$FIXTURES/$name"))?
+}
+
+test "every captured Canary run comes out byte for byte" {
+    provide { std.sys.SystemFs } {
+    let cases = std.json.decode_value_bytes(std.bytes.of_str(read_fixture("cases.json")?).view_of(), std.json.MAX_DEPTH)?
+    let trees = std.json.decode<Trees>(read_fixture("trees.json")?)?
+    let time: str = text_of(cases, "maskedTime") ?? ""
+    let css: str = text_of(cases, "customCss") ?? ""
+    let rows: std.json.Value = cases.get("cases")?.clone()
+    // The expected files are read before the in-memory disk takes the real one's place.
+    let wanted: Vec<str> = Vec.new()
+    let count: u64 = 0
+    match rows {
+        .List { items } => {
+            count = items.len()
+            for i in 0..items.len() {
+                wanted.push(match text_of(items[i], "expected") {
+                    .Some(file) => read_fixture("expected/$file")?,
+                    .None => text_of(items[i], "error") ?? "",
+                })
+            }
+        },
+        _ => assert false,
+    }
+    assert count == 91
+    let failures: str = ""
+    // Three trees hold names with a backslash, which `MemFs` reads as a separator, so they are
+    // built on the real disk.
+    let there_special = plant_real("special", trees.special)?
+    let there_order = plant_real("order", trees.order)?
+    let there_folders = plant_real("order-folders", trees.order_folders)?
+    defer {
+        remove_planted("special", there_special)
+        remove_planted("order", there_order)
+        remove_planted("order-folders", there_folders)
+    }
+    run_rows(rows, wanted, true, time, mut failures)?
+    provide { std.sys.MemFs } {
+        let sizes: Vec<Sized> = Vec.new()
+        let locked: Vec<str> = Vec.new()
+        plant("empty", trees.empty, mut sizes, mut locked)?
+        plant("basic", trees.basic, mut sizes, mut locked)?
+        plant("links", trees.links, mut sizes, mut locked)?
+        plant("locked", trees.locked, mut sizes, mut locked)?
+        plant("counts", trees.counts, mut sizes, mut locked)?
+        plant("sizes", trees.sizes, mut sizes, mut locked)?
+        std.sys.Fs.write_os(std.path.OsPath.from_str("$ROOT/custom.css"), std.bytes.of_str(css))?
+        provide { FixtureFs(sizes, locked) } {
+            run_rows(rows, wanted, false, time, mut failures)?
+        }
+    }
+    assert failures == ""
+    }
+}
+
+/// Builds a tree on the real disk. True when it was there already.
+priv fn plant_real(name: str, entries: Vec<Entry>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$ROOT/$name"
+    let there = std.sys.Fs.exists_os(std.path.OsPath.from_str(root))?
+    std.sys.Fs.make_dir_all(root)?
+    for i in 0..entries.len() {
+        let e: Entry = entries[i]
+        let path = "$root/${e.path}"
+        std.sys.Fs.make_dir_all(path[0..last_slash(path)].clone())?
+        if e.kind == "folder" {
+            std.sys.Fs.make_dir_all(path)?
+        } else {
+            let zeros: Vec<u8> = Vec.new()
+            for _ in 0..e.size { zeros.push(0) }
+            std.sys.Fs.write_os(std.path.OsPath.from_str(path), zeros)?
+        }
+    }
+    there
+}
+
+/// Only what this test made is removed.
+priv fn remove_planted(name: str, there: bool) needs { std.sys.Fs } {
+    if !there {
+        let _ = try { std.sys.Fs.remove_tree("$ROOT/$name")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Runs the cases of the real-disk tree, or all the others, and adds the names that differ.
+priv fn run_rows(rows: std.json.Value, wanted: Vec<str>, real: bool, time: str, mut failures: str) needs { std.sys.Fs } fails { std.json.Bad, std.NotFound } {
+    match rows {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items[i].clone()
+                let tree = text_of(row, "tree") ?? ""
+                if (tree == "special" || tree == "order" || tree == "order-folders") != real { continue }
+                let given: std.json.Value = row.get("settings")?.clone()
+                let settings = std.json.decode<Settings>(std.json.encode<std.json.Value>(given.clone()))?
+                let footer = try { let _ = given.get("AddFooter")?; true } catch { std.NotFound { .. } => false }
+                if !footer { settings.add_footer = false }
+                let folder = std.path.OsPath.from_str(text_of(row, "folder") ?? "")
+                let got = produce(folder, settings, time, 3)
+                let name = text_of(row, "name") ?? ""
+                if got != wanted[i] { failures.push(" $name") }
+                let offered = suggested_name(folder, settings.output)
+                let expected_name = "${text_of(row, "suggestedName") ?? ""}.${extension(settings.output)}"
+                if offered != expected_name { failures.push(" $name(name)") }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
+    try {
+        match value.get(key)? {
+            .Str { value: text } => .Some(text.clone()),
+            _ => .None,
+        }
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+test "the built-in style sheet is the asset, byte for byte" {
+    provide { std.sys.SystemFs } {
+        let asset = std.sys.Fs.read_text_os(std.path.OsPath.from_str("binaries/folder-indexer/assets/IndexerDefault.css"))?
+        assert DEFAULT_CSS == asset
+    }
+}
