@@ -1,0 +1,326 @@
+/// Typed command line for `monitor-test`:
+/// default opens the window; `--diagnose [--export-profile]`, `--diagnostics`, `--render`, `--job`, `--version`.
+/// Contract: `contracts/monitor-test.md`.
+namespace monitor_test.cli
+
+@derive(Copy)
+pub enum Next {
+    Exit { code: u8 }
+    Window { start: monitor_test.window.Start }
+}
+
+priv const HELP: str = "monitor-test: five monitor test patterns, Display Diagnostics, and session diagnosis\n\nUsage:\n  monitor-test [window options]          Open the standalone window\n  monitor-test --diagnose [--export-profile]\n                                         Print session profile and backend plan (or JSON env)\n  monitor-test --diagnostics             Print Display Diagnostics plain-text report\n  monitor-test --render [options]        Render a Pattern or Gradient PNG to --output or stdout\n  monitor-test --job                     Read one JSON request on stdin, answer on stdout\n  monitor-test --version                 Print 'monitor-test 0.1.0 contract 1'\n\nWindow options:\n  --mode NAME          Grayscale (default), RGB, Gradient, Pattern, or Motion\n  --tab NAME           test (default) or diagnostics\n  --fullscreen         Start the test surface in fullscreen\n\nRender options:\n  --mode NAME          Pattern (default) or Gradient\n  --width N            Width in device pixels (default 640, range 1..=8192)\n  --height N           Height in device pixels (default 360, range 1..=8192)\n  --scale F            Display scale factor (default 1.0, range 0.25..=8.0)\n  --pattern NAME       HorizontalLines (default), VerticalLines, or Checkerboard\n  --cell-size F        Pattern cell size in dip (default 5, range 1..=100)\n  --direction NAME     Horizontal, Vertical (default), ForwardDiagonal, BackwardDiagonal\n  --start HEX          Gradient start color #RRGGBB or #RRGGBBAA (default #FFFFFFFF)\n  --end HEX            Gradient end color #RRGGBB or #RRGGBBAA (default #000000FF)\n  --output FILE        Write PNG to FILE instead of stdout\n  -h, --help           Show this help\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if raw.len() == 0u64 {
+        return .Window { start: monitor_test.window.default_start() }
+    }
+    let first = std.text.from_utf8_lossy(raw[0].view_of())
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("monitor-test: --version takes no extra arguments") } }
+        return .Exit { code: write_out("monitor-test ${monitor_test.VERSION} contract ${monitor_test.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" {
+        return .Exit { code: write_out(HELP) }
+    }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("monitor-test: --job takes its arguments from stdin JSON") } }
+        return .Exit { code: run_job() }
+    }
+
+    let diagnose = false
+    let export_profile = false
+    let diagnostics = false
+    let render = false
+    let fullscreen = false
+    let mode_opt: Option<monitor_test.core.Mode> = .None
+    let tab: monitor_test.window.AppTab = .Test
+    let width: u32 = 640u32
+    let height: u32 = 360u32
+    let scale: f64 = 1.0
+    let pattern: monitor_test.core.Pattern = .HorizontalLines
+    let cell_size: f64 = 5.0
+    let direction: monitor_test.core.GradientDirection = .Vertical
+    let start_col = monitor_test.core.WHITE
+    let end_col = monitor_test.core.BLACK
+    let out_opt: Option<std.path.OsPath> = .None
+
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg = std.text.from_utf8_lossy(raw[i].view_of())
+        if arg == "--help" || arg == "-h" {
+            return .Exit { code: write_out(HELP) }
+        }
+        if arg == "--diagnose" {
+            diagnose = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--export-profile" {
+            export_profile = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--diagnostics" {
+            diagnostics = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--render" {
+            render = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--fullscreen" {
+            fullscreen = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--mode" {
+            let val = next_val(raw, i, "--mode") ?? ""
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --mode requires a value") } }
+            match monitor_test.core.parse_mode(val) {
+                .Some(m) => mode_opt = .Some(m)
+                .None => return .Exit { code: refuse("monitor-test: unknown mode '$val'") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--tab" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --tab requires test or diagnostics") } }
+            let val = monitor_test.core.normalize_key(std.text.from_utf8_lossy(raw[i + 1u64].view_of()))
+            if val == "test" || val == "monitortest" {
+                tab = .Test
+            } else if val == "diagnostics" || val == "displaydiagnostics" {
+                tab = .Diagnostics
+            } else {
+                return .Exit { code: refuse("monitor-test: unknown tab '$val' (expected test or diagnostics)") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--width" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --width requires a number") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match parse_u32(val) {
+                .Some(n) if n >= 1u32 && n <= 8192u32 => width = n
+                _ => return .Exit { code: refuse("monitor-test: invalid --width '$val' (expected 1..=8192)") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--height" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --height requires a number") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match parse_u32(val) {
+                .Some(n) if n >= 1u32 && n <= 8192u32 => height = n
+                _ => return .Exit { code: refuse("monitor-test: invalid --height '$val' (expected 1..=8192)") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--scale" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --scale requires a number") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match parse_f64(val) {
+                .Some(f) if f >= 0.25 && f <= 8.0 => scale = f
+                _ => return .Exit { code: refuse("monitor-test: invalid --scale '$val' (expected 0.25..=8.0)") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--pattern" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --pattern requires a value") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match monitor_test.core.parse_pattern(val) {
+                .Some(p) => pattern = p
+                .None => return .Exit { code: refuse("monitor-test: unknown pattern '$val'") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--cell-size" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --cell-size requires a number") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match parse_f64(val) {
+                .Some(f) if f >= 1.0 && f <= 100.0 => cell_size = f
+                _ => return .Exit { code: refuse("monitor-test: invalid --cell-size '$val' (expected 1..=100)") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--direction" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --direction requires a value") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match monitor_test.core.parse_gradient_direction(val) {
+                .Some(d) => direction = d
+                .None => return .Exit { code: refuse("monitor-test: unknown direction '$val'") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--start" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --start requires a hex color") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match monitor_test.core.parse_hex(val) {
+                .Some(c) => start_col = c
+                .None => return .Exit { code: refuse("monitor-test: invalid --start color '$val'") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--end" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --end requires a hex color") } }
+            let val = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+            match monitor_test.core.parse_hex(val) {
+                .Some(c) => end_col = c
+                .None => return .Exit { code: refuse("monitor-test: invalid --end color '$val'") }
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--output" {
+            if i + 1u64 >= raw.len() { return .Exit { code: refuse("monitor-test: --output requires FILE") } }
+            out_opt = .Some(std.path.OsPath.from_bytes(raw[i + 1u64].clone()))
+            i = i + 2u64
+            continue
+        }
+        return .Exit { code: refuse("monitor-test: unknown option '$arg' (try --help)") }
+    }
+
+    if export_profile && !diagnose {
+        return .Exit { code: refuse("monitor-test: --export-profile requires --diagnose") }
+    }
+    if diagnose {
+        return .Exit { code: cmd_diagnose(export_profile) }
+    }
+    if diagnostics {
+        let rep = monitor_test.window.collect_live_diagnostics(.None)
+        return .Exit { code: write_out(rep.text) }
+    }
+    if render {
+        let m = mode_opt ?? .Pattern
+        let img = match m {
+            .Pattern => {
+                let cell = monitor_test.core.pattern_cell_pixels(cell_size, scale)
+                monitor_test.core.render_pattern(pattern, cell, width, height)
+            }
+            .Gradient => monitor_test.core.render_gradient(start_col, end_col, direction, width, height)
+            _ => return .Exit { code: refuse("monitor-test: --render supports Pattern or Gradient") }
+        }
+        let encoded: Vec<u8> = try {
+            image.png_encode(img)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("monitor-test: PNG encode failed: $e")
+                return .Exit { code: 1u8 }
+            }
+        }
+        return match out_opt {
+            .Some(path) => try {
+                std.sys.Fs.write_atomic_os(path, encoded.view_of())?
+                .Exit { code: 0u8 }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("monitor-test: could not write '${path.display_safe()}': $kind")
+                    .Exit { code: 1u8 }
+                }
+            }
+            .None => .Exit { code: write_out_bytes(encoded.view_of()) }
+        }
+    }
+
+    .Window {
+        start: monitor_test.window.Start {
+            mode: mode_opt ?? .Grayscale
+            tab
+            fullscreen
+        }
+    }
+}
+
+priv fn cmd_diagnose(export_profile: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let env = monitor_test.window.capture_environment()
+    if export_profile {
+        let json = encode_export_profile(env)
+        return write_out("$json\n")
+    }
+    let profile = monitor_test.core.session_from_env(monitor_test.core.os_current(), env)
+    let overrides = monitor_test.window.capture_overrides()
+    let plan = monitor_test.core.build_plan(profile, overrides)
+    let p_dbg = monitor_test.core.format_profile_debug(profile)
+    let pl_dbg = monitor_test.core.format_plan_debug(plan)
+    write_out("Session profile: $p_dbg\nBackend plan: $pl_dbg\n")
+}
+
+priv fn next_val(raw: [std.bytes.Bytes], i: u64, _flag: str) -> Option<str> {
+    if i + 1u64 >= raw.len() { return .None }
+    .Some(std.text.from_utf8_lossy(raw[i + 1u64].view_of()))
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    if s.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xffffffffu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn parse_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.len == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if t.byte(0u64) == '-' {
+        neg = true
+        i = 1u64
+    } else if t.byte(0u64) == '+' {
+        i = 1u64
+    }
+    let int_part: f64 = 0.0
+    let has_digit = false
+    while i < t.len && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        int_part = int_part * 10.0 + (t.byte(i) - '0').to_f64()
+        has_digit = true
+        i = i + 1u64
+    }
+    let frac_part: f64 = 0.0
+    let div: f64 = 1.0
+    if i < t.len && t.byte(i) == '.' {
+        i = i + 1u64
+        while i < t.len && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            frac_part = frac_part * 10.0 + (t.byte(i) - '0').to_f64()
+            div = div * 10.0
+            has_digit = true
+            i = i + 1u64
+        }
+    }
+    if !has_digit || i != t.len { return .None }
+    let v = int_part + frac_part / div
+    .Some(if neg { -v } else { v })
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    write_out_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn write_out_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("monitor-test: could not write to stdout: $kind")
+            1u8
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message.trim_end())
+    2u8
+}

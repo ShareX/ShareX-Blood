@@ -1,0 +1,325 @@
+/// Effects edge for system probing, directory browsing, and Display Diagnostics collection.
+/// Never invents unavailable hardware values; leaves unknown fields explicitly Unknown.
+namespace monitor_test.window
+
+pub const TOOLKIT_VERSION: str = "blood (ShareX fork)"
+
+pub struct LiveDisplay {
+    pub name: str
+    pub metrics: ui.DisplayMetrics
+}
+
+/// Captures the sanitized environment matching Canary `sharex_session::Environment::from_process`.
+pub fn capture_environment() -> monitor_test.core.Environment needs { std.sys.Fs, std.sys.Env } {
+    let vars: Vec<monitor_test.core.EnvPair> = Vec.new()
+    let names = monitor_test.core.session_env_vars()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if std.sys.Env.var(name) is .Some(raw) && raw.len > 0u64 {
+            let val = if monitor_test.core.is_presence_only_var(name) { "set" } else { raw }
+            vars.push(monitor_test.core.EnvPair { key: name, value: val })
+        }
+    }
+    let os_rel = read_text_opt("/etc/os-release") ?? (read_text_opt("/usr/lib/os-release") ?? "")
+    let flatpak = path_exists(std.path.OsPath.from_str("/.flatpak-info"))
+    let env = monitor_test.core.Environment {
+        variables: vars
+        os_release: monitor_test.core.filter_os_release(os_rel)
+        flatpak_info: flatpak
+        wayland_globals: .None
+    }
+    // A native binary launched from another program's AppImage inherits its $APPIMAGE/$APPDIR.
+    if std.os.linux() {
+        let exe_opt: Option<str> = try { .Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch { std.sys.IoError { .. } => .None }
+        let is_own = match exe_opt {
+            .Some(exe) => monitor_test.core.own_appimage(std.sys.Env.var("APPIMAGE"), std.sys.Env.var("APPDIR"), exe) is .Some(_)
+            .None => false
+        }
+        if !is_own {
+            monitor_test.core.remove_env_var(mut env, "APPIMAGE")
+        }
+    }
+    env
+}
+
+/// Reads `SHAREX_BACKEND_<FEATURE>` overrides from the process environment.
+pub fn capture_overrides() -> monitor_test.core.Overrides needs { std.sys.Env } {
+    let forced: Vec<monitor_test.core.OverridePair> = Vec.new()
+    let feats = monitor_test.core.feature_all()
+    for i in 0..feats.len() {
+        let f = feats[i]
+        let key = "SHAREX_BACKEND_${monitor_test.core.feature_env_suffix(f)}"
+        if std.sys.Env.var(key) is .Some(val) && val.trim().len > 0u64 {
+            forced.push(monitor_test.core.OverridePair { feature: f, value: val })
+        }
+    }
+    monitor_test.core.Overrides { forced, warm_screencast: false }
+}
+
+/// Collects live Display Diagnostics for a single optional display (used by headless `--diagnostics`).
+pub fn collect_live_diagnostics(
+    active_display: Option<ui.DisplayMetrics>,
+) -> monitor_test.core.DiagnosticsReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let list: Vec<LiveDisplay> = Vec.new()
+    let note = ""
+    match active_display {
+        .Some(dm) => list.push(LiveDisplay { name: "", metrics: dm })
+        .None => note = "Unavailable outside an open window (Blood exposes display metrics only via WindowHost)."
+    }
+    collect_live_diagnostics_multi(list.view_of(), note)
+}
+
+/// Puts every display on Canary's one pixel grid: logical coordinates times the largest scale in use.
+/// Monitors that touch still touch, and one at the largest scale keeps its own pixel count.
+/// X11 reports one scale for all displays, so this gives back the plain RandR rectangles.
+pub fn grid_scale(displays: [LiveDisplay]) -> f32 {
+    let max: f32 = 0.0
+    for i in 0..displays.len() {
+        max = std.num.max<f32>(max, display_scale(displays[i].metrics))
+    }
+    if max > 0.0 { max } else { 1.0 }
+}
+
+pub fn display_scale(dm: ui.DisplayMetrics) -> f32 {
+    if dm.scale > 0.0 && std.f32.is_finite(dm.scale) { dm.scale } else { 1.0 }
+}
+
+pub fn grid_rect(x: f32, y: f32, w: f32, h: f32, grid: f32) -> monitor_test.core.Rect {
+    monitor_test.core.Rect {
+        x: monitor_test.core.round_half_away((x * grid).to_f64()).to_i32()
+        y: monitor_test.core.round_half_away((y * grid).to_f64()).to_i32()
+        width: monitor_test.core.round_half_away((w * grid).to_f64()).to_i32()
+        height: monitor_test.core.round_half_away((h * grid).to_f64()).to_i32()
+    }
+}
+
+/// Finds a remembered display again after the list changed: by connector name, or by position and size
+/// when the host gives no names. `.None` means it is gone.
+pub fn find_display(displays: [LiveDisplay], want: LiveDisplay) -> Option<u64> {
+    let b = want.metrics.frame_rect()
+    for i in 0..displays.len() {
+        let d = displays[i]
+        if want.name.len > 0u64 {
+            if d.name == want.name { return .Some(i) }
+            continue
+        }
+        let a = d.metrics.frame_rect()
+        if a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h { return .Some(i) }
+    }
+    .None
+}
+
+/// Collects live Display Diagnostics for all displays returned by `WindowHost.displays()`.
+pub fn collect_live_diagnostics_multi(
+    displays: [LiveDisplay],
+    note_override: str,
+) -> monitor_test.core.DiagnosticsReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let generated = format_wall_local(ts)
+    let os_rel = read_text_opt("/etc/os-release") ?? (read_text_opt("/usr/lib/os-release") ?? "")
+    let proc_ver = read_text_opt("/proc/version") ?? ""
+    let os_desc = match monitor_test.core.pretty_os_name(os_rel) {
+        .Some(name) => name
+        .None => if proc_ver.trim().len > 0u64 { first_line(proc_ver).clone() } else { "Unknown" }
+    }
+    let session = std.sys.Env.var("XDG_SESSION_TYPE")
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP")
+    let elevated = std.os.current_euid() is .Some(0u32)
+    let raw_arch = match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+
+    let monitors: Vec<monitor_test.core.MonitorEntry> = Vec.new()
+    let note = note_override.clone()
+    let missing_primary_or_wa = false
+    let grid = grid_scale(displays)
+    for i in 0..displays.len() {
+        let d = displays[i]
+        let dm = d.metrics
+        let fr = dm.frame_rect()
+        let vr = dm.visible_rect()
+        let sc = display_scale(dm)
+        let has_p = dm.has_primary()
+        let has_wa = dm.has_work_area()
+        if !has_p || !has_wa { missing_primary_or_wa = true }
+        monitors.push(monitor_test.core.MonitorEntry {
+            name: d.name.clone()
+            has_primary: has_p
+            primary: has_p && dm.is_primary()
+            has_work_area: has_wa
+            bounds: grid_rect(fr.x, fr.y, fr.w, fr.h, grid)
+            working_area: grid_rect(vr.x, vr.y, vr.w, vr.h, grid)
+            scale_percent: monitor_test.core.round_half_away((sc * 100.0).to_f64()).to_i32()
+        })
+    }
+    if note.len == 0u64 && missing_primary_or_wa {
+        note = "Fields marked Unknown are not provided by the active display server."
+    }
+
+    let snap = monitor_test.core.DiagnosticsSnapshot {
+        generated
+        app: monitor_test.core.AppInfo {
+            version: monitor_test.VERSION
+            build: "Release"
+            elevated
+            toolkit_label: "UI toolkit"
+            toolkit_version: TOOLKIT_VERSION
+            process_architecture: monitor_test.core.architecture_name(raw_arch)
+            language: "en"
+        }
+        os_description: os_desc
+        session
+        desktop
+        monitors
+        monitor_note: note
+        cursor: .None
+    }
+    monitor_test.core.build_diagnostics(snap)
+}
+
+/// Formats `ts` in the machine's local timezone as `YYYY-MM-DD HH:MM:SS +HH:MM` (matching Canary).
+/// Copies `metadata`'s `std.sys.Clock.zone_offset` approach.
+pub fn format_wall_local(ts: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset = try { std.sys.Clock.zone_offset(ts)? } catch { std.sys.IoError { .. } => 0i64 }
+    format_wall_with_offset(ts, offset)
+}
+
+/// Formats `ts` with an explicit UTC offset in seconds (pure helper for unit tests).
+pub fn format_wall_with_offset(ts: std.time.Timestamp, offset_secs: i64) -> str {
+    let utc = std.time.utc(ts)
+    let days = std.time.days_from_civil(utc.date)
+    let secs = days * 86400i64 + utc.time.hour.to_i64() * 3600i64 + utc.time.minute.to_i64() * 60i64 + utc.time.second.to_i64()
+    let local = secs + offset_secs
+    let ldays = if local >= 0i64 { local / 86400i64 } else { (local - 86399i64) / 86400i64 }
+    let sod = local - ldays * 86400i64
+    let date = std.time.civil_from_days(ldays)
+    let hh = sod / 3600i64
+    let mm = (sod % 3600i64) / 60i64
+    let ss = sod % 60i64
+    let sign = if offset_secs < 0i64 { "-" } else { "+" }
+    let a = if offset_secs < 0i64 { -offset_secs } else { offset_secs }
+    let oh = pad2((a / 3600i64).to_u64())
+    let om = pad2(((a % 3600i64) / 60i64).to_u64())
+    let y = pad4(date.year)
+    let mo = pad2(date.month.to_u64())
+    let d = pad2(date.day.to_u64())
+    let h = pad2(hh.to_u64())
+    let mi = pad2(mm.to_u64())
+    let s = pad2(ss.to_u64())
+    "$y-$mo-$d $h:$mi:$s $sign$oh:$om"
+}
+
+/// True when `name` has a file extension (a dot after the first byte and before the end).
+pub fn file_has_extension(name: str) -> bool {
+    if name.len < 3u64 { return false }
+    let i = name.len
+    while i > 1u64 {
+        i = i - 1u64
+        let b = name.byte(i)
+        if b == '/' { return false }
+        if b == '.' { return i + 1u64 < name.len }
+    }
+    false
+}
+
+/// Resolves the save target matching Canary `write_diagnostics_report`:
+/// adds `.txt` when a new file name has no extension; if `<name>.txt` already exists, uses `<name>`.
+pub fn resolve_report_path(dir: std.path.OsPath, name: str) -> std.path.OsPath needs { std.sys.Fs } {
+    let base = dir.join(name)
+    if !file_has_extension(name) && !path_exists(base) {
+        let with_txt = dir.join("$name.txt")
+        if !path_exists(with_txt) { return with_txt }
+    }
+    base
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn pad4(v: i32) -> str {
+    if v < 10i32 { "000$v" } else if v < 100i32 { "00$v" } else if v < 1000i32 { "0$v" } else { "$v" }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn home_dir() -> std.path.OsPath needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len == 0u64 { std.path.OsPath.from_str("/") } else { std.path.OsPath.from_str(home) }
+}
+
+pub fn path_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists_os(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn path_is_dir(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn parent_of(dir: std.path.OsPath) -> std.path.OsPath {
+    let s = dir.display_safe()
+    if s == "/" || s.len == 0u64 { return std.path.OsPath.from_str("/") }
+    let end = s.len
+    while end > 1u64 && s.byte(end - 1u64) == '/' { end = end - 1u64 }
+    let i = end
+    while i > 0u64 && s.byte(i - 1u64) != '/' { i = i - 1u64 }
+    if i <= 1u64 { std.path.OsPath.from_str("/") } else { std.path.OsPath.from_str(s[0u64..i - 1u64]) }
+}
+
+pub fn list_dir(dir: std.path.OsPath, show_hidden: bool) -> Vec<BrowserEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir.display_safe())?
+    let dirs: Vec<BrowserEntry> = Vec.new()
+    let files: Vec<BrowserEntry> = Vec.new()
+    for i in 0..listing.entries.len() {
+        let name = listing.entries[i].name.clone()
+        if !show_hidden && name.starts_with(".") { continue }
+        let full = dir.join(name)
+        let is_dir = path_is_dir(full)
+        let entry = BrowserEntry { name_display: name, is_dir }
+        if is_dir { dirs.push(entry) } else { files.push(entry) }
+    }
+    dirs.sort_by(|a: BrowserEntry, b: BrowserEntry| ascii_cmp(a.name_display, b.name_display))
+    files.sort_by(|a: BrowserEntry, b: BrowserEntry| ascii_cmp(a.name_display, b.name_display))
+    for i in 0..files.len() {
+        dirs.push(files[i].clone())
+    }
+    dirs
+}
+
+priv fn ascii_cmp(a: str, b: str) -> std.Ordering {
+    let n = std.num.min<u64>(a.len, b.len)
+    for i in 0..n {
+        let ca = ascii_low(a.byte(i))
+        let cb = ascii_low(b.byte(i))
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+priv fn ascii_low(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn first_line(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len && s.byte(i) != '\n' { i = i + 1u64 }
+    s[0u64..i]
+}

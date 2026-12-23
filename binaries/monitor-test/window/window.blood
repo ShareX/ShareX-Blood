@@ -1,0 +1,682 @@
+/// Standalone `ui.app.Runner` event loop for `monitor-test`.
+namespace monitor_test.window
+
+priv struct Runtime {
+    state: State
+}
+
+pub fn run(start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let home = home_dir()
+    let initial_report = collect_live_diagnostics(.None)
+    let rt = Runtime { state: initial_state(start, home, initial_report) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    let diag_seeded = false
+    defer {
+        let handle = r.window_handle(ui.app.MAIN)
+        if handle != 0u64 && !rt.state.tex_id.is_none() {
+            let _ = ui.WindowHost.release_image(handle, rt.state.tex_id.raw.to_u64())
+            rt.state.tex_id = ui.ImageId.none()
+        }
+        if !clean { r.abort_turn() }
+    }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        if rt.state.settings.mode is .Motion {
+            r.sh.every("motion-tick", std.time.Duration { ns: 16_000_000i64 }, .MotionTick)
+        }
+        // Keeps the target label and layout true when a monitor or the window moves. Quiet during the test itself.
+        if !rt.state.fullscreen {
+            r.sh.every("display-poll", std.time.Duration { ns: 1_000_000_000i64 }, .PollDisplays)
+        }
+        if rt.state.pending_fullscreen {
+            r.sh.at("enter-fs", 0u64, .EnterFullscreen)
+        }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                std.sys.Stdio.eprintln("monitor-test: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.viewport_w = info.w
+            rt.state.viewport_h = info.h
+            if info.scale > 0.0 && std.f32.is_finite(info.scale) {
+                rt.state.scale = info.scale
+            }
+        }
+        if !diag_seeded {
+            let handle = r.window_handle(ui.app.MAIN)
+            if handle != 0u64 {
+                rt.state.report_line_h = query_mono_line_h(handle)
+                let _ = refresh_displays(mut rt.state, handle, true)
+                diag_seeded = true
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    sync_texture(mut rt.state, handle)
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg, handle, mut sink)
+                    sync_texture(mut rt.state, handle)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn query_mono_line_h(handle: u64) -> f32 needs { ui.WindowHost } {
+    if handle == 0u64 { return DEFAULT_REPORT_LINE_H }
+    let fm: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let n = ui.WindowHost.font_metrics(handle, 11.5, ui.FACE_MONO.to_u64(), mut fm)
+    if n >= 3u64 {
+        let h = std.f32.ceil(fm[0u64] + fm[1u64] + std.num.max<f32>(0.0, fm[2u64]))
+        if h >= 12.0 && h <= 32.0 { return h }
+    }
+    DEFAULT_REPORT_LINE_H
+}
+
+priv fn query_displays(handle: u64) -> Vec<LiveDisplay> needs { ui.WindowHost } {
+    let out: Vec<LiveDisplay> = Vec.new()
+    if handle == 0u64 { return out }
+    let empty: [ui.DisplayMetrics; 0] = []
+    let total = ui.WindowHost.displays(handle, mut empty)
+    if total == 0u64 {
+        let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+        if ui.WindowHost.window_display(handle, mut slot) == 1u64 {
+            out.push(LiveDisplay { name: "", metrics: slot[0u64] })
+        }
+        return out
+    }
+    let cap = std.num.min<u64>(total, 8u64)
+    let buf: [ui.DisplayMetrics; 8] = [
+        ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(),
+        ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(), ui.DisplayMetrics.zero(),
+    ]
+    let got = std.num.min<u64>(ui.WindowHost.displays(handle, mut buf), cap)
+    let name_buf: [u8; 64] = [0u8; 64]
+    for i in 0..got {
+        let nlen = ui.WindowHost.display_name(handle, i, mut name_buf)
+        let name = if nlen > 0u64 && nlen <= 64u64 {
+            std.text.from_utf8_lossy(name_buf[0u64..nlen])
+        } else {
+            ""
+        }
+        out.push(LiveDisplay { name, metrics: buf[i] })
+    }
+    out
+}
+
+priv fn displays_signature(list: [LiveDisplay]) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        let d = list[i]
+        let fr = d.metrics.frame_rect()
+        let vr = d.metrics.visible_rect()
+        let sc = monitor_test.core.round_half_away((d.metrics.scale * 100.0).to_f64())
+        out.push("${d.name}:${fr.x},${fr.y},${fr.w},${fr.h}:${vr.x},${vr.y},${vr.w},${vr.h}:$sc:${d.metrics.flags}|")
+    }
+    out
+}
+
+/// Points `selected_monitor` at the chosen display wherever it now sits in the list. With no choice it
+/// follows `window_on`. Returns false, with a visible message, when the chosen display is gone.
+pub fn retarget_monitor(mut s: State, list: [LiveDisplay], window_on: Option<LiveDisplay>) -> bool {
+    let home = match window_on {
+        .Some(d) => find_display(list, d) ?? 0u64
+        .None => 0u64
+    }
+    if s.chosen_display is .Some(want) {
+        if find_display(list, want) is .Some(at) {
+            s.selected_monitor = at
+            return true
+        }
+        let gone = if want.name.len > 0u64 { "Monitor ${want.name}" } else { "The chosen monitor" }
+        s.chosen_display = .None
+        s.selected_monitor = home
+        s.status_is_error = true
+        s.status = "$gone is no longer connected. FULLSCREEN now uses the monitor shown above."
+        return false
+    }
+    s.selected_monitor = home
+    true
+}
+
+priv fn query_window_display(handle: u64) -> Option<LiveDisplay> needs { ui.WindowHost } {
+    if handle == 0u64 { return .None }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) != 1u64 { return .None }
+    .Some(LiveDisplay { name: "", metrics: slot[0u64] })
+}
+
+/// Re-reads the display list. Returns false when the monitor the user chose is gone.
+priv fn refresh_displays(mut s: State, handle: u64, force: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    let list = query_displays(handle)
+    let sig = displays_signature(list.view_of())
+    let kept = retarget_monitor(mut s, list.view_of(), query_window_display(handle))
+    if !force && sig == s.display_sig { return kept }
+    s.display_sig = sig
+    let note = if list.len() == 0u64 {
+        "No active displays reported by the window host."
+    } else {
+        ""
+    }
+    s.report = collect_live_diagnostics_multi(list.view_of(), note)
+    s.displays = list
+    let vis = report_visible_lines(s.viewport_h, s.report_line_h)
+    s.report_scroll = clamp_report_scroll(s.report_scroll, split_lines(s.report.text).len(), vis)
+    kept
+}
+
+priv fn declare_window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    }
+    sh.window_with(ui.app.MAIN, "ShareX - Monitor Test", spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h, scale: info.scale })
+}
+
+priv fn sync_texture(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let is_tex_mode = s.settings.mode is .Pattern || s.settings.mode is .Gradient
+    if !is_tex_mode { return }
+    let surf_w = if s.fullscreen { s.viewport_w } else { std.num.max<f32>(320.0, s.viewport_w - 34.0) }
+    let surf_h = if s.fullscreen { s.viewport_h } else { std.num.max<f32>(150.0, std.num.min<f32>(320.0, s.viewport_h - 340.0) - 2.0) }
+    let (dw, dh) = render_surface_size(surf_w, surf_h, s.scale)
+    let key = surface_image_key(s, dw, dh)
+    if !s.tex_dirty && key == s.tex_key && dw == s.tex_w && dh == s.tex_h && !s.tex_id.is_none() {
+        return
+    }
+    let img = match s.settings.mode {
+        .Pattern => {
+            let cell = monitor_test.core.pattern_cell_pixels(s.settings.pattern_size, s.scale.to_f64())
+            monitor_test.core.render_pattern(s.settings.pattern, cell, dw, dh)
+        }
+        .Gradient => monitor_test.core.render_gradient(s.settings.gradient_start, s.settings.gradient_end, s.settings.gradient_direction, dw, dh)
+        _ => return
+    }
+    let raw = ui.WindowHost.image(handle, s.tex_id.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    s.tex_id = ui.ImageId { raw: raw.to_u32() }
+    s.tex_w = dw
+    s.tex_h = dh
+    s.tex_key = key
+    s.tex_dirty = false
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    let now_ns = std.sys.Clock.now()
+    match move msg {
+        .EnterFullscreen => {
+            rt.state.pending_fullscreen = false
+            rt.state.monitor_picker_open = false
+            // Never open the test on a different monitor than the one chosen: say it is gone and wait.
+            if !refresh_displays(mut rt.state, host_handle, false) { return }
+            if !rt.state.fullscreen {
+                let ok = if host_handle != 0u64 && rt.state.displays.len() > 0u64 {
+                    ui.WindowHost.set_fullscreen_on(host_handle, 1u64, rt.state.selected_monitor) == 1u64
+                } else {
+                    false
+                }
+                if ok {
+                    rt.state.fullscreen = true
+                    rt.state.panel_visible = true
+                    rt.state.tex_dirty = true
+                    rt.state.status = ""
+                    rt.state.status_is_error = false
+                } else if rt.state.displays.len() == 0u64 {
+                    rt.state.fullscreen = true
+                    rt.state.panel_visible = true
+                    rt.state.tex_dirty = true
+                    cmds.fullscreen()
+                } else {
+                    rt.state.status_is_error = true
+                    rt.state.status = "Could not enter fullscreen on the selected monitor."
+                }
+            } else if rt.state.displays.len() > 0u64 && host_handle != 0u64 {
+                let _ = ui.WindowHost.set_fullscreen_on(host_handle, 1u64, rt.state.selected_monitor)
+                rt.state.tex_dirty = true
+            }
+        }
+        .ExitFullscreen => {
+            rt.state.pending_fullscreen = false
+            if rt.state.fullscreen {
+                rt.state.fullscreen = false
+                rt.state.panel_visible = true
+                rt.state.tex_dirty = true
+                if host_handle == 0u64 || ui.WindowHost.set_fullscreen_on(host_handle, 0u64, 0u64) != 1u64 {
+                    cmds.fullscreen()
+                }
+            }
+        }
+        .ToggleFullscreen => {
+            rt.state.pending_fullscreen = false
+            if rt.state.fullscreen {
+                rt.state.fullscreen = false
+                rt.state.panel_visible = true
+                rt.state.tex_dirty = true
+                if host_handle == 0u64 || ui.WindowHost.set_fullscreen_on(host_handle, 0u64, 0u64) != 1u64 {
+                    cmds.fullscreen()
+                }
+            } else {
+                if !refresh_displays(mut rt.state, host_handle, false) { return }
+                let ok = if host_handle != 0u64 && rt.state.displays.len() > 0u64 {
+                    ui.WindowHost.set_fullscreen_on(host_handle, 1u64, rt.state.selected_monitor) == 1u64
+                } else {
+                    false
+                }
+                if ok {
+                    rt.state.fullscreen = true
+                    rt.state.panel_visible = true
+                    rt.state.tex_dirty = true
+                } else {
+                    rt.state.fullscreen = true
+                    rt.state.panel_visible = true
+                    rt.state.tex_dirty = true
+                    cmds.fullscreen()
+                }
+            }
+        }
+        .OpenMonitorPicker => {
+            let _ = refresh_displays(mut rt.state, host_handle, false)
+            rt.state.monitor_picker_open = true
+        }
+        .PollDisplays => {
+            let _ = refresh_displays(mut rt.state, host_handle, false)
+        }
+        .Resize { w, h, scale } => {
+            if w > 0.0 { rt.state.viewport_w = w }
+            if h > 0.0 { rt.state.viewport_h = h }
+            if scale > 0.0 && std.f32.is_finite(scale) { rt.state.scale = scale }
+            rt.state.tex_dirty = true
+            let _ = refresh_displays(mut rt.state, host_handle, false)
+        }
+        .CopyDiagnostics => {
+            if rt.state.report.text.len > 0u64 {
+                if ui.engine.host_clipboard_write(host_handle, rt.state.report.text) {
+                    rt.state.status_is_error = false
+                    rt.state.status = "Copied to clipboard."
+                } else {
+                    rt.state.status_is_error = true
+                    rt.state.status = "Could not copy to clipboard."
+                }
+            }
+        }
+        .BrowserHome => {
+            rt.state.browser_dir = home_dir()
+            refresh_browser(mut rt.state)
+        }
+        .RefreshDiagnostics => {
+            let kept = refresh_displays(mut rt.state, host_handle, true)
+            rt.state.report_scroll = 0u64
+            if kept {
+                rt.state.status = ""
+                rt.state.status_is_error = false
+            }
+        }
+        other => apply_pure(mut rt.state, move other, now_ns)
+    }
+}
+
+/// Pure-plus-Fs state reducer so headless tests can exercise every transition directly.
+pub fn apply_pure(mut s: State, move msg: Msg, now_ns: u64) needs { std.sys.Fs } {
+    match move msg {
+        .Noop => ()
+        .ToggleTheme { mode } => s.theme = mode
+        .SetTab { tab } => {
+            s.tab = tab
+            if !s.status_is_error { s.status = "" }
+        }
+        .Resize { w, h, scale } => {
+            if w > 0.0 { s.viewport_w = w }
+            if h > 0.0 { s.viewport_h = h }
+            if scale > 0.0 && std.f32.is_finite(scale) { s.scale = scale }
+            s.tex_dirty = true
+        }
+        .SetMode { mode } => set_mode(mut s, mode, now_ns)
+        .StepMode { delta } => set_mode(mut s, monitor_test.core.mode_relative(s.settings.mode, delta), now_ns)
+        .SetGray { value } => {
+            let v = monitor_test.core.clamp_f64(value, 0.0, 255.0)
+            s.settings.gray = v
+            s.gray_field.set(monitor_test.core.format_value(v))
+        }
+        .StepGray { delta } => {
+            let v = monitor_test.core.clamp_f64(s.settings.gray + delta, 0.0, 255.0)
+            s.settings.gray = v
+            s.gray_field.set(monitor_test.core.format_value(v))
+        }
+        .GrayTextChanged { change } => {
+            let _ = s.gray_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.gray_field.value) is .Some(v) {
+                s.settings.gray = monitor_test.core.clamp_f64(v, 0.0, 255.0)
+            }
+        }
+        .SetRed { value } => set_rgb_chan(mut s, 0u8, value)
+        .StepRed { delta } => set_rgb_chan(mut s, 0u8, s.settings.red + delta)
+        .RedTextChanged { change } => {
+            let _ = s.red_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.red_field.value) is .Some(v) { set_rgb_chan_val_only(mut s, 0u8, v) }
+        }
+        .SetGreen { value } => set_rgb_chan(mut s, 1u8, value)
+        .StepGreen { delta } => set_rgb_chan(mut s, 1u8, s.settings.green + delta)
+        .GreenTextChanged { change } => {
+            let _ = s.green_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.green_field.value) is .Some(v) { set_rgb_chan_val_only(mut s, 1u8, v) }
+        }
+        .SetBlue { value } => set_rgb_chan(mut s, 2u8, value)
+        .StepBlue { delta } => set_rgb_chan(mut s, 2u8, s.settings.blue + delta)
+        .BlueTextChanged { change } => {
+            let _ = s.blue_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.blue_field.value) is .Some(v) { set_rgb_chan_val_only(mut s, 2u8, v) }
+        }
+        .RgbHexChanged { change } => {
+            let _ = s.rgb_hex_field.apply_change(change)
+            if monitor_test.core.parse_hex(s.rgb_hex_field.value) is .Some(c) {
+                monitor_test.core.set_rgb_color(mut s.settings, c)
+                s.red_field.set(monitor_test.core.format_value(s.settings.red))
+                s.green_field.set(monitor_test.core.format_value(s.settings.green))
+                s.blue_field.set(monitor_test.core.format_value(s.settings.blue))
+            }
+        }
+        .SetGradDir { dir } => { s.settings.gradient_direction = dir; s.tex_dirty = true }
+        .GradStartChanged { change } => {
+            let _ = s.grad_start_field.apply_change(change)
+            if monitor_test.core.parse_hex(s.grad_start_field.value) is .Some(c) {
+                s.settings.gradient_start = c
+                s.tex_dirty = true
+            }
+        }
+        .GradEndChanged { change } => {
+            let _ = s.grad_end_field.apply_change(change)
+            if monitor_test.core.parse_hex(s.grad_end_field.value) is .Some(c) {
+                s.settings.gradient_end = c
+                s.tex_dirty = true
+            }
+        }
+        .SetPattern { pattern } => { s.settings.pattern = pattern; s.tex_dirty = true }
+        .SetCellSize { value } => {
+            let v = monitor_test.core.clamp_f64(value, 1.0, 100.0)
+            s.settings.pattern_size = v
+            s.cell_field.set(monitor_test.core.format_value(v))
+            s.tex_dirty = true
+        }
+        .StepCellSize { delta } => {
+            let v = monitor_test.core.clamp_f64(s.settings.pattern_size + delta, 1.0, 100.0)
+            s.settings.pattern_size = v
+            s.cell_field.set(monitor_test.core.format_value(v))
+            s.tex_dirty = true
+        }
+        .CellTextChanged { change } => {
+            let _ = s.cell_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.cell_field.value) is .Some(v) {
+                s.settings.pattern_size = monitor_test.core.clamp_f64(v, 1.0, 100.0)
+                s.tex_dirty = true
+            }
+        }
+        .SetMotionDir { dir } => s.settings.motion_direction = dir
+        .SetMotionSpeed { value } => {
+            let v = monitor_test.core.clamp_f64(value, 100.0, 2000.0)
+            s.settings.motion_speed = v
+            s.speed_field.set(monitor_test.core.format_value(v))
+        }
+        .StepMotionSpeed { delta } => {
+            let v = monitor_test.core.clamp_f64(s.settings.motion_speed + delta, 100.0, 2000.0)
+            s.settings.motion_speed = v
+            s.speed_field.set(monitor_test.core.format_value(v))
+        }
+        .SpeedTextChanged { change } => {
+            let _ = s.speed_field.apply_change(change)
+            if monitor_test.cli.parse_f64(s.speed_field.value) is .Some(v) {
+                s.settings.motion_speed = monitor_test.core.clamp_f64(v, 100.0, 2000.0)
+            }
+        }
+        .MotionWheel { dy } => {
+            // In Blood UI, dy > 0 means wheel down and dy < 0 means wheel up.
+            // Canary accelerates on wheel up, so negate dy before calling wheel_speed.
+            let next = monitor_test.core.wheel_speed(s.settings.motion_speed, -dy.to_f64())
+            s.settings.motion_speed = next
+            s.speed_field.set(monitor_test.core.format_value(next))
+        }
+        .MotionTick => {
+            if s.settings.mode is .Motion {
+                if s.motion_last_ns != 0u64 && now_ns > s.motion_last_ns {
+                    let dt = (now_ns - s.motion_last_ns).to_f64() / 1_000_000_000.0
+                    s.motion_offset = monitor_test.core.advance_motion(s.motion_offset, dt, s.settings.motion_speed)
+                }
+                s.motion_last_ns = now_ns
+            }
+        }
+        .TogglePanel => s.panel_visible = !s.panel_visible
+        .CloseMonitorPicker => s.monitor_picker_open = false
+        .SelectMonitor { index } => {
+            if index < s.displays.len() {
+                s.selected_monitor = index
+                s.chosen_display = .Some(s.displays[index].clone())
+                s.status = ""
+                s.status_is_error = false
+            }
+            s.monitor_picker_open = false
+        }
+        .ReportScroll { delta } => {
+            let total = split_lines(s.report.text).len()
+            let visible = report_visible_lines(s.viewport_h, s.report_line_h)
+            let next = s.report_scroll.to_i64() + delta
+            let want = if next < 0i64 { 0u64 } else { next.to_u64() }
+            s.report_scroll = clamp_report_scroll(want, total, visible)
+        }
+        .OpenSaveDialog => {
+            s.browser_open = true
+            s.browser_error = ""
+            s.confirm_replace = .None
+            refresh_browser(mut s)
+        }
+        .BrowserHome => {
+            // Keep current dir if HOME unavailable inside pure reducer; caller supplies dir on open.
+            refresh_browser(mut s)
+        }
+        .BrowserUp => {
+            s.browser_dir = parent_of(s.browser_dir)
+            refresh_browser(mut s)
+        }
+        .BrowserToggleHidden => {
+            s.browser_show_hidden = !s.browser_show_hidden
+            refresh_browser(mut s)
+        }
+        .BrowserSelect { row } => {
+            if row < s.browser_entries.len() {
+                let e = s.browser_entries[row].clone()
+                if e.is_dir {
+                    if s.browser_selected == row {
+                        s.browser_dir = s.browser_dir.join(e.name_display)
+                        refresh_browser(mut s)
+                    } else {
+                        s.browser_selected = row
+                    }
+                } else {
+                    s.browser_selected = row
+                    s.browser_error = ""
+                    s.save_name_field.set(e.name_display)
+                }
+            }
+        }
+        .BrowserMove { delta } => {
+            let n = s.browser_entries.len()
+            if n > 0u64 {
+                let next = s.browser_selected.to_i64() + delta
+                let clamped = if next < 0i64 { 0u64 } else if next >= n.to_i64() { n - 1u64 } else { next.to_u64() }
+                s.browser_selected = clamped
+                if clamped < s.browser_scroll {
+                    s.browser_scroll = clamped
+                } else if clamped >= s.browser_scroll + BROWSER_ROWS {
+                    s.browser_scroll = clamped + 1u64 - BROWSER_ROWS
+                }
+            }
+        }
+        .BrowserScroll { delta } => {
+            let next = s.browser_scroll.to_i64() + delta
+            let want = if next < 0i64 { 0u64 } else { next.to_u64() }
+            s.browser_scroll = clamp_browser_scroll(want, s.browser_entries.len())
+        }
+        .BrowserActivate => {
+            let row = s.browser_selected
+            if row < s.browser_entries.len() {
+                let e = s.browser_entries[row].clone()
+                if e.is_dir {
+                    s.browser_dir = s.browser_dir.join(e.name_display)
+                    refresh_browser(mut s)
+                } else {
+                    s.save_name_field.set(e.name_display)
+                }
+            }
+        }
+        .SaveNameChanged { change } => {
+            let _ = s.save_name_field.apply_change(change)
+            s.browser_error = ""
+        }
+        .BrowserConfirmSave => confirm_save(mut s)
+        .ConfirmReplace => {
+            if s.confirm_replace.clone() is .Some(target) {
+                s.confirm_replace = .None
+                write_report(mut s, target)
+            }
+        }
+        .CancelReplace => s.confirm_replace = .None
+        .BrowserClose => {
+            s.browser_open = false
+            s.browser_error = ""
+            s.confirm_replace = .None
+        }
+        _ => ()
+    }
+}
+
+priv fn set_mode(mut s: State, mode: monitor_test.core.Mode, now_ns: u64) {
+    if mode == s.settings.mode { return }
+    s.settings.mode = mode
+    s.tex_dirty = true
+    if mode is .Motion {
+        s.motion_offset = 0.0
+        s.motion_last_ns = now_ns
+    } else {
+        s.motion_last_ns = 0u64
+    }
+}
+
+priv fn set_rgb_chan(mut s: State, ch: u8, value: f64) {
+    let v = monitor_test.core.clamp_f64(value, 0.0, 255.0)
+    set_rgb_chan_val_only(mut s, ch, v)
+    let txt = monitor_test.core.format_value(v)
+    if ch == 0u8 { s.red_field.set(txt) } else if ch == 1u8 { s.green_field.set(txt) } else { s.blue_field.set(txt) }
+}
+
+priv fn set_rgb_chan_val_only(mut s: State, ch: u8, value: f64) {
+    let v = monitor_test.core.clamp_f64(value, 0.0, 255.0)
+    if ch == 0u8 { s.settings.red = v } else if ch == 1u8 { s.settings.green = v } else { s.settings.blue = v }
+    s.rgb_hex_field.set(monitor_test.core.hex(monitor_test.core.rgb_color(s.settings)))
+}
+
+priv fn refresh_browser(mut s: State) needs { std.sys.Fs } {
+    s.browser_selected = 0u64
+    s.browser_scroll = 0u64
+    s.browser_error = ""
+    let entries: Vec<BrowserEntry> = try {
+        list_dir(s.browser_dir, s.browser_show_hidden)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.browser_error = "Cannot open folder: $kind"
+            Vec.new()
+        }
+    }
+    s.browser_entries = entries
+}
+
+priv fn confirm_save(mut s: State) needs { std.sys.Fs } {
+    let name = s.save_name_field.value.trim()
+    if name.len == 0u64 || name == "." || name == ".." || name.contains("/") {
+        s.browser_error = "Enter a valid file name without slashes."
+        return
+    }
+    let target = resolve_report_path(s.browser_dir, name)
+    if path_is_dir(target) {
+        s.browser_error = "'${target.display_safe()}' is a folder, not a file."
+        return
+    }
+    if path_exists(target) {
+        s.browser_error = ""
+        s.confirm_replace = .Some(target)
+        return
+    }
+    write_report(mut s, target)
+}
+
+priv fn write_report(mut s: State, target: std.path.OsPath) needs { std.sys.Fs } {
+    let err: Option<str> = try {
+        std.sys.Fs.write_atomic_os(target, std.bytes.of_str(s.report.text).view_of())?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("Could not save file: $kind")
+    }
+    match err {
+        .None => {
+            s.browser_open = false
+            s.browser_error = ""
+            s.status_is_error = false
+            s.status = "Saved ${target.display_safe()}"
+        }
+        .Some(msg) => {
+            s.browser_error = msg.clone()
+            s.status_is_error = true
+            s.status = msg
+        }
+    }
+}

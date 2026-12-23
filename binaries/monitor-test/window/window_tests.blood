@@ -1,0 +1,226 @@
+/// Headless state and view-declaration tests for Monitor Test window.
+namespace monitor_test.window
+
+priv fn test_report() -> monitor_test.core.DiagnosticsReport {
+    monitor_test.core.build_diagnostics(monitor_test.core.DiagnosticsSnapshot {
+        generated: "2026-11-24 10:00:00 +00:00"
+        app: monitor_test.core.AppInfo {
+            version: "0.1.0"
+            build: "Release"
+            elevated: false
+            toolkit_label: "UI toolkit"
+            toolkit_version: TOOLKIT_VERSION
+            process_architecture: "X64"
+            language: "en"
+        }
+        os_description: "TestOS"
+        session: .Some("wayland")
+        desktop: .Some("Sway")
+        monitors: Vec.new()
+        monitor_note: "Unavailable in unit test"
+        cursor: .None
+    })
+}
+
+test "mode stepping, motion delta, wheel speed, and panel toggle work cleanly" {
+    provide { std.sys.MemFs } {
+        let s = initial_state(default_start(), std.path.OsPath.from_str("/home/test"), test_report())
+        assert s.settings.mode == .Grayscale
+        apply_pure(mut s, .StepMode { delta: -1i32 }, 1_000_000_000u64)
+        assert s.settings.mode == .Motion
+        assert s.motion_offset == 0.0
+        assert s.motion_last_ns == 1_000_000_000u64
+
+        apply_pure(mut s, .MotionTick, 1_500_000_000u64)
+        assert s.motion_offset == 250.0
+
+        // Blood UI wheel sign: dy > 0 is wheel down (slower), dy < 0 is wheel up (faster, matching Canary).
+        apply_pure(mut s, .MotionWheel { dy: -24.0 }, 1_500_000_000u64)
+        assert s.settings.motion_speed == 550.0
+        apply_pure(mut s, .MotionWheel { dy: 24.0 }, 1_500_000_000u64)
+        assert s.settings.motion_speed == 500.0
+
+        apply_pure(mut s, .TogglePanel, 1_500_000_000u64)
+        assert !s.panel_visible
+        apply_pure(mut s, .TogglePanel, 1_500_000_000u64)
+        assert s.panel_visible
+    }
+}
+
+test "save browser scrolls past 10 rows, shows errors inline, and asks before replacing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/test")?
+        for i in 0..14u64 {
+            std.sys.Fs.write_atomic("/home/test/file_$i.txt", std.bytes.of_str("old").view_of())?
+        }
+        let s = initial_state(default_start(), std.path.OsPath.from_str("/home/test"), test_report())
+        apply_pure(mut s, .OpenSaveDialog, 0u64)
+        assert s.browser_open
+        assert s.browser_entries.len() == 14u64
+
+        apply_pure(mut s, .BrowserMove { delta: 12i64 }, 0u64)
+        assert s.browser_selected == 12u64
+        assert s.browser_scroll == 3u64
+
+        apply_pure(mut s, .BrowserScroll { delta: 5i64 }, 0u64)
+        assert s.browser_scroll == 4u64
+
+        s.save_name_field.set("bad/name.txt")
+        apply_pure(mut s, .BrowserConfirmSave, 0u64)
+        assert s.browser_open
+        assert s.browser_error.len > 0u64
+
+        s.save_name_field.set("file_0.txt")
+        apply_pure(mut s, .BrowserConfirmSave, 0u64)
+        assert s.browser_open
+        assert s.confirm_replace is .Some(_)
+
+        apply_pure(mut s, .CancelReplace, 0u64)
+        assert s.confirm_replace is .None
+        assert s.browser_open
+
+        apply_pure(mut s, .BrowserConfirmSave, 0u64)
+        apply_pure(mut s, .ConfirmReplace, 0u64)
+        assert !s.browser_open
+        let saved = std.sys.Fs.read_text_os(std.path.OsPath.from_str("/home/test/file_0.txt"))?
+        assert saved == s.report.text
+
+        // New name without extension appends .txt (matching Canary write_diagnostics_report).
+        apply_pure(mut s, .OpenSaveDialog, 0u64)
+        s.save_name_field.set("my-report")
+        apply_pure(mut s, .BrowserConfirmSave, 0u64)
+        assert !s.browser_open
+        let saved_txt = std.sys.Fs.read_text_os(std.path.OsPath.from_str("/home/test/my-report.txt"))?
+        assert saved_txt == s.report.text
+
+        // When <name>.txt already exists, falls back to <name>.
+        apply_pure(mut s, .OpenSaveDialog, 0u64)
+        s.save_name_field.set("my-report")
+        apply_pure(mut s, .BrowserConfirmSave, 0u64)
+        assert !s.browser_open
+        let saved_raw = std.sys.Fs.read_text_os(std.path.OsPath.from_str("/home/test/my-report"))?
+        assert saved_raw == s.report.text
+    }
+}
+
+test "local time formatting, report visible lines, and own_appimage check" {
+    let ts = std.time.Timestamp { ns: 1_760_000_000i64 * 1_000_000_000i64 }
+    let plus8 = format_wall_with_offset(ts, 8i64 * 3600i64)
+    assert plus8.ends_with(" +08:00")
+    let minus5 = format_wall_with_offset(ts, -5i64 * 3600i64)
+    assert minus5.ends_with(" -05:00")
+
+    assert report_visible_lines(680.0, 15.0) >= 17u64
+    assert report_visible_lines(540.0, 15.0) >= 8u64
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mnt_ours/usr/bin")?
+        std.sys.Fs.make_dir_all("/mnt_other")?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.Fs.make_dir_all("/opt")?
+        std.sys.Fs.write_atomic("/mnt_ours/usr/bin/monitor-test", std.bytes.of_str("").view_of())?
+        std.sys.Fs.write_atomic("/usr/bin/monitor-test", std.bytes.of_str("").view_of())?
+        std.sys.Fs.write_atomic("/opt/Ours.AppImage", std.bytes.of_str("").view_of())?
+        std.sys.Fs.write_atomic("/opt/Other.AppImage", std.bytes.of_str("").view_of())?
+
+        assert monitor_test.core.own_appimage(.Some("/opt/Ours.AppImage"), .Some("/mnt_ours"), "/mnt_ours/usr/bin/monitor-test") is .Some(_)
+        assert monitor_test.core.own_appimage(.Some("/opt/Other.AppImage"), .Some("/mnt_other"), "/usr/bin/monitor-test") is .None
+        assert monitor_test.core.own_appimage(.Some("/opt/Ours.AppImage"), .Some("/"), "/usr/bin/monitor-test") is .None
+        assert monitor_test.core.own_appimage(.None, .Some("/mnt_ours"), "/mnt_ours/usr/bin/monitor-test") is .None
+    }
+}
+
+test "window draws cleanly at 960x680, 740x540, diagnostics tab, and fullscreen" {
+    let s = initial_state(default_start(), std.path.OsPath.from_str("/home/test"), test_report())
+    let scene = ui.Scene.new<Msg>(960.0, 680.0)
+    draw_window(s, mut scene.draft)
+    assert scene.draft.node_count() > 0u64
+
+    s.viewport_w = 740.0
+    s.viewport_h = 540.0
+    s.tab = .Diagnostics
+    let s2 = ui.Scene.new<Msg>(740.0, 540.0)
+    draw_window(s, mut s2.draft)
+    assert s2.draft.node_count() > 0u64
+
+    s.tab = .Test
+    s.fullscreen = true
+    s.settings.mode = .Motion
+    let s3 = ui.Scene.new<Msg>(1280.0, 720.0)
+    draw_window(s, mut s3.draft)
+    assert s3.draft.node_count() > 0u64
+
+    s.panel_visible = false
+    let s4 = ui.Scene.new<Msg>(1280.0, 720.0)
+    draw_window(s, mut s4.draft)
+    assert s4.draft.node_count() > 0u64
+}
+
+priv fn test_display(name: str, x: f32, y: f32, w: f32, h: f32, scale: f32) -> LiveDisplay {
+    let dm = ui.DisplayMetrics.zero()
+    dm.frame = std.simd.f32x4.from_array([x, y, w, h])
+    dm.visible = std.simd.f32x4.from_array([x, y, w, h])
+    dm.scale = scale
+    LiveDisplay { name: name.clone(), metrics: dm }
+}
+
+test "the chosen monitor is found again by name, and losing it is said out loud" {
+    provide { std.sys.MemFs } {
+        let s = initial_state(default_start(), std.path.OsPath.from_str("/home/test"), test_report())
+        let a = test_display("DP-1", 0.0, 0.0, 1920.0, 1080.0, 1.0)
+        let b = test_display("DP-2", 1920.0, 0.0, 1920.0, 1080.0, 1.0)
+        let c = test_display("DP-3", 3840.0, 0.0, 1920.0, 1080.0, 1.0)
+        let all: Vec<LiveDisplay> = Vec.new()
+        all.push(a.clone())
+        all.push(b.clone())
+        all.push(c.clone())
+        s.displays = all.clone()
+
+        // Nothing chosen: follow the display the window is on (the host gives it no name).
+        let on_b = test_display("", 1920.0, 0.0, 1920.0, 1080.0, 1.0)
+        assert retarget_monitor(mut s, all.view_of(), .Some(on_b.clone()))
+        assert s.selected_monitor == 1u64
+
+        // DP-2 chosen, DP-1 unplugged: DP-2 is now first and must stay the target.
+        apply_pure(mut s, .SelectMonitor { index: 1u64 }, 0u64)
+        let fewer: Vec<LiveDisplay> = Vec.new()
+        fewer.push(b.clone())
+        fewer.push(c.clone())
+        assert retarget_monitor(mut s, fewer.view_of(), .None)
+        assert s.selected_monitor == 0u64
+        assert s.status.len == 0u64
+
+        // DP-2 unplugged too: fall back, and show why.
+        let last: Vec<LiveDisplay> = Vec.new()
+        last.push(c.clone())
+        assert !retarget_monitor(mut s, last.view_of(), .None)
+        assert s.selected_monitor == 0u64
+        assert s.status_is_error
+        assert s.status.contains("DP-2")
+        assert s.chosen_display is .None
+        assert retarget_monitor(mut s, last.view_of(), .None)
+
+        // Without names, position and size identify the display.
+        assert find_display(all.view_of(), on_b) is .Some(1u64)
+        assert find_display(last.view_of(), on_b) is .None
+    }
+}
+
+test "displays with different scales share one pixel grid" {
+    let mixed: Vec<LiveDisplay> = Vec.new()
+    mixed.push(test_display("eDP-1", 0.0, 0.0, 1920.0, 1080.0, 2.0))
+    mixed.push(test_display("DP-1", 1920.0, 0.0, 1920.0, 1080.0, 1.0))
+    let g = grid_scale(mixed.view_of())
+    assert g == 2.0
+    let left = grid_rect(0.0, 0.0, 1920.0, 1080.0, g)
+    let right = grid_rect(1920.0, 0.0, 1920.0, 1080.0, g)
+    assert left.x == 0i32 && left.width == 3840i32 && left.height == 2160i32
+    assert right.x == left.x + left.width
+
+    // X11 at 200%: the host divides every rectangle by one scale, so the RandR position comes back.
+    let x11: Vec<LiveDisplay> = Vec.new()
+    x11.push(test_display("DP-1", 0.0, 0.0, 1920.0, 1080.0, 2.0))
+    x11.push(test_display("DP-2", 1920.0, 0.0, 960.0, 540.0, 2.0))
+    let second = grid_rect(1920.0, 0.0, 960.0, 540.0, grid_scale(x11.view_of()))
+    assert second.x == 3840i32 && second.width == 1920i32 && second.height == 1080i32
+}
