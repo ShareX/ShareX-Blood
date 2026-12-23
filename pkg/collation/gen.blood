@@ -1,0 +1,856 @@
+/// Reproducible CLDR root collation and Unicode NFD table generator.
+///
+/// Usage:
+///   blood run --release pkg/collation/gen.blood -- <FractionalUCA.txt> <UnicodeData.txt> <out_table.blood>
+namespace collation_gen
+
+@derive(Copy)
+priv struct HanRange {
+    priv start: u32,
+    priv end: u32,
+    priv base: u32,
+}
+
+@derive(Copy)
+priv struct RawCe {
+    priv is_han: bool,
+    priv p: u32,
+    priv s: u16,
+    priv t: u16,
+}
+
+priv struct SingleEntry {
+    priv cp: u32,
+    priv ces: Vec<RawCe>,
+}
+
+priv struct ContractEntry {
+    priv cp0: u32,
+    priv cp1: u32,
+    priv cp2: u32,
+    priv len: u8,
+    priv ces: Vec<RawCe>,
+}
+
+@derive(Copy)
+priv struct CccEntry {
+    priv cp: u32,
+    priv ccc: u8,
+}
+
+priv struct RawDecomp {
+    priv cp: u32,
+    priv target: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct RunEntry {
+    priv start: u32,
+    priv count: u16,
+    priv base_p: u16,
+}
+
+@derive(Copy)
+priv struct IgnRun {
+    priv start: u32,
+    priv end: u32,
+}
+
+@derive(Copy)
+priv struct PackedSingle {
+    priv cp: u32,
+    priv ce: u32,
+}
+
+@derive(Copy)
+priv struct IndexEntry {
+    priv cp: u32,
+    priv off_len: u32,
+}
+
+@derive(Copy)
+priv struct Contract2Rec {
+    priv cp0: u32,
+    priv cp1: u32,
+    priv off_len: u32,
+}
+
+@derive(Copy)
+priv struct Contract3Rec {
+    priv cp0: u32,
+    priv cp1: u32,
+    priv cp2: u32,
+    priv off_len: u32,
+}
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let val: u32 = 0
+    for i in 0..t.len() {
+        let d = hex_digit(t.byte(i))
+        if d < 0 { return .None }
+        val = (val << 4) | d.to_u32()
+    }
+    .Some(val)
+}
+
+priv fn parse_dec_u32(s: str) -> u32 {
+    let t = s.trim()
+    let val: u32 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            val = val * 10 + (b - '0').to_u32()
+        }
+    }
+    val
+}
+
+priv fn parse_bytes_be_u32(s: str) -> u32 {
+    let t = s.trim()
+    if t.is_empty() { return 0 }
+    let parts = t.split(" ")
+    let val: u32 = 0
+    let shift: u32 = 24
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        if parse_hex_u32(p) is .Some(b) {
+            val = val | (b << shift)
+            if shift >= 8 { shift -= 8 }
+        }
+    }
+    val
+}
+
+priv fn parse_bytes_be_u16(s: str) -> u16 {
+    let t = s.trim()
+    if t.is_empty() { return 0 }
+    let parts = t.split(" ")
+    let val: u16 = 0
+    let shift: u16 = 8
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        if parse_hex_u32(p) is .Some(b) {
+            val = val | (b.to_u16() << shift)
+            if shift >= 8 { shift -= 8 }
+        }
+    }
+    val
+}
+
+priv fn han_index_of(ranges: [HanRange], cp: u32) -> Option<u32> {
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if cp >= r.start && cp <= r.end {
+            return .Some(r.base + (cp - r.start))
+        }
+    }
+    .None
+}
+
+priv fn split_comment(line: str) -> str {
+    let pos = line.find("#") catch { NotFound { .. } => line.len() }
+    line[0..pos].trim()
+}
+
+priv fn parse_unicode_data(text: str) -> (Vec<CccEntry>, Vec<RawDecomp>) {
+    let cccs: Vec<CccEntry> = []
+    let raw_decomps: Map<u32, Vec<u32>> = Map.new()
+    let decomp_keys: Vec<u32> = []
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        let fields = line.split(";")
+        if fields.len() < 6 { continue }
+        let .Some(cp) = parse_hex_u32(fields[0]) else { continue }
+        let ccc = parse_dec_u32(fields[3]).to_u8()
+        if ccc != 0 {
+            cccs.push(CccEntry { cp, ccc })
+        }
+        let d = fields[5].trim()
+        if !d.is_empty() && d.byte(0) != '<' {
+            let toks = d.split(" ")
+            let target: Vec<u32> = []
+            for ti in 0..toks.len() {
+                if parse_hex_u32(toks[ti]) is .Some(sub) {
+                    target.push(sub)
+                }
+            }
+            if !target.is_empty() {
+                raw_decomps.insert(cp, move target)
+                decomp_keys.push(cp)
+            }
+        }
+    }
+    cccs.sort_by { a, b => a.cp.cmp(b.cp) }
+    decomp_keys.sort()
+
+    let full_decomps: Vec<RawDecomp> = []
+    for ki in 0..decomp_keys.len() {
+        let cp = decomp_keys[ki]
+        let expanded: Vec<u32> = []
+        expand_nfd_recursive(raw_decomps, cp, mut expanded)
+        full_decomps.push(RawDecomp { cp, target: move expanded })
+    }
+    (cccs, full_decomps)
+}
+
+priv fn expand_nfd_recursive(raw_decomps: Map<u32, Vec<u32>>, cp: u32, mut out: Vec<u32>) {
+    if raw_decomps.get_view(cp) is .Some(v) {
+        let n = v.len()
+        for i in 0..n {
+            let sub = v[i]
+            expand_nfd_recursive(raw_decomps, sub, mut out)
+        }
+    } else {
+        out.push(cp)
+    }
+}
+
+priv fn parse_ce_body(body: str, han_ranges: [HanRange]) -> RawCe {
+    let trimmed = body.trim()
+    if trimmed.starts_with("U+") {
+        let parts = trimmed.split(",")
+        let ucp_str = parts[0].trim()
+        let hex_part = ucp_str[2..ucp_str.len()]
+        let ucp = parse_hex_u32(hex_part) ?? 0u32
+        let hidx = han_index_of(han_ranges, ucp) ?? 0u32
+        if parts.len() == 1 {
+            return RawCe { is_han: true, p: hidx, s: 0x0500u16, t: 0x0500u16 }
+        } else if parts.len() == 2 {
+            let t = parse_bytes_be_u16(parts[1]) & 0x3F3Fu16
+            return RawCe { is_han: true, p: hidx, s: 0x0500u16, t }
+        } else {
+            let s = parse_bytes_be_u16(parts[1])
+            let t = parse_bytes_be_u16(parts[2]) & 0x3F3Fu16
+            return RawCe { is_han: true, p: hidx, s, t }
+        }
+    }
+    let parts = trimmed.split(",")
+    let p = if parts.len() > 0 { parse_bytes_be_u32(parts[0]) } else { 0u32 }
+    let s = if parts.len() > 1 { parse_bytes_be_u16(parts[1]) } else { 0u16 }
+    let t = if parts.len() > 2 { parse_bytes_be_u16(parts[2]) & 0x3F3Fu16 } else { 0u16 }
+    RawCe { is_han: false, p, s, t }
+}
+
+priv fn parse_ce_list(rhs: str, han_ranges: [HanRange]) -> Vec<RawCe> {
+    let out: Vec<RawCe> = []
+    let i: u64 = 0
+    let n = rhs.len()
+    while i < n {
+        if rhs.byte(i) == '[' {
+            let start = i + 1
+            let j = start
+            while j < n && rhs.byte(j) != ']' { j += 1 }
+            if j < n {
+                out.push(parse_ce_body(rhs[start..j], han_ranges))
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn hex_digest(bytes: [u8]) -> str {
+    let d = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let digits = "0123456789abcdef"
+    for i in 0..32u64 {
+        let b = d[i]
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn push_u24_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte((b >> 4).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+}
+
+priv fn emit_bytes_const(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_str("priv const ")
+    out.push_str(name)
+    out.push_str(": [u8; ")
+    out.push_u64(data.len())
+    out.push_str("] = b\"")
+    for i in 0..data.len() {
+        let b = data[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 && b != '"' && b != '\\' && b != '$' {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            push_hex_byte(mut out, b)
+        }
+    }
+    out.push_str("\"\n")
+}
+
+priv fn dedup_u32(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort()
+    let out: Vec<u32> = []
+    for i in 0..v.len() {
+        let x = v[i]
+        if x != 0 && (out.is_empty() || out[out.len() - 1] != x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn dedup_u16(mut v: Vec<u16>) -> Vec<u16> {
+    v.sort()
+    let out: Vec<u16> = []
+    for i in 0..v.len() {
+        let x = v[i]
+        if x != 0 && (out.is_empty() || out[out.len() - 1] != x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn pack_ce(
+    ce: RawCe,
+    p_rank: Map<u32, u16>,
+    s_rank: Map<u16, u16>,
+    t_rank: Map<u16, u8>,
+) -> u32 {
+    let s: u32 = if ce.s == 0 { 0u32 } else { (s_rank.lookup(ce.s) ?? 0u16).to_u32() }
+    let t: u32 = if ce.t == 0 { 0u32 } else { (t_rank.lookup(ce.t) ?? 0u8).to_u32() }
+    if ce.is_han {
+        (1u32 << 31u32) | ((ce.p & 0x1FFFFu32) << 14u32) | ((s & 0x1FFu32) << 5u32) | (t & 0x1Fu32)
+    } else {
+        let p: u32 = if ce.p == 0 { 0u32 } else { (p_rank.lookup(ce.p) ?? 0u16).to_u32() }
+        ((p & 0xFFFFu32) << 14u32) | ((s & 0x1FFu32) << 5u32) | (t & 0x1Fu32)
+    }
+}
+
+priv fn generate_table(frac_text: str, ucd_text: str) -> str {
+    let frac_sha = hex_digest(frac_text)
+    let ucd_sha = hex_digest(ucd_text)
+
+    let (cccs, full_decomps) = parse_unicode_data(ucd_text)
+
+    // 1. Parse Unified_Ideograph ranges from FractionalUCA.txt
+    let han_ranges: Vec<HanRange> = []
+    let han_total: u32 = 0
+    let frac_lines = frac_text.lines()
+    for li in 0..frac_lines.len() {
+        let line = frac_lines[li].trim()
+        if line.starts_with("[Unified_Ideograph ") && line.ends_with("]") {
+            let body = line[19..(line.len() - 1)].trim()
+            let toks = body.split(" ")
+            for ti in 0..toks.len() {
+                let tok = toks[ti].trim()
+                if tok.is_empty() { continue }
+                let dot = tok.find("..") catch { NotFound { .. } => tok.len() }
+                if dot < tok.len() {
+                    let a = parse_hex_u32(tok[0..dot]) ?? 0u32
+                    let b = parse_hex_u32(tok[(dot + 2)..tok.len()]) ?? 0u32
+                    han_ranges.push(HanRange { start: a, end: b, base: han_total })
+                    han_total += (b - a) + 1
+                } else {
+                    let a = parse_hex_u32(tok) ?? 0u32
+                    han_ranges.push(HanRange { start: a, end: a, base: han_total })
+                    han_total += 1
+                }
+            }
+            break
+        }
+    }
+
+    // 2. Parse FractionalUCA.txt collation entries
+    let singles: Vec<SingleEntry> = []
+    let contractions: Vec<ContractEntry> = []
+    let prefix_ce = RawCe { is_han: false, p: 0, s: 0, t: 0 }
+    let all_p: Vec<u32> = []
+    let all_s: Vec<u16> = []
+    let all_t: Vec<u16> = []
+
+    all_s.push(0x0500u16)
+    all_t.push(0x0500u16)
+
+    for li in 0..frac_lines.len() {
+        let raw_line = frac_lines[li].trim()
+        if raw_line.is_empty() || raw_line.byte(0) == '#' || raw_line.byte(0) == '[' { continue }
+        let semi = raw_line.find(";") catch { NotFound { .. } => raw_line.len() }
+        if semi >= raw_line.len() { continue }
+        let lhs = raw_line[0..semi].trim()
+        let rhs = split_comment(raw_line[(semi + 1)..raw_line.len()])
+        if lhs.is_empty() || rhs.is_empty() { continue }
+
+        let ces = parse_ce_list(rhs, han_ranges.view_of())
+        if lhs.contains("|") {
+            if !ces.is_empty() {
+                prefix_ce = ces[0]
+                if ces[0].p != 0 && !ces[0].is_han { all_p.push(ces[0].p) }
+                if ces[0].s != 0 { all_s.push(ces[0].s) }
+                if ces[0].t != 0 { all_t.push(ces[0].t) }
+            }
+            continue
+        }
+
+        let cp_toks = lhs.split(" ")
+        let cps: Vec<u32> = []
+        let ok = true
+        for ti in 0..cp_toks.len() {
+            let tok = cp_toks[ti].trim()
+            if tok.is_empty() { continue }
+            if parse_hex_u32(tok) is .Some(v) {
+                cps.push(v)
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok || cps.is_empty() { continue }
+        // Omit FDD0 tailoring-only anchors (matching ICU4X root data and CLDR conformance).
+        if cps[0] == 0xFDD0u32 { continue }
+        // FFFD and FFFF are handled explicitly with top primaries after unassigned.
+        if cps.len() == 1 && (cps[0] == 0xFFFDu32 || cps[0] == 0xFFFFu32) { continue }
+
+        for ci in 0..ces.len() {
+            let c = ces[ci]
+            if !c.is_han && c.p != 0 { all_p.push(c.p) }
+            if c.s != 0 { all_s.push(c.s) }
+            if c.t != 0 { all_t.push(c.t) }
+        }
+
+        if cps.len() == 1 {
+            singles.push(SingleEntry { cp: cps[0], ces: move ces })
+        } else if cps.len() == 2 {
+            contractions.push(ContractEntry { cp0: cps[0], cp1: cps[1], cp2: 0, len: 2, ces: move ces })
+        } else if cps.len() == 3 {
+            contractions.push(ContractEntry { cp0: cps[0], cp1: cps[1], cp2: cps[2], len: 3, ces: move ces })
+        }
+    }
+
+    // 3. Assign dense monotonic ranks
+    let uniq_p = dedup_u32(mut all_p)
+    let uniq_s = dedup_u16(mut all_s)
+    let uniq_t = dedup_u16(mut all_t)
+
+    let p_rank: Map<u32, u16> = Map.new()
+    for i in 0..uniq_p.len() {
+        p_rank.insert(uniq_p[i], (i + 1).to_u16())
+    }
+    let s_rank: Map<u16, u16> = Map.new()
+    for i in 0..uniq_s.len() {
+        s_rank.insert(uniq_s[i], (i + 1).to_u16())
+    }
+    let t_rank: Map<u16, u8> = Map.new()
+    for i in 0..uniq_t.len() {
+        t_rank.insert(uniq_t[i], (i + 1).to_u8())
+    }
+
+    let common_sec: u16 = s_rank.lookup(0x0500u16) ?? 1u16
+    let common_ter: u8 = t_rank.lookup(0x0500u16) ?? 1u8
+    let prefix_middot_ce: u32 = pack_ce(prefix_ce, p_rank, s_rank, t_rank)
+
+    // 4. Sort singles and partition into ASCII, ignorable runs, +1 runs, individual singles, multi-CE
+    singles.sort_by { a, b => a.cp.cmp(b.cp) }
+
+    let ascii_p: [u16; 128] = [0u16; 128]
+    let ascii_t: [u8; 128] = [0u8; 128]
+
+    let ign_cps: Vec<u32> = []
+    let linear_candidates: Vec<PackedSingle> = []
+    let other_singles: Vec<PackedSingle> = []
+    let multi_index: Vec<IndexEntry> = []
+    let ce_pool: Vec<u32> = []
+
+    for i in 0..singles.len() {
+        let cp = singles[i].cp
+        let n_ce = singles[i].ces.len()
+        if cp < 128u32 {
+            let packed = pack_ce(singles[i].ces[0], p_rank, s_rank, t_rank)
+            ascii_p[cp.to_u64()] = ((packed >> 14u32) & 0xFFFFu32).to_u16()
+            ascii_t[cp.to_u64()] = (packed & 0x1Fu32).to_u8()
+            continue
+        }
+        if n_ce == 1 {
+            let raw0 = singles[i].ces[0]
+            let packed = pack_ce(raw0, p_rank, s_rank, t_rank)
+            if packed == 0u32 {
+                ign_cps.push(cp)
+                continue
+            }
+            // Skip identity Han mappings (handled directly by HAN_RANGES).
+            if raw0.is_han {
+                if han_index_of(han_ranges.view_of(), cp) is .Some(hidx) {
+                    let s_r = ((packed >> 5u32) & 0x1FFu32).to_u16()
+                    let t_r = (packed & 0x1Fu32).to_u8()
+                    if raw0.p == hidx && s_r == common_sec && t_r == common_ter {
+                        continue
+                    }
+                }
+                other_singles.push(PackedSingle { cp, ce: packed })
+            } else {
+                let pr = ((packed >> 14u32) & 0xFFFFu32).to_u16()
+                let sr = ((packed >> 5u32) & 0x1FFu32).to_u16()
+                let tr = (packed & 0x1Fu32).to_u8()
+                if pr != 0u16 && sr == common_sec && tr == common_ter {
+                    linear_candidates.push(PackedSingle { cp, ce: packed })
+                } else {
+                    other_singles.push(PackedSingle { cp, ce: packed })
+                }
+            }
+        } else if n_ce > 1 {
+            let off = ce_pool.len().to_u32()
+            for ci in 0..n_ce {
+                ce_pool.push(pack_ce(singles[i].ces[ci], p_rank, s_rank, t_rank))
+            }
+            let off_len = (n_ce.to_u32() << 19u32) | (off & 0x7FFFFu32)
+            multi_index.push(IndexEntry { cp, off_len })
+        }
+    }
+
+    // Merge ignorable runs
+    let ign_runs: Vec<IgnRun> = []
+    for i in 0..ign_cps.len() {
+        let cp = ign_cps[i]
+        if !ign_runs.is_empty() && cp == ign_runs[ign_runs.len() - 1].end + 1u32 {
+            let last_idx = ign_runs.len() - 1
+            ign_runs[last_idx] = IgnRun { start: ign_runs[last_idx].start, end: cp }
+        } else {
+            ign_runs.push(IgnRun { start: cp, end: cp })
+        }
+    }
+
+    // Extract contiguous +1 primary runs (length >= 2)
+    let runs: Vec<RunEntry> = []
+    let li_idx: u64 = 0
+    while li_idx < linear_candidates.len() {
+        let start_cp = linear_candidates[li_idx].cp
+        let base_p = ((linear_candidates[li_idx].ce >> 14u32) & 0xFFFFu32).to_u16()
+        let j = li_idx + 1
+        while j < linear_candidates.len() && (j - li_idx) < 65535u64 {
+            let step = (j - li_idx).to_u32()
+            let cur_cp = linear_candidates[j].cp
+            let cur_p = (linear_candidates[j].ce >> 14u32) & 0xFFFFu32
+            if cur_cp == start_cp + step && cur_p == base_p.to_u32() + step {
+                j += 1
+            } else {
+                break
+            }
+        }
+        let run_len = j - li_idx
+        if run_len >= 2u64 {
+            runs.push(RunEntry { start: start_cp, count: run_len.to_u16(), base_p })
+        } else {
+            other_singles.push(linear_candidates[li_idx])
+        }
+        li_idx = j
+    }
+    other_singles.sort_by { a, b => a.cp.cmp(b.cp) }
+
+    // 5. Sort and pack contractions
+    let c2_raw: Vec<u64> = []
+    let c3_raw: Vec<u64> = []
+    let starter_list: Vec<u32> = []
+    for i in 0..contractions.len() {
+        starter_list.push(contractions[i].cp0)
+        if contractions[i].len == 2 { c2_raw.push(i) } else { c3_raw.push(i) }
+    }
+    let starters = dedup_u32(mut starter_list)
+
+    c2_raw.sort_by { ia, ib =>
+        let a = contractions[ia]
+        let b = contractions[ib]
+        let o0 = a.cp0.cmp(b.cp0)
+        if o0 != .Equal { o0 } else { a.cp1.cmp(b.cp1) }
+    }
+    c3_raw.sort_by { ia, ib =>
+        let a = contractions[ia]
+        let b = contractions[ib]
+        let o0 = a.cp0.cmp(b.cp0)
+        if o0 != .Equal { o0 } else {
+            let o1 = a.cp1.cmp(b.cp1)
+            if o1 != .Equal { o1 } else { a.cp2.cmp(b.cp2) }
+        }
+    }
+
+    let c2_recs: Vec<Contract2Rec> = []
+    for i in 0..c2_raw.len() {
+        let e = contractions[c2_raw[i]]
+        let off = ce_pool.len().to_u32()
+        for ci in 0..e.ces.len() {
+            ce_pool.push(pack_ce(e.ces[ci], p_rank, s_rank, t_rank))
+        }
+        let off_len = (e.ces.len().to_u32() << 19u32) | (off & 0x7FFFFu32)
+        c2_recs.push(Contract2Rec { cp0: e.cp0, cp1: e.cp1, off_len })
+    }
+
+    let c3_recs: Vec<Contract3Rec> = []
+    for i in 0..c3_raw.len() {
+        let e = contractions[c3_raw[i]]
+        let off = ce_pool.len().to_u32()
+        for ci in 0..e.ces.len() {
+            ce_pool.push(pack_ce(e.ces[ci], p_rank, s_rank, t_rank))
+        }
+        let off_len = (e.ces.len().to_u32() << 19u32) | (off & 0x7FFFFu32)
+        c3_recs.push(Contract3Rec { cp0: e.cp0, cp1: e.cp1, cp2: e.cp2, off_len })
+    }
+
+    // 6. Pack binary tables
+    let ccc_bytes = std.bytes.Bytes.with_capacity(cccs.len() * 4)
+    for i in 0..cccs.len() {
+        push_u24_le(mut ccc_bytes, cccs[i].cp)
+        ccc_bytes.push_byte(cccs[i].ccc)
+    }
+
+    let nfd_idx_bytes = std.bytes.Bytes.with_capacity(full_decomps.len() * 5)
+    let nfd_pool_bytes = std.bytes.Bytes.with_capacity(full_decomps.len() * 7)
+    let nfd_pool_cps: u32 = 0
+    for i in 0..full_decomps.len() {
+        let cp = full_decomps[i].cp
+        let tlen = full_decomps[i].target.len().to_u16()
+        let off_len: u16 = ((tlen - 1u16) << 14u16) | (nfd_pool_cps.to_u16() & 0x3FFFu16)
+        push_u24_le(mut nfd_idx_bytes, cp)
+        nfd_idx_bytes.push_u16_le(off_len)
+        for ti in 0..full_decomps[i].target.len() {
+            push_u24_le(mut nfd_pool_bytes, full_decomps[i].target[ti])
+            nfd_pool_cps += 1
+        }
+    }
+
+    let runs_bytes = std.bytes.Bytes.with_capacity(runs.len() * 7)
+    for i in 0..runs.len() {
+        push_u24_le(mut runs_bytes, runs[i].start)
+        runs_bytes.push_u16_le(runs[i].count)
+        runs_bytes.push_u16_le(runs[i].base_p)
+    }
+
+    let ign_bytes = std.bytes.Bytes.with_capacity(ign_runs.len() * 6)
+    for i in 0..ign_runs.len() {
+        push_u24_le(mut ign_bytes, ign_runs[i].start)
+        push_u24_le(mut ign_bytes, ign_runs[i].end)
+    }
+
+    let single_bytes = std.bytes.Bytes.with_capacity(other_singles.len() * 7)
+    for i in 0..other_singles.len() {
+        push_u24_le(mut single_bytes, other_singles[i].cp)
+        single_bytes.push_u32_le(other_singles[i].ce)
+    }
+
+    let multi_bytes = std.bytes.Bytes.with_capacity(multi_index.len() * 6)
+    for i in 0..multi_index.len() {
+        push_u24_le(mut multi_bytes, multi_index[i].cp)
+        push_u24_le(mut multi_bytes, multi_index[i].off_len)
+    }
+
+    let pool_bytes = std.bytes.Bytes.with_capacity(ce_pool.len() * 4)
+    for i in 0..ce_pool.len() {
+        pool_bytes.push_u32_le(ce_pool[i])
+    }
+
+    let starter_bytes = std.bytes.Bytes.with_capacity(starters.len() * 3)
+    for i in 0..starters.len() {
+        push_u24_le(mut starter_bytes, starters[i])
+    }
+
+    let c2_bytes = std.bytes.Bytes.with_capacity(c2_recs.len() * 9)
+    for i in 0..c2_recs.len() {
+        push_u24_le(mut c2_bytes, c2_recs[i].cp0)
+        push_u24_le(mut c2_bytes, c2_recs[i].cp1)
+        push_u24_le(mut c2_bytes, c2_recs[i].off_len)
+    }
+
+    let c3_bytes = std.bytes.Bytes.with_capacity(c3_recs.len() * 12)
+    for i in 0..c3_recs.len() {
+        push_u24_le(mut c3_bytes, c3_recs[i].cp0)
+        push_u24_le(mut c3_bytes, c3_recs[i].cp1)
+        push_u24_le(mut c3_bytes, c3_recs[i].cp2)
+        push_u24_le(mut c3_bytes, c3_recs[i].off_len)
+    }
+
+    let han_bytes_len: u64 = han_ranges.len() * 12
+    let total_bytes: u64 = 384u64
+        + han_bytes_len
+        + ccc_bytes.len()
+        + nfd_idx_bytes.len()
+        + nfd_pool_bytes.len()
+        + runs_bytes.len()
+        + ign_bytes.len()
+        + single_bytes.len()
+        + multi_bytes.len()
+        + pool_bytes.len()
+        + starter_bytes.len()
+        + c2_bytes.len()
+        + c3_bytes.len()
+
+    // 7. Emit generated Blood source
+    let out = std.bytes.Bytes.with_capacity(total_bytes * 4)
+    out.push_str("/// Generated by `pkg/collation/gen.blood` — do not edit by hand.\n")
+    out.push_str("///\n")
+    out.push_str("/// Data version: CLDR 49.0.0 (tag `release-49`, commit `96e54b273d2da4ec6fbad350ba19ff23fa24a588`) and Unicode 18.0.0.\n")
+    out.push_str("/// Sources:\n")
+    out.push_str("/// - FractionalUCA.txt: https://raw.githubusercontent.com/unicode-org/cldr/release-49/common/uca/FractionalUCA.txt\n")
+    out.push_str("///   SHA-256: ")
+    out.push_str(frac_sha)
+    out.push_str("\n")
+    out.push_str("/// - UnicodeData.txt: https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt\n")
+    out.push_str("///   SHA-256: ")
+    out.push_str(ucd_sha)
+    out.push_str("\n")
+    out.push_str("///\n")
+    out.push_str("/// License: UNICODE LICENSE V3 (SPDX-License-Identifier: Unicode-3.0).\n")
+    out.push_str("/// Copyright (c) 1991-2026 Unicode, Inc. See `pkg/collation/README.md` for the full notice.\n")
+    out.push_str("///\n")
+    out.push_str("/// Embedded binary table size: ")
+    out.push_u64(total_bytes)
+    out.push_str(" bytes\n")
+    out.push_str("/// (ASCII 384, Han ")
+    out.push_u64(han_bytes_len)
+    out.push_str(", CCC ")
+    out.push_u64(ccc_bytes.len())
+    out.push_str(", NFD ")
+    out.push_u64(nfd_idx_bytes.len() + nfd_pool_bytes.len())
+    out.push_str(", runs ")
+    out.push_u64(runs_bytes.len())
+    out.push_str(", ign ")
+    out.push_u64(ign_bytes.len())
+    out.push_str(", singles ")
+    out.push_u64(single_bytes.len())
+    out.push_str(", multi ")
+    out.push_u64(multi_bytes.len())
+    out.push_str(", pool ")
+    out.push_u64(pool_bytes.len())
+    out.push_str(", contracts ")
+    out.push_u64(starter_bytes.len() + c2_bytes.len() + c3_bytes.len())
+    out.push_str(").\n")
+    out.push_str("namespace collation\n\n")
+
+    out.push_str("priv const COMMON_SEC: u16 = ")
+    out.push_u64(common_sec.to_u64())
+    out.push_str("u16\n")
+    out.push_str("priv const COMMON_TER: u8 = ")
+    out.push_u64(common_ter.to_u64())
+    out.push_str("u8\n")
+    out.push_str("priv const PREFIX_MIDDOT_CE: u32 = ")
+    out.push_u64(prefix_middot_ce.to_u64())
+    out.push_str("u32\n")
+    out.push_str("priv const HAN_BASE: u32 = 0x10000u32\n")
+    out.push_str("priv const UNASSIGNED_BASE: u32 = 0x40000u32\n")
+    out.push_str("priv const FFFD_PRIMARY: u32 = 0x200000u32\n")
+    out.push_str("priv const FFFF_PRIMARY: u32 = 0x200001u32\n")
+    out.push_str("priv const TABLE_TOTAL_BYTES: u64 = ")
+    out.push_u64(total_bytes)
+    out.push_str("u64\n\n")
+
+    // Emit ASCII_PRIMARY
+    out.push_str("priv const ASCII_PRIMARY: [u16; 128] = [\n")
+    for row in 0..8u64 {
+        out.push_str("    ")
+        for col in 0..16u64 {
+            let idx = row * 16 + col
+            out.push_u64(ascii_p[idx].to_u64())
+            out.push_str("u16,")
+            if col < 15 { out.push_byte(' ') }
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("]\n\n")
+
+    // Emit ASCII_TERTIARY
+    out.push_str("priv const ASCII_TERTIARY: [u8; 128] = [\n")
+    for row in 0..8u64 {
+        out.push_str("    ")
+        for col in 0..16u64 {
+            let idx = row * 16 + col
+            out.push_u64(ascii_t[idx].to_u64())
+            out.push_str("u8,")
+            if col < 15 { out.push_byte(' ') }
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("]\n\n")
+
+    // Emit HAN_RANGES (triples: start, end, base)
+    out.push_str("priv const HAN_RANGE_COUNT: u64 = ")
+    out.push_u64(han_ranges.len())
+    out.push_str("u64\n")
+    out.push_str("priv const HAN_RANGES: [u32; ")
+    out.push_u64(han_ranges.len() * 3)
+    out.push_str("] = [\n")
+    for i in 0..han_ranges.len() {
+        let r = han_ranges[i]
+        out.push_str("    ")
+        out.push_u64(r.start.to_u64())
+        out.push_str("u32, ")
+        out.push_u64(r.end.to_u64())
+        out.push_str("u32, ")
+        out.push_u64(r.base.to_u64())
+        out.push_str("u32,\n")
+    }
+    out.push_str("]\n\n")
+
+    emit_bytes_const(mut out, "CCC_TABLE", ccc_bytes.view_of())
+    emit_bytes_const(mut out, "NFD_INDEX", nfd_idx_bytes.view_of())
+    emit_bytes_const(mut out, "NFD_POOL", nfd_pool_bytes.view_of())
+    emit_bytes_const(mut out, "RUNS_TABLE", runs_bytes.view_of())
+    emit_bytes_const(mut out, "IGN_RUNS", ign_bytes.view_of())
+    emit_bytes_const(mut out, "SINGLE_CE", single_bytes.view_of())
+    emit_bytes_const(mut out, "MULTI_INDEX", multi_bytes.view_of())
+    emit_bytes_const(mut out, "CE_POOL", pool_bytes.view_of())
+    emit_bytes_const(mut out, "CONTRACT_STARTERS", starter_bytes.view_of())
+    emit_bytes_const(mut out, "CONTRACT2", c2_bytes.view_of())
+    emit_bytes_const(mut out, "CONTRACT3", c3_bytes.view_of())
+
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("usage: blood run --release pkg/collation/gen.blood -- <FractionalUCA.txt> <UnicodeData.txt> <out.blood>")
+            return 2u8
+        }
+        try {
+            let frac = std.sys.Fs.read_text(args[0])?
+            let ucd = std.sys.Fs.read_text(args[1])?
+            let generated = generate_table(frac, ucd)
+            std.sys.write_text(args[2], generated)?
+            std.sys.Stdio.write_out("ok: wrote ")?
+            std.sys.Stdio.write_out(args[2])?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: I/O failure reading input or writing output")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: input file is not valid UTF-8")
+                1u8
+            }
+        }
+    }
+}

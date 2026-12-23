@@ -1,0 +1,893 @@
+/// Compares names by the CLDR root Unicode Collation Algorithm (tertiary strength,
+/// non-ignorable punctuation and symbols, contractions, expansions, Hangul, Han and
+/// unassigned implicit weights, and canonical equivalence).
+namespace collation
+
+priv const STACK_NFD_CAP: u64 = 64u64
+priv const STACK_CE_CAP: u64 = 128u64
+
+/// The order of `a` and `b` under the CLDR root Unicode collation (tertiary strength,
+/// punctuation and symbols non-ignorable). Names that compare equal under collation
+/// are ordered by their UTF-8 bytes so the order is total.
+pub fn compare(a: str, b: str) -> Ordering {
+    let uca = compare_uca(a, b)
+    if uca != .Equal { uca } else { a.cmp(b) }
+}
+
+/// Collation-only comparison without the UTF-8 byte tie-break (canonically equivalent
+/// names return `.Equal`).
+priv fn compare_uca(a: str, b: str) -> Ordering {
+    if std.bytes.is_ascii(a) && std.bytes.is_ascii(b) {
+        return compare_uca_ascii(a, b)
+    }
+    compare_uca_unicode(a, b)
+}
+
+/// Zero-allocation single-pass fast path for pure-ASCII strings.
+/// Every non-ignorable ASCII byte has one CE with primary > 0 and common secondary,
+/// and no ASCII pair forms a contraction or NFD decomposition, so primary and
+/// tertiary streams stay in lockstep.
+@inline
+priv fn compare_uca_ascii(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al = ab.len()
+    let bl = bb.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let ter_ord: Ordering = .Equal
+
+    while ia < al || ib < bl {
+        let pa: u16 = 0
+        let ta: u8 = 0
+        while ia < al {
+            let c = ab[ia].to_u64()
+            ia += 1
+            let p = ASCII_PRIMARY[c]
+            if p != 0u16 {
+                pa = p
+                ta = ASCII_TERTIARY[c]
+                break
+            }
+        }
+        let pb: u16 = 0
+        let tb: u8 = 0
+        while ib < bl {
+            let c = bb[ib].to_u64()
+            ib += 1
+            let p = ASCII_PRIMARY[c]
+            if p != 0u16 {
+                pb = p
+                tb = ASCII_TERTIARY[c]
+                break
+            }
+        }
+        if pa != pb {
+            return if pa < pb { .Less } else { .Greater }
+        }
+        if pa == 0u16 {
+            break
+        }
+        if ter_ord == .Equal && ta != tb {
+            ter_ord = if ta < tb { .Less } else { .Greater }
+        }
+    }
+    ter_ord
+}
+
+@inline
+@overflow(wrap)
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn read_u24_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_runtime_ce(p: u32, s: u16, t: u8) -> u64 {
+    (p.to_u64() << 16u64) | (s.to_u64() << 5u64) | t.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn unpack_packed_ce(packed: u32) -> u64 {
+    let t: u64 = (packed & 0x1Fu32).to_u64()
+    let s: u64 = ((packed >> 5u32) & 0x1FFu32).to_u64()
+    let p: u64 = if (packed >> 31u32) != 0u32 {
+        HAN_BASE.to_u64() + ((packed >> 14u32) & 0x1FFFFu32).to_u64()
+    } else {
+        ((packed >> 14u32) & 0xFFFFu32).to_u64()
+    }
+    (p << 16u64) | (s << 5u64) | t
+}
+
+@inline
+priv fn ce_primary(ce: u64) -> u32 {
+    (ce >> 16u64).to_u32()
+}
+
+@inline
+priv fn ce_secondary(ce: u64) -> u16 {
+    ((ce >> 5u64) & 0x1FFu64).to_u16()
+}
+
+@inline
+priv fn ce_tertiary(ce: u64) -> u8 {
+    (ce & 0x1Fu64).to_u8()
+}
+
+/// Canonical Combining Class (`ccc`) of `cp` from Unicode 18.0.0.
+@inline
+priv fn lookup_ccc(cp: u32) -> u8 {
+    if cp < 0x0300u32 { return 0u8 }
+    let t: [u8] = CCC_TABLE[..]
+    let count = t.len() >> 2u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid << 2u64
+        let k = read_u24_le(t, off)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1u64
+        } else {
+            return t[off + 3u64]
+        }
+    }
+    0u8
+}
+
+/// Looks up the recursive NFD decomposition of `cp` as `(pool_off, len)`.
+@inline
+priv fn lookup_nfd(cp: u32) -> Option<(u64, u64)> {
+    if cp < 0x00C0u32 { return .None }
+    let t: [u8] = NFD_INDEX[..]
+    let count = t.len() / 5u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 5u64
+        let k = read_u24_le(t, off)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1u64
+        } else {
+            let ol = read_u16_le(t, off + 3u64)
+            let n = ((ol >> 14u16) + 1u16).to_u64()
+            let pool_idx = (ol & 0x3FFFu16).to_u64()
+            return .Some((pool_idx, n))
+        }
+    }
+    .None
+}
+
+/// Looks up `cp` in the Unified_Ideograph ranges (CLDR implicit Han order).
+@inline
+priv fn lookup_han(cp: u32) -> Option<u32> {
+    if cp < 0x3400u32 || cp > 0x33479u32 { return .None }
+    for i in 0..HAN_RANGE_COUNT {
+        let base_idx = i * 3u64
+        let start = HAN_RANGES[base_idx]
+        let end = HAN_RANGES[base_idx + 1u64]
+        if cp >= start && cp <= end {
+            return .Some(HAN_RANGES[base_idx + 2u64] + (cp - start))
+        }
+    }
+    .None
+}
+
+/// Looks up `cp` in the contiguous `+1` primary runs table.
+@inline
+priv fn lookup_run(cp: u32) -> Option<u32> {
+    let t: [u8] = RUNS_TABLE[..]
+    let count = t.len() / 7u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 7u64
+        let start = read_u24_le(t, off)
+        if cp < start {
+            hi = mid
+        } else {
+            let len = read_u16_le(t, off + 3u64).to_u32()
+            if cp >= start + len {
+                lo = mid + 1u64
+            } else {
+                let base_p = read_u16_le(t, off + 5u64).to_u32()
+                return .Some(base_p + (cp - start))
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true when `cp` is completely ignorable (`[0, 0, 0]`).
+@inline
+priv fn lookup_ign(cp: u32) -> bool {
+    let t: [u8] = IGN_RUNS[..]
+    let count = t.len() / 6u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 6u64
+        let start = read_u24_le(t, off)
+        if cp < start {
+            hi = mid
+        } else {
+            let end = read_u24_le(t, off + 3u64)
+            if cp > end {
+                lo = mid + 1u64
+            } else {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Looks up `cp` in the individual single-CE table.
+@inline
+priv fn lookup_single_table(cp: u32) -> Option<u32> {
+    let t: [u8] = SINGLE_CE[..]
+    let count = t.len() / 7u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 7u64
+        let k = read_u24_le(t, off)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1u64
+        } else {
+            return .Some(read_u32_le(t, off + 3u64))
+        }
+    }
+    .None
+}
+
+/// Looks up `cp` in the multi-CE expansion table, returning `(pool_off, len)`.
+@inline
+priv fn lookup_multi(cp: u32) -> Option<(u64, u64)> {
+    let t: [u8] = MULTI_INDEX[..]
+    let count = t.len() / 6u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 6u64
+        let k = read_u24_le(t, off)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1u64
+        } else {
+            let ol = read_u24_le(t, off + 3u64)
+            let len = (ol >> 19u32).to_u64()
+            let pool_off = (ol & 0x7FFFFu32).to_u64()
+            return .Some((pool_off, len))
+        }
+    }
+    .None
+}
+
+/// Returns true when `cp` can start a 2- or 3-scalar CLDR root contraction.
+@inline
+priv fn is_contract_starter(cp: u32) -> bool {
+    let t: [u8] = CONTRACT_STARTERS[..]
+    let count = t.len() / 3u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let k = read_u24_le(t, mid * 3u64)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up a 2-scalar contraction `(cp0, cp1)`, returning `(pool_off, len)`.
+@inline
+priv fn lookup_contract2(cp0: u32, cp1: u32) -> Option<(u64, u64)> {
+    let t: [u8] = CONTRACT2[..]
+    let count = t.len() / 9u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 9u64
+        let k0 = read_u24_le(t, off)
+        if cp0 < k0 {
+            hi = mid
+        } else if cp0 > k0 {
+            lo = mid + 1u64
+        } else {
+            let k1 = read_u24_le(t, off + 3u64)
+            if cp1 < k1 {
+                hi = mid
+            } else if cp1 > k1 {
+                lo = mid + 1u64
+            } else {
+                let ol = read_u24_le(t, off + 6u64)
+                return .Some(((ol & 0x7FFFFu32).to_u64(), (ol >> 19u32).to_u64()))
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up a 3-scalar contraction `(cp0, cp1, cp2)`, returning `(pool_off, len)`.
+@inline
+priv fn lookup_contract3(cp0: u32, cp1: u32, cp2: u32) -> Option<(u64, u64)> {
+    let t: [u8] = CONTRACT3[..]
+    let count = t.len() / 12u64
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = mid * 12u64
+        let k0 = read_u24_le(t, off)
+        if cp0 < k0 {
+            hi = mid
+        } else if cp0 > k0 {
+            lo = mid + 1u64
+        } else {
+            let k1 = read_u24_le(t, off + 3u64)
+            if cp1 < k1 {
+                hi = mid
+            } else if cp1 > k1 {
+                lo = mid + 1u64
+            } else {
+                let k2 = read_u24_le(t, off + 6u64)
+                if cp2 < k2 {
+                    hi = mid
+                } else if cp2 > k2 {
+                    lo = mid + 1u64
+                } else {
+                    let ol = read_u24_le(t, off + 9u64)
+                    return .Some(((ol & 0x7FFFFu32).to_u64(), (ol >> 19u32).to_u64()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+@inline
+priv fn pool_ce(idx: u64) -> u64 {
+    let p: [u8] = CE_POOL[..]
+    unpack_packed_ce(read_u32_le(p, idx << 2u64))
+}
+
+/// Canonical-orders a combining sequence ending at `end_idx` in `buf` (in-place insertion sort).
+@inline
+priv fn canonical_order_slice(mut buf: [u32], n: u64) {
+    let i: u64 = 1
+    while i < n {
+        let c = buf[i]
+        let ccc = lookup_ccc(c)
+        if ccc != 0u8 {
+            let j = i
+            while j > 0u64 {
+                let prev_ccc = lookup_ccc(buf[j - 1u64])
+                if prev_ccc > ccc {
+                    buf[j] = buf[j - 1u64]
+                    buf[j - 1u64] = c
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Decomposes `s` into NFD on a 64-scalar stack buffer; returns `-1` if it overflows.
+priv fn nfd_into_stack(s: str, mut buf: [u32; 64]) -> i64 {
+    let pos: u64 = 0
+    let slen = s.len()
+    let out_len: u64 = 0
+    let need_sort = false
+    let prev_ccc: u8 = 0
+    let pool: [u8] = NFD_POOL[..]
+
+    while pos < slen {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        let cp: u32 = dec.c + 0u32
+        if cp >= 0xAC00u32 && cp <= 0xD7A3u32 {
+            let s_idx = cp - 0xAC00u32
+            let t = s_idx % 28u32
+            let add: u64 = if t != 0u32 { 3u64 } else { 2u64 }
+            if out_len + add > STACK_NFD_CAP { return -1 }
+            buf[out_len] = 0x1100u32 + (s_idx / 588u32)
+            buf[out_len + 1u64] = 0x1161u32 + ((s_idx % 588u32) / 28u32)
+            if t != 0u32 { buf[out_len + 2u64] = 0x11A7u32 + t }
+            out_len += add
+            prev_ccc = 0u8
+        } else if cp >= 0x00C0u32 && lookup_nfd(cp) is .Some((pool_idx, n)) {
+            if out_len + n > STACK_NFD_CAP { return -1 }
+            for k in 0..n {
+                let sub = read_u24_le(pool, (pool_idx + k) * 3u64)
+                let c_ccc = lookup_ccc(sub)
+                if c_ccc != 0u8 && prev_ccc > c_ccc { need_sort = true }
+                prev_ccc = c_ccc
+                buf[out_len] = sub
+                out_len += 1u64
+            }
+        } else {
+            if out_len + 1u64 > STACK_NFD_CAP { return -1 }
+            let c_ccc = lookup_ccc(cp)
+            if c_ccc != 0u8 && prev_ccc > c_ccc { need_sort = true }
+            prev_ccc = c_ccc
+            buf[out_len] = cp
+            out_len += 1u64
+        }
+    }
+    if need_sort {
+        canonical_order_slice(mut buf[0..out_len], out_len)
+    }
+    out_len.to_i64()
+}
+
+/// Appends the CEs of a single scalar `cp` into `ce_buf[0..STACK_CE_CAP]`. Returns `-1` on overflow.
+priv fn emit_single_stack(cp: u32, mut ce_buf: [u64; 128], ce_len: u64) -> i64 {
+    if cp < 128u32 {
+        let p = ASCII_PRIMARY[cp.to_u64()]
+        if p == 0u16 { return ce_len.to_i64() }
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = pack_runtime_ce(p.to_u32(), COMMON_SEC, ASCII_TERTIARY[cp.to_u64()])
+        return (ce_len + 1u64).to_i64()
+    }
+    if cp == 0xFFFDu32 {
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = pack_runtime_ce(FFFD_PRIMARY, COMMON_SEC, COMMON_TER)
+        return (ce_len + 1u64).to_i64()
+    }
+    if cp == 0xFFFFu32 {
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = pack_runtime_ce(FFFF_PRIMARY, COMMON_SEC, COMMON_TER)
+        return (ce_len + 1u64).to_i64()
+    }
+    if lookup_han(cp) is .Some(hidx) {
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = pack_runtime_ce(HAN_BASE + hidx, COMMON_SEC, COMMON_TER)
+        return (ce_len + 1u64).to_i64()
+    }
+    if lookup_run(cp) is .Some(pr) {
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = pack_runtime_ce(pr, COMMON_SEC, COMMON_TER)
+        return (ce_len + 1u64).to_i64()
+    }
+    if lookup_single_table(cp) is .Some(packed) {
+        if ce_len >= STACK_CE_CAP { return -1 }
+        ce_buf[ce_len] = unpack_packed_ce(packed)
+        return (ce_len + 1u64).to_i64()
+    }
+    if lookup_multi(cp) is .Some((off, len)) {
+        if ce_len + len > STACK_CE_CAP { return -1 }
+        for k in 0..len {
+            ce_buf[ce_len + k] = pool_ce(off + k)
+        }
+        return (ce_len + len).to_i64()
+    }
+    if lookup_ign(cp) {
+        return ce_len.to_i64()
+    }
+    if ce_len >= STACK_CE_CAP { return -1 }
+    ce_buf[ce_len] = pack_runtime_ce(UNASSIGNED_BASE + cp, COMMON_SEC, COMMON_TER)
+    (ce_len + 1u64).to_i64()
+}
+
+/// Collects collation elements for `seq[0..n]` on a 128-CE stack buffer; returns `-1` on overflow.
+priv fn collect_ces_stack(seq: [u32], n: u64, mut ce_buf: [u64; 128]) -> i64 {
+    let consumed: [bool; 64] = [false; 64]
+    let ce_len: u64 = 0
+    let prev_cp: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0
+
+    while i < n {
+        if consumed[i] {
+            i += 1u64
+            continue
+        }
+        let cp0 = seq[i]
+        // Prefix rules in CLDR root: (004C | 006C) followed by (00B7 | 0387).
+        if (prev_cp == 0x004Cu32 || prev_cp == 0x006Cu32) && (cp0 == 0x00B7u32 || cp0 == 0x0387u32) {
+            if ce_len >= STACK_CE_CAP { return -1 }
+            ce_buf[ce_len] = unpack_packed_ce(PREFIX_MIDDOT_CE)
+            ce_len += 1u64
+            prev_cp = cp0
+            i += 1u64
+            continue
+        }
+
+        if is_contract_starter(cp0) {
+            let m_len: u64 = 1u64
+            let m1: u32 = 0
+            let m2: u32 = 0
+            let best_off: u64 = 0
+            let best_ce_len: u64 = 0
+            let after_contig: u64 = i + 1u64
+
+            // Contiguous 2- and 3-scalar match
+            let j1 = i + 1u64
+            while j1 < n && consumed[j1] { j1 += 1u64 }
+            if j1 < n && lookup_contract2(cp0, seq[j1]) is .Some((off2, len2)) {
+                m_len = 2u64
+                m1 = seq[j1]
+                best_off = off2
+                best_ce_len = len2
+                after_contig = j1 + 1u64
+                let j2 = j1 + 1u64
+                while j2 < n && consumed[j2] { j2 += 1u64 }
+                if j2 < n && lookup_contract3(cp0, m1, seq[j2]) is .Some((off3, len3)) {
+                    m_len = 3u64
+                    m2 = seq[j2]
+                    best_off = off3
+                    best_ce_len = len3
+                    after_contig = j2 + 1u64
+                }
+            }
+
+            // Discontiguous contraction extension across unblocked combining marks (UTS #10 S2.1.1-S2.1.3)
+            if m_len < 3u64 {
+                let last_ccc: u8 = 0u8
+                let k = after_contig
+                while k < n {
+                    if consumed[k] {
+                        k += 1u64
+                        continue
+                    }
+                    let c = seq[k]
+                    let c_ccc = lookup_ccc(c)
+                    if c_ccc == 0u8 { break }
+                    if last_ccc == 0u8 || last_ccc < c_ccc {
+                        if m_len == 1u64 {
+                            if lookup_contract2(cp0, c) is .Some((off2, len2)) {
+                                m_len = 2u64
+                                m1 = c
+                                best_off = off2
+                                best_ce_len = len2
+                                consumed[k] = true
+                                k += 1u64
+                                continue
+                            }
+                        } else if m_len == 2u64 {
+                            if lookup_contract3(cp0, m1, c) is .Some((off3, len3)) {
+                                m_len = 3u64
+                                m2 = c
+                                best_off = off3
+                                best_ce_len = len3
+                                consumed[k] = true
+                                k += 1u64
+                                continue
+                            }
+                        }
+                    }
+                    last_ccc = c_ccc
+                    k += 1u64
+                }
+            }
+
+            if m_len >= 2u64 {
+                if ce_len + best_ce_len > STACK_CE_CAP { return -1 }
+                for ci in 0..best_ce_len {
+                    ce_buf[ce_len + ci] = pool_ce(best_off + ci)
+                }
+                ce_len += best_ce_len
+                prev_cp = if m_len == 3u64 { m2 } else { m1 }
+                i = after_contig
+                continue
+            }
+        }
+
+        let next_len = emit_single_stack(cp0, mut ce_buf, ce_len)
+        if next_len < 0 { return -1 }
+        ce_len = next_len.to_u64()
+        prev_cp = cp0
+        i += 1u64
+    }
+
+    ce_len.to_i64()
+}
+
+/// Compares two CE sequences at primary, secondary, then tertiary level.
+priv fn compare_ce_slices(a: [u64], a_len: u64, b: [u64], b_len: u64) -> Ordering {
+    // Level 1: primary
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a_len || ib < b_len {
+        let pa: u32 = 0
+        while ia < a_len {
+            let p = ce_primary(a[ia])
+            ia += 1u64
+            if p != 0u32 { pa = p; break }
+        }
+        let pb: u32 = 0
+        while ib < b_len {
+            let p = ce_primary(b[ib])
+            ib += 1u64
+            if p != 0u32 { pb = p; break }
+        }
+        if pa != pb { return if pa < pb { .Less } else { .Greater } }
+        if pa == 0u32 { break }
+    }
+
+    // Level 2: secondary
+    ia = 0
+    ib = 0
+    while ia < a_len || ib < b_len {
+        let sa: u16 = 0
+        while ia < a_len {
+            let s = ce_secondary(a[ia])
+            ia += 1u64
+            if s != 0u16 { sa = s; break }
+        }
+        let sb: u16 = 0
+        while ib < b_len {
+            let s = ce_secondary(b[ib])
+            ib += 1u64
+            if s != 0u16 { sb = s; break }
+        }
+        if sa != sb { return if sa < sb { .Less } else { .Greater } }
+        if sa == 0u16 { break }
+    }
+
+    // Level 3: tertiary
+    ia = 0
+    ib = 0
+    while ia < a_len || ib < b_len {
+        let ta: u8 = 0
+        while ia < a_len {
+            let t = ce_tertiary(a[ia])
+            ia += 1u64
+            if t != 0u8 { ta = t; break }
+        }
+        let tb: u8 = 0
+        while ib < b_len {
+            let t = ce_tertiary(b[ib])
+            ib += 1u64
+            if t != 0u8 { tb = t; break }
+        }
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        if ta == 0u8 { break }
+    }
+
+    .Equal
+}
+
+/// Heap fallback for very long non-ASCII names (>64 NFD scalars or >128 CEs).
+priv fn nfd_vec(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let pos: u64 = 0
+    let slen = s.len()
+    let need_sort = false
+    let prev_ccc: u8 = 0
+    let pool: [u8] = NFD_POOL[..]
+
+    while pos < slen {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        let cp: u32 = dec.c + 0u32
+        if cp >= 0xAC00u32 && cp <= 0xD7A3u32 {
+            let s_idx = cp - 0xAC00u32
+            out.push(0x1100u32 + (s_idx / 588u32))
+            out.push(0x1161u32 + ((s_idx % 588u32) / 28u32))
+            let t = s_idx % 28u32
+            if t != 0u32 { out.push(0x11A7u32 + t) }
+            prev_ccc = 0u8
+        } else if cp >= 0x00C0u32 && lookup_nfd(cp) is .Some((pool_idx, n)) {
+            for k in 0..n {
+                let sub = read_u24_le(pool, (pool_idx + k) * 3u64)
+                let c_ccc = lookup_ccc(sub)
+                if c_ccc != 0u8 && prev_ccc > c_ccc { need_sort = true }
+                prev_ccc = c_ccc
+                out.push(sub)
+            }
+        } else {
+            let c_ccc = lookup_ccc(cp)
+            if c_ccc != 0u8 && prev_ccc > c_ccc { need_sort = true }
+            prev_ccc = c_ccc
+            out.push(cp)
+        }
+    }
+    if need_sort {
+        let n = out.len()
+        canonical_order_slice(mut out.items.slice_mut(0u64, n), n)
+    }
+    out
+}
+
+priv fn emit_single_vec(cp: u32, mut out: Vec<u64>) {
+    if cp < 128u32 {
+        let p = ASCII_PRIMARY[cp.to_u64()]
+        if p != 0u16 {
+            out.push(pack_runtime_ce(p.to_u32(), COMMON_SEC, ASCII_TERTIARY[cp.to_u64()]))
+        }
+        return
+    }
+    if cp == 0xFFFDu32 {
+        out.push(pack_runtime_ce(FFFD_PRIMARY, COMMON_SEC, COMMON_TER))
+        return
+    }
+    if cp == 0xFFFFu32 {
+        out.push(pack_runtime_ce(FFFF_PRIMARY, COMMON_SEC, COMMON_TER))
+        return
+    }
+    if lookup_han(cp) is .Some(hidx) {
+        out.push(pack_runtime_ce(HAN_BASE + hidx, COMMON_SEC, COMMON_TER))
+        return
+    }
+    if lookup_run(cp) is .Some(pr) {
+        out.push(pack_runtime_ce(pr, COMMON_SEC, COMMON_TER))
+        return
+    }
+    if lookup_single_table(cp) is .Some(packed) {
+        out.push(unpack_packed_ce(packed))
+        return
+    }
+    if lookup_multi(cp) is .Some((off, len)) {
+        for k in 0..len { out.push(pool_ce(off + k)) }
+        return
+    }
+    if lookup_ign(cp) { return }
+    out.push(pack_runtime_ce(UNASSIGNED_BASE + cp, COMMON_SEC, COMMON_TER))
+}
+
+priv fn collect_ces_vec(seq: [u32]) -> Vec<u64> {
+    let n = seq.len()
+    let consumed: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { consumed.push(false) }
+    let out: Vec<u64> = Vec.with_capacity(n + 8u64)
+    let prev_cp: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0
+
+    while i < n {
+        if consumed[i] {
+            i += 1u64
+            continue
+        }
+        let cp0 = seq[i]
+        if (prev_cp == 0x004Cu32 || prev_cp == 0x006Cu32) && (cp0 == 0x00B7u32 || cp0 == 0x0387u32) {
+            out.push(unpack_packed_ce(PREFIX_MIDDOT_CE))
+            prev_cp = cp0
+            i += 1u64
+            continue
+        }
+        if is_contract_starter(cp0) {
+            let m_len: u64 = 1u64
+            let m1: u32 = 0
+            let m2: u32 = 0
+            let best_off: u64 = 0
+            let best_ce_len: u64 = 0
+            let after_contig: u64 = i + 1u64
+
+            let j1 = i + 1u64
+            while j1 < n && consumed[j1] { j1 += 1u64 }
+            if j1 < n && lookup_contract2(cp0, seq[j1]) is .Some((off2, len2)) {
+                m_len = 2u64
+                m1 = seq[j1]
+                best_off = off2
+                best_ce_len = len2
+                after_contig = j1 + 1u64
+                let j2 = j1 + 1u64
+                while j2 < n && consumed[j2] { j2 += 1u64 }
+                if j2 < n && lookup_contract3(cp0, m1, seq[j2]) is .Some((off3, len3)) {
+                    m_len = 3u64
+                    m2 = seq[j2]
+                    best_off = off3
+                    best_ce_len = len3
+                    after_contig = j2 + 1u64
+                }
+            }
+
+            if m_len < 3u64 {
+                let last_ccc: u8 = 0u8
+                let k = after_contig
+                while k < n {
+                    if consumed[k] {
+                        k += 1u64
+                        continue
+                    }
+                    let c = seq[k]
+                    let c_ccc = lookup_ccc(c)
+                    if c_ccc == 0u8 { break }
+                    if last_ccc == 0u8 || last_ccc < c_ccc {
+                        if m_len == 1u64 {
+                            if lookup_contract2(cp0, c) is .Some((off2, len2)) {
+                                m_len = 2u64
+                                m1 = c
+                                best_off = off2
+                                best_ce_len = len2
+                                consumed[k] = true
+                                k += 1u64
+                                continue
+                            }
+                        } else if m_len == 2u64 {
+                            if lookup_contract3(cp0, m1, c) is .Some((off3, len3)) {
+                                m_len = 3u64
+                                m2 = c
+                                best_off = off3
+                                best_ce_len = len3
+                                consumed[k] = true
+                                k += 1u64
+                                continue
+                            }
+                        }
+                    }
+                    last_ccc = c_ccc
+                    k += 1u64
+                }
+            }
+
+            if m_len >= 2u64 {
+                for ci in 0..best_ce_len { out.push(pool_ce(best_off + ci)) }
+                prev_cp = if m_len == 3u64 { m2 } else { m1 }
+                i = after_contig
+                continue
+            }
+        }
+        emit_single_vec(cp0, mut out)
+        prev_cp = cp0
+        i += 1u64
+    }
+    out
+}
+
+@cold
+priv fn compare_uca_heap(a: str, b: str) -> Ordering {
+    let sa = nfd_vec(a)
+    let sb = nfd_vec(b)
+    let ca = collect_ces_vec(sa.view_of())
+    let cb = collect_ces_vec(sb.view_of())
+    compare_ce_slices(ca.view_of(), ca.len(), cb.view_of(), cb.len())
+}
+
+/// Full Unicode UCA comparison: zero-allocation stack path for ordinary names
+/// (<= 64 NFD scalars, <= 128 CEs), spilling to heap vectors for longer strings.
+priv fn compare_uca_unicode(a: str, b: str) -> Ordering {
+    let na: [u32; 64] = [0u32; 64]
+    let len_a = nfd_into_stack(a, mut na)
+    if len_a < 0 { return compare_uca_heap(a, b) }
+    let nb: [u32; 64] = [0u32; 64]
+    let len_b = nfd_into_stack(b, mut nb)
+    if len_b < 0 { return compare_uca_heap(a, b) }
+
+    let ca: [u64; 128] = [0u64; 128]
+    let ce_a = collect_ces_stack(na[0..len_a.to_u64()], len_a.to_u64(), mut ca)
+    if ce_a < 0 { return compare_uca_heap(a, b) }
+    let cb: [u64; 128] = [0u64; 128]
+    let ce_b = collect_ces_stack(nb[0..len_b.to_u64()], len_b.to_u64(), mut cb)
+    if ce_b < 0 { return compare_uca_heap(a, b) }
+
+    compare_ce_slices(ca[0..ce_a.to_u64()], ce_a.to_u64(), cb[0..ce_b.to_u64()], ce_b.to_u64())
+}

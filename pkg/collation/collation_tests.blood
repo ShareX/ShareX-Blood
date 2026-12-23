@@ -1,0 +1,509 @@
+namespace collation
+
+@derive(std.Json)
+priv struct FixtureName {
+    priv Name: str,
+}
+
+@derive(std.Json)
+priv struct OrderFilesFixture {
+    priv Name: str,
+    priv Files: Vec<FixtureName>,
+}
+
+@derive(std.Json)
+priv struct OrderFoldersFixture {
+    priv Name: str,
+    priv Folders: Vec<FixtureName>,
+}
+
+/// Deterministic Fisher-Yates shuffle (splitmix64) so tests do not depend on wall time.
+@overflow(wrap)
+priv fn shuffle_names(mut names: Vec<str>, seed: u64) {
+    let state = seed
+    let i = names.len()
+    while i > 1u64 {
+        i -= 1u64
+        state += 0x9E37_79B9_7F4A_7C15u64
+        let z = state
+        z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+        z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+        z = z ^ (z >> 31u64)
+        let j = z % (i + 1u64)
+        if i != j {
+            let tmp = names[i].clone()
+            names[i] = names[j].clone()
+            names[j] = move tmp
+        }
+    }
+}
+
+priv fn flip_ord(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+priv fn push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_hex_seq(line: str) -> Option<str> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let toks = line.trim().split(" ")
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() { continue }
+        let cp: u32 = 0
+        for j in 0..t.len() {
+            let ch = t.byte(j)
+            let d: u32 = if ch >= '0' && ch <= '9' {
+                (ch - '0').to_u32()
+            } else if ch >= 'A' && ch <= 'F' {
+                (ch - 'A').to_u32() + 10u32
+            } else {
+                (ch - 'a').to_u32() + 10u32
+            }
+            cp = (cp << 4u32) | d
+        }
+        // Lone UTF-16 surrogates (U+D800..U+DFFF) are not valid UTF-8 scalars.
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return .None }
+        push_utf8(mut out, cp)
+    }
+    .Some(out.to_str()?)
+}
+
+priv fn load_order_files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text("fixtures/folder-indexer/expected/order-names.json")?
+    let doc = std.json.decode<OrderFilesFixture>(raw)?
+    let out: Vec<str> = Vec.with_capacity(doc.Files.len())
+    for i in 0..doc.Files.len() {
+        out.push(doc.Files[i].Name.clone())
+    }
+    out
+}
+
+priv fn load_order_folders() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text("fixtures/folder-indexer/expected/order-folders-names.json")?
+    let doc = std.json.decode<OrderFoldersFixture>(raw)?
+    let out: Vec<str> = Vec.with_capacity(doc.Folders.len())
+    for i in 0..doc.Folders.len() {
+        out.push(doc.Folders[i].Name.clone())
+    }
+    out
+}
+
+test "a name equals itself" {
+    assert compare("a", "a") == .Equal
+    assert compare("", "") == .Equal
+    assert compare("café", "café") == .Equal
+}
+
+test "basic ASCII and Unicode ordering matches ShareX Canary" {
+    assert compare("Apple", "apricot") == .Less
+    assert compare("apricot", "Apple") == .Greater
+    assert compare("data", "Documents") == .Less
+    assert compare("Documents", "data") == .Greater
+    assert compare("_a", "~x") == .Less
+    assert compare("~x", "1") == .Less
+    assert compare("_a", "1") == .Less
+    assert compare("a.txt", "A.txt") == .Less
+    assert compare("A.txt", "a.txt") == .Greater
+    assert compare("a1.txt", "A2.txt") == .Less
+    assert compare("b10.txt", "b2.txt") == .Less
+    assert compare("abc", "abcd") == .Less
+    assert compare("", "a") == .Less
+
+    let names: Vec<str> = [
+        "cafz", "café", "Éclair", "eclair", "ä", "b", "a",
+        "Яблоко", "Арбуз", "日本", "zebra", "_a", "~x", "1",
+        "A.txt", "a.txt", "Documents", "data",
+    ]
+    names.sort_by { a, b => compare(a, b) }
+    let expected: [str; 18] = [
+        "_a", "~x", "1", "a", "ä", "a.txt", "A.txt", "b",
+        "café", "cafz", "data", "Documents", "eclair", "Éclair",
+        "zebra", "Арбуз", "Яблоко", "日本",
+    ]
+    assert names.len() == 18u64
+    for i in 0..18u64 {
+        assert names[i] == expected[i]
+    }
+}
+
+test "canonical equivalence, Hangul, contractions, expansions, and implicit weights" {
+    // Canonical equivalence: collation-equal, total-order tie-broken by UTF-8 bytes
+    let nfc_e = "caf\u{00E9}"
+    let nfd_e = "cafe\u{0301}"
+    assert compare_uca(nfc_e, nfd_e) == .Equal
+    assert compare(nfc_e, nfd_e) == nfc_e.cmp(nfd_e)
+
+    // Combining mark canonical ordering (ccc 220 vs ccc 230)
+    let combo_a = "e\u{0323}\u{0302}"
+    let combo_b = "e\u{0302}\u{0323}"
+    let combo_nfc = "\u{1EC7}"
+    assert compare_uca(combo_a, combo_b) == .Equal
+    assert compare_uca(combo_a, combo_nfc) == .Equal
+
+    // Hangul syllable == Jamo decomposition
+    let ga_syllable = "\u{AC00}"
+    let ga_jamo = "\u{1100}\u{1161}"
+    assert compare_uca(ga_syllable, ga_jamo) == .Equal
+    assert compare("\u{AC00}", "\u{AC01}") == .Less
+    assert compare("\u{AC00}", "\u{D7A3}") == .Less
+
+    // Prefix rule (l + middle dot) and expansions (ae ligature)
+    assert compare("l\u{00B7}", "la") == .Less
+    assert compare("la", "l\u{00B7}") == .Greater
+    assert compare("ae", "\u{00E6}") == .Less
+    assert compare("\u{00E6}", "af") == .Less
+
+    // Implicit weights: core Han < ext Han < unassigned < FFFD < FFFF
+    assert compare("\u{4E00}", "\u{9FFF}") == .Less
+    assert compare("\u{9FFF}", "\u{FA0E}") == .Less
+    assert compare("\u{FA29}", "\u{3400}") == .Less
+    assert compare("\u{4DBF}", "\u{20000}") == .Less
+    assert compare("\u{33479}", "\u{E000}") == .Less
+    assert compare("\u{E000}", "\u{FFFD}") == .Less
+    assert compare("\u{FFFD}", "\u{FFFF}") == .Less
+
+    // Tangut / Nushu / Khitan / Jurchen / Seal < core Han
+    assert compare("\u{17000}", "\u{18800}") == .Less
+    assert compare("\u{18800}", "\u{1B170}") == .Less
+    assert compare("\u{1B170}", "\u{18B00}") == .Less
+    assert compare("\u{18B00}", "\u{18E00}") == .Less
+    assert compare("\u{18E00}", "\u{3D000}") == .Less
+    assert compare("\u{3D000}", "\u{4E00}") == .Less
+}
+
+test "long Unicode strings exercise heap fallback consistently" {
+    let long_a = std.text.repeat("caf\u{00E9}-", 30u64)
+    let long_b = std.text.repeat("cafe\u{0301}-", 30u64)
+    assert compare_uca(long_a, long_b) == .Equal
+    assert compare(long_a, long_b) == long_a.cmp(long_b)
+
+    let long_c = long_a.clone()
+    long_c.push("z")
+    assert compare(long_a, long_c) == .Less
+    assert compare(long_c, long_a) == .Greater
+}
+
+test "ASCII fast path matches full Unicode path on all 128 bytes and mixed strings" {
+    let samples: Vec<str> = [
+        "", " ", "\t", "\n", "\u{0001}", "\u{0000}a", "a\u{0000}", "\u{007F}a",
+        "!", "_", "-", "~", "0", "1", "9", "a", "A", "b", "B", "z", "Z",
+        "Apple", "apricot", "a.txt", "A.txt", "file_01", "file-01", "FILE_01",
+    ]
+    for c in 0..128u32 {
+        let b = std.bytes.Bytes.with_capacity(1)
+        b.push_byte(c.to_u8())
+        let s = b.to_str()?
+        samples.push(move s)
+    }
+    let n = samples.len()
+    assert n == 156u64
+    let pairs: u64 = 0
+    for i in 0..n {
+        let j: u64 = i
+        while j < n {
+            let fast = compare_uca_ascii(samples[i], samples[j])
+            let full = compare_uca_unicode(samples[i], samples[j])
+            assert fast == full
+            pairs += 1u64
+            j += 1u64
+        }
+    }
+    assert pairs == (n * (n + 1u64)) / 2u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_zero_alloc_probe(a: str, b: str) -> Ordering {
+    compare(a, b)
+}
+
+test "comparing ordinary ASCII and Unicode names does not allocate" {
+    assert compare_zero_alloc_probe("Apple.txt", "apricot.txt") == .Less
+    assert compare_zero_alloc_probe("file_10.png", "file_2.png") == .Less
+    assert compare_zero_alloc_probe("caf\u{00E9}.txt", "cafe\u{0301}.txt") == .Greater
+    assert compare_zero_alloc_probe("日本語.png", "Арбуз.png") == .Greater
+    assert compare_zero_alloc_probe("가나다", "나다라") == .Less
+}
+
+test "Canary fixture order (1590 file names) matches byte for byte after shuffling" {
+    provide { std.sys.SystemFs } {
+        let expected = load_order_files()?
+        assert expected.len() == 1590u64
+
+        let shuffled: Vec<str> = Vec.with_capacity(expected.len())
+        for i in 0..expected.len() { shuffled.push(expected[i].clone()) }
+        shuffle_names(mut shuffled, 0x5A17_C011_A710_0001u64)
+        shuffled.sort_by { a, b => compare(a, b) }
+
+        for i in 0..expected.len() {
+            assert shuffled[i] == expected[i]
+        }
+    }
+}
+
+test "Canary fixture order-folders (176 folder names) matches byte for byte after shuffling" {
+    provide { std.sys.SystemFs } {
+        let expected = load_order_folders()?
+        assert expected.len() == 176u64
+
+        let shuffled: Vec<str> = Vec.with_capacity(expected.len())
+        for i in 0..expected.len() { shuffled.push(expected[i].clone()) }
+        shuffle_names(mut shuffled, 0x5A17_C011_A710_0002u64)
+        shuffled.sort_by { a, b => compare(a, b) }
+
+        for i in 0..expected.len() {
+            assert shuffled[i] == expected[i]
+        }
+    }
+}
+
+test "antisymmetry and transitivity over Canary fixture corpora" {
+    provide { std.sys.SystemFs } {
+        // Full all-pairs check on all 176 folder names (176^2 = 30,976 pairs).
+        // Checking compare(s[i], s[j]) == .Less and compare(s[j], s[i]) == .Greater for every
+        // i < j proves irreflexivity, antisymmetry, and transitivity across all 176^3 triples.
+        let folders = load_order_folders()?
+        let nf = folders.len()
+        for i in 0..nf {
+            assert compare(folders[i], folders[i]) == .Equal
+            let j = i + 1u64
+            while j < nf {
+                assert compare(folders[i], folders[j]) == .Less
+                assert compare(folders[j], folders[i]) == .Greater
+                j += 1u64
+            }
+        }
+
+        // Full all-pairs check on a 200-name stratified sample across all 1590 file names
+        // (proving antisymmetry + transitivity across all 200^3 = 8,000,000 triples)
+        // plus reflexivity and adjacent + strided antisymmetry across all 1590 names.
+        let files = load_order_files()?
+        let n = files.len()
+        for i in 0..n {
+            assert compare(files[i], files[i]) == .Equal
+            if i + 1u64 < n {
+                assert compare(files[i], files[i + 1u64]) == .Less
+                assert compare(files[i + 1u64], files[i]) == .Greater
+            }
+            if i + 7u64 < n {
+                assert compare(files[i], files[i + 7u64]) == .Less
+                assert compare(files[i + 7u64], files[i]) == .Greater
+            }
+        }
+        let sample: Vec<str> = Vec.with_capacity(200)
+        for k in 0..200u64 {
+            let idx = (k * (n - 1u64)) / 199u64
+            sample.push(files[idx].clone())
+        }
+        for i in 0..sample.len() {
+            let j = i + 1u64
+            while j < sample.len() {
+                let ab = compare(sample[i], sample[j])
+                let ba = compare(sample[j], sample[i])
+                assert ab == .Less
+                assert ba == flip_ord(ab)
+                j += 1u64
+            }
+        }
+    }
+}
+
+/// 48 evenly spaced vectors from CLDR 49.0.0 CollationTest_CLDR_NON_IGNORABLE_SHORT.txt.
+/// Set `COLLATION_CONFORMANCE_FILE=/path/to/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt` to
+/// also verify all 210,186 lines of the official file.
+priv const CLDR_SAMPLE: [str; 48] = [
+    "0338 0334",
+    "1D243 003F",
+    "11663 0021",
+    "2270 0041",
+    "1CCAA 0041",
+    "265C 0021",
+    "2B1F 0021",
+    "1CFAD 0061",
+    "1FA3B 003F",
+    "1F946 0041",
+    "1F867 0021",
+    "0E51 0021",
+    "1BB5 0021",
+    "10169 0021",
+    "05B8 0061",
+    "010F 0041",
+    "1D43F 0061",
+    "1F18D 0062",
+    "03B1 0334 0314 0342",
+    "2CEE 0021",
+    "10ED 0041",
+    "1EEA8 0062",
+    "1270 0021",
+    "0C63 0061",
+    "113A8 003F",
+    "10A11 0062",
+    "0EC2 0001 0EA2 0061",
+    "1C14 003F",
+    "1998 003F",
+    "AB85 0041",
+    "18E8 0061",
+    "168D2 0062",
+    "3269 0021",
+    "30F7 003F",
+    "A1F3 003F",
+    "118CF 0062",
+    "10551 0021",
+    "106F9 0041",
+    "12072 0021",
+    "124D6 0061",
+    "13310 0062",
+    "136BF 003F",
+    "13A3D 0041",
+    "13DBC 0021",
+    "1413A 0061",
+    "1447D 0062",
+    "2F8A8 0021",
+    "FFFF 0062",
+]
+
+test "CLDR 49.0.0 root collation conformance sample (and optional full file)" {
+    let .Some(prev) = parse_hex_seq(CLDR_SAMPLE[0u64])? else { assert false; return }
+    let checked_sample: u64 = 1u64
+    for i in 1..48u64 {
+        let .Some(curr) = parse_hex_seq(CLDR_SAMPLE[i])? else { assert false; return }
+        assert compare_uca(prev, curr) != .Greater
+        prev = move curr
+        checked_sample += 1u64
+    }
+    assert checked_sample == 48u64
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if std.sys.Env.var("COLLATION_CONFORMANCE_FILE") is .Some(path) {
+            let text = std.sys.Fs.read_text(path)?
+            let lines = text.lines()
+            let has_prev = false
+            let last = ""
+            let checked: u64 = 0
+            let skipped_surrogates: u64 = 0
+            for i in 0..lines.len() {
+                let line = lines[i]
+                let hash = line.find("#") catch { NotFound { .. } => line.len() }
+                let body = line[0..hash].trim()
+                if body.is_empty() { continue }
+                let .Some(curr) = parse_hex_seq(body)? else {
+                    skipped_surrogates += 1u64
+                    continue
+                }
+                if has_prev {
+                    assert compare_uca(last, curr) != .Greater
+                }
+                last = move curr
+                has_prev = true
+                checked += 1u64
+            }
+            assert checked == 210156u64
+            assert skipped_surrogates == 30u64
+            let msg = std.bytes.Bytes.new()
+            msg.push_str("conformance_checked=")
+            msg.push_u64(checked)
+            msg.push_str(" skipped_surrogates=")
+            msg.push_u64(skipped_surrogates)
+            msg.push_str("\n")
+            std.sys.Stdio.write_out(msg.view_of())?
+        }
+    }
+}
+
+test "benchmark sorting 100000 names when COLLATION_BENCH is set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let run_full = std.sys.Env.var("COLLATION_BENCH") is .Some(_)
+        let count: u64 = if run_full { 100000u64 } else { 64u64 }
+        let base_files = load_order_files()?
+
+        // 1. Mixed realistic corpus (90% ASCII file names, 10% diverse Unicode fixture names)
+        let mixed: Vec<str> = Vec.with_capacity(count)
+        for i in 0..count {
+            if (i % 10u64) == 0u64 {
+                let s = base_files[i % base_files.len()].clone()
+                let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+                b.push_str(s)
+                b.push_byte('_')
+                b.push_u64(i)
+                mixed.push(b.to_str()?)
+            } else {
+                let b = std.bytes.Bytes.with_capacity(24)
+                let prefix = if (i & 1u64) == 0u64 { "Screenshot_" } else { "document_" }
+                b.push_str(prefix)
+                b.push_u64((i * 2654435761u64) % 1000000u64)
+                b.push_str(".png")
+                mixed.push(b.to_str()?)
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        mixed.sort_by { a, b => compare(a, b) }
+        let t1 = std.sys.Clock.now()
+        let mixed_ms = (t1 - t0) / 1_000_000u64
+
+        // 2. Pure ASCII corpus
+        let ascii: Vec<str> = Vec.with_capacity(count)
+        for i in 0..count {
+            let b = std.bytes.Bytes.with_capacity(24)
+            let prefix = if (i & 1u64) == 0u64 { "Capture_" } else { "archive_" }
+            b.push_str(prefix)
+            b.push_u64((i * 2654435761u64) % 1000000u64)
+            b.push_str(".txt")
+            ascii.push(b.to_str()?)
+        }
+        let t2 = std.sys.Clock.now()
+        ascii.sort_by { a, b => compare(a, b) }
+        let t3 = std.sys.Clock.now()
+        let ascii_ms = (t3 - t2) / 1_000_000u64
+
+        // 3. 100% Unicode fixture corpus
+        let uni: Vec<str> = Vec.with_capacity(count)
+        for i in 0..count {
+            let s = base_files[(i * 7919u64) % base_files.len()].clone()
+            let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+            b.push_str(s)
+            b.push_byte('_')
+            b.push_u64(i % 1000u64)
+            uni.push(b.to_str()?)
+        }
+        let t4 = std.sys.Clock.now()
+        uni.sort_by { a, b => compare(a, b) }
+        let t5 = std.sys.Clock.now()
+        let uni_ms = (t5 - t4) / 1_000_000u64
+
+        assert compare(mixed[0u64], mixed[count - 1u64]) == .Less
+        assert compare(ascii[0u64], ascii[count - 1u64]) == .Less
+        assert compare(uni[0u64], uni[count - 1u64]) == .Less
+
+        if run_full {
+            let report = std.bytes.Bytes.new()
+            report.push_str("bench_100k_ascii_ms=")
+            report.push_u64(ascii_ms)
+            report.push_str(" bench_100k_mixed_ms=")
+            report.push_u64(mixed_ms)
+            report.push_str(" bench_100k_unicode_ms=")
+            report.push_u64(uni_ms)
+            report.push_str("\n")
+            std.sys.Stdio.write_out(report.view_of())?
+        }
+    }
+}
