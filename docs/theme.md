@@ -1,6 +1,6 @@
 # ShareX Blood visual theme: Blood Sheet
 
-Status: design spec (ready for `pkg/blood_sheet`)
+Status: in use. `pkg/blood_sheet` implements it for every window.
 
 A blood-inspired visual theme for ShareX Blood desktop windows, built for long reading sessions and crisp hierarchy. It uses a quiet monochrome grid punctuated by Blood crimson, parchment sand numerals, and warm stone labels.
 
@@ -81,7 +81,7 @@ Accessibility rules to preserve in code:
 
 - **Grid:** 1 pt `rule` hairlines separate title strip, left rail, tree pane, source pane, and footer. No floating cards, drop shadows, or nested boxes.
 - **Window:** `960 × 680` default (must stay usable down to `740 × 540` by collapsing the source pane behind a `Tree | Source` tab toggle when narrow).
-- **Heights:** Title strip `44`, pane header `36`, footer bar `56`, fields and buttons `32` (`28` compact in footer), segmented track `30`, option row `28`, tree row `26`, switch `34 × 20` (16 pt knob, 2 pt inset).
+- **Heights:** Title strip `44`, pane header `34`, footer bar `56`, fields and buttons `30` (`28` compact in footer), segmented track `28`, option row `26`, tree row `25`, switch `34 × 18` (14 pt knob, 2 pt inset).
 - **Rail:** `300 pt` wide on default window, `16 pt` padding, `18 pt` gap between sections, `8 pt` below section header.
 - **Radii:** `0` for panes and window regions, `2 pt` for the primary stamp, `3 pt` for fields, ghost buttons, and segmented control (`2 pt` inner segment), `10 pt` for switches.
 - **Identity accents (the only flair):**
@@ -95,14 +95,14 @@ Accessibility rules to preserve in code:
 
 | Control | Default | Hover | Active / On | Focus | Disabled |
 |---|---|---|---|---|---|
-| Ghost button | Transparent bg, `rule` 1 pt border, `text` | `s2` bg, `rule_strong` border | `s3` bg, `ink` | `red` 1.5 pt border | Transparent, `rule` border, `faint` |
-| Stamp button | `stamp_bg` fill, `stamp_ink` | `stamp_hover` fill | `red` fill (momentary press) | `ink` 1 pt outer cue or `red_deep` border | `s3` fill, `faint` text |
-| Text / path field | `s1` bg, `rule` border, `text` | `rule_strong` border | — | `red` 1.5 pt border | `s1` bg, `rule` border, `faint` |
-| Segmented item | Transparent, `quiet` | `text` | `s3` bg, `ink` semibold, 2 pt bottom `red` bar | `red` 1.5 pt border | `faint` |
-| Switch | `s3` track, `knob` left | `rule_strong` track | `red` track, `knob` right | `red` 1.5 pt border | `s2` track, muted `knob` |
-| Tab (`Dark` / `Light`) | Transparent, `faint` | `text` | `ink`, 2 pt bottom `red` underline | `red` 1.5 pt border | — |
-| Tree row | Transparent | `s2` bg | `burgundy` bg, 2 pt left `red` bar, `ink` name | `red` 1.5 pt border | — |
-| Unreadable row | Transparent, `danger_text` name, `quiet` `"unreadable"` | `s2` bg | `burgundy` bg, 2 pt left `red` bar | `red` 1.5 pt border | — |
+| Ghost button | Transparent bg, `rule` 1 pt border, `text` | `s2` bg, `rule_strong` border | `s3` bg, `ink` | `red` 1.5 pt ring | Transparent, `rule` border, `faint` |
+| Stamp button | `stamp_bg` fill, `stamp_ink` | `stamp_hover` fill | `red` fill (momentary press) | `ink` 1.5 pt ring | `s3` fill, `faint` text |
+| Text / path field | `s1` bg, `rule` border, `text` | `rule_strong` border | - | `red` 1.5 pt ring | `s1` bg, `rule` border, `faint` |
+| Segmented item | Transparent, `quiet` | `s2` bg, `ink` | `s3` bg, `ink` semibold, 2 pt bottom `red` bar | `red` 1.5 pt ring | `faint` |
+| Switch | `s3` track, `knob` left | `s2` row, `rule_strong` track when off | `red` track, `knob` right | `red` 1.5 pt ring | `s2` track, muted `knob` |
+| Tab (`Dark` / `Light`) | Transparent, `quiet` | `s2` bg, `ink` | `ink`, 2 pt bottom `red` underline | `red` 1.5 pt ring | - |
+| Tree row | Transparent | `s2` bg | `burgundy` bg, 2 pt left `red` bar, `ink` name | `red` 1.5 pt ring | - |
+| Unreadable row | Transparent, `danger_text` name, `quiet` `"unreadable"` | `s2` bg | `burgundy` bg, 2 pt left `red` bar | `red` 1.5 pt ring | - |
 
 Source syntax mapping (matches `blood-lang.org` `.tk-*` roles):
 
