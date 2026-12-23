@@ -55,6 +55,7 @@ with no big-bang rewrite and no flag day.
 binaries/    one standalone Blood binary per ShareX tool
 contracts/   versioned stdin/stdout contract per binary
 fixtures/    golden input/output captured from ShareX Canary
+docs/        guides, such as checking a port against the original (porting.md)
 ```
 
 ## Licence
