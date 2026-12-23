@@ -1,0 +1,137 @@
+/// The captured Canary runs in `fixtures/hash-checker`.
+namespace hash_checker.digest
+
+priv const CASES: str = "fixtures/hash-checker/cases.json"
+
+@derive(std.Json)
+priv struct FileCase {
+    size: u64
+    hashes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TextCase {
+    text: str
+    hashes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ComparisonCase {
+    result: str
+    target: str
+    outcome: str
+}
+
+@derive(Copy, std.Json)
+priv struct PercentCase {
+    read: u64
+    len: u64
+    percent: f64
+}
+
+@derive(std.Json)
+priv struct RunCase {
+    name: str
+    file: str
+    @std.Json(rename: "cancelAfter")
+    cancel_after: Option<u64> = .None
+    outcome: str
+    @std.Json(rename: "lastReport")
+    last_report: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct Cases {
+    algorithms: Vec<str>
+    @std.Json(rename: "default")
+    fallback: str
+    files: Vec<FileCase>
+    texts: Vec<TextCase>
+    comparisons: Vec<ComparisonCase>
+    percentages: Vec<PercentCase>
+    runs: Vec<RunCase>
+}
+
+priv fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text_os(std.path.OsPath.from_str(CASES))?
+    std.json.decode<Cases>(text)?
+}
+
+priv fn pattern(size: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new()
+    for i in 0..size { data.push((i % 251).to_u8()) }
+    data
+}
+
+priv fn outcome_word(outcome: Comparison) -> str {
+    match outcome {
+        .Nothing => "none",
+        .Match => "match",
+        .Differ => "differ",
+    }
+}
+
+test "names, text hashes, comparisons and percentages are Canary's" {
+    provide { std.sys.SystemFs } {
+        let c = cases()?
+        assert c.algorithms.len() == 6
+        assert c.fallback == "SHA-256"
+        for i in 0..6u64 { assert c.algorithms[i] == name(ALL[i]) }
+        assert c.texts.len() == 14
+        for t in 0..c.texts.len() {
+            for i in 0..6u64 { assert hash_text(c.texts[t].text, ALL[i]) == c.texts[t].hashes[i] }
+        }
+        assert c.comparisons.len() == 18
+        for i in 0..c.comparisons.len() {
+            assert outcome_word(compare(c.comparisons[i].result, c.comparisons[i].target)) == c.comparisons[i].outcome
+        }
+        for i in 0..c.percentages.len() {
+            assert percentage(c.percentages[i].read, c.percentages[i].len) == c.percentages[i].percent
+        }
+    }
+}
+
+test "file hashes around the chunk sizes are Canary's" {
+    let c: Cases = provide { std.sys.SystemFs } { cases()? }
+    assert c.files.len() == 22
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/t")?
+        let path = std.path.OsPath.from_str("/t/data")
+        for f in 0..c.files.len() {
+            std.sys.Fs.write_os(path, pattern(c.files[f].size))?
+            for i in 0..6u64 {
+                let got = hash_file(path, ALL[i], |_| (), || false)? ?? ""
+                assert got == c.files[f].hashes[i]
+            }
+        }
+    }
+}
+
+test "cancel, empty and missing files end as Canary's do" {
+    let c: Cases = provide { std.sys.SystemFs } { cases()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/t/cancel.bin"), pattern(200000))?
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/t/0.bin"), Vec.new())?
+        assert c.runs.len() == 6
+        for i in 0..c.runs.len() {
+            let run: RunCase = c.runs[i]
+            let polls = 0u64
+            let reports: Vec<f64> = Vec.new()
+            let limit: u64 = run.cancel_after ?? 1000000
+            let outcome: str = try {
+                let answer = hash_file(std.path.OsPath.from_str("/t/${run.file}"), .Sha256, |value| reports.push(value), || {
+                    let n = polls
+                    polls += 1
+                    n >= limit
+                })?
+                if answer is .Some(_) { "hash" } else { "cancelled" }
+            } catch {
+                std.sys.IoError { .. } => "error",
+            }
+            assert outcome == run.outcome
+            let last: Option<f64> = if reports.len() == 0 { .None } else { .Some(reports[reports.len() - 1]) }
+            assert (last ?? -1.0) == (run.last_report ?? -1.0)
+        }
+    }
+}

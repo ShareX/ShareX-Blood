@@ -1,0 +1,147 @@
+/// The command line. `--print` and `--text` answer on standard output; anything else opens the window.
+namespace hash_checker.cli
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { start: hash_checker.window.Start }
+}
+
+const ABOUT: str = "Hash files and text with CRC-32, MD5 and SHA. Opens a window unless --print, --text or --job is given."
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(positional: true, value_name: "FILE", help: "File to hash")
+    file: Option<cli.RawOperand>,
+    @cli.Command(value_name: "NAME", help: "CRC-32, MD5, SHA-1, SHA-256 (default), SHA-384 or SHA-512")
+    algorithm: Option<str>,
+    @cli.Command(value_name: "HASH", help: "Hash to compare with the result")
+    target: Option<str>,
+    @cli.Command(value_name: "FILE", help: "Second file to compare with the first")
+    compare: Option<std.path.OsPath>,
+    @cli.Command(help: "Print the hash of FILE and do not open a window")
+    print: bool,
+    @cli.Command(value_name: "TEXT", help: "Print the hash of this text")
+    text: Option<str>,
+    @cli.Command(help: "Print uppercase hex")
+    uppercase: bool,
+    @cli.Command(help: "Read a JSON request from standard input and answer on standard output")
+    job: bool,
+}
+
+priv fn spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root("hash-checker", ABOUT.clone())
+    cli.Command.spec<Args>(mut spec, cli.ROOT_CMD)
+    cli.with_version(move spec, hash_checker.VERSION)
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args: Args = try {
+        let matches: cli.Matches = cli.matches_bytes(spec(), raw)?
+        cli.Command.decode<Args>(matches, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => return Next.Exit { code: match kind {
+            .Version => write_out("hash-checker ${hash_checker.VERSION} contract 1\n"),
+            .Help { .. } => write_out(cli.help(spec(), cli.ROOT_CMD, cli.HelpLevel.Long)),
+            .Completion { .. } => write_out(message),
+            .Error { .. } => refuse(message),
+        } },
+    }
+    let file: Option<std.path.OsPath> = match args.file {
+        .Some(operand) => .Some(operand.path.clone()),
+        .None => .None,
+    }
+    let given = args.file is .Some(_) || args.algorithm is .Some(_) || args.target is .Some(_) || args.compare is .Some(_)
+    if args.job {
+        if given || args.print || args.text is .Some(_) || args.uppercase {
+            return .Exit { code: refuse("--job takes its request from standard input and no other arguments") }
+        }
+        return .Exit { code: run_job() }
+    }
+    let algorithm: hash_checker.digest.Algorithm = match args.algorithm {
+        .Some(text) => match hash_checker.digest.parse(text) {
+            .Some(a) => a,
+            .None => return .Exit { code: refuse("unknown algorithm '$text'") },
+        },
+        .None => .Sha256,
+    }
+    let target: str = match args.target {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    if !args.print && args.text is .None {
+        if args.uppercase { return .Exit { code: refuse("--uppercase needs --print or --text") } }
+        return .Window { start: hash_checker.window.Start { file, compare: args.compare.clone(), algorithm, target } }
+    }
+    if args.compare is .Some(_) && args.target is .Some(_) {
+        return .Exit { code: refuse("give --target or --compare, not both") }
+    }
+    let result: str = match args.text {
+        .Some(text) => {
+            if file is .Some(_) || args.compare is .Some(_) {
+                return .Exit { code: refuse("--text takes no file") }
+            }
+            hash_checker.digest.hash_text(text, algorithm)
+        }
+        .None => {
+            let path: std.path.OsPath = match file {
+                .Some(p) => p,
+                .None => return .Exit { code: refuse("--print needs a FILE") },
+            }
+            try { hash_path(path, algorithm)? } catch {
+                std.sys.IoError { kind, .. } => return .Exit { code: unreadable(path, "$kind") },
+            }
+        }
+    }
+    let against: str = match args.compare {
+        .Some(path) => try { hash_path(path, algorithm)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: unreadable(path, "$kind") },
+        },
+        .None => target,
+    }
+    let comparing = args.compare is .Some(_) || args.target is .Some(_)
+    let shown: str = if args.uppercase { std.text.ascii_upper_str(result) } else { result.clone() }
+    let verdict = hash_checker.digest.compare(result, against)
+    let lines: str = if !comparing {
+        "$shown\n"
+    } else {
+        "$shown\n${verdict_word(verdict)}\n"
+    }
+    let wrote = write_out(lines)
+    if wrote != 0 { return .Exit { code: wrote } }
+    .Exit { code: if comparing && !(verdict is .Match) { 3u8 } else { 0u8 } }
+}
+
+priv fn hash_path(path: std.path.OsPath, algorithm: hash_checker.digest.Algorithm) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    hash_checker.digest.hash_file(path, algorithm, |_| (), || false)? ?? ""
+}
+
+/// The word both the command line and `--job` use for a comparison.
+priv fn verdict_word(verdict: hash_checker.digest.Comparison) -> str {
+    match verdict {
+        .Nothing => "none",
+        .Match => "match",
+        .Differ => "differ",
+    }
+}
+
+priv fn unreadable(path: std.path.OsPath, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hash-checker: cannot read '${path.to_str_lossy()}': $why")
+    1u8
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("hash-checker: cannot write: $kind")
+            1u8
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hash-checker: $message")
+    2u8
+}

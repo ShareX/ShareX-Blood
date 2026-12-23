@@ -1,0 +1,100 @@
+namespace hash_checker.digest
+
+test "names, order and parsing" {
+    assert name(ALL[0]) == "CRC-32"
+    assert name(ALL[3]) == "SHA-256"
+    assert parse("sha256") == .Some(Algorithm.Sha256)
+    assert parse("Crc-32") == .Some(Algorithm.Crc32)
+    assert parse("SHA-512") == .Some(Algorithm.Sha512)
+    assert parse("sha3") is .None
+}
+
+test "the streaming MD5 matches std.crypto.md5 however the input is cut" {
+    let data: Vec<u8> = Vec.new()
+    for i in 0..300u64 {
+        data.push((i % 251).to_u8())
+    }
+    let whole: str = std.enc.hex_str(std.crypto.md5(data.view_of()))
+    let cuts: [u64; 7] = [1, 7, 55, 56, 63, 64, 129]
+    for c in 0..7u64 {
+        let h = Md5 {}
+        let at = 0u64
+        while at < 300 {
+            let end = std.num.min<u64>(300, at + cuts[c])
+            h.update(data.view_of()[at..end])
+            at = end
+        }
+        assert std.enc.hex_str(h.finish()) == whole
+    }
+    for n in 0..140u64 {
+        let h = Md5 {}
+        h.update(data.view_of()[0..n])
+        assert std.enc.hex_str(h.finish()) == std.enc.hex_str(std.crypto.md5(data.view_of()[0..n]))
+    }
+}
+
+test "comparison is trimmed, ignores case, and needs both sides" {
+    assert compare("abc123", " ABC123\n") == .Match
+    assert compare("abc123", "\u{a0}abc123\u{3000}") == .Match
+    assert compare("abc123", "abc124") == .Differ
+    assert compare("abc123", "   ") == .Nothing
+    assert compare("", "abc") == .Nothing
+}
+
+test "progress values match Canary" {
+    assert percentage(0, 0) == 100.0
+    assert percentage(50, 200) == 25.0
+    assert percentage(300, 200) == 100.0
+}
+
+priv struct Watch {
+    reports: Vec<f64> = Vec.new()
+}
+
+test "a missing file fails, an empty one hashes, and cancel reports as Canary does" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/t/empty"), std.bytes.of_str(""))?
+        let big: Vec<u8> = Vec.new()
+        for i in 0..200000u64 {
+            big.push('0' + (i % 10).to_u8())
+        }
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/t/big"), big)?
+        let empty = std.path.OsPath.from_str("/t/empty")
+        let path = std.path.OsPath.from_str("/t/big")
+
+        let missing: bool = try {
+            let _ = hash_file(std.path.OsPath.from_str("/t/none"), .Sha256, |_| (), || false)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert missing
+
+        let w = Watch {}
+        let done = hash_file(empty, .Sha256, |p| { w.reports.push(p) }, || false)?
+        assert done == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        assert w.reports.len() == 1 && w.reports[0] == 100.0
+
+        // Cancelled before the start: nothing opened, nothing reported.
+        let before = Watch {}
+        let none = hash_file(std.path.OsPath.from_str("/t/none"), .Md5, |p| { before.reports.push(p) }, || true)?
+        assert none is .None
+        assert before.reports.len() == 0
+
+        // Cancelled mid-read: one report of 0.
+        let mid = Watch {}
+        let asked = 0u64
+        let stopped = hash_file(path, .Md5, |p| { mid.reports.push(p) }, || {
+            asked += 1
+            asked > 2
+        })?
+        assert stopped is .None
+        assert mid.reports.len() == 1 && mid.reports[0] == 0.0
+
+        for i in 0..6u64 {
+            let got = hash_file(path, ALL[i], |_| (), || false)?
+            assert got == .Some(hash_text(std.text.from_utf8_lossy(big.view_of()), ALL[i]))
+        }
+    }
+}

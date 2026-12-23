@@ -1,0 +1,143 @@
+/// The window's entry point and `ui.app.Runner` loop. One window per personal folder is not needed:
+/// Hash Checker keeps no settings, so any number of windows may run.
+namespace hash_checker.window
+
+/// Opens the window and returns the exit code once it is closed.
+pub fn run(move start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let rt = Runtime { state: new_state(home_dir()) }
+    rt.pending_check = prefill(mut rt.state, move start)
+    let code = event_loop(mut rt)
+    close_runtime(move rt)
+    code
+}
+
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        // A file named on the command line is checked at once.
+        if rt.pending_check { r.sh.at("first-check", 0u64, .Check) }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                std.sys.Stdio.eprintln("hash-checker: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.viewport_w = info.w
+            rt.state.viewport_h = info.h
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    // A message handled before drawing holds the drawing step back; run it now and redeclare next turn.
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) {
+                            pump = move step
+                            continue
+                        }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg, handle, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    // Must be answered: an unanswered change is queued again forever and nothing is ever drawn.
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Fills the fields from the command line. True when a check should start at once.
+pub fn prefill(mut s: State, move start: Start) -> bool needs { std.sys.Fs } {
+    let Start { file, compare, algorithm, target } = start
+    s.algorithm = algorithm
+    if compare is .Some(path) {
+        s.compare_two = true
+        set_path(mut s, .Second, path)
+    } else {
+        s.target.set(target)
+    }
+    if file is .Some(path) { set_path(mut s, .First, path) }
+    can_check(s)
+}
+
+priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: blood_sheet.host_theme(state.theme)
+        capacity: 4096u64
+    }
+    sh.window_with(ui.app.MAIN, TITLE, spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h })
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    if msg is .Check { rt.pending_check = false }
+    match msg {
+        .CopyResult => {
+            if rt.state.result.len > 0 && !ui.engine.host_clipboard_write(host_handle, rt.state.result) {
+                rt.state.status = "Could not copy to the clipboard."
+            }
+        }
+        .PasteTarget => {
+            if !(rt.state.source == .Files && rt.state.compare_two) {
+                if ui.engine.host_clipboard_read(host_handle) is .Some(text) {
+                    rt.state.target.set(hash_checker.digest.trim_space(text))
+                }
+            }
+        }
+        _ => {
+            if apply(mut rt, move msg) {
+                cmds.after(std.time.Duration { ns: 1_000_000i64 }, .Tick { gen: rt.gen })
+            }
+        }
+    }
+}

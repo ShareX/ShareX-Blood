@@ -1,0 +1,316 @@
+/// The window's messages against an in-memory disk, and drawing every state without a display.
+namespace hash_checker.window
+
+priv const ABC: str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+
+priv fn plant() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/t/sub")?
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/t/abc"), std.bytes.of_str("abc"))?
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/t/other"), std.bytes.of_str("other"))?
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/t/.hidden"), Vec.new())?
+}
+
+priv fn fresh() -> Runtime {
+    Runtime { state: new_state(std.path.OsPath.from_str("/t")) }
+}
+
+priv fn finish(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    while apply(mut rt, .Tick { gen: rt.gen }) {}
+}
+
+priv fn draw(mut s: State, w: f32, h: f32, theme: blood_sheet.ThemeMode) {
+    s.theme = theme
+    s.viewport_w = w
+    s.viewport_h = h
+    let scene = ui.Scene.open<Msg>(4096u64, w, h)
+    let v = scene.slab.v
+    v.begin()
+    draw_window(s, mut v)
+    v.finish_build()
+    assert v.decl.len() > 0u64
+    let laid = ui.engine.Laid.new(4096u64)
+    ui.engine.place(v.decl, w, h, ui.OutlineText {}, mut laid)
+    assert laid.target.len() == v.decl.len()
+}
+
+priv fn draw_all(mut s: State) {
+    draw(mut s, DEFAULT_W, DEFAULT_H, .Dark)
+    draw(mut s, MIN_W, MIN_H, .Light)
+}
+
+test "Check hashes the file and compares it with the pasted hash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        assert !can_check(rt.state)
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        assert can_check(rt.state)
+        rt.state.target.set("  ${std.text.ascii_lower_str(ABC)} ")
+        assert apply(mut rt, .Check)
+        assert rt.state.working
+        assert !can_check(rt.state)
+        draw_all(mut rt.state)
+        finish(mut rt)
+        assert !rt.state.working
+        assert rt.state.result == ABC
+        assert rt.state.percent == 100.0
+        assert progress_text(rt.state) == "100%"
+        assert verdict(rt.state) is .Match
+        draw_all(mut rt.state)
+        rt.state.target.set("00")
+        assert verdict(rt.state) is .Differ
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, .SetAlgorithm { algorithm: .Sha512 })
+        assert rt.state.result == ""
+        assert apply(mut rt, .Check)
+        finish(mut rt)
+        assert rt.state.result.len == 128
+        draw_all(mut rt.state)
+        close_runtime(move rt)
+    }
+}
+
+test "comparing two files fills the second hash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        let _ = apply(mut rt, .ToggleCompare)
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        assert !can_check(rt.state)
+        set_path(mut rt.state, .Second, std.path.OsPath.from_str("/t/abc"))
+        assert apply(mut rt, .Check)
+        finish(mut rt)
+        assert rt.state.result == ABC
+        assert rt.state.target.value == ABC
+        assert verdict(rt.state) is .Match
+        set_path(mut rt.state, .Second, std.path.OsPath.from_str("/t/other"))
+        assert apply(mut rt, .Check)
+        finish(mut rt)
+        assert verdict(rt.state) is .Differ
+        draw_all(mut rt.state)
+        close_runtime(move rt)
+    }
+}
+
+test "choosing another file clears the old result, and the hint says what is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        assert check_hint(rt.state) == "Choose a file first."
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        assert check_hint(rt.state) == ""
+        rt.state.target.set(ABC)
+        assert apply(mut rt, .Check)
+        finish(mut rt)
+        assert verdict(rt.state) is .Match
+        let _ = apply(mut rt, drop_of(.First, "file:///t/other\r\n"))
+        assert rt.state.result == ""
+        assert verdict(rt.state) is .Nothing
+        assert rt.state.target.value == ABC
+        let _ = apply(mut rt, .ToggleCompare)
+        assert check_hint(rt.state) == "Choose the second file."
+        set_path(mut rt.state, .Second, std.path.OsPath.from_str("/t/nope"))
+        assert check_hint(rt.state) == "Second file not found."
+        draw_all(mut rt.state)
+        close_runtime(move rt)
+    }
+}
+
+test "Stop cancels, later ticks do nothing, and a vanished file is reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        assert apply(mut rt, .Check)
+        let old = rt.gen
+        let _ = apply(mut rt, .Stop)
+        assert !rt.state.working
+        assert rt.state.status == CANCELLED
+        assert progress_text(rt.state) == CANCELLED
+        assert !apply(mut rt, .Tick { gen: old })
+        assert rt.state.result == ""
+        draw_all(mut rt.state)
+        assert apply(mut rt, .Check)
+        close_runtime(move rt)
+
+        let gone = fresh()
+        set_path(mut gone.state, .First, std.path.OsPath.from_str("/t/nope"))
+        assert !can_check(gone.state)
+        assert !apply(mut gone, .Check)
+        draw_all(mut gone.state)
+        close_runtime(move gone)
+    }
+}
+
+test "text is hashed as it is typed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let rt = fresh()
+        let _ = apply(mut rt, .SetSource { source: .Text })
+        draw_all(mut rt.state)
+        rt.state.text.set("abc")
+        hash_text_field(mut rt.state)
+        assert rt.state.result == ABC
+        assert !can_check(rt.state)
+        draw_all(mut rt.state)
+        close_runtime(move rt)
+    }
+}
+
+test "the command line fills the window" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        assert prefill(mut rt.state, Start {
+            file: .Some(std.path.OsPath.from_str("/t/abc")),
+            compare: .None,
+            algorithm: .Md5,
+            target: "abc",
+        })
+        assert rt.state.algorithm == .Md5
+        assert rt.state.target.value == "abc"
+        close_runtime(move rt)
+    }
+}
+
+test "the file browser lists, hides, opens folders and takes a file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        let _ = apply(mut rt, .Browse { slot: .First })
+        assert rt.state.browser.open
+        assert rt.state.browser.entries.len() == 3
+        assert rt.state.browser.entries[0].name_display == "sub"
+        assert rt.state.browser.entries[1].name_display == "abc"
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, .BrowserToggleHidden)
+        assert rt.state.browser.entries.len() == 4
+        let _ = apply(mut rt, .BrowserActivate)
+        assert rt.state.browser.dir.to_str_lossy() == "/t/sub"
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, .BrowserParent)
+        let _ = apply(mut rt, .BrowserToggleHidden)
+        let _ = apply(mut rt, .BrowserMove { delta: 1i64 })
+        let _ = apply(mut rt, .BrowserSelect { row: 1u64 })
+        assert !rt.state.browser.open
+        assert rt.state.first.field.value == "/t/abc"
+        assert can_check(rt.state)
+        close_runtime(move rt)
+    }
+}
+
+priv fn drop_of(slot: Slot, uris: str) -> Msg {
+    .Dropped { slot, uris: uris.clone() }
+}
+
+test "a dropped file fills the slot it was dropped on; several take the first real file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        let _ = apply(mut rt, .ToggleCompare)
+        let _ = apply(mut rt, .DragOver { slot: .Some(.Second) })
+        assert rt.state.drag_over is .Some(at) && at == .Second
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, drop_of(.Second, "file:///t/other\r\n"))
+        assert rt.state.drag_over is .None
+        assert rt.state.second.field.value == "/t/other"
+        assert rt.state.first.field.value == ""
+        let _ = apply(mut rt, drop_of(.First, "file:///t/sub\r\nfile:///t/gone\r\nfile:///t/abc\r\nfile:///t/other\r\n"))
+        assert rt.state.first.field.value == "/t/abc"
+        assert rt.state.second.field.value == "/t/other"
+        assert can_check(rt.state)
+        assert !rt.state.working
+        close_runtime(move rt)
+    }
+}
+
+test "a folder, a missing file or a web address changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        let _ = apply(mut rt, drop_of(.First, "file:///t/sub\r\n"))
+        let _ = apply(mut rt, drop_of(.First, "file:///t/gone\r\n"))
+        let _ = apply(mut rt, drop_of(.First, "https://example.test/abc\r\n"))
+        assert rt.state.first.field.value == "/t/abc"
+        assert can_check(rt.state)
+        close_runtime(move rt)
+    }
+}
+
+test "drops are ignored while hashing, on the Text tab and under the file list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        plant()?
+        let rt = fresh()
+        set_path(mut rt.state, .First, std.path.OsPath.from_str("/t/abc"))
+        assert apply(mut rt, .Check)
+        let _ = apply(mut rt, .DragOver { slot: .Some(.First) })
+        assert rt.state.drag_over is .None
+        let _ = apply(mut rt, drop_of(.First, "file:///t/other\r\n"))
+        assert rt.state.first.field.value == "/t/abc"
+        finish(mut rt)
+        assert rt.state.result == ABC
+        let _ = apply(mut rt, .SetSource { source: .Text })
+        let _ = apply(mut rt, drop_of(.First, "file:///t/other\r\n"))
+        assert rt.state.first.field.value == "/t/abc"
+        let _ = apply(mut rt, .SetSource { source: .Files })
+        let _ = apply(mut rt, .Browse { slot: .First })
+        let _ = apply(mut rt, drop_of(.First, "file:///t/other\r\n"))
+        assert rt.state.first.field.value == "/t/abc"
+        close_runtime(move rt)
+    }
+}
+
+priv struct DragProbe {
+    state: State
+    got: Vec<Msg> = Vec.new()
+}
+
+priv fn probe_draw(p: DragProbe, mut v: ui.View<Msg>) {
+    draw_window(p.state, mut v)
+}
+
+priv fn probe_on(mut p: DragProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.got.push(move msg)
+    cmds
+}
+
+test "a drag over the drawn window names the row under it" {
+    let sh = ui.Window.headless(.Dark)
+    let app = DragProbe { state: new_state(std.path.OsPath.from_str("/t")) }
+    app.state.compare_two = true
+    let w = ui.Scene.open<Msg>(4096u64, DEFAULT_W, DEFAULT_H)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+
+    // Down the middle of the window: everything is the first file except the second file's row.
+    let first: u64 = 0
+    let second: u64 = 0
+    let second_y: f32 = 0.0
+    let y: f32 = 4.0
+    while y < DEFAULT_H {
+        app.state.drag_over = .None
+        app.got.clear()
+        w.input_with(mut app, .FileHover { x: 300.0, y }, probe_draw, probe_on)
+        for msg in app.got {
+            if msg is .DragOver { slot } && slot is .Some(at) {
+                if at == .Second {
+                    second += 1
+                    second_y = y
+                } else {
+                    first += 1
+                }
+            }
+        }
+        y += 4.0
+    }
+    assert first > 0u64
+    assert second > 0u64 && second < 12u64
+
+    app.got.clear()
+    w.input_with(mut app, .FileDrop { x: 300.0, y: second_y, uris: "file:///t/abc" }, probe_draw, probe_on)
+    let dropped = false
+    for msg in app.got {
+        if msg is .Dropped { slot, .. } { dropped = slot == .Second }
+    }
+    assert dropped
+}

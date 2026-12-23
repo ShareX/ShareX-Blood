@@ -1,0 +1,124 @@
+/// `--job`: one JSON request on standard input, one JSON answer on standard output (contract 1).
+namespace hash_checker.cli
+
+const CONTRACT: u32 = 1
+const MAX_REQUEST: u64 = 16777216
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Algorithm")
+    algorithm: str = "SHA-256"
+    /// Exactly one of `Path` and `Text`.
+    @std.Json(rename: "Path")
+    path: Option<str> = .None
+    @std.Json(rename: "Text")
+    text: Option<str> = .None
+    /// At most one of `Target` and `ComparePath`.
+    @std.Json(rename: "Target")
+    target: Option<str> = .None
+    @std.Json(rename: "ComparePath")
+    compare_path: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Done {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Algorithm")
+    algorithm: str
+    @std.Json(rename: "Hash")
+    hash: str
+    @std.Json(rename: "CompareHash", omit_empty)
+    compare_hash: str
+    @std.Json(rename: "Comparison")
+    comparison: str
+}
+
+@derive(std.Json)
+priv struct Failure {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct Failed {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Error")
+    error: Failure
+}
+
+priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return failed(2, "bad-request", "The request could not be read"),
+    }
+    answer_request(raw.view_of())
+}
+
+priv fn answer_request(raw: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    // The contract number is read first, so a newer request is named as such.
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let number = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if number != "$CONTRACT" {
+            return failed(2, "unsupported-contract", "This program speaks contract $CONTRACT")
+        }
+    } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request is not a JSON object"),
+        std.NotFound { .. } => return failed(2, "bad-request", "The request has no Contract"),
+    }
+    let request: Request = try { std.json.decode_bytes<Request>(raw)? } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request has a missing, unknown or mistyped field"),
+    }
+    let algorithm: hash_checker.digest.Algorithm = match hash_checker.digest.parse(request.algorithm) {
+        .Some(a) => a,
+        .None => return failed(2, "bad-request", "Unknown Algorithm"),
+    }
+    if (request.path is .Some(_)) == (request.text is .Some(_)) {
+        return failed(2, "bad-request", "Give exactly one of Path and Text")
+    }
+    if request.target is .Some(_) && request.compare_path is .Some(_) {
+        return failed(2, "bad-request", "Give Target or ComparePath, not both")
+    }
+    let hash: str = match request.text {
+        .Some(text) => hash_checker.digest.hash_text(text, algorithm),
+        .None => {
+            let path = std.path.OsPath.from_str(request.path.clone() ?? "")
+            try { hash_path(path, algorithm)? } catch {
+                std.sys.IoError { kind, .. } => return failed(1, "read-failed", "Could not read '${request.path.clone() ?? ""}': $kind"),
+            }
+        }
+    }
+    let compare_hash: str = match request.compare_path {
+        .Some(path) => try { hash_path(std.path.OsPath.from_str(path), algorithm)? } catch {
+            std.sys.IoError { kind, .. } => return failed(1, "read-failed", "Could not read '$path': $kind"),
+        },
+        .None => "",
+    }
+    let against: str = if compare_hash.len > 0 { compare_hash.clone() } else { request.target.clone() ?? "" }
+    let answer = std.json.encode<Done>(Done {
+        contract: CONTRACT,
+        ok: true,
+        algorithm: hash_checker.digest.name(algorithm).clone(),
+        hash: hash.clone(),
+        compare_hash,
+        comparison: verdict_word(hash_checker.digest.compare(hash, against)).clone(),
+    })
+    write_out("$answer\n")
+}
+
+priv fn failed(exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hash-checker: $message")
+    let answer = std.json.encode<Failed>(Failed { contract: CONTRACT, ok: false, error: Failure { code: code.clone(), message: message.clone() } })
+    let _ = write_out("$answer\n")
+    exit
+}

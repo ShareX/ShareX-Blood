@@ -1,0 +1,301 @@
+/// The window's work: what a message does, and hashing in short slices between frames.
+namespace hash_checker.window
+
+/// How long one slice hashes before the window gets to draw again.
+pub const SLICE_NS: u64 = 10_000_000
+
+/// The hashing under way: the first file, then the second when two are compared.
+pub struct Job {
+    priv run: Option<hash_checker.digest.FileRun>
+    priv slot: Slot
+    priv second: Option<std.path.OsPath>
+    priv last_report: u64
+}
+
+pub struct Runtime {
+    state: State
+    job: Option<Job> = .None
+    /// Ticks of an older generation are ignored.
+    gen: u64 = 0
+    /// The command line named a file that has not been checked yet.
+    pending_check: bool = false
+}
+
+pub fn drop_job(mut rt: Runtime) needs { std.sys.Fs } {
+    rt.gen += 1
+    rt.state.working = false
+    put_job(mut rt, .None)
+}
+
+/// Ends the runtime, closing a file still being hashed.
+pub fn close_runtime(move rt: Runtime) needs { std.sys.Fs } {
+    drop_job(mut rt)
+    let Runtime { job, .. } = rt
+    if move job is .Some(left) {
+        let Job { run, .. } = left
+        if move run is .Some(r) { r.close() }
+    }
+}
+
+/// Stores `next`, closing the file of whatever job it replaces.
+priv fn put_job(mut rt: Runtime, move next: Option<Job>) needs { std.sys.Fs } {
+    let old = next
+    std.mem.swap(mut rt.job, mut old)
+    if move old is .Some(job) {
+        let Job { run, .. } = job
+        if move run is .Some(r) { r.close() }
+    }
+}
+
+/// Applies a message. True when another `Tick` of `rt.gen` is wanted.
+pub fn apply(mut rt: Runtime, move msg: Msg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match move msg {
+        .ToggleTheme { mode } => { rt.state.theme = mode }
+        .Resize { w, h } => {
+            if w > 0.0 { rt.state.viewport_w = w }
+            if h > 0.0 { rt.state.viewport_h = h }
+        }
+        .SetSource { source } => {
+            if !rt.state.working && rt.state.source != source {
+                rt.state.source = source
+                rt.state.target.set("")
+                clear_results(mut rt.state)
+            }
+        }
+        .SetAlgorithm { algorithm } => {
+            if !rt.state.working && rt.state.algorithm != algorithm {
+                rt.state.algorithm = algorithm
+                clear_results(mut rt.state)
+            }
+        }
+        .ToggleCompare => {
+            if !rt.state.working {
+                rt.state.compare_two = !rt.state.compare_two
+                rt.state.target.set("")
+                clear_results(mut rt.state)
+            }
+        }
+        .PathChanged { slot, change } => {
+            if !rt.state.working {
+                let before = "${rt.state.first.field.value}\n${rt.state.second.field.value}"
+                match slot {
+                    .First => {
+                        let _ = rt.state.first.field.apply_change(change)
+                        rt.state.first.exists = is_file(rt.state.first.path())
+                    }
+                    .Second => {
+                        let _ = rt.state.second.field.apply_change(change)
+                        rt.state.second.exists = is_file(rt.state.second.path())
+                    }
+                }
+                // Moving the caret also comes here, and that keeps the results.
+                if "${rt.state.first.field.value}\n${rt.state.second.field.value}" != before { clear_results(mut rt.state) }
+            }
+        }
+        .TextChanged { change } => {
+            let _ = rt.state.text.apply_change(change)
+            hash_text_field(mut rt.state)
+        }
+        .TargetChanged { change } => {
+            if !(rt.state.source == .Files && rt.state.compare_two) {
+                let _ = rt.state.target.apply_change(change)
+            }
+        }
+        .Check => return start(mut rt),
+        .Stop => {
+            if rt.state.working {
+                drop_job(mut rt)
+                rt.state.percent = 0.0
+                rt.state.status = CANCELLED.clone()
+            }
+        }
+        .Tick { gen } => return gen == rt.gen && slice(mut rt),
+        .Browse { slot } => {
+            if !rt.state.working {
+                rt.state.browser.open = true
+                rt.state.browser.slot = slot
+                let typed = match slot {
+                    .First => rt.state.first.path(),
+                    .Second => rt.state.second.path(),
+                }
+                let dir: std.path.OsPath = if is_file(typed) {
+                    parent_of(typed)
+                } else {
+                    rt.state.browser.dir.clone()
+                }
+                load_dir(mut rt.state.browser, dir)
+            }
+        }
+        .BrowserClose => { rt.state.browser.open = false }
+        .BrowserHome => load_dir(mut rt.state.browser, home_dir()),
+        .BrowserParent => {
+            let up = parent_of(rt.state.browser.dir)
+            load_dir(mut rt.state.browser, up)
+        }
+        .BrowserToggleHidden => {
+            rt.state.browser.show_hidden = !rt.state.browser.show_hidden
+            let dir = rt.state.browser.dir.clone()
+            load_dir(mut rt.state.browser, dir)
+        }
+        .BrowserSelect { row } => {
+            if row < rt.state.browser.entries.len() {
+                // A second press on the selected row opens it.
+                if rt.state.browser.selected == row {
+                    activate(mut rt)
+                } else {
+                    rt.state.browser.selected = row
+                }
+            }
+        }
+        .BrowserMove { delta } => browser_move(mut rt.state.browser, delta),
+        .BrowserScroll { delta } => {
+            let next: i64 = rt.state.browser.scroll.to_i64() + delta
+            let wanted: u64 = if next < 0 { 0u64 } else { next.to_u64() }
+            rt.state.browser.scroll = clamp_scroll(wanted, rt.state.browser.entries.len())
+        }
+        .BrowserActivate => activate(mut rt),
+        .DragOver { slot } => { rt.state.drag_over = if takes_drops(rt.state) { slot } else { .None } }
+        .Dropped { slot, uris } => {
+            rt.state.drag_over = .None
+            if takes_drops(rt.state) { drop_files(mut rt.state, slot, uris) }
+        }
+        // The clipboard belongs to the window loop.
+        .CopyResult => (),
+        .PasteTarget => (),
+    }
+    false
+}
+
+priv fn parent_of(path: std.path.OsPath) -> std.path.OsPath {
+    let raw: [u8] = path.view_of()
+    let end = raw.len
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    while end > 0 && raw[end - 1] != '/' { end -= 1 }
+    if end == 0 { return std.path.OsPath.from_str(".") }
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    std.path.OsPath.from_bytes(raw[0..end])
+}
+
+/// Enters the selected folder, or takes the selected file.
+priv fn activate(mut rt: Runtime) needs { std.sys.Fs } {
+    let row = rt.state.browser.selected
+    if row >= rt.state.browser.entries.len() { return }
+    let entry = rt.state.browser.entries[row].clone()
+    let full = rt.state.browser.dir.join(entry.name_raw.view_of())
+    if entry.is_dir {
+        load_dir(mut rt.state.browser, full)
+        return
+    }
+    rt.state.browser.open = false
+    set_path(mut rt.state, rt.state.browser.slot, full)
+}
+
+/// Puts `path` in a path field, as choosing it in the browser does.
+pub fn set_path(mut s: State, slot: Slot, move path: std.path.OsPath) needs { std.sys.Fs } {
+    let exists = is_file(path)
+    let shown = path.to_str_lossy()
+    match slot {
+        .First => {
+            s.first.field.set(shown)
+            s.first.picked = .Some(path)
+            s.first.exists = exists
+        }
+        .Second => {
+            s.second.field.set(shown)
+            s.second.picked = .Some(path)
+            s.second.exists = exists
+        }
+    }
+    clear_results(mut s)
+}
+
+/// Takes the first dropped path that is a regular file, as ShareX-GPUI does. Folders, missing
+/// files and anything that is not a local file change nothing.
+priv fn drop_files(mut s: State, slot: Slot, uris: str) needs { std.sys.Fs } {
+    for path in ui.dropped_paths(uris) {
+        if is_file(path) {
+            set_path(mut s, slot, path.clone())
+            return
+        }
+    }
+}
+
+priv fn start(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if rt.state.working || rt.state.source != .Files { return false }
+    rt.state.first.exists = is_file(rt.state.first.path())
+    rt.state.second.exists = is_file(rt.state.second.path())
+    if !can_check(rt.state) { return false }
+    drop_job(mut rt)
+    clear_results(mut rt.state)
+    let second: Option<std.path.OsPath> = if rt.state.compare_two { .Some(rt.state.second.path()) } else { .None }
+    let path = rt.state.first.path()
+    try {
+        let run = hash_checker.digest.FileRun.open(path, rt.state.algorithm)?
+        put_job(mut rt, .Some(Job { run: .Some(move run), slot: .First, second, last_report: std.sys.Clock.now() }))
+        rt.state.working = true
+        true
+    } catch {
+        e => {
+            rt.state.status = "$e"
+            false
+        }
+    }
+}
+
+/// Hashes for one slice. True while there is more to do.
+priv fn slice(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if rt.job.take() is .Some(job) {
+        let Job { run, slot, second, last_report } = job
+        if move run is .Some(r) {
+            let began = std.sys.Clock.now()
+            let now = began
+            let more = true
+            let failure = ""
+            try {
+                while more && now - began < SLICE_NS {
+                    more = r.step()?
+                    now = std.sys.Clock.now()
+                }
+            } catch {
+                e => {
+                    failure = "$e"
+                    more = false
+                }
+            }
+            if failure.len > 0 {
+                r.close()
+                rt.state.working = false
+                rt.state.percent = 0.0
+                rt.state.status = failure
+                return false
+            }
+            if more {
+                if now - last_report > hash_checker.digest.PROGRESS_NS {
+                    rt.state.percent = r.percentage()
+                    last_report = now
+                }
+                put_job(mut rt, .Some(Job { run: .Some(move r), slot, second, last_report }))
+                return true
+            }
+            let hash = std.text.ascii_upper_str(r.finish())
+            match slot {
+                .First => { rt.state.result = hash }
+                .Second => { rt.state.target.set(hash) }
+            }
+            if slot == .First && second is .Some(path) {
+                rt.state.percent = 0.0
+                try {
+                    let next = hash_checker.digest.FileRun.open(path, rt.state.algorithm)?
+                    put_job(mut rt, .Some(Job { run: .Some(move next), slot: .Second, second: .None, last_report: now }))
+                    return true
+                } catch {
+                    e => { rt.state.status = "$e" }
+                }
+            } else {
+                rt.state.percent = 100.0
+            }
+        }
+    }
+    rt.state.working = false
+    false
+}

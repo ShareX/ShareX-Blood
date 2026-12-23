@@ -1,0 +1,108 @@
+/// Hashing a file in chunks, so a file of any size takes the same memory.
+namespace hash_checker.digest
+
+/// Bytes read at a time.
+pub const CHUNK: u64 = 65536
+/// Progress is reported when more than this long has passed since the last report (Canary: 200 ms).
+pub const PROGRESS_NS: u64 = 200_000_000
+
+/// How much of a file of `len` bytes `read` bytes are, 0 to 100. An empty file is complete.
+pub fn percentage(read: u64, len: u64) -> f64 {
+    if len == 0 { return 100.0 }
+    let value: f64 = ((read.to_f32() / len.to_f32()) * 100.0).to_f64()
+    if value > 100.0 { 100.0 } else { value }
+}
+
+/// One file being hashed. Feed it with `step`, then take the hash with `finish`, or give it up with `close`.
+pub struct FileRun {
+    priv fd: std.os.Fd
+    priv hasher: Hasher
+    priv buffer: std.bytes.Bytes
+    len: u64
+    read: u64
+}
+
+/// Opens `path`. Nothing is read yet.
+pub fn FileRun.open(path: std.path.OsPath, algorithm: Algorithm) -> FileRun needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat_follow_os(path)?.len
+    let fd = std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
+    FileRun { fd, hasher: Hasher.new(algorithm), buffer: std.bytes.Bytes.with_capacity(CHUNK), len, read: 0 }
+}
+
+/// Reads and hashes the next chunk. False at the end of the file.
+pub fn FileRun.step(mut run: FileRun) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    run.buffer.clear()
+    let got = std.sys.Fs.read_some_max(run.fd, mut run.buffer, CHUNK)?
+    if got == 0 { return false }
+    run.hasher.update(run.buffer.view_of())
+    run.read += got
+    true
+}
+
+pub fn FileRun.percentage(run: FileRun) -> f64 {
+    percentage(run.read, run.len)
+}
+
+/// Closes the file and gives the lowercase hash of what was read.
+pub fn FileRun.finish(move run: FileRun) -> str needs { std.sys.Fs } {
+    let FileRun { fd, hasher, .. } = run
+    std.sys.Fs.close_quiet(move fd)
+    hasher.finish()
+}
+
+pub fn FileRun.close(move run: FileRun) needs { std.sys.Fs } {
+    let FileRun { fd, .. } = run
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Hashes the file at `path`, as Canary's `hash_file` does: `None` when `cancelled` says so (before
+/// the file is opened, with no report; later, with a last report of 0), and a last report of 100
+/// when done.
+pub fn hash_file(
+    path: std.path.OsPath,
+    algorithm: Algorithm,
+    progress: |f64| -> (),
+    cancelled: || -> bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if cancelled() { return .None }
+    let run = FileRun.open(path, algorithm)?
+    let done: bool = try {
+        read_all(mut run, progress, cancelled)?
+    } catch {
+        e => {
+            run.close()
+            fail e
+        }
+    }
+    if !done {
+        run.close()
+        return .None
+    }
+    .Some(run.finish())
+}
+
+/// Reads to the end. False when cancelled.
+priv fn read_all(
+    mut run: FileRun,
+    progress: |f64| -> (),
+    cancelled: || -> bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let last = std.sys.Clock.now()
+    while run.step()? {
+        if cancelled() {
+            progress(0.0)
+            return false
+        }
+        let now = std.sys.Clock.now()
+        if now - last > PROGRESS_NS {
+            progress(run.percentage())
+            last = now
+        }
+    }
+    if cancelled() {
+        progress(0.0)
+        return false
+    }
+    progress(100.0)
+    true
+}
