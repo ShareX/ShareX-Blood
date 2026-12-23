@@ -1,0 +1,365 @@
+namespace metadata.core
+
+// `XmpMetadataReader`: from the first `<` to the last `>`; attributes first, then the leaf elements, at most 256
+// values. The XML reader is as strict as Canary's: anything it refuses (a DTD, an unknown entity or prefix, tags that
+// do not match, a second root, a repeated attribute) yields no values at all. It does not recurse.
+
+priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMP_VALUES: u64 = 256u64
+priv const MAX_DEPTH: u64 = 1024u64
+priv const MAX_ATTRIBUTES: u64 = 1024u64
+priv const MAX_SCOPES: u64 = 256u64
+
+priv struct Binding { prefix: str, uri: str }
+priv struct XmlNode { raw: str, ns: str, local: str, lang: Option<str>, bindings: u64, has_child: bool, text: str }
+priv struct Attribute { raw: str, value: str }
+priv struct Pair { name: str, value: str }
+
+priv struct Xml {
+    stack: Vec<XmlNode>,
+    scope: Vec<Binding>,
+    attributes: Vec<Pair>,
+    leaves: Vec<Pair>,
+    roots: u64,
+}
+
+priv fn xml_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn name_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' || b >= 128u8 }
+
+priv fn name_char(b: u8) -> bool { name_start(b) || (b >= '0' && b <= '9') || b == '.' || b == '-' }
+
+/// The end of the name starting at `at`; `at` itself when there is none.
+priv fn name_end(d: [u8], at: u64) -> u64 {
+    if at >= d.len() || !name_start(d[at]) { return at }
+    let i = at + 1u64
+    while i < d.len() && name_char(d[i]) { i += 1u64 }
+    i
+}
+
+priv fn skip_space(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && xml_space(d[i]) { i += 1u64 }
+    i
+}
+
+priv fn text_of(b: [u8]) -> str { utf8_or_latin1(b) }
+
+priv fn append(mut out: str, b: [u8]) {
+    try { out.push(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => { return } }
+}
+
+/// Where `want` next occurs from `at`, or the length of `d`.
+priv fn find(d: [u8], at: u64, want: [u8]) -> u64 {
+    let i = at
+    while i + want.len() <= d.len() {
+        if is_at(d, i, want) { return i }
+        i += 1u64
+    }
+    d.len()
+}
+
+/// Expands references and normalizes line ends into `out`; false on anything that is not well formed.
+priv fn expand(b: [u8], attribute: bool, mut out: str) -> bool {
+    let i: u64 = 0u64
+    let plain: u64 = 0u64
+    while i < b.len() {
+        let x = b[i]
+        if x == '&' {
+            append(mut out, part(b, plain, i))
+            let end = i + 1u64
+            while end < b.len() && b[end] != ';' && end - i < 64u64 { end += 1u64 }
+            if end >= b.len() || b[end] != ';' { return false }
+            let name = part(b, i + 1u64, end)
+            if equals(name, std.bytes.of_str("lt")) {
+                out.push("<")
+            } else if equals(name, std.bytes.of_str("gt")) {
+                out.push(">")
+            } else if equals(name, std.bytes.of_str("amp")) {
+                out.push("&")
+            } else if equals(name, std.bytes.of_str("quot")) {
+                out.push("\"")
+            } else if equals(name, std.bytes.of_str("apos")) {
+                out.push("'")
+            } else if name.len() > 1u64 && name[0] == '#' {
+                let hex = name[1] == 'x'
+                let k: u64 = if hex { 2u64 } else { 1u64 }
+                if k >= name.len() { return false }
+                let v: u32 = 0u32
+                while k < name.len() {
+                    let c = name[k]
+                    let digit: u32 = if c >= '0' && c <= '9' {
+                        (c - '0').to_u32()
+                    } else if hex && c >= 'a' && c <= 'f' {
+                        (c - 'a').to_u32() + 10u32
+                    } else if hex && c >= 'A' && c <= 'F' {
+                        (c - 'A').to_u32() + 10u32
+                    } else {
+                        return false
+                    }
+                    v = v * (if hex { 16u32 } else { 10u32 }) + digit
+                    if v > 0x10FFFFu32 { return false }
+                    k += 1u64
+                }
+                if (v < 32u32 && v != 9u32 && v != 10u32 && v != 13u32) || (v >= 0xD800u32 && v <= 0xDFFFu32) || v == 0xFFFEu32 || v == 0xFFFFu32 { return false }
+                std.text.push_scalar(mut out, v)
+            } else {
+                return false
+            }
+            i = end + 1u64
+            plain = i
+        } else if x == 13u8 {
+            append(mut out, part(b, plain, i))
+            i += 1u64
+            if i < b.len() && b[i] == 10u8 { i += 1u64 }
+            out.push(if attribute { " " } else { "\n" })
+            plain = i
+        } else if attribute && (x == 9u8 || x == 10u8) {
+            append(mut out, part(b, plain, i))
+            out.push(" ")
+            i += 1u64
+            plain = i
+        } else {
+            i += 1u64
+        }
+    }
+    append(mut out, part(b, plain, b.len()))
+    true
+}
+
+/// No control characters other than tab and line ends, and no U+FFFE or U+FFFF.
+priv fn legal_characters(d: [u8]) -> bool {
+    for i in 0u64..d.len() {
+        let b = d[i]
+        if b < 32u8 && !xml_space(b) { return false }
+        if b == 0xEFu8 && i + 2u64 < d.len() && d[i + 1u64] == 0xBFu8 && (d[i + 2u64] == 0xBEu8 || d[i + 2u64] == 0xBFu8) { return false }
+    }
+    true
+}
+
+/// The namespace bound to a prefix; nothing for an unknown prefix. No prefix and no default is the empty namespace.
+priv fn Xml.resolve(x: Xml, prefix: str) -> Option<str> {
+    if prefix == "xml" { return Option.Some(XML_NS.clone()) }
+    let i = x.scope.len()
+    while i > 0u64 {
+        i -= 1u64
+        if x.scope[i].prefix == prefix { return Option.Some(x.scope[i].uri.clone()) }
+    }
+    if prefix.len() == 0 { Option.Some("") } else { .None }
+}
+
+/// A qualified name as (prefix, local); nothing when it is not one.
+priv fn split_name(raw: str) -> Option<(str, str)> {
+    let b = std.bytes.of_str(raw)
+    let colon = index_of(b, ':')
+    if colon == b.len() { return Option.Some(("", raw.clone())) }
+    let local = tail(b, colon + 1u64)
+    if colon == 0u64 || local.len() == 0u64 || index_of(local, ':') != local.len() || !name_start(local[0]) { return .None }
+    Option.Some((text_of(part(b, 0u64, colon)), text_of(local)))
+}
+
+priv fn Xml.open_element(mut x: Xml, raw: str, attributes: Vec<Attribute>, empty: bool) -> bool {
+    if x.stack.len() == 0u64 {
+        x.roots += 1u64
+        if x.roots > 1u64 { return false }
+    } else {
+        let top = x.stack.len() - 1u64
+        x.stack[top].has_child = true
+    }
+    if x.stack.len() >= MAX_DEPTH { return false }
+    let mark = x.scope.len()
+    let declared: Set<str> = Set.new()
+    for a in attributes {
+        let prefix: Option<str> = .None
+        if a.raw == "xmlns" {
+            prefix = Option.Some("")
+        } else if a.raw.starts_with("xmlns:") {
+            prefix = Option.Some(text_of(tail(std.bytes.of_str(a.raw), 6u64)))
+            if a.value.len() == 0 { return false }
+        }
+        if prefix is .Some(p) {
+            if !declared.insert(p.clone()) || p == "xmlns" || x.scope.len() >= MAX_SCOPES { return false }
+            x.scope.push(Binding { prefix: p.clone(), uri: a.value.clone() })
+        }
+    }
+    let .Some(name) = split_name(raw) else { return false }
+    let .Some(ns) = x.resolve(name.0) else { return false }
+    let lang: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    for a in attributes {
+        if a.raw == "xmlns" || a.raw.starts_with("xmlns:") { continue }
+        let .Some(an) = split_name(a.raw) else { return false }
+        // An attribute with no prefix has no namespace.
+        let space = ""
+        if an.0.len() != 0 {
+            let .Some(u) = x.resolve(an.0) else { return false }
+            space = u
+        }
+        let local = an.1.clone()
+        let expanded = space.clone()
+        expanded.push("\u{1}")
+        expanded.push(local)
+        if !seen.insert(move expanded) { return false }
+        if space == XML_NS && local == "lang" { lang = Option.Some(a.value.clone()) }
+        if !structural(local) && x.attributes.len() < XMP_VALUES {
+            x.attributes.push(Pair { name: friendly(space, local), value: a.value.clone() })
+        }
+    }
+    x.stack.push(XmlNode { raw: raw.clone(), ns, local: name.1.clone(), lang: move lang, bindings: mark, has_child: false, text: "" })
+    if empty { x.close_element() }
+    true
+}
+
+priv fn Xml.close_element(mut x: Xml) {
+    let .Some(e) = x.stack.try_pop() else { return }
+    while x.scope.len() > e.bindings { let _ = x.scope.try_pop() }
+    if e.has_child || structural(e.local) || x.leaves.len() >= XMP_VALUES { return }
+    let value = e.text.trim()
+    if value.len() == 0 { return }
+    let depth = x.stack.len()
+    let ns = e.ns.clone()
+    let local = e.local.clone()
+    if depth >= 2u64 && x.stack[depth - 1u64].local == "Alt" {
+        ns = x.stack[depth - 2u64].ns.clone()
+        local = x.stack[depth - 2u64].local.clone()
+    }
+    let name = friendly(ns, local)
+    if e.lang is .Some(lang) {
+        name.push(" (")
+        name.push(lang)
+        name.push(")")
+    }
+    x.leaves.push(Pair { name: move name, value: value.clone() })
+}
+
+/// Reads the whole document; false when it is not well formed.
+priv fn Xml.parse(mut x: Xml, d: [u8]) -> bool {
+    let n = d.len()
+    let i: u64 = 0u64
+    while i < n {
+        if d[i] != '<' {
+            let start = i
+            while i < n && d[i] != '<' { i += 1u64 }
+            let raw = part(d, start, i)
+            if x.stack.len() == 0u64 {
+                for b in raw { if !xml_space(b) { return false } }
+            } else {
+                let top = x.stack.len() - 1u64
+                if !expand(raw, false, mut x.stack[top].text) { return false }
+            }
+        } else if is_at(d, i, std.bytes.of_str("<!--")) {
+            let end = find(d, i + 4u64, std.bytes.of_str("--"))
+            if end + 3u64 > n || d[end + 2u64] != '>' { return false }
+            i = end + 3u64
+        } else if is_at(d, i, std.bytes.of_str("<![CDATA[")) {
+            if x.stack.len() == 0u64 { return false }
+            let end = find(d, i + 9u64, std.bytes.of_str("]]>"))
+            if end == n { return false }
+            let top = x.stack.len() - 1u64
+            append(mut x.stack[top].text, part(d, i + 9u64, end))
+            i = end + 3u64
+        } else if is_at(d, i, std.bytes.of_str("<?")) {
+            let after = name_end(d, i + 2u64)
+            if after == i + 2u64 { return false }
+            if after == i + 5u64 && i != 0u64 && std.text.eq_ignore_ascii_case(text_of(part(d, i + 2u64, after)), "xml") { return false }
+            let end = find(d, after, std.bytes.of_str("?>"))
+            if end == n { return false }
+            i = end + 2u64
+        } else if is_at(d, i, std.bytes.of_str("<!")) {
+            // A document type declaration is refused.
+            return false
+        } else if is_at(d, i, std.bytes.of_str("</")) {
+            let after = name_end(d, i + 2u64)
+            if x.stack.len() == 0u64 { return false }
+            let top = x.stack.len() - 1u64
+            if !equals(part(d, i + 2u64, after), std.bytes.of_str(x.stack[top].raw)) { return false }
+            let end = skip_space(d, after)
+            if end >= n || d[end] != '>' { return false }
+            x.close_element()
+            i = end + 1u64
+        } else {
+            let after = name_end(d, i + 1u64)
+            if after == i + 1u64 { return false }
+            let raw = text_of(part(d, i + 1u64, after))
+            let attributes: Vec<Attribute> = Vec.new()
+            let k = after
+            let done = false
+            while !done {
+                let next = skip_space(d, k)
+                if next >= n { return false }
+                if d[next] == '>' {
+                    if !x.open_element(raw, attributes, false) { return false }
+                    i = next + 1u64
+                    done = true
+                } else if d[next] == '/' {
+                    if next + 1u64 >= n || d[next + 1u64] != '>' { return false }
+                    if !x.open_element(raw, attributes, true) { return false }
+                    i = next + 2u64
+                    done = true
+                } else {
+                    if next == k || attributes.len() >= MAX_ATTRIBUTES { return false }
+                    let name_to = name_end(d, next)
+                    if name_to == next { return false }
+                    let eq = skip_space(d, name_to)
+                    if eq >= n || d[eq] != '=' { return false }
+                    let q = skip_space(d, eq + 1u64)
+                    if q >= n || (d[q] != '"' && d[q] != '\'') { return false }
+                    let quote = d[q]
+                    let close = q + 1u64
+                    while close < n && d[close] != quote && d[close] != '<' { close += 1u64 }
+                    if close >= n || d[close] != quote { return false }
+                    let value = ""
+                    if !expand(part(d, q + 1u64, close), true, mut value) { return false }
+                    attributes.push(Attribute { raw: text_of(part(d, next, name_to)), value: move value })
+                    k = close + 1u64
+                }
+            }
+        }
+    }
+    x.roots == 1u64 && x.stack.len() == 0u64
+}
+
+priv fn friendly(ns: str, local: str) -> str {
+    let prefix = if ns == "http://purl.org/dc/elements/1.1/" {
+        "Dublin Core "
+    } else if ns == "http://ns.adobe.com/xap/1.0/" {
+        "XMP "
+    } else if ns == "http://ns.adobe.com/photoshop/1.0/" {
+        "Photoshop "
+    } else if ns == "http://ns.adobe.com/exif/1.0/" {
+        "EXIF "
+    } else if ns == "http://ns.adobe.com/tiff/1.0/" {
+        "TIFF "
+    } else {
+        ""
+    }
+    let out = prefix.clone()
+    out.push(local)
+    out
+}
+
+priv fn structural(local: str) -> bool {
+    local == "about" || local == "parseType" || local == "Description" || local == "RDF" || local == "Alt" || local == "Bag" || local == "Seq" || local == "li"
+}
+
+pub fn read_xmp(data: [u8], mut c: Collector) {
+    let start = index_of(data, '<')
+    let end = data.len()
+    while end > 0u64 && data[end - 1u64] != '>' { end -= 1u64 }
+    if start == data.len() || end <= start + 1u64 { return }
+    let text = std.text.from_utf8_lossy(part(data, start, end))
+    let d = std.bytes.of_str(text)
+    if !legal_characters(d) { return }
+    let x = Xml { stack: Vec.new(), scope: Vec.new(), attributes: Vec.new(), leaves: Vec.new(), roots: 0u64 }
+    if !x.parse(d) { return }
+    let count: u64 = 0u64
+    for p in x.attributes {
+        c.add("XMP", p.name, p.value)
+        count += 1u64
+    }
+    for p in x.leaves {
+        if count >= XMP_VALUES { return }
+        c.add("XMP", p.name, p.value)
+        count += 1u64
+    }
+}

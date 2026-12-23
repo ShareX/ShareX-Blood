@@ -1,0 +1,662 @@
+namespace metadata.core
+
+// `TiffMetadataReader` (TIFF and EXIF IFDs, GPS) and `IccMetadataReader`.
+//
+// Values are formatted from views of the file, never copied first. Limits stop a small hostile file from making
+// overlapping directories or values be decoded over and over: 4,096 directories, 65,536 entries, 8 MiB of numbers and
+// text, and 32 MiB of embedded XMP and colour profiles, each for the whole file.
+
+pub const MAXIMUM_TIFF_READ_SIZE: u64 = 268435456u64
+priv const MAX_DIRECTORIES: u64 = 4096u64
+priv const MAX_ENTRIES: u64 = 65536u64
+priv const VALUE_BUDGET: u64 = 8388608u64
+priv const BLOB_BUDGET: u64 = 33554432u64
+priv const MAX_NUMBERS: u64 = 65536u64
+
+priv enum Raw {
+    Bytes { off: u64, len: u64 },
+    Text { text: str },
+    Unsigned { values: Vec<u64> },
+    Signed { values: Vec<i64> },
+    Doubles { values: Vec<f64> },
+}
+
+priv struct Gps {
+    lat_ref: str,
+    lat: Vec<f64>,
+    lon_ref: str,
+    lon: Vec<f64>,
+}
+
+priv struct Parser {
+    le: bool,
+    visited: Set<str>,
+    directories: u64,
+    entries: u64,
+    spent: u64,
+    blob_spent: u64,
+    gps: Gps,
+}
+
+priv struct Child { group: str, offset: u64 }
+
+priv fn Parser.u16(p: Parser, d: [u8], o: u64) -> u64 { if p.le { le16(d, o) } else { be16(d, o) } }
+priv fn Parser.u32(p: Parser, d: [u8], o: u64) -> u64 { if p.le { le32(d, o) } else { be32(d, o) } }
+priv fn Parser.u64(p: Parser, d: [u8], o: u64) -> u64 { if p.le { le64(d, o) } else { be64(d, o) } }
+
+priv fn ratio(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 / 0.0 } else { a / b } }
+
+/// Reads the value of the entry at `entry`, or nothing when its type, count or place is not usable.
+priv fn Parser.read_value(mut p: Parser, d: [u8], entry: u64, ty: u64, count: u64) -> Option<Raw> {
+    let size: u64 = if ty == 1u64 || ty == 2u64 || ty == 6u64 || ty == 7u64 {
+        1u64
+    } else if ty == 3u64 || ty == 8u64 {
+        2u64
+    } else if ty == 4u64 || ty == 9u64 || ty == 11u64 || ty == 13u64 {
+        4u64
+    } else if ty == 5u64 || ty == 10u64 || ty == 12u64 {
+        8u64
+    } else {
+        0u64
+    }
+    if size == 0u64 || count == 0u64 || count > 1000000u64 { return .None }
+    let bytes = size * count
+    if bytes > 33554432u64 { return .None }
+    let off = if bytes <= 4u64 { entry + 8u64 } else { p.u32(d, entry + 8u64) }
+    if !fits(d, off, bytes) { return .None }
+    if ty == 1u64 || ty == 6u64 || ty == 7u64 { return Option.Some(Raw.Bytes { off, len: bytes }) }
+    // Numbers past this many could never be shown.
+    let n = if count < MAX_NUMBERS { count } else { MAX_NUMBERS }
+    let cost = if ty == 2u64 { bytes } else { n * size }
+    if p.spent + cost > VALUE_BUDGET { return .None }
+    p.spent += cost
+    if ty == 2u64 { return Option.Some(Raw.Text { text: decode_text(part(d, off, off + bytes)) }) }
+    if ty == 3u64 || ty == 13u64 {
+        let values: Vec<u64> = Vec.new()
+        for i in 0u64..n { values.push(p.u16(d, off + i * 2u64)) }
+        return Option.Some(Raw.Unsigned { values: move values })
+    }
+    if ty == 4u64 {
+        let values: Vec<u64> = Vec.new()
+        for i in 0u64..n { values.push(p.u32(d, off + i * 4u64)) }
+        return Option.Some(Raw.Unsigned { values: move values })
+    }
+    if ty == 8u64 || ty == 9u64 {
+        let values: Vec<i64> = Vec.new()
+        for i in 0u64..n {
+            values.push(if ty == 8u64 { signed(p.u16(d, off + i * 2u64), 16u64) } else { signed(p.u32(d, off + i * 4u64), 32u64) })
+        }
+        return Option.Some(Raw.Signed { values: move values })
+    }
+    let values: Vec<f64> = Vec.new()
+    for i in 0u64..n {
+        let x = if ty == 5u64 {
+            ratio(p.u32(d, off + i * 8u64).to_f64(), p.u32(d, off + i * 8u64 + 4u64).to_f64())
+        } else if ty == 10u64 {
+            ratio(signed(p.u32(d, off + i * 8u64), 32u64).to_f64(), signed(p.u32(d, off + i * 8u64 + 4u64), 32u64).to_f64())
+        } else if ty == 11u64 {
+            f32_value(p.u32(d, off + i * 4u64))
+        } else {
+            std.f64.from_bits(p.u64(d, off + i * 8u64))
+        }
+        values.push(x)
+    }
+    Option.Some(Raw.Doubles { values: move values })
+}
+
+priv fn numbers(r: Raw) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    match r {
+        .Doubles { values } => for x in values { out.push(x) },
+        .Unsigned { values } => for x in values { out.push(x.to_f64()) },
+        .Signed { values } => for x in values { out.push(x.to_f64()) },
+        _ => (),
+    }
+    out
+}
+
+/// The first number as a directory offset, when it is one.
+priv fn offset_of(r: Raw) -> Option<u64> {
+    match r {
+        .Unsigned { values } => if values.len() > 0u64 { Option.Some(values[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn Parser.read_directories(mut p: Parser, d: [u8], mut c: Collector, root: str) {
+    if p.u16(d, 2u64) != 42u64 { return }
+    let first = p.u32(d, 4u64)
+    c.add(root, "Byte Order", if p.le { "Little-endian (Intel)" } else { "Big-endian (Motorola)" })
+    let next = p.read_ifd(d, first, root, 0u64, mut c)
+    if next > 0u64 { let _ = p.read_ifd(d, next, "Thumbnail", 0u64, mut c) }
+    p.add_gps_position(mut c)
+}
+
+/// Reads one directory and its children; answers the offset of the next directory, or 0.
+priv fn Parser.read_ifd(mut p: Parser, d: [u8], offset: u64, group: str, depth: u64, mut c: Collector) -> u64 {
+    if depth > 8u64 || d.len() < 2u64 || offset > d.len() - 2u64 { return 0u64 }
+    if p.directories >= MAX_DIRECTORIES || !p.visited.insert("$offset") { return 0u64 }
+    p.directories += 1u64
+    let pos = offset
+    let count = p.u16(d, pos)
+    if count > 4096u64 { count = 4096u64 }
+    pos += 2u64
+    if pos + count * 12u64 > d.len() { return 0u64 }
+    let children: Vec<Child> = Vec.new()
+    for _ in 0u64..count {
+        if p.entries >= MAX_ENTRIES { return 0u64 }
+        p.entries += 1u64
+        let tag = p.u16(d, pos)
+        let ty = p.u16(d, pos + 2u64)
+        let n = p.u32(d, pos + 4u64)
+        let value = p.read_value(d, pos, ty, n)
+        pos += 12u64
+        let .Some(raw) = value else { continue }
+        if tag == 0x8769u64 || tag == 0x8825u64 || tag == 0xA005u64 {
+            if offset_of(raw) is .Some(o) {
+                let name = if tag == 0x8769u64 { "EXIF" } else if tag == 0x8825u64 { "GPS" } else { "Interoperability" }
+                if children.len() < MAX_DIRECTORIES { children.push(Child { group: name.clone(), offset: o }) }
+                continue
+            }
+        }
+        if tag == 0x014Au64 {
+            let done = false
+            match raw {
+                .Unsigned { values } => {
+                    let most = if values.len() < 16u64 { values.len() } else { 16u64 }
+                    for i in 0u64..most {
+                        let number = i + 1u64
+                        if children.len() < MAX_DIRECTORIES { children.push(Child { group: "SubIFD $number", offset: values[i] }) }
+                    }
+                    done = true
+                }
+                _ => (),
+            }
+            if done { continue }
+        }
+        if group == "GPS" { p.keep_gps(d, tag, raw) }
+        if tag == 0x02BCu64 || tag == 0x8773u64 {
+            let used = false
+            match raw {
+                .Bytes { off, len } => {
+                    used = true
+                    if p.blob_spent + len <= BLOB_BUDGET && !c.is_full() {
+                        p.blob_spent += len
+                        if tag == 0x02BCu64 { read_xmp(part(d, off, off + len), mut c) } else { read_icc(part(d, off, off + len), mut c) }
+                    }
+                }
+                _ => (),
+            }
+            if used { continue }
+        }
+        if c.is_full() { continue }
+        let .Some(name) = tag_name(group, tag) else { continue }
+        if p.format_value(d, group, tag, raw) is .Some(v) { c.add(group, name, v) }
+    }
+    for child in children {
+        let _ = p.read_ifd(d, child.offset, child.group, depth + 1u64, mut c)
+    }
+    let next = offset + 2u64 + count * 12u64
+    if next + 4u64 <= d.len() { p.u32(d, next) } else { 0u64 }
+}
+
+priv fn Parser.keep_gps(mut p: Parser, d: [u8], tag: u64, raw: Raw) {
+    if tag == 1u64 || tag == 3u64 {
+        let text = match raw {
+            .Text { text } => text.clone(),
+            .Bytes { off, len } => decode_text(part(d, off, off + (if len < 16u64 { len } else { 16u64 }))),
+            _ => "",
+        }
+        if tag == 1u64 { p.gps.lat_ref = move text } else { p.gps.lon_ref = move text }
+    } else if tag == 2u64 {
+        p.gps.lat = numbers(raw)
+    } else if tag == 4u64 {
+        p.gps.lon = numbers(raw)
+    }
+}
+
+priv fn Parser.add_gps_position(p: Parser, mut c: Collector) {
+    if p.gps.lat_ref.len() == 0 || p.gps.lon_ref.len() == 0 || p.gps.lat.len() < 3u64 || p.gps.lon.len() < 3u64 { return }
+    let la = p.gps.lat[0] + p.gps.lat[1] / 60.0 + p.gps.lat[2] / 3600.0
+    let lo = p.gps.lon[0] + p.gps.lon[1] / 60.0 + p.gps.lon[2] / 3600.0
+    if std.text.eq_ignore_ascii_case(p.gps.lat_ref, "S") { la = 0.0 - la }
+    if std.text.eq_ignore_ascii_case(p.gps.lon_ref, "W") { lo = 0.0 - lo }
+    let a = fmt(la, "0.######")
+    let b = fmt(lo, "0.######")
+    c.add("GPS", "GPS Position", "$a, $b")
+    c.add("GPS", "Map", "https://www.openstreetmap.org/?mlat=$a&mlon=$b#map=16/$a/$b")
+}
+
+/// ", " joined; stops once far past the longest value shown.
+priv fn format_numbers(v: Vec<f64>) -> str {
+    let out: str = ""
+    for i in 0u64..v.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(if std.f64.is_nan(v[i]) { "undefined" } else { fmt(v[i], "0.#####") })
+        if out.len() > 20000u64 { break }
+    }
+    out
+}
+
+priv fn suffixed(v: f64, spec: str, suffix: str) -> str {
+    let out = fmt(v, spec)
+    out.push(suffix)
+    out
+}
+
+/// Rust's `as i32`: saturating, NaN is 0.
+priv fn to_i32(v: f64) -> i64 {
+    if std.f64.is_nan(v) { return 0i64 }
+    if v >= 2147483647.0 { return 2147483647i64 }
+    if v <= -2147483648.0 { return -2147483648i64 }
+    std.f64.to_i64(v)
+}
+
+priv fn Parser.format_bytes(mut p: Parser, b: [u8], tag: u64) -> Option<str> {
+    let n = b.len()
+    let count = n0(n)
+    if tag == 0x927Cu64 { return Option.Some("$count bytes") }
+    let text_tag = (tag >= 0x9C9Bu64 && tag <= 0x9C9Fu64) || tag == 0x9286u64 || tag == 0x9000u64 || tag == 0xA000u64
+        || tag == 0x9101u64 || tag == 0xA300u64 || tag == 0xA301u64
+    if !text_tag {
+        return Option.Some(if n <= 16u64 { hex_upper(b) } else { "$count bytes" })
+    }
+    if p.spent + n > VALUE_BUDGET { return .None }
+    p.spent += n
+    if tag >= 0x9C9Bu64 && tag <= 0x9C9Fu64 {
+        let text = utf16(b, false)
+        return Option.Some(trim_nuls(text))
+    }
+    if tag == 0x9286u64 { return Option.Some(decode_user_comment(b)) }
+    if tag == 0x9000u64 || tag == 0xA000u64 {
+        let v = trim_nuls(ascii(b))
+        let vb = std.bytes.of_str(v)
+        if vb.len() != 4u64 { return Option.Some(move v) }
+        let head = text_of_ascii(part(vb, 0u64, 1u64))
+        head.push(".")
+        head.push(text_of_ascii(part(vb, 1u64, 4u64)))
+        return Option.Some(move head)
+    }
+    let out: str = ""
+    for i in 0u64..n {
+        if i > 0u64 { out.push(" ") }
+        let x = b[i]
+        out.push("$x")
+        if out.len() > 20000u64 { break }
+    }
+    Option.Some(move out)
+}
+
+priv fn text_of_ascii(b: [u8]) -> str { utf8_or_latin1(b) }
+
+priv fn trim_nuls(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 0u8 { end -= 1u64 }
+    utf8_or_latin1(part(b, 0u64, end))
+}
+
+priv fn decode_user_comment(b: [u8]) -> str {
+    if b.len() <= 8u64 { return decode_text(b) }
+    let enc = ascii(part(b, 0u64, 8u64))
+    let e = std.bytes.of_str(enc)
+    let end = e.len()
+    while end > 0u64 && (e[end - 1u64] == 0u8 || e[end - 1u64] == ' ') { end -= 1u64 }
+    let name = part(e, 0u64, end)
+    if equals(name, std.bytes.of_str("UNICODE")) { return trim_nuls(utf16(tail(b, 8u64), true)) }
+    if equals(name, std.bytes.of_str("ASCII")) { return decode_text(tail(b, 8u64)) }
+    decode_text(b)
+}
+
+priv fn Parser.format_value(mut p: Parser, d: [u8], group: str, tag: u64, raw: Raw) -> Option<str> {
+    match raw {
+        .Text { text } => return Option.Some(text.clone()),
+        .Bytes { off, len } => return p.format_bytes(part(d, off, off + len), tag),
+        _ => (),
+    }
+    let values = numbers(raw)
+    if values.len() == 0u64 { return .None }
+    let first = values[0]
+    if group == "GPS" {
+        if tag == 0x0002u64 || tag == 0x0004u64 {
+            if values.len() < 3u64 { return Option.Some(format_numbers(values)) }
+            let x = fmt(values[0], "0")
+            let y = fmt(values[1], "0")
+            let z = fmt(values[2], "0.###")
+            return Option.Some("$x° $y' $z\"")
+        }
+        if tag == 0x0006u64 { return Option.Some(suffixed(first, "0.###", " m")) }
+        if tag == 0x0007u64 {
+            if values.len() < 3u64 { return Option.Some(format_numbers(values)) }
+            let x = fmt(values[0], "00")
+            let y = fmt(values[1], "00")
+            let z = fmt(values[2], "00.###")
+            return Option.Some("$x:$y:$z UTC")
+        }
+        if tag == 0x000Du64 { return Option.Some(suffixed(first, "0.###", " km/h")) }
+        if tag == 0x000Fu64 || tag == 0x0011u64 || tag == 0x0018u64 { return Option.Some(suffixed(first, "0.###", "°")) }
+        return Option.Some(format_numbers(values))
+    }
+    let i = to_i32(first)
+    if tag == 0x0103u64 { return Option.Some(compression(i)) }
+    if tag == 0x0106u64 { return Option.Some(photometric(i)) }
+    if tag == 0x0112u64 { return Option.Some(orientation(i)) }
+    if tag == 0x011Au64 || tag == 0x011Bu64 { return Option.Some(fmt(first, "0.###")) }
+    if tag == 0x0128u64 {
+        return Option.Some(if first == 1.0 { "None" } else if first == 2.0 { "inches" } else if first == 3.0 { "centimeters" } else { fmt(first, "0") })
+    }
+    if tag == 0x829Au64 {
+        if first > 0.0 && first < 1.0 {
+            let t = fmt(std.f64.round_ties_even(1.0 / first), "0")
+            return Option.Some("1/$t s")
+        }
+        return Option.Some(suffixed(first, "0.###", " s"))
+    }
+    if tag == 0x829Du64 {
+        let t = fmt(first, "0.0#")
+        return Option.Some("f/$t")
+    }
+    if tag == 0x8822u64 { return Option.Some(exposure_program(i)) }
+    if tag == 0x9201u64 { return Option.Some(suffixed(first, "0.###", " EV")) }
+    if tag == 0x9202u64 || tag == 0x9205u64 {
+        let t = fmt(std.f64.exp2(first / 2.0), "0.0#")
+        return Option.Some("f/$t")
+    }
+    if tag == 0x9204u64 {
+        if first > 0.0 {
+            let t = fmt(first, "0.###")
+            return Option.Some("+$t EV")
+        }
+        if first < 0.0 {
+            let t = fmt(0.0 - first, "0.###")
+            return Option.Some("-$t EV")
+        }
+        return Option.Some("0 EV")
+    }
+    if tag == 0x9206u64 { return Option.Some(suffixed(first, "0.###", " m")) }
+    if tag == 0x9207u64 { return Option.Some(metering(i)) }
+    if tag == 0x9208u64 { return Option.Some(light_source(i)) }
+    if tag == 0x9209u64 { return Option.Some(flash(i)) }
+    if tag == 0x920Au64 { return Option.Some(suffixed(first, "0.###", " mm")) }
+    if tag == 0xA001u64 {
+        return Option.Some(if first == 1.0 { "sRGB" } else if first == 2.0 { "Adobe RGB" } else if first == 65535.0 { "Uncalibrated" } else { fmt(first, "0") })
+    }
+    if tag == 0xA402u64 {
+        return Option.Some(if first == 0.0 { "Auto" } else if first == 1.0 { "Manual" } else if first == 2.0 { "Auto bracket" } else { fmt(first, "0") })
+    }
+    if tag == 0xA403u64 {
+        return Option.Some(if first == 0.0 { "Auto" } else if first == 1.0 { "Manual" } else { fmt(first, "0") })
+    }
+    if tag == 0xA405u64 { return Option.Some(suffixed(first, "0", " mm")) }
+    if tag == 0xA406u64 {
+        return Option.Some(if first == 0.0 { "Standard" } else if first == 1.0 { "Landscape" } else if first == 2.0 { "Portrait" } else if first == 3.0 { "Night" } else { fmt(first, "0") })
+    }
+    if tag == 0xA432u64 && values.len() >= 4u64 {
+        let a = fmt(values[0], "0.###")
+        let b = fmt(values[1], "0.###")
+        let e = fmt(values[2], "0.0#")
+        let f = fmt(values[3], "0.0#")
+        return Option.Some("$a-$b mm f/$e-$f")
+    }
+    Option.Some(format_numbers(values))
+}
+
+priv fn tag_name(group: str, tag: u64) -> Option<str> {
+    let name: str = if group == "GPS" {
+        match tag {
+            0x0000u64 => "GPS Version",
+            0x0001u64 => "Latitude Reference",
+            0x0002u64 => "Latitude",
+            0x0003u64 => "Longitude Reference",
+            0x0004u64 => "Longitude",
+            0x0005u64 => "Altitude Reference",
+            0x0006u64 => "Altitude",
+            0x0007u64 => "Time Stamp",
+            0x0008u64 => "Satellites",
+            0x0009u64 => "Status",
+            0x000Au64 => "Measure Mode",
+            0x000Bu64 => "DOP",
+            0x000Cu64 => "Speed Reference",
+            0x000Du64 => "Speed",
+            0x000Eu64 => "Track Reference",
+            0x000Fu64 => "Track",
+            0x0010u64 => "Image Direction Reference",
+            0x0011u64 => "Image Direction",
+            0x0012u64 => "Map Datum",
+            0x001Bu64 => "Processing Method",
+            0x001Du64 => "Date Stamp",
+            0x001Fu64 => "Horizontal Positioning Error",
+            _ => return .None,
+        }
+    } else {
+        match tag {
+            0x00FEu64 => "Subfile Type",
+            0x0100u64 => "Image Width",
+            0x0101u64 => "Image Height",
+            0x0102u64 => "Bits Per Sample",
+            0x0103u64 => "Compression",
+            0x0106u64 => "Photometric Interpretation",
+            0x010Eu64 => "Image Description",
+            0x010Fu64 => "Make",
+            0x0110u64 => "Camera Model Name",
+            0x0112u64 => "Orientation",
+            0x0115u64 => "Samples Per Pixel",
+            0x0116u64 => "Rows Per Strip",
+            0x011Au64 => "X Resolution",
+            0x011Bu64 => "Y Resolution",
+            0x011Cu64 => "Planar Configuration",
+            0x0128u64 => "Resolution Unit",
+            0x0131u64 => "Software",
+            0x0132u64 => "Modify Date",
+            0x013Bu64 => "Artist",
+            0x013Cu64 => "Host Computer",
+            0x0201u64 => "Thumbnail Offset",
+            0x0202u64 => "Thumbnail Length",
+            0x8298u64 => "Copyright",
+            0x829Au64 => "Exposure Time",
+            0x829Du64 => "F Number",
+            0x8822u64 => "Exposure Program",
+            0x8827u64 => "ISO",
+            0x8830u64 => "Sensitivity Type",
+            0x8832u64 => "Recommended Exposure Index",
+            0x8833u64 => "ISO Speed",
+            0x9000u64 => "EXIF Version",
+            0x9003u64 => "Date/Time Original",
+            0x9004u64 => "Create Date",
+            0x9010u64 => "Offset Time",
+            0x9011u64 => "Offset Time Original",
+            0x9012u64 => "Offset Time Digitized",
+            0x9101u64 => "Components Configuration",
+            0x9201u64 => "Shutter Speed",
+            0x9202u64 => "Aperture",
+            0x9204u64 => "Exposure Compensation",
+            0x9205u64 => "Max Aperture Value",
+            0x9206u64 => "Subject Distance",
+            0x9207u64 => "Metering Mode",
+            0x9208u64 => "Light Source",
+            0x9209u64 => "Flash",
+            0x920Au64 => "Focal Length",
+            0x927Cu64 => "Maker Note",
+            0x9286u64 => "User Comment",
+            0x9290u64 => "Sub Sec Time",
+            0x9291u64 => "Sub Sec Time Original",
+            0x9292u64 => "Sub Sec Time Digitized",
+            0x9C9Bu64 => "XP Title",
+            0x9C9Cu64 => "XP Comment",
+            0x9C9Du64 => "XP Author",
+            0x9C9Eu64 => "XP Keywords",
+            0x9C9Fu64 => "XP Subject",
+            0xA000u64 => "Flashpix Version",
+            0xA001u64 => "Color Space",
+            0xA002u64 => "EXIF Image Width",
+            0xA003u64 => "EXIF Image Height",
+            0xA20Eu64 => "Focal Plane X Resolution",
+            0xA20Fu64 => "Focal Plane Y Resolution",
+            0xA210u64 => "Focal Plane Resolution Unit",
+            0xA217u64 => "Sensing Method",
+            0xA300u64 => "File Source",
+            0xA301u64 => "Scene Type",
+            0xA401u64 => "Custom Rendered",
+            0xA402u64 => "Exposure Mode",
+            0xA403u64 => "White Balance",
+            0xA404u64 => "Digital Zoom Ratio",
+            0xA405u64 => "Focal Length In 35mm Format",
+            0xA406u64 => "Scene Capture Type",
+            0xA407u64 => "Gain Control",
+            0xA408u64 => "Contrast",
+            0xA409u64 => "Saturation",
+            0xA40Au64 => "Sharpness",
+            0xA40Cu64 => "Subject Distance Range",
+            0xA420u64 => "Image Unique ID",
+            0xA430u64 => "Camera Owner Name",
+            0xA431u64 => "Body Serial Number",
+            0xA432u64 => "Lens Specification",
+            0xA433u64 => "Lens Make",
+            0xA434u64 => "Lens Model",
+            0xA435u64 => "Lens Serial Number",
+            _ => return .None,
+        }
+    }
+    Option.Some(move name)
+}
+
+priv fn unknown(v: i64) -> str { "Unknown ($v)" }
+
+priv fn compression(v: i64) -> str {
+    let name: str = match v {
+        1i64 => "Uncompressed",
+        2i64 => "CCITT 1D",
+        3i64 => "Group 3 Fax",
+        4i64 => "Group 4 Fax",
+        5i64 => "LZW",
+        6i64 => "Old JPEG",
+        7i64 => "JPEG",
+        8i64 => "Deflate",
+        32773i64 => "PackBits",
+        34712i64 => "JPEG 2000",
+        _ => return unknown(v),
+    }
+    name
+}
+
+priv fn photometric(v: i64) -> str {
+    let name: str = match v {
+        0i64 => "WhiteIsZero",
+        1i64 => "BlackIsZero",
+        2i64 => "RGB",
+        3i64 => "Palette",
+        4i64 => "Transparency mask",
+        5i64 => "CMYK",
+        6i64 => "YCbCr",
+        8i64 => "CIELab",
+        _ => return unknown(v),
+    }
+    name
+}
+
+priv fn orientation(v: i64) -> str {
+    let name: str = match v {
+        1i64 => "Horizontal (normal)",
+        2i64 => "Mirror horizontal",
+        3i64 => "Rotate 180",
+        4i64 => "Mirror vertical",
+        5i64 => "Mirror horizontal and rotate 270 CW",
+        6i64 => "Rotate 90 CW",
+        7i64 => "Mirror horizontal and rotate 90 CW",
+        8i64 => "Rotate 270 CW",
+        _ => return unknown(v),
+    }
+    name
+}
+
+priv fn exposure_program(v: i64) -> str {
+    let name: str = match v {
+        0i64 => "Not defined",
+        1i64 => "Manual",
+        2i64 => "Program AE",
+        3i64 => "Aperture-priority AE",
+        4i64 => "Shutter-priority AE",
+        5i64 => "Creative",
+        6i64 => "Action",
+        7i64 => "Portrait",
+        8i64 => "Landscape",
+        _ => return "$v",
+    }
+    name
+}
+
+priv fn metering(v: i64) -> str {
+    let name: str = match v {
+        0i64 => "Unknown",
+        1i64 => "Average",
+        2i64 => "Center-weighted average",
+        3i64 => "Spot",
+        4i64 => "Multi-spot",
+        5i64 => "Multi-segment",
+        6i64 => "Partial",
+        255i64 => "Other",
+        _ => return "$v",
+    }
+    name
+}
+
+priv fn light_source(v: i64) -> str {
+    let name: str = match v {
+        0i64 => "Unknown",
+        1i64 => "Daylight",
+        2i64 => "Fluorescent",
+        3i64 => "Tungsten",
+        4i64 => "Flash",
+        9i64 => "Fine weather",
+        10i64 => "Cloudy",
+        11i64 => "Shade",
+        12i64 => "Daylight fluorescent",
+        13i64 => "Day white fluorescent",
+        14i64 => "Cool white fluorescent",
+        15i64 => "White fluorescent",
+        17i64 => "Standard light A",
+        18i64 => "Standard light B",
+        19i64 => "Standard light C",
+        20i64 => "D55",
+        21i64 => "D65",
+        22i64 => "D75",
+        23i64 => "D50",
+        24i64 => "ISO studio tungsten",
+        255i64 => "Other",
+        _ => return "$v",
+    }
+    name
+}
+
+priv fn flash(v: i64) -> str {
+    let bits = std.i64.rem_floor(v, 8i64)
+    let out = if bits % 2i64 != 0i64 { "Fired" } else { "Did not fire" }
+    let ret = (bits / 2i64) % 4i64
+    if ret == 2i64 { out.push(", return not detected") } else if ret == 3i64 { out.push(", return detected") }
+    out
+}
+
+pub fn read_tiff(d: [u8], mut c: Collector, root: str) { let _ = walk_tiff(d, mut c, root) }
+
+/// Reads every directory and returns how many entries were visited, which `MAX_ENTRIES` bounds.
+fn walk_tiff(d: [u8], mut c: Collector, root: str) -> u64 {
+    if d.len() < 8u64 { return 0u64 }
+    let le = if d[0] == 'I' && d[1] == 'I' {
+        true
+    } else if d[0] == 'M' && d[1] == 'M' {
+        false
+    } else {
+        return 0u64
+    }
+    let p = Parser {
+        le,
+        visited: Set.new(),
+        directories: 0u64,
+        entries: 0u64,
+        spent: 0u64,
+        blob_spent: 0u64,
+        gps: Gps { lat_ref: "", lat: Vec.new(), lon_ref: "", lon: Vec.new() },
+    }
+    p.read_directories(d, mut c, root)
+    p.entries
+}

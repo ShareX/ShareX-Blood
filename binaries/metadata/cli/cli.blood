@@ -1,0 +1,104 @@
+/// The command line. `--print`, `--strip` and `--job` answer on standard output; anything else opens the window.
+namespace metadata.cli
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { start: metadata.window.Start }
+}
+
+const ABOUT: str = "Show, copy and strip the metadata of images and videos. Opens a window unless --print, --strip or --job is given."
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(positional: true, value_name: "FILE", help: "Image or video to open")
+    file: Option<cli.RawOperand>,
+    @cli.Command(help: "Print the metadata of FILE and do not open a window")
+    print: bool,
+    @cli.Command(value_name: "TEXT", help: "With --print, only rows whose group, tag or value holds this text")
+    search: Option<str>,
+    @cli.Command(help: "Remove the metadata from FILE, in place, and do not open a window")
+    strip: bool,
+    @cli.Command(help: "Read a JSON request from standard input and answer on standard output")
+    job: bool,
+}
+
+priv fn spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root("metadata", ABOUT.clone())
+    cli.Command.spec<Args>(mut spec, cli.ROOT_CMD)
+    cli.with_version(move spec, metadata.VERSION)
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let args: Args = try {
+        let matches: cli.Matches = cli.matches_bytes(spec(), raw)?
+        cli.Command.decode<Args>(matches, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => return Next.Exit { code: match kind {
+            .Version => write_out("metadata ${metadata.VERSION} contract 1\n"),
+            .Help { .. } => write_out(cli.help(spec(), cli.ROOT_CMD, cli.HelpLevel.Long)),
+            .Completion { .. } => write_out(message),
+            .Error { .. } => refuse(message),
+        } },
+    }
+    let file: Option<std.path.OsPath> = match args.file {
+        .Some(operand) => .Some(operand.path.clone()),
+        .None => .None,
+    }
+    if args.job {
+        if file is .Some(_) || args.print || args.strip || args.search is .Some(_) {
+            return .Exit { code: refuse("--job takes its request from standard input and no other arguments") }
+        }
+        return .Exit { code: run_job() }
+    }
+    if args.print && args.strip {
+        return .Exit { code: refuse("give --print or --strip, not both") }
+    }
+    if args.search is .Some(_) && !args.print {
+        return .Exit { code: refuse("--search needs --print") }
+    }
+    if !args.print && !args.strip {
+        return .Window { start: metadata.window.Start { file } }
+    }
+    let path: std.path.OsPath = match file {
+        .Some(p) => p,
+        .None => return .Exit { code: refuse("--print and --strip need a FILE") },
+    }
+    if args.strip {
+        try { metadata.core.strip_file(path)? } catch {
+            error => return .Exit { code: failed_on(path, "strip", error.message()) },
+        }
+        return .Exit { code: 0u8 }
+    }
+    let report: metadata.core.Report = try { metadata.core.read_file(path)? } catch {
+        error => return .Exit { code: failed_on(path, "read", error.message()) },
+    }
+    let search: str = match args.search {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let shown = metadata.core.filter(report.items.view_of(), search)
+    let text = metadata.core.build_text(report.items.view_of(), shown.view_of())
+    .Exit { code: if text.len() == 0 { 0u8 } else { write_out("$text\n") } }
+}
+
+priv fn failed_on(path: std.path.OsPath, verb: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("metadata: cannot $verb '${path.to_str_lossy()}': $why")
+    1u8
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("metadata: cannot write: $kind")
+            1u8
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("metadata: $message")
+    2u8
+}

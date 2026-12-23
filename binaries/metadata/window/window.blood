@@ -1,0 +1,125 @@
+/// The window's entry point and `ui.app.Runner` loop. It keeps no settings, so any number may run.
+namespace metadata.window
+
+/// Opens the window and returns the exit code once it is closed.
+pub fn run(move start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    let rt = Runtime { state: new_state(home_dir()) }
+    let Start { file } = start
+    let pending = false
+    if file is .Some(path) { pending = begin_load(mut rt, path) }
+    event_loop(mut rt, pending)
+}
+
+priv fn event_loop(mut rt: Runtime, first_load: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let pending = first_load
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        // A file named on the command line is read at once.
+        if pending { r.sh.at("first-load", 0u64, .Tick { gen: rt.gen }) }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                std.sys.Stdio.eprintln("metadata: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.viewport_w = info.w
+            rt.state.viewport_h = info.h
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    // A message handled before drawing holds the drawing step back; run it now and redeclare next turn.
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) {
+                            pump = move step
+                            continue
+                        }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    if msg is .Tick { .. } { pending = false }
+                    handle_msg(mut rt, move msg, handle, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    // Must be answered: an unanswered change is queued again forever and nothing is ever drawn.
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: blood_sheet.host_theme(state.theme)
+        capacity: 4096u64
+    }
+    let title = if state.file is .Some(path) { "$TITLE - ${metadata.core.file_name_of(path)}" } else { "$TITLE" }
+    sh.window_with(ui.app.MAIN, title, spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h })
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    match msg {
+        .CopyAll => {
+            if can_copy(rt.state) && !rt.state.confirm && !rt.state.browser.open {
+                let text = copy_text(rt.state)
+                rt.state.status = if ui.engine.host_clipboard_write(host_handle, text) { "$COPIED" } else { "$COPY_FAILED" }
+            }
+        }
+        _ => {
+            if apply(mut rt, move msg) {
+                // Long enough for one frame that says what is being done.
+                cmds.after(std.time.Duration { ns: 30_000_000i64 }, .Tick { gen: rt.gen })
+            }
+        }
+    }
+}

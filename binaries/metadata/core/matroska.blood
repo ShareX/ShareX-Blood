@@ -1,0 +1,370 @@
+namespace metadata.core
+
+// `MatroskaMetadataReader`: EBML header, Segment Info, Tracks and Tags. Clusters are stepped over.
+
+priv const MAXIMUM_ELEMENT: u64 = 134217728u64
+priv const MAX_CHILDREN: u64 = 100000u64
+/// Canary follows nested tags without a limit.
+priv const MAX_TAG_DEPTH: u64 = 64u64
+
+@derive(Copy)
+pub struct Element {
+    pub id: u64,
+    pub offset: u64,
+    pub payload: u64,
+    pub size: u64,
+    pub unknown: bool,
+}
+
+pub fn Element.end(e: Element) -> u64 { e.payload + e.size }
+pub fn Element.total(e: Element) -> u64 { e.end() - e.offset }
+
+@derive(Copy)
+priv struct VInt { value: u64, all_ones: bool }
+
+priv fn vint(d: [u8], mut pos: u64, keep_marker: bool) -> Option<VInt> {
+    if pos >= d.len() || d[pos] == 0u8 { return .None }
+    let first = d[pos]
+    pos += 1u64
+    let w: u64 = 1u64
+    let mask = 0x80u8
+    while w <= 8u64 && (first & mask) == 0u8 {
+        w += 1u64
+        mask >>= 1u8
+    }
+    if w > (if keep_marker { 4u64 } else { 8u64 }) || pos + w - 1u64 > d.len() { return .None }
+    let low: u64 = 0xFFu64 >> w
+    let value = if keep_marker { first.to_u64() } else { first.to_u64() & low }
+    let all_ones = !keep_marker && (first.to_u64() & low) == low
+    for _ in 1u64..w {
+        let next = d[pos]
+        pos += 1u64
+        value = (value << 8u64) | next.to_u64()
+        if next != 0xFFu8 { all_ones = false }
+    }
+    Option.Some(VInt { value, all_ones })
+}
+
+/// `TryReadElementHeader` at `offset` in the file.
+pub fn header_at(mut src: Source, offset: u64, parent_end: u64) -> Option<Element> needs { std.sys.Fs } {
+    let d = try {
+        src.seek(offset)
+        src.bytes(12u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(id) = vint(d, mut pos, true) else { return .None }
+    let .Some(size) = vint(d, mut pos, false) else { return .None }
+    let payload = offset + pos
+    let unknown = size.all_ones
+    if !unknown && (payload > parent_end || size.value > parent_end - payload) { return .None }
+    Option.Some(Element { id: id.value, offset, payload, size: if unknown { 0u64 } else { size.value }, unknown })
+}
+
+/// `GetElements`: the children of a buffer.
+priv fn elements(d: [u8]) -> Vec<Element> {
+    let out: Vec<Element> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < d.len() && out.len() < MAX_CHILDREN {
+        let start = pos
+        let p = pos
+        let .Some(id) = vint(d, mut p, true) else { break }
+        let .Some(length) = vint(d, mut p, false) else { break }
+        let size = length.value
+        let unknown = length.all_ones
+        if unknown || size > 2147483647u64 || size > d.len() - p {
+            if !unknown { break }
+            size = d.len() - p
+        }
+        out.push(Element { id: id.value, offset: start, payload: p, size, unknown })
+        if unknown { break }
+        pos = p + size
+    }
+    out
+}
+
+priv fn pay(d: [u8], e: Element) -> [u8] from { d } { part(d, e.payload, e.payload + e.size) }
+
+priv fn unsigned(v: [u8]) -> u64 {
+    let r: u64 = 0u64
+    let n = if v.len() < 8u64 { v.len() } else { 8u64 }
+    for i in 0u64..n { r = (r << 8u64) | v[i].to_u64() }
+    r
+}
+
+priv fn ebml_float(v: [u8]) -> f64 {
+    if v.len() == 4u64 { return f32_value(be32(v, 0u64)) }
+    if v.len() == 8u64 { return std.f64.from_bits(be64(v, 0u64)) }
+    0.0
+}
+
+/// The EBML header and the Segment element after it, if any.
+pub struct Segment { pub ebml: Element, pub segment: Element }
+
+pub fn find_segment(mut src: Source, len: u64) -> Option<Segment> needs { std.sys.Fs } {
+    let .Some(ebml) = header_at(mut src, 0u64, len) else { return .None }
+    let pos = ebml.end()
+    while pos < len {
+        let .Some(candidate) = header_at(mut src, pos, len) else { return .None }
+        if candidate.id == 0x1853_8067u64 { return Option.Some(Segment { ebml, segment: candidate }) }
+        if candidate.unknown { return .None }
+        pos = candidate.end()
+    }
+    .None
+}
+
+priv fn read_part(mut src: Source, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    src.seek(at)
+    let data = src.bytes(len)?
+    if data.len() != len { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" } }
+    data
+}
+
+pub fn read_matroska(mut src: Source, mut c: Collector) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = src.len
+    let .Some(ebml) = header_at(mut src, 0u64, len) else { return }
+    if ebml.id != 0x1A45_DFA3u64 { return }
+    if !ebml.unknown && ebml.size <= MAXIMUM_ELEMENT {
+        let head = read_part(mut src, ebml.payload, ebml.size)?
+        ebml_header(head.view_of(), mut c)
+    }
+    let .Some(found) = find_segment(mut src, len) else { return }
+    let segment = found.segment
+    let seg_end = if segment.unknown { len } else { segment.end() }
+    let pos = segment.payload
+    while pos < seg_end && !c.is_full() {
+        let start = pos
+        let .Some(e) = header_at(mut src, pos, seg_end) else { break }
+        if !e.unknown && e.size <= MAXIMUM_ELEMENT && (e.id == 0x1549_A966u64 || e.id == 0x1654_AE6Bu64 || e.id == 0x1254_C367u64) {
+            let data = read_part(mut src, e.payload, e.size)?
+            let p = data.view_of()
+            if e.id == 0x1549_A966u64 {
+                segment_info(p, mut c)
+            } else if e.id == 0x1654_AE6Bu64 {
+                segment_tracks(p, mut c)
+            } else {
+                segment_tags(p, mut c)
+            }
+        }
+        if e.unknown { break }
+        pos = e.end()
+        if pos <= start { break }
+    }
+}
+
+priv fn ebml_header(d: [u8], mut c: Collector) {
+    for e in elements(d) {
+        if c.is_full() { return }
+        let v = pay(d, e)
+        let g = "EBML"
+        if e.id == 0x4282u64 {
+            c.add(g, "Document Type", decode_text(v))
+        } else if e.id == 0x4287u64 {
+            c.add_u64(g, "Document Type Version", unsigned(v))
+        } else if e.id == 0x4285u64 {
+            c.add_u64(g, "Document Type Read Version", unsigned(v))
+        } else if e.id == 0x42F7u64 {
+            c.add_u64(g, "EBML Read Version", unsigned(v))
+        } else if e.id == 0x42F2u64 {
+            c.add_u64(g, "Maximum ID Length", unsigned(v))
+        } else if e.id == 0x42F3u64 {
+            c.add_u64(g, "Maximum Size Length", unsigned(v))
+        }
+    }
+}
+
+priv fn segment_info(d: [u8], mut c: Collector) {
+    let g = "Matroska Info"
+    let scale: u64 = 1000000u64
+    let duration: Option<f64> = .None
+    for e in elements(d) {
+        let v = pay(d, e)
+        if e.id == 0x2AD7B1u64 {
+            scale = unsigned(v)
+            let shown = n0(scale)
+            c.add(g, "Timestamp Scale", "$shown ns")
+        } else if e.id == 0x4489u64 {
+            duration = Option.Some(ebml_float(v))
+        } else if e.id == 0x4461u64 && v.len() == 8u64 {
+            // Nanoseconds since 2001-01-01, kept to 100 ns.
+            let ticks = signed(be64(v, 0u64), 64u64) / 100i64
+            let seconds = std.i64.div_floor(ticks, 10000000i64)
+            let millis = std.i64.rem_floor(ticks, 10000000i64) / 10000i64
+            if utc_text(978307200i64 + seconds, millis) is .Some(t) { c.add(g, "Date UTC", t) }
+        } else if e.id == 0x7BA9u64 {
+            c.add(g, "Title", decode_text(v))
+        } else if e.id == 0x4D80u64 {
+            c.add(g, "Muxing Application", decode_text(v))
+        } else if e.id == 0x5741u64 {
+            c.add(g, "Writing Application", decode_text(v))
+        } else if e.id == 0x7384u64 {
+            c.add(g, "Segment Filename", decode_text(v))
+        } else if e.id == 0x73A4u64 {
+            // Far more hex than can be shown is not built.
+            let end = if v.len() < 8192u64 { v.len() } else { 8192u64 }
+            c.add(g, "Segment UID", hex_upper(part(v, 0u64, end)))
+        }
+    }
+    if duration is .Some(dur) {
+        if dur > 0.0 { c.add(g, "Duration", format_duration(dur * scale.to_f64() / 1000000000.0)) }
+    }
+}
+
+priv fn segment_tracks(d: [u8], mut c: Collector) {
+    let index: u64 = 0u64
+    for e in elements(d) {
+        if e.id != 0xAEu64 { continue }
+        if c.is_full() { return }
+        index += 1u64
+        matroska_track(pay(d, e), mut c, index)
+    }
+}
+
+priv fn yes_no(v: u64) -> str { if v != 0u64 { "Yes" } else { "No" } }
+
+priv fn milliseconds(v: u64) -> str {
+    let t = fmt(v.to_f64() / 1000000.0, "0.###")
+    "$t ms"
+}
+
+priv fn track_type(v: u64) -> str {
+    if v == 1u64 { return "Video" }
+    if v == 2u64 { return "Audio" }
+    if v == 3u64 { return "Complex" }
+    if v == 0x10u64 { return "Logo" }
+    if v == 0x11u64 { return "Subtitle" }
+    if v == 0x12u64 { return "Buttons" }
+    if v == 0x20u64 { return "Control" }
+    if v == 0x21u64 { return "Metadata" }
+    "$v"
+}
+
+priv fn matroska_track(d: [u8], mut c: Collector, index: u64) {
+    let g = "Track $index"
+    let video_from: u64 = 0u64
+    let video_to: u64 = 0u64
+    let audio_from: u64 = 0u64
+    let audio_to: u64 = 0u64
+    for e in elements(d) {
+        if c.is_full() { return }
+        let v = pay(d, e)
+        if e.id == 0xD7u64 {
+            c.add_u64(g, "Track Number", unsigned(v))
+        } else if e.id == 0x73C5u64 {
+            c.add_u64(g, "Track UID", unsigned(v))
+        } else if e.id == 0x83u64 {
+            c.add(g, "Track Type", track_type(unsigned(v)))
+        } else if e.id == 0xB9u64 {
+            c.add(g, "Enabled", yes_no(unsigned(v)))
+        } else if e.id == 0x88u64 {
+            c.add(g, "Default", yes_no(unsigned(v)))
+        } else if e.id == 0x55AAu64 {
+            c.add(g, "Forced", yes_no(unsigned(v)))
+        } else if e.id == 0x9Cu64 {
+            c.add(g, "Lacing", yes_no(unsigned(v)))
+        } else if e.id == 0x23E383u64 {
+            c.add(g, "Default Frame Duration", milliseconds(unsigned(v)))
+        } else if e.id == 0x536Eu64 {
+            c.add(g, "Name", decode_text(v))
+        } else if e.id == 0x22B59Cu64 {
+            c.add(g, "Language", decode_text(v))
+        } else if e.id == 0x22B59Du64 {
+            c.add(g, "Language (BCP 47)", decode_text(v))
+        } else if e.id == 0x86u64 {
+            c.add(g, "Codec ID", decode_text(v))
+        } else if e.id == 0x258688u64 {
+            c.add(g, "Codec Name", decode_text(v))
+        } else if e.id == 0x56AAu64 {
+            c.add(g, "Codec Delay", milliseconds(unsigned(v)))
+        } else if e.id == 0x56BBu64 {
+            c.add(g, "Seek Pre-roll", milliseconds(unsigned(v)))
+        } else if e.id == 0xE0u64 {
+            video_from = e.payload
+            video_to = e.payload + e.size
+        } else if e.id == 0xE1u64 {
+            audio_from = e.payload
+            audio_to = e.payload + e.size
+        }
+    }
+    if video_to > 0u64 {
+        let video = part(d, video_from, video_to)
+        let w: u64 = 0u64
+        let h: u64 = 0u64
+        for e in elements(video) {
+            if c.is_full() { return }
+            let x = pay(video, e)
+            let n = unsigned(x)
+            if e.id == 0xB0u64 {
+                w = if n < 2147483647u64 { n } else { 2147483647u64 }
+            } else if e.id == 0xBAu64 {
+                h = if n < 2147483647u64 { n } else { 2147483647u64 }
+            } else if e.id == 0x54B0u64 {
+                c.add_u64(g, "Display Width", n)
+            } else if e.id == 0x54BAu64 {
+                c.add_u64(g, "Display Height", n)
+            } else if e.id == 0x9Au64 {
+                c.add(g, "Interlaced", if n == 1u64 { "Yes" } else if n == 2u64 { "No" } else { "Unknown" })
+            } else if e.id == 0x53B8u64 {
+                c.add_u64(g, "Stereo Mode", n)
+            } else if e.id == 0x53C0u64 {
+                c.add_u64(g, "Alpha Mode", n)
+            }
+        }
+        c.add_size(g, w.to_i64(), h.to_i64())
+    }
+    if audio_to > 0u64 {
+        let audio = part(d, audio_from, audio_to)
+        for e in elements(audio) {
+            if c.is_full() { return }
+            let x = pay(audio, e)
+            if e.id == 0xB5u64 {
+                let t = fmt(ebml_float(x), "0.###")
+                c.add(g, "Sampling Frequency", "$t Hz")
+            } else if e.id == 0x78B5u64 {
+                let t = fmt(ebml_float(x), "0.###")
+                c.add(g, "Output Sampling Frequency", "$t Hz")
+            } else if e.id == 0x9Fu64 {
+                c.add_u64(g, "Channels", unsigned(x))
+            } else if e.id == 0x6264u64 {
+                c.add_u64(g, "Bit Depth", unsigned(x))
+            }
+        }
+    }
+}
+
+priv fn segment_tags(d: [u8], mut c: Collector) {
+    let index: u64 = 0u64
+    for tag in elements(d) {
+        if tag.id != 0x7373u64 { continue }
+        let td = pay(d, tag)
+        for child in elements(td) {
+            if child.id != 0x67C8u64 { continue }
+            if c.is_full() { return }
+            index += 1u64
+            simple_tag(pay(td, child), mut c, "Tag $index", 0u64)
+        }
+    }
+}
+
+priv fn simple_tag(d: [u8], mut c: Collector, fallback: str, depth: u64) {
+    let name = fallback.clone()
+    let value: Option<str> = .None
+    let children = elements(d)
+    for e in children {
+        let p = pay(d, e)
+        if e.id == 0x45A3u64 {
+            name = decode_text(part(p, 0u64, if p.len() < 65536u64 { p.len() } else { 65536u64 }))
+        } else if e.id == 0x4487u64 {
+            value = Option.Some(decode_text(p))
+        } else if e.id == 0x4485u64 {
+            let count = n0(p.len())
+            value = Option.Some("$count bytes")
+        }
+    }
+    if value is .Some(v) { c.add("Matroska Tags", name, v) }
+    if depth >= MAX_TAG_DEPTH { return }
+    for e in children {
+        if e.id == 0x67C8u64 && !c.is_full() { simple_tag(pay(d, e), mut c, name, depth + 1u64) }
+    }
+}

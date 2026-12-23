@@ -1,0 +1,233 @@
+/// The window's messages against an in-memory disk, and drawing every state without a display.
+namespace metadata.window
+
+/// A 2 x 3 PNG with a text chunk `Author: Me`.
+priv const PNG_HEX: str = "89504E470D0A1A0A0000000D494844520000000200000003080200000000000000000000097445587441757468 6F72004D65000000000000000049454E4400000000"
+
+priv fn png() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let high: Option<u8> = .None
+    for i in 0..PNG_HEX.len() {
+        let c = PNG_HEX.byte(i)
+        if c == ' ' { continue }
+        let v: u8 = if c <= '9' { c - '0' } else { c - 'A' + 10u8 }
+        if high is .Some(h) {
+            out.push(h * 16u8 + v)
+            high = .None
+        } else {
+            high = .Some(v)
+        }
+    }
+    out
+}
+
+priv fn plant() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/t/sub")?
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/t/a.png"), png())?
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/t/b.bin"), std.bytes.of_str("nothing much"))?
+    for i in 0..30u64 {
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/t/sub/f${i + 10u64}"), Vec.new())?
+    }
+}
+
+priv fn fresh() -> Runtime {
+    Runtime { state: new_state(std.path.OsPath.from_str("/t")) }
+}
+
+priv fn tick(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let _ = apply(mut rt, .Tick { gen: rt.gen })
+}
+
+priv fn open(mut rt: Runtime, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    assert begin_load(mut rt, std.path.OsPath.from_str(path))
+    tick(mut rt)
+}
+
+priv fn draw(mut s: State, w: f32, h: f32, theme: blood_sheet.ThemeMode) {
+    s.theme = theme
+    s.viewport_w = w
+    s.viewport_h = h
+    relayout(mut s)
+    let scene = ui.Scene.open<Msg>(4096u64, w, h)
+    let v = scene.slab.v
+    v.begin()
+    draw_window(s, mut v)
+    v.finish_build()
+    assert v.decl.len() > 0u64
+    let laid = ui.engine.Laid.new(4096u64)
+    ui.engine.place(v.decl, w, h, ui.OutlineText {}, mut laid)
+    assert laid.target.len() == v.decl.len()
+}
+
+priv fn draw_all(mut s: State) {
+    draw(mut s, DEFAULT_W, DEFAULT_H, .Dark)
+    draw(mut s, MIN_W, MIN_H, .Light)
+}
+
+test "wrapping keeps every character and respects the width" {
+    for text in ["", "short", "one two three four five six seven", "abcdefghijklmnopqrstuvwxyz0123456789", "漢字漢字漢字漢字漢字漢字"] {
+        let lines = wrap(text, 10u64)
+        let whole: str = ""
+        for line in lines { whole.push(line) }
+        assert whole == text
+        for line in lines {
+            let n: u64 = 0
+            for c in line.chars() { n += if c >= 0x2E80u32 { 2u64 } else { 1u64 } }
+            assert n <= 11u64
+        }
+    }
+    assert wrap("one two three", 8u64)[0] == "one two "
+}
+
+test "loading lists the values, searching filters them and a new file clears them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.os.Libc } {
+        plant()?
+        let rt = fresh()
+        assert !can_load(rt.state) && !can_copy(rt.state) && !can_strip(rt.state)
+        assert tools_hint(rt.state) == "Open a file to copy or strip its metadata."
+        draw_all(mut rt.state)
+        assert begin_load(mut rt, std.path.OsPath.from_str("/t/a.png"))
+        assert busy(rt.state)
+        draw_all(mut rt.state)
+        tick(mut rt)
+        assert rt.state.error == ""
+        assert can_copy(rt.state) && can_strip(rt.state)
+        assert tools_hint(rt.state) == ""
+        let all = rt.state.shown
+        assert all > 5u64
+        assert rt.state.lines.len() > all
+        assert copy_text(rt.state).starts_with("# File\n    File Name: a.png\n")
+        draw_all(mut rt.state)
+
+        rt.state.search.set("")
+        let _ = apply(mut rt, .SearchChanged { change: ui.FieldChange { operation: .Paste, selection: rt.state.search.selection, text: "author" } })
+        assert rt.state.shown == 1u64
+        assert rt.state.lines.len() == 2u64
+        // "Copy all" still copies everything.
+        assert copy_text(rt.state).contains("File Name: a.png")
+        draw_all(mut rt.state)
+        rt.state.search.set("zzz")
+        relayout(mut rt.state)
+        assert rt.state.shown == 0u64 && rt.state.lines.len() == 0u64
+        draw_all(mut rt.state)
+
+        open(mut rt, "/t/b.bin")
+        assert !can_strip(rt.state)
+        assert tools_hint(rt.state) == "Metadata stripping is not supported for .bin files."
+        assert !apply(mut rt, .AskStrip)
+        assert !rt.state.confirm
+        draw_all(mut rt.state)
+
+        open(mut rt, "/t/nope")
+        assert rt.state.error == "The selected file could not be found."
+        assert rt.state.items.len() == 0 && !can_copy(rt.state)
+        draw_all(mut rt.state)
+        open(mut rt, "/t/sub")
+        assert rt.state.error.starts_with("This is not a regular file.")
+        draw_all(mut rt.state)
+    }
+}
+
+test "strip asks first, Cancel changes nothing, and a failure stays in the dialog" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.os.Libc } {
+        // Stripping sets permissions, which the in-memory disk cannot, so a scratch folder is used.
+        let dir = "/tmp/metadata-window-test-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let file = "$dir/a.png"
+        std.sys.Fs.write_os(std.path.OsPath.from_str(file), png())?
+        let rt = fresh()
+        open(mut rt, file)
+        let before = png().len()
+        let _ = apply(mut rt, .AskStrip)
+        assert rt.state.confirm
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, .CancelStrip)
+        assert !rt.state.confirm
+        assert std.sys.Fs.read_os(std.path.OsPath.from_str(file))?.len() == before
+
+        let _ = apply(mut rt, .AskStrip)
+        assert apply(mut rt, .ConfirmStrip)
+        draw_all(mut rt.state)
+        tick(mut rt)
+        assert !rt.state.confirm && !busy(rt.state)
+        assert std.sys.Fs.read_os(std.path.OsPath.from_str(file))?.len() < before
+        assert rt.state.items.len() > 0
+        assert rt.state.status == "Metadata stripped."
+
+        std.sys.Fs.remove(file)?
+        let _ = apply(mut rt, .AskStrip)
+        assert apply(mut rt, .ConfirmStrip)
+        tick(mut rt)
+        assert rt.state.confirm
+        assert rt.state.confirm_error.starts_with("Unable to strip metadata\n")
+        // The same attempt cannot be repeated from a failed dialog.
+        assert !apply(mut rt, .ConfirmStrip)
+        draw_all(mut rt.state)
+        std.sys.Fs.remove(dir)?
+    }
+}
+
+test "the list scrolls by line and page and stops at both ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.os.Libc } {
+        let rt = fresh()
+        for i in 0..200u64 {
+            rt.state.items.push(metadata.core.Item { group: "G", tag: "Tag $i", value: "v" })
+        }
+        rt.state.file = .Some(std.path.OsPath.from_str("/t/x"))
+        relayout(mut rt.state)
+        let rows = list_rows(rt.state)
+        assert rows > 10u64 && rows < 40u64
+        let _ = apply(mut rt, .Scroll { delta: 3i64 })
+        assert rt.state.scroll == 3u64
+        let _ = apply(mut rt, .ScrollPage { down: true })
+        assert rt.state.scroll == 3u64 + rows - 1u64
+        let _ = apply(mut rt, .ScrollTo { end: true })
+        assert rt.state.scroll == 201u64 - rows
+        let _ = apply(mut rt, .Scroll { delta: 3i64 })
+        assert rt.state.scroll == 201u64 - rows
+        draw_all(mut rt.state)
+        let _ = apply(mut rt, .ScrollTo { end: false })
+        let _ = apply(mut rt, .Scroll { delta: -3i64 })
+        assert rt.state.scroll == 0u64
+    }
+}
+
+test "the file list scrolls past its rows and opens the selected file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.os.Libc } {
+        plant()?
+        let rt = Runtime { state: new_state(std.path.OsPath.from_str("/t/sub")) }
+        let _ = apply(mut rt, .Browse)
+        assert rt.state.browser.entries.len() == 30u64
+        draw_all(mut rt.state)
+        for _ in 0..3u64 { let _ = apply(mut rt, .BrowserMove { delta: 10i64 }) }
+        assert rt.state.browser.selected == 29u64
+        assert rt.state.browser.scroll == 30u64 - BROWSER_ROWS
+        let _ = apply(mut rt, .BrowserScroll { delta: -30i64 })
+        assert rt.state.browser.scroll == 0u64
+        draw_all(mut rt.state)
+        assert apply(mut rt, .BrowserActivate)
+        assert !rt.state.browser.open
+        tick(mut rt)
+        assert rt.state.input.field.value == "/t/sub/f39"
+        assert rt.state.items.len() > 0
+    }
+}
+
+test "a dropped file is read, and drops wait while working or under a dialog" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.os.Libc } {
+        plant()?
+        let rt = fresh()
+        let _ = apply(mut rt, .DragOver { over: true })
+        assert rt.state.drag_over
+        draw_all(mut rt.state)
+        assert apply(mut rt, .Dropped { uris: "file:///t/sub\r\nfile:///t/a.png\r\n" })
+        assert rt.state.input.field.value == "/t/a.png"
+        assert !apply(mut rt, .Dropped { uris: "file:///t/b.bin\r\n" })
+        tick(mut rt)
+        let _ = apply(mut rt, .AskStrip)
+        assert !apply(mut rt, .Dropped { uris: "file:///t/b.bin\r\n" })
+        let _ = apply(mut rt, .CancelStrip)
+        assert !apply(mut rt, .Dropped { uris: "https://example.test/a\r\n" })
+        assert apply(mut rt, .Dropped { uris: "file:///t/b.bin\r\n" })
+    }
+}

@@ -1,0 +1,134 @@
+/// `--job`: one JSON request on standard input, one JSON answer on standard output (contract 1).
+namespace metadata.cli
+
+const CONTRACT: u32 = 1
+const MAX_REQUEST: u64 = 1048576
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    @std.Json(rename: "Contract")
+    contract: u32
+    /// `Read` (default) or `Strip`.
+    @std.Json(rename: "Action")
+    action: str = "Read"
+    @std.Json(rename: "Path")
+    path: str
+    /// Only with `Read`.
+    @std.Json(rename: "Search")
+    search: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Row {
+    @std.Json(rename: "Group")
+    group: str
+    @std.Json(rename: "Tag")
+    tag: str
+    @std.Json(rename: "Value")
+    value: str
+}
+
+@derive(std.Json)
+priv struct ReadDone {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "CanStrip")
+    can_strip: bool
+    @std.Json(rename: "Count")
+    count: u64
+    @std.Json(rename: "Items")
+    items: Vec<Row>
+    @std.Json(rename: "Text")
+    text: str
+}
+
+@derive(std.Json)
+priv struct StripDone {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct Failure {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct Failed {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Error")
+    error: Failure
+}
+
+priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return failed(2, "bad-request", "The request could not be read"),
+    }
+    answer_request(raw.view_of())
+}
+
+priv fn answer_request(raw: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    // The contract number is read first, so a newer request is named as such.
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let number = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if number != "$CONTRACT" {
+            return failed(2, "unsupported-contract", "This program speaks contract $CONTRACT")
+        }
+    } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request is not a JSON object"),
+        std.NotFound { .. } => return failed(2, "bad-request", "The request has no Contract"),
+    }
+    let request: Request = try { std.json.decode_bytes<Request>(raw)? } catch {
+        std.json.Bad { .. } => return failed(2, "bad-request", "The request has a missing, unknown or mistyped field"),
+    }
+    let path = std.path.OsPath.from_str(request.path)
+    if request.action == "Strip" {
+        if request.search is .Some(_) {
+            return failed(2, "bad-request", "Search goes with Read only")
+        }
+        try { metadata.core.strip_file(path)? } catch {
+            error => return failed(1, "strip-failed", error.message()),
+        }
+        let answer = std.json.encode<StripDone>(StripDone { contract: CONTRACT, ok: true })
+        return write_out("$answer\n")
+    }
+    if request.action != "Read" {
+        return failed(2, "bad-request", "Action is Read or Strip")
+    }
+    let report: metadata.core.Report = try { metadata.core.read_file(path)? } catch {
+        error => return failed(1, "read-failed", error.message()),
+    }
+    let shown = metadata.core.filter(report.items.view_of(), request.search.clone() ?? "")
+    let rows: Vec<Row> = Vec.new()
+    for i in shown.view_of() {
+        rows.push(Row { group: report.items[i].group.clone(), tag: report.items[i].tag.clone(), value: report.items[i].value.clone() })
+    }
+    let answer = std.json.encode<ReadDone>(ReadDone {
+        contract: CONTRACT,
+        ok: true,
+        can_strip: report.can_strip,
+        count: rows.len(),
+        items: move rows,
+        text: metadata.core.build_text(report.items.view_of(), shown.view_of()),
+    })
+    write_out("$answer\n")
+}
+
+priv fn failed(exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("metadata: $message")
+    let answer = std.json.encode<Failed>(Failed { contract: CONTRACT, ok: false, error: Failure { code: code.clone(), message: message.clone() } })
+    let _ = write_out("$answer\n")
+    exit
+}

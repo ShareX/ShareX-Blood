@@ -1,0 +1,300 @@
+/// What the Metadata window holds, the changes to it that need no effects, and the rows of the list.
+namespace metadata.window
+
+pub const DEFAULT_W: f32 = 960.0
+pub const DEFAULT_H: f32 = 680.0
+pub const MIN_W: f32 = 740.0
+pub const MIN_H: f32 = 540.0
+/// Rows of the file browser shown at once.
+pub const BROWSER_ROWS: u64 = 11
+
+/// Sizes of the main page. Every part above and below the list has a fixed height, so the number
+/// of rows that fit is known without laying the window out.
+pub const PAGE_PAD_X: f32 = 16.0
+pub const PAGE_PAD_Y: f32 = 12.0
+pub const PAGE_GAP: f32 = 8.0
+pub const ROW_H: f32 = 20.0
+pub const NOTE_H: f32 = 18.0
+pub const TAG_W: f32 = 210.0
+/// The width allowed for one column of 12 pt text. Larger than the real glyphs, so a line never overflows.
+pub const CHAR_W: f32 = 7.5
+/// Lines of the path shown above the list; a longer one is still whole in the path field.
+pub const PATH_LINES: u64 = 3
+
+pub const TITLE: str = "ShareX - Metadata"
+pub const COPIED: str = "Copied metadata."
+pub const STRIPPED: str = "Metadata stripped."
+pub const COPY_FAILED: str = "Could not copy to the clipboard."
+pub const UNABLE_READ: str = "Unable to read metadata"
+pub const UNABLE_STRIP: str = "Unable to strip metadata"
+
+/// What the command line asked the window to show.
+pub struct Start {
+    file: Option<std.path.OsPath>
+}
+
+/// The path field. `picked` keeps the exact bytes of a browsed path whose name is not UTF-8.
+pub struct PathInput {
+    field: ui.TextField
+    picked: Option<std.path.OsPath> = .None
+}
+
+/// The path the field stands for.
+pub fn PathInput.path(input: PathInput) -> std.path.OsPath {
+    if input.picked is .Some(p) && p.to_str_lossy() == input.field.value {
+        p.clone()
+    } else {
+        std.path.OsPath.from_str(input.field.value.trim())
+    }
+}
+
+pub struct BrowserEntry {
+    name_raw: std.bytes.Bytes
+    name_display: str
+    is_dir: bool
+}
+
+pub struct Browser {
+    open: bool = false
+    dir: std.path.OsPath
+    entries: Vec<BrowserEntry> = Vec.new()
+    selected: u64 = 0
+    scroll: u64 = 0
+    show_hidden: bool = false
+    error: str = ""
+}
+
+/// Work waiting for the next tick, so the window can say so before it starts.
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    Reading
+    Stripping
+}
+
+/// One row of the list: a group heading, or one line of a tag and its value.
+pub struct Line {
+    heading: bool
+    tag: str
+    value: str
+}
+
+pub struct State {
+    theme: blood_sheet.ThemeMode = .Dark
+    input: PathInput
+    /// The file the results belong to.
+    file: Option<std.path.OsPath> = .None
+    items: Vec<metadata.core.Item> = Vec.new()
+    can_strip: bool = false
+    /// Why the file could not be read. Shown in place of the list.
+    error: str = ""
+    status: str = ""
+    search: ui.TextField
+    /// Rows that match the search.
+    shown: u64 = 0
+    lines: Vec<Line> = Vec.new()
+    scroll: u64 = 0
+    phase: Phase = .Idle
+    confirm: bool = false
+    /// Why stripping failed. Shown inside the open confirmation.
+    confirm_error: str = ""
+    browser: Browser
+    drag_over: bool = false
+    viewport_w: f32 = DEFAULT_W
+    viewport_h: f32 = DEFAULT_H
+}
+
+pub enum Msg {
+    ToggleTheme { mode: blood_sheet.ThemeMode }
+    PathChanged { change: ui.FieldChange }
+    SearchChanged { change: ui.FieldChange }
+    Load
+    Tick { gen: u64 }
+    CopyAll
+    AskStrip
+    ConfirmStrip
+    CancelStrip
+    Scroll { delta: i64 }
+    ScrollPage { down: bool }
+    ScrollTo { end: bool }
+    Browse
+    DragOver { over: bool }
+    Dropped { uris: str }
+    BrowserClose
+    BrowserHome
+    BrowserParent
+    BrowserToggleHidden
+    BrowserSelect { row: u64 }
+    BrowserMove { delta: i64 }
+    BrowserScroll { delta: i64 }
+    BrowserActivate
+    Resize { w: f32, h: f32 }
+}
+
+priv fn empty_field() -> ui.TextField {
+    ui.TextField {}
+}
+
+pub fn new_state(move home: std.path.OsPath) -> State {
+    State {
+        input: PathInput { field: empty_field() },
+        search: empty_field(),
+        browser: Browser { dir: home },
+    }
+}
+
+pub fn busy(s: State) -> bool { s.phase != .Idle }
+
+pub fn can_load(s: State) -> bool { !busy(s) && s.input.field.value.trim().len() > 0 }
+
+pub fn can_copy(s: State) -> bool { !busy(s) && s.items.len() > 0 }
+
+pub fn can_strip(s: State) -> bool { !busy(s) && s.can_strip }
+
+/// Why Copy all or Strip cannot be pressed, in words. Empty when both can.
+pub fn tools_hint(s: State) -> str {
+    if busy(s) { return "Please wait for the file." }
+    if s.file is .None { return "Open a file to copy or strip its metadata." }
+    if s.error.len > 0 { return "Copy all and Strip metadata need a file that can be read." }
+    let copy = if s.items.len() == 0 { "Nothing to copy. " } else { "" }
+    if s.can_strip { return "$copy" }
+    let extension = if s.file is .Some(path) { metadata.core.extension_of(path) } else { "" }
+    let kind = if extension.len > 0 { "$extension files" } else { "this kind of file" }
+    "${copy}Metadata stripping is not supported for $kind."
+}
+
+/// Forgets results that belong to another file.
+pub fn clear_results(mut s: State) {
+    s.file = .None
+    s.items = Vec.new()
+    s.can_strip = false
+    s.error = ""
+    s.status = ""
+    s.confirm = false
+    s.confirm_error = ""
+    relayout(mut s)
+}
+
+/// Columns a character takes: two for the wide East Asian and emoji ranges.
+priv fn char_cols(c: u32) -> u64 {
+    if (c >= 0x1100u32 && c <= 0x115Fu32) || (c >= 0x2E80u32 && c <= 0xA4CFu32) || (c >= 0xAC00u32 && c <= 0xD7A3u32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32) || (c >= 0xFF00u32 && c <= 0xFF60u32) || c >= 0x1F000u32 { 2u64 } else { 1u64 }
+}
+
+/// Breaks `text` into lines of at most `cols` columns, after a space where there is one.
+/// Nothing is dropped, so the whole value can be read.
+pub fn wrap(text: str, cols: u64) -> Vec<str> {
+    let width = std.num.max<u64>(cols, 2u64)
+    let out: Vec<str> = Vec.new()
+    let line: str = ""
+    let used: u64 = 0u64
+    let word: str = ""
+    let word_used: u64 = 0u64
+    for c in text.chars() {
+        let w = char_cols(c)
+        if used + word_used + w > width {
+            if used == 0u64 {
+                // The word alone fills the line, so it is cut here.
+                out.push(word.clone())
+                word = ""
+                word_used = 0u64
+            } else {
+                out.push(line.clone())
+                line = ""
+                used = 0u64
+                if word_used + w > width {
+                    out.push(word.clone())
+                    word = ""
+                    word_used = 0u64
+                }
+            }
+        }
+        std.text.push_scalar(mut word, c)
+        word_used += w
+        if c == 32u32 {
+            line.push(word)
+            used += word_used
+            word = ""
+            word_used = 0u64
+        }
+    }
+    line.push(word)
+    if line.len() > 0 || out.len() == 0 { out.push(move line) }
+    out
+}
+
+priv fn columns(width: f32) -> u64 {
+    std.num.max<f32>(8.0, width / CHAR_W).to_u64()
+}
+
+/// Width of the list, without the page margins and the scroll mark.
+priv fn list_width(s: State) -> f32 {
+    std.num.max<f32>(320.0, s.viewport_w - 2.0 * PAGE_PAD_X - 9.0)
+}
+
+/// The path above the list, cut into lines.
+pub fn path_lines(s: State) -> Vec<str> {
+    let text = if s.file is .Some(path) { path.to_str_lossy() } else { "No file selected" }
+    let all = wrap(text, columns(std.num.max<f32>(200.0, list_width(s) - 90.0)))
+    let out: Vec<str> = Vec.new()
+    for i in 0..std.num.min<u64>(all.len(), PATH_LINES) { out.push(all[i].clone()) }
+    out
+}
+
+/// Rebuilds the list from the items, the search text and the window width.
+pub fn relayout(mut s: State) {
+    let lines: Vec<Line> = Vec.new()
+    let shown = metadata.core.filter(s.items.view_of(), s.search.value)
+    let tag_cols = columns(TAG_W - 8.0)
+    let value_cols = columns(list_width(s) - TAG_W - 24.0)
+    for g in metadata.core.group(s.items.view_of(), shown.view_of()) {
+        lines.push(Line { heading: true, tag: g.name.clone(), value: "" })
+        for i in g.rows {
+            let tags = wrap(s.items[i].tag, tag_cols)
+            let values = wrap(s.items[i].value, value_cols)
+            for k in 0..std.num.max<u64>(tags.len(), values.len()) {
+                lines.push(Line {
+                    heading: false,
+                    tag: if k < tags.len() { tags[k].clone() } else { "" },
+                    value: if k < values.len() { values[k].clone() } else { "" },
+                })
+            }
+        }
+    }
+    s.shown = shown.len()
+    s.lines = move lines
+    s.scroll = clamp_scroll(s.scroll, s.lines.len(), list_rows(s))
+}
+
+/// Height left for the list at this window size.
+pub fn list_height(s: State) -> f32 {
+    let head = std.num.max<u64>(1u64, path_lines(s).len()).to_f32() * NOTE_H
+    let fixed = blood_sheet.TITLE_H + 1.0 + 2.0 * PAGE_PAD_Y + 6.0 * PAGE_GAP + head + 2.0 * blood_sheet.CONTROL_H + 2.0 * NOTE_H + 1.0
+    std.num.max<f32>(ROW_H * 3.0, s.viewport_h - fixed)
+}
+
+/// Whole rows that fit in the list.
+pub fn list_rows(s: State) -> u64 {
+    (list_height(s) / ROW_H).to_u64()
+}
+
+pub fn clamp_scroll(scroll: u64, total: u64, rows: u64) -> u64 {
+    if total <= rows { return 0 }
+    std.num.min<u64>(scroll, total - rows)
+}
+
+pub fn scroll_by(mut s: State, delta: i64) {
+    let next: i64 = s.scroll.to_i64() + delta
+    let wanted: u64 = if next < 0 { 0u64 } else { next.to_u64() }
+    s.scroll = clamp_scroll(wanted, s.lines.len(), list_rows(s))
+}
+
+/// Moves the browser's selection by `delta` rows and keeps it on screen.
+pub fn browser_move(mut b: Browser, delta: i64) {
+    let total = b.entries.len()
+    if total == 0 { return }
+    let next: i64 = b.selected.to_i64() + delta
+    b.selected = if next < 0 { 0u64 } else { std.num.min<u64>(next.to_u64(), total - 1) }
+    if b.selected < b.scroll { b.scroll = b.selected }
+    if b.selected >= b.scroll + BROWSER_ROWS { b.scroll = b.selected + 1 - BROWSER_ROWS }
+}

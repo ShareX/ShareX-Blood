@@ -1,0 +1,102 @@
+namespace metadata.core
+
+// A forward-seeking view of an open file: headers and metadata are read, pixel data is stepped over.
+// The position is logical, so skipping past the end is allowed and the next read finds nothing.
+
+pub const BUFFER: u64 = 65536u64
+
+pub struct Source {
+    pub fd: std.os.Fd,
+    /// Lowered if the file turns out to be shorter while it is read.
+    pub len: u64,
+    pub pos: u64,
+    window: std.bytes.Bytes,
+    window_at: u64,
+}
+
+pub fn Source.from_fd(move fd: std.os.Fd, len: u64) -> Source {
+    Source { fd: move fd, len, pos: 0u64, window: std.bytes.Bytes.new(), window_at: 0u64 }
+}
+
+pub fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { fd, window, len, pos, window_at } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Source.remaining(s: Source) -> u64 { if s.pos >= s.len { 0u64 } else { s.len - s.pos } }
+
+pub fn Source.seek(mut s: Source, pos: u64) { s.pos = pos }
+
+pub fn Source.skip(mut s: Source, n: u64) {
+    let most = 0xFFFF_FFFF_FFFF_FFFFu64
+    s.pos = if n > most - s.pos { most } else { s.pos + n }
+}
+
+/// Makes the window hold the byte at the position; false at the end of the file.
+priv fn Source.fill(mut s: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.pos >= s.len { return false }
+    if s.pos >= s.window_at && s.pos - s.window_at < s.window.len() { return true }
+    s.window.clear()
+    s.window_at = s.pos
+    let left = s.len - s.pos
+    let got = std.sys.Fs.read_at(s.fd, s.pos, if left < BUFFER { left } else { BUFFER }, mut s.window)?
+    if got == 0u64 {
+        s.len = s.pos
+        return false
+    }
+    true
+}
+
+/// The next byte, or nothing at the end of the file. The position moves on by one either way.
+pub fn Source.byte(mut s: Source) -> Option<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.fill()? {
+        s.skip(1u64)
+        return .None
+    }
+    let b = s.window.view_of()[s.pos - s.window_at]
+    s.pos += 1u64
+    Option.Some(b)
+}
+
+/// Up to `n` bytes from the position, moving the position on by `n`. Callers bound `n`.
+pub fn Source.bytes(mut s: Source, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let start = s.pos
+    let left = s.remaining()
+    let want = if n < left { n } else { left }
+    if want > 0u64 {
+        if want <= BUFFER {
+            let done: u64 = 0u64
+            while done < want {
+                s.pos = start + done
+                if !s.fill()? { break }
+                let from = s.pos - s.window_at
+                let have = s.window.len() - from
+                let take = if have < want - done { have } else { want - done }
+                out.push_bytes(s.window.view_of()[from..from + take])
+                done += take
+            }
+        } else {
+            let got = read_range(s.fd, start, want, mut out)?
+            if got < want { s.len = start + got }
+        }
+    }
+    s.pos = start
+    s.skip(n)
+    out
+}
+
+/// Appends up to `len` bytes from `at`, fewer only at the end of the file.
+pub fn read_range(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0u64
+    while done < len {
+        let left = len - done
+        let got = std.sys.Fs.read_at(fd, at + done, if left < 1048576u64 { left } else { 1048576u64 }, mut into)?
+        if got == 0u64 { break }
+        done += got
+    }
+    done
+}
+
+/// Drops the buffered bytes after the file was written to.
+pub fn Source.forget(mut s: Source) { s.window.clear() }

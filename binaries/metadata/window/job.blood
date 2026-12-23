@@ -1,0 +1,235 @@
+/// The window's work: what a message does, and reading and stripping one tick after it is asked for.
+namespace metadata.window
+
+pub struct Runtime {
+    state: State
+    /// Ticks of an older generation are ignored.
+    gen: u64 = 0
+}
+
+/// Applies a message. True when a `Tick` of `rt.gen` is wanted.
+pub fn apply(mut rt: Runtime, move msg: Msg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match move msg {
+        .ToggleTheme { mode } => { rt.state.theme = mode }
+        .Resize { w, h } => {
+            if (w > 0.0 && w != rt.state.viewport_w) || (h > 0.0 && h != rt.state.viewport_h) {
+                if w > 0.0 { rt.state.viewport_w = w }
+                if h > 0.0 { rt.state.viewport_h = h }
+                relayout(mut rt.state)
+            }
+        }
+        .PathChanged { change } => {
+            if !busy(rt.state) && !rt.state.confirm {
+                let before = rt.state.input.field.value.clone()
+                let _ = rt.state.input.field.apply_change(change)
+                // Moving the caret also comes here, and that keeps the results.
+                if rt.state.input.field.value != before { clear_results(mut rt.state) }
+            }
+        }
+        .SearchChanged { change } => {
+            let before = rt.state.search.value.clone()
+            let _ = rt.state.search.apply_change(change)
+            if rt.state.search.value != before {
+                rt.state.scroll = 0
+                rt.state.status = ""
+                relayout(mut rt.state)
+            }
+        }
+        .Load => {
+            if can_load(rt.state) && !rt.state.confirm {
+                let path = rt.state.input.path()
+                return begin_load(mut rt, path)
+            }
+        }
+        .Tick { gen } => {
+            if gen == rt.gen { return do_pending(mut rt) }
+        }
+        .AskStrip => {
+            if can_strip(rt.state) {
+                rt.state.confirm = true
+                rt.state.confirm_error = ""
+                rt.state.status = ""
+            }
+        }
+        .ConfirmStrip => {
+            if rt.state.confirm && !busy(rt.state) && rt.state.confirm_error.len == 0 {
+                rt.state.phase = .Stripping
+                rt.state.confirm_error = ""
+                rt.gen += 1
+                return true
+            }
+        }
+        .CancelStrip => {
+            if !busy(rt.state) {
+                rt.state.confirm = false
+                rt.state.confirm_error = ""
+            }
+        }
+        .Scroll { delta } => scroll_by(mut rt.state, delta),
+        .ScrollPage { down } => {
+            let page: i64 = list_rows(rt.state).to_i64() - 1
+            scroll_by(mut rt.state, if down { page } else { 0i64 - page })
+        }
+        .ScrollTo { end } => {
+            rt.state.scroll = if end { clamp_scroll(rt.state.lines.len(), rt.state.lines.len(), list_rows(rt.state)) } else { 0u64 }
+        }
+        .Browse => {
+            if !busy(rt.state) && !rt.state.confirm {
+                rt.state.browser.open = true
+                let typed = rt.state.input.path()
+                let dir: std.path.OsPath = if is_file(typed) {
+                    parent_of(typed)
+                } else {
+                    rt.state.browser.dir.clone()
+                }
+                load_dir(mut rt.state.browser, dir)
+            }
+        }
+        .BrowserClose => { rt.state.browser.open = false }
+        .BrowserHome => load_dir(mut rt.state.browser, home_dir()),
+        .BrowserParent => {
+            let up = parent_of(rt.state.browser.dir)
+            load_dir(mut rt.state.browser, up)
+        }
+        .BrowserToggleHidden => {
+            rt.state.browser.show_hidden = !rt.state.browser.show_hidden
+            let dir = rt.state.browser.dir.clone()
+            load_dir(mut rt.state.browser, dir)
+        }
+        .BrowserSelect { row } => {
+            if row < rt.state.browser.entries.len() {
+                // A second press on the selected row opens it.
+                if rt.state.browser.selected == row {
+                    return activate(mut rt)
+                }
+                rt.state.browser.selected = row
+            }
+        }
+        .BrowserMove { delta } => browser_move(mut rt.state.browser, delta),
+        .BrowserScroll { delta } => {
+            let next: i64 = rt.state.browser.scroll.to_i64() + delta
+            let wanted: u64 = if next < 0 { 0u64 } else { next.to_u64() }
+            rt.state.browser.scroll = clamp_scroll(wanted, rt.state.browser.entries.len(), BROWSER_ROWS)
+        }
+        .BrowserActivate => return activate(mut rt),
+        .DragOver { over } => { rt.state.drag_over = over && takes_drops(rt.state) }
+        .Dropped { uris } => {
+            rt.state.drag_over = false
+            if takes_drops(rt.state) { return drop_files(mut rt, uris) }
+        }
+        // The clipboard belongs to the window loop.
+        .CopyAll => (),
+    }
+    false
+}
+
+/// Files are taken only when the file can change: not while working and not under a dialog.
+pub fn takes_drops(s: State) -> bool {
+    !busy(s) && !s.browser.open && !s.confirm
+}
+
+/// The text "Copy all" puts on the clipboard: every row, whatever the search shows.
+pub fn copy_text(s: State) -> str {
+    let all = metadata.core.all_rows(s.items.view_of())
+    metadata.core.build_text(s.items.view_of(), all.view_of())
+}
+
+/// Puts `path` in the field and reads it at the next tick. The old results go at once.
+pub fn begin_load(mut rt: Runtime, move path: std.path.OsPath) -> bool {
+    clear_results(mut rt.state)
+    rt.state.scroll = 0
+    rt.state.input.field.set(path.to_str_lossy())
+    rt.state.input.picked = .Some(path.clone())
+    rt.state.file = .Some(path)
+    rt.state.phase = .Reading
+    rt.gen += 1
+    true
+}
+
+priv fn do_pending(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let phase = rt.state.phase
+    rt.state.phase = .Idle
+    match phase {
+        .Idle => (),
+        .Reading => read_now(mut rt.state),
+        .Stripping => strip_now(mut rt.state),
+    }
+    false
+}
+
+priv fn read_now(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path: std.path.OsPath = if s.file is .Some(p) { p.clone() } else { return }
+    try {
+        let report = metadata.core.read_file(path)?
+        let metadata.core.Report { items, can_strip, .. } = move report
+        s.items = move items
+        s.can_strip = can_strip
+    } catch {
+        error => {
+            // A file that is not there, or is no file, needs no heading above the reason.
+            s.error = match error {
+                .FileNotFound => error.message(),
+                .NotAFile => error.message(),
+                .Other { .. } => "$UNABLE_READ\n${error.message()}",
+            }
+        }
+    }
+    relayout(mut s)
+}
+
+/// Strips the file and reads it again. A failure stays in the open confirmation.
+priv fn strip_now(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path: std.path.OsPath = if s.file is .Some(p) { p.clone() } else { return }
+    let failure = ""
+    try {
+        metadata.core.strip_file(path)?
+    } catch {
+        error => { failure = error.message() }
+    }
+    if failure.len > 0 {
+        s.confirm_error = "$UNABLE_STRIP\n$failure"
+        return
+    }
+    let scroll = s.scroll
+    s.confirm = false
+    s.items = Vec.new()
+    s.can_strip = false
+    read_now(mut s)
+    if s.error.len == 0 { s.status = "$STRIPPED" }
+    s.scroll = clamp_scroll(scroll, s.lines.len(), list_rows(s))
+}
+
+priv fn parent_of(path: std.path.OsPath) -> std.path.OsPath {
+    let raw: [u8] = path.view_of()
+    let end = raw.len
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    while end > 0 && raw[end - 1] != '/' { end -= 1 }
+    if end == 0 { return std.path.OsPath.from_str(".") }
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    std.path.OsPath.from_bytes(raw[0..end])
+}
+
+/// Enters the selected folder, or reads the selected file.
+priv fn activate(mut rt: Runtime) -> bool needs { std.sys.Fs } {
+    let row = rt.state.browser.selected
+    if !rt.state.browser.open || row >= rt.state.browser.entries.len() { return false }
+    let entry = rt.state.browser.entries[row].clone()
+    let full = rt.state.browser.dir.join(entry.name_raw.view_of())
+    if entry.is_dir {
+        load_dir(mut rt.state.browser, full)
+        return false
+    }
+    rt.state.browser.open = false
+    begin_load(mut rt, full)
+}
+
+/// Reads the first dropped path that is a regular file. With none, the first one is read so the
+/// window says why it cannot be opened.
+priv fn drop_files(mut rt: Runtime, uris: str) -> bool needs { std.sys.Fs } {
+    let paths = ui.dropped_paths(uris)
+    for path in paths {
+        if is_file(path) { return begin_load(mut rt, path.clone()) }
+    }
+    if paths.len() > 0 { return begin_load(mut rt, paths[0].clone()) }
+    false
+}

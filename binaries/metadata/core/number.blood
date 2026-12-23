@@ -1,0 +1,366 @@
+namespace metadata.core
+
+// The .NET number and date formats Canary's readers use.
+
+/// The exact decimal expansion of a finite double: digits (most significant first) and the power of ten of the first.
+priv fn exact_digits(v: f64, mut digits: Vec<u8>) -> i64 {
+    let bits = v.to_bits() & 0x7fff_ffff_ffff_ffffu64
+    let biased = bits >> 52u64
+    let mantissa = if biased == 0u64 { bits & 0x000f_ffff_ffff_ffffu64 } else { (bits & 0x000f_ffff_ffff_ffffu64) | 0x0010_0000_0000_0000u64 }
+    let exp = (if biased == 0u64 { 1i64 } else { biased.to_i64() }) - 1075i64
+    // Little-endian decimal digits of the integer mantissa * 2^exp or mantissa * 5^-exp.
+    let little: Vec<u8> = Vec.new()
+    let m = mantissa
+    while m > 0u64 {
+        little.push((m % 10u64).to_u8())
+        m /= 10u64
+    }
+    if little.len() == 0u64 {
+        digits.push(0u8)
+        return 0i64
+    }
+    let factor: u32 = if exp >= 0i64 { 2u32 } else { 5u32 }
+    let times = if exp >= 0i64 { exp } else { -exp }
+    for _ in 0i64..times {
+        let carry: u32 = 0u32
+        for digit in mut little {
+            let x = digit.to_u32() * factor + carry
+            digit = (x % 10u32).to_u8()
+            carry = x / 10u32
+        }
+        if carry > 0u32 { little.push(carry.to_u8()) }
+    }
+    let n = little.len()
+    for i in 0u64..n { digits.push(little[n - 1u64 - i]) }
+    let scale = if exp >= 0i64 { 0i64 } else { exp }
+    n.to_i64() - 1i64 + scale
+}
+
+priv fn all_zero_from(d: Vec<u8>, at: u64) -> bool {
+    for i in at..d.len() { if d[i] != 0u8 { return false } }
+    true
+}
+
+/// Adds one to the digit string; answers true when it grew at the front.
+priv fn increment(mut d: Vec<u8>) -> bool {
+    let i = d.len()
+    while i > 0u64 {
+        i -= 1u64
+        if d[i] == 9u8 {
+            d[i] = 0u8
+        } else {
+            d[i] += 1u8
+            return false
+        }
+    }
+    let grown: Vec<u8> = [1u8]
+    for x in d { grown.push(x) }
+    d = move grown
+    true
+}
+
+priv fn digit_text(d: Vec<u8>, from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to { std.text.push_scalar(mut out, 48u32 + d[i].to_u32()) }
+    out
+}
+
+/// Rounds half away from zero to `places` decimals, from the 15 significant digits:
+/// the integer digits (at least "0") and exactly `places` fraction digits.
+priv fn round_digits(v: f64, places: u64) -> (str, str) {
+    let all: Vec<u8> = Vec.new()
+    let exp = exact_digits(v, mut all)
+    // 15 significant digits, ties to even on the exact value.
+    if all.len() > 15u64 {
+        let next = all[15]
+        let up = next > 5u8 || (next == 5u8 && (!all_zero_from(all, 16u64) || all[14] % 2u8 == 1u8))
+        while all.len() > 15u64 { let _ = all.pop() ?? 0u8 }
+        if up && increment(mut all) {
+            exp += 1i64
+            let _ = all.pop() ?? 0u8
+        }
+    }
+    if all.len() < 15u64 {
+        all.reserve(15u64 - all.len())
+        while all.len() < 15u64 { all.push(0u8) }
+    }
+    let point = exp + 1i64
+    if point < 0i64 {
+        // Smaller than any digit that could be shown.
+        if -point > 40i64 {
+            all = Vec.new()
+        } else {
+            let padded: Vec<u8> = Vec.new()
+            for _ in 0i64..(-point) { padded.push(0u8) }
+            for x in all { padded.push(x) }
+            all = move padded
+        }
+        point = 0i64
+    }
+    let keep = point.to_u64() + places
+    if all.len() < keep + 1u64 {
+        all.reserve(keep + 1u64 - all.len())
+        while all.len() < keep + 1u64 { all.push(0u8) }
+    }
+    let round_up = all[keep] >= 5u8
+    while all.len() > keep { let _ = all.pop() ?? 0u8 }
+    let p = point.to_u64()
+    if round_up {
+        if all.len() == 0u64 {
+            all.push(1u8)
+            p += 1u64
+        } else if increment(mut all) {
+            p += 1u64
+        }
+    }
+    let start: u64 = 0u64
+    while start < p && all[start] == 0u8 { start += 1u64 }
+    let int = digit_text(all, start, p)
+    if int.len() == 0 { int = "0" }
+    (move int, digit_text(all, p, all.len()))
+}
+
+/// Groups an integer digit string with commas.
+priv fn grouped(digits: str) -> str {
+    let out: str = ""
+    let n = digits.len()
+    for i in 0u64..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { out.push(",") }
+        std.text.push_scalar(mut out, digits.byte(i).to_u32())
+    }
+    out
+}
+
+/// `{v:N0}` as .NET writes it: through a double, so only 15 digits are kept.
+pub fn n0(v: u64) -> str {
+    let parts = round_digits(v.to_f64(), 0u64)
+    grouped(parts.0)
+}
+
+/// A .NET custom format such as `0.##`, `0.0#` or `00.###`.
+pub fn fmt(v: f64, spec: str) -> str {
+    if std.f64.is_nan(v) { return "NaN" }
+    if std.f64.is_infinite(v) { return if v > 0.0 { "∞" } else { "-∞" } }
+    let min_int: u64 = 0u64
+    let required: u64 = 0u64
+    let optional: u64 = 0u64
+    let fraction = false
+    for c in spec.chars() {
+        if c == '.' {
+            fraction = true
+        } else if c == '0' {
+            if fraction { required += 1u64 } else { min_int += 1u64 }
+        } else if c == '#' && fraction {
+            optional += 1u64
+        }
+    }
+    let parts = round_digits(v, required + optional)
+    let int = parts.0.clone()
+    let frac = parts.1.clone()
+    let keep = frac.len()
+    while keep > required && frac.byte(keep - 1u64) == '0' { keep -= 1u64 }
+    let out: str = ""
+    let nonzero = false
+    if min_int == 0u64 && int == "0" { int = "" }
+    for c in int.chars() { if c != '0' { nonzero = true } }
+    for i in 0u64..keep { if frac.byte(i) != '0' { nonzero = true } }
+    if v < 0.0 && nonzero { out.push("-") }
+    if int.len() < min_int { for _ in 0u64..(min_int - int.len()) { out.push("0") } }
+    out.push(int)
+    if keep > 0u64 {
+        out.push(".")
+        for i in 0u64..keep { std.text.push_scalar(mut out, frac.byte(i).to_u32()) }
+    }
+    out
+}
+
+/// `double.ToString(CultureInfo.InvariantCulture)`: shortest round-trip digits, scientific below 1e-4 and from 1e15.
+pub fn dotnet_double(v: f64) -> str {
+    if std.f64.is_nan(v) { return "NaN" }
+    if std.f64.is_infinite(v) { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    if v == 0.0 { return if (v.to_bits() >> 63u64) == 1u64 { "-0" } else { "0" } }
+    // Take the shortest digits from the language's own text, then lay them out again.
+    let text = "$v"
+    let digits: Vec<u8> = Vec.new()
+    let int_digits: i64 = 0i64
+    let seen_point = false
+    let exp: i64 = 0i64
+    let exp_sign: i64 = 1i64
+    let in_exp = false
+    for c in text.chars() {
+        if c == 'e' {
+            in_exp = true
+        } else if c == '-' {
+            if in_exp { exp_sign = -1i64 }
+        } else if c == '.' {
+            seen_point = true
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u8()
+            if in_exp {
+                exp = exp * 10i64 + d.to_i64()
+            } else {
+                digits.push(d)
+                if !seen_point { int_digits += 1i64 }
+            }
+        }
+    }
+    let first: u64 = 0u64
+    while first + 1u64 < digits.len() && digits[first] == 0u8 { first += 1u64 }
+    let last = digits.len()
+    while last > first + 1u64 && digits[last - 1u64] == 0u8 { last -= 1u64 }
+    let power = int_digits - 1i64 - first.to_i64() + exp * exp_sign
+    let sig = digit_text(digits, first, last)
+    let n = sig.len()
+    let out: str = ""
+    if v < 0.0 { out.push("-") }
+    if power < -4i64 || power >= 15i64 {
+        std.text.push_scalar(mut out, sig.byte(0u64).to_u32())
+        if n > 1u64 {
+            out.push(".")
+            for i in 1u64..n { std.text.push_scalar(mut out, sig.byte(i).to_u32()) }
+        }
+        out.push(if power < 0i64 { "E-" } else { "E+" })
+        let a = if power < 0i64 { -power } else { power }
+        if a < 10i64 { out.push("0") }
+        std.text.push_i64(mut out, a)
+    } else if power < 0i64 {
+        out.push("0.")
+        for _ in 0i64..(-power - 1i64) { out.push("0") }
+        out.push(sig)
+    } else {
+        let int_len = power.to_u64() + 1u64
+        if n <= int_len {
+            out.push(sig)
+            for _ in 0u64..(int_len - n) { out.push("0") }
+        } else {
+            for i in 0u64..n {
+                if i == int_len { out.push(".") }
+                std.text.push_scalar(mut out, sig.byte(i).to_u32())
+            }
+        }
+    }
+    out
+}
+
+priv fn push_padded(mut out: str, v: i64, width: u64) {
+    let text = "$v"
+    if text.len() < width { for _ in 0u64..(width - text.len()) { out.push("0") } }
+    out.push(text)
+}
+
+/// Seconds from 1970-01-01 as `YYYY-MM-DD HH:MM:SS.mmm`, or nothing outside years 1 to 9999.
+pub fn civil_text(seconds: i64, millis: i64) -> Option<str> {
+    if seconds < -62135596800i64 || seconds > 253402300799i64 { return .None }
+    let days = std.i64.div_floor(seconds, 86400i64)
+    let rest = std.i64.rem_floor(seconds, 86400i64)
+    let out = std.time.format_date(std.time.civil_from_days(days)).clone()
+    out.push(" ")
+    push_padded(mut out, rest / 3600i64, 2u64)
+    out.push(":")
+    push_padded(mut out, (rest / 60i64) % 60i64, 2u64)
+    out.push(":")
+    push_padded(mut out, rest % 60i64, 2u64)
+    out.push(".")
+    push_padded(mut out, millis, 3u64)
+    Option.Some(move out)
+}
+
+/// A UTC date, `... Z`.
+pub fn utc_text(seconds: i64, millis: i64) -> Option<str> {
+    let .Some(text) = civil_text(seconds, millis) else { return .None }
+    let out = text.clone()
+    out.push(" Z")
+    Option.Some(move out)
+}
+
+/// A file time in the machine's zone, `... +hh:mm`.
+pub fn local_text(t: std.time.Timestamp) -> Option<str> needs { std.sys.Clock } {
+    let offset = try { std.sys.Clock.zone_offset(t)? } catch { std.sys.IoError { .. } => 0i64 }
+    let utc = std.time.utc(t)
+    let days = std.time.days_from_civil(utc.date)
+    let seconds = days * 86400i64 + utc.time.hour.to_i64() * 3600i64 + utc.time.minute.to_i64() * 60i64 + utc.time.second.to_i64()
+    let millis = (utc.time.nano.to_i64()) / 1000000i64
+    let .Some(text) = civil_text(seconds + offset, millis) else { return .None }
+    let out = text.clone()
+    out.push(if offset < 0i64 { " -" } else { " +" })
+    let a = if offset < 0i64 { -offset } else { offset }
+    push_padded(mut out, a / 3600i64, 2u64)
+    out.push(":")
+    push_padded(mut out, (a % 3600i64) / 60i64, 2u64)
+    Option.Some(move out)
+}
+
+/// `TimeSpan.FromSeconds(s).ToString(@"m\:ss\.fff")`, or with hours from one hour.
+pub fn format_duration(seconds: f64) -> str {
+    let scaled = seconds * 10000000.0
+    let ticks: i64 = if std.f64.is_nan(scaled) {
+        0i64
+    } else if scaled >= 9223372036854775000.0 {
+        9223372036854775807i64
+    } else if scaled <= -9223372036854775000.0 {
+        -9223372036854775807i64
+    } else {
+        std.f64.to_i64(scaled)
+    }
+    let ms = std.i64.abs((ticks / 10000i64) % 1000i64)
+    let s = std.i64.abs((ticks / 10000000i64) % 60i64)
+    let m = std.i64.abs((ticks / 600000000i64) % 60i64)
+    let h = std.i64.abs((ticks / 36000000000i64) % 24i64)
+    let out: str = ""
+    if seconds >= 3600.0 {
+        std.text.push_i64(mut out, h)
+        out.push(":")
+        push_padded(mut out, m, 2u64)
+    } else {
+        std.text.push_i64(mut out, m)
+    }
+    out.push(":")
+    push_padded(mut out, s, 2u64)
+    out.push(".")
+    push_padded(mut out, ms, 3u64)
+    out
+}
+
+/// `FormatFileSize`.
+pub fn format_file_size(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let size = bytes.to_f64()
+    let unit: u64 = 0u64
+    while size >= 1024.0 && unit < 4u64 {
+        size /= 1024.0
+        unit += 1u64
+    }
+    if unit == 0u64 { return "$bytes B" }
+    let shown = fmt(size, "0.##")
+    let name = units[unit]
+    let exact = n0(bytes)
+    "$shown $name ($exact bytes)"
+}
+
+/// A calendar date and time taken as UTC (`... Z`), or nothing when it is not a real one in years 1 to 9999.
+pub fn calendar_text(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<str> {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 || day < 1u64 { return .None }
+    let leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let days: u64 = if month == 2u64 {
+        if leap { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+    if day > days || hour > 23u64 || minute > 59u64 || second > 59u64 { return .None }
+    let out: str = ""
+    push_padded(mut out, year.to_i64(), 4u64)
+    out.push("-")
+    push_padded(mut out, month.to_i64(), 2u64)
+    out.push("-")
+    push_padded(mut out, day.to_i64(), 2u64)
+    out.push(" ")
+    push_padded(mut out, hour.to_i64(), 2u64)
+    out.push(":")
+    push_padded(mut out, minute.to_i64(), 2u64)
+    out.push(":")
+    push_padded(mut out, second.to_i64(), 2u64)
+    out.push(".000 Z")
+    Option.Some(move out)
+}

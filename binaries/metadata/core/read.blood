@@ -1,0 +1,246 @@
+namespace metadata.core
+
+// `MetadataFormatDetector`, `MetadataReader` and `MetadataService`: what kind of file it is and every row read from it.
+
+priv const DETECT_BYTES: u64 = 32u64
+priv const STATX_BIRTH: u32 = 0x800u32
+
+/// A regular file opened for reading, with what `stat` said about it.
+pub struct OpenFile { pub fd: std.os.Fd, pub info: std.sys.Stat }
+
+/// Refuses anything that is not a regular file before and after opening, so a pipe cannot make the open wait.
+pub fn open_regular(path: std.path.OsPath) -> OpenFile needs { std.sys.Fs } fails { MetaError } {
+    let before = try { std.sys.Fs.stat_follow_os(path)? } catch {
+        std.sys.IoError { .. } => fail MetaError.FileNotFound,
+    }
+    if before.kind != std.sys.FileKind.File { fail MetaError.NotAFile }
+    let fd = try { std.sys.Fs.open_os(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { kind, .. } => fail MetaError.Other { message: io_message(kind) },
+    }
+    let info = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail MetaError.Other { message: io_message(kind) }
+        }
+    }
+    if info.kind != std.sys.FileKind.File {
+        std.sys.Fs.close_quiet(move fd)
+        fail MetaError.NotAFile
+    }
+    OpenFile { fd: move fd, info }
+}
+
+/// The text of a path, with bytes that are not UTF-8 replaced.
+pub fn path_text(path: std.path.OsPath) -> str { std.path.OsPath.to_str_lossy(path) }
+
+/// `Path.GetFileName`.
+pub fn file_name_of(path: std.path.OsPath) -> str {
+    let text = path_text(path)
+    let start: u64 = 0u64
+    for i in 0u64..text.len() { if text.byte(i) == '/' { start = i + 1u64 } }
+    utf8_or_latin1(part(std.bytes.of_str(text), start, text.len()))
+}
+
+/// `Path.GetExtension`: from the last dot of the file name, with the dot; empty when there is none or it ends the name.
+pub fn extension_of(path: std.path.OsPath) -> str {
+    let name = file_name_of(path)
+    let at = name.len()
+    for i in 0u64..name.len() { if name.byte(i) == '.' { at = i } }
+    if at >= name.len() || at + 1u64 == name.len() { return "" }
+    utf8_or_latin1(part(std.bytes.of_str(name), at, name.len()))
+}
+
+/// `MetadataFormatDetector.Detect`: from the first 32 bytes (and `.mov`).
+pub fn detect(d: [u8], extension: str) -> Format {
+    if d.len() >= 2u64 && d[0u64] == 0xFFu8 && d[1u64] == 0xD8u8 { return Format.Jpeg }
+    if d.len() >= 8u64 && be64(d, 0u64) == 0x8950_4E47_0D0A_1A0Au64 { return Format.Png }
+    if starts(d, std.bytes.of_str("GIF87a")) || starts(d, std.bytes.of_str("GIF89a")) { return Format.Gif }
+    if starts(d, std.bytes.of_str("BM")) { return Format.Bmp }
+    if d.len() >= 4u64 && (be32(d, 0u64) == 0x4949_2A00u64 || be32(d, 0u64) == 0x4D4D_002Au64) { return Format.Tiff }
+    let riff = d.len() >= 12u64 && starts(d, std.bytes.of_str("RIFF"))
+    if riff && is_at(d, 8u64, std.bytes.of_str("WEBP")) { return Format.WebP }
+    if riff && is_at(d, 8u64, std.bytes.of_str("AVI ")) { return Format.Avi }
+    if d.len() >= 4u64 && (be32(d, 0u64) == 0x0000_0100u64 || be32(d, 0u64) == 0x0000_0200u64) { return Format.Icon }
+    if d.len() >= 4u64 && be32(d, 0u64) == 0x1A45_DFA3u64 { return Format.Matroska }
+    if d.len() >= 16u64 && guid_string(d) == ASF_HEADER { return Format.Asf }
+    if d.len() >= 12u64 && is_at(d, 4u64, std.bytes.of_str("ftyp")) { return Format.IsoBaseMedia }
+    if std.text.lower(extension) == ".mov" && d.len() >= 8u64 {
+        if is_at(d, 4u64, std.bytes.of_str("moov")) || is_at(d, 4u64, std.bytes.of_str("mdat"))
+            || is_at(d, 4u64, std.bytes.of_str("wide")) || is_at(d, 4u64, std.bytes.of_str("free")) {
+            return Format.IsoBaseMedia
+        }
+    }
+    Format.Unknown
+}
+
+pub fn detect_open(fd: std.os.Fd, path: std.path.OsPath) -> Format needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _got = read_range(fd, 0u64, DETECT_BYTES, mut head)?
+    detect(head.view_of(), extension_of(path))
+}
+
+/// `MetadataStripper.IsIsoVideoPath`.
+pub fn is_iso_video_path(path: std.path.OsPath) -> bool {
+    let e = std.text.lower(extension_of(path))
+    e == ".mp4" || e == ".m4v" || e == ".mov" || e == ".3gp" || e == ".3g2" || e == ".mqv"
+}
+
+/// Whether a file of this format and name can have its metadata removed.
+pub fn can_strip_format(format: Format, path: std.path.OsPath) -> bool {
+    match format {
+        .IsoBaseMedia => is_iso_video_path(path),
+        .Jpeg | .Png | .Gif | .WebP | .Matroska | .Avi | .Asf => true,
+        _ => false,
+    }
+}
+
+pub fn format_name(format: Format, extension: str) -> str {
+    let e = std.text.lower(extension)
+    match format {
+        .Jpeg => "JPEG",
+        .Png => "PNG",
+        .Gif => "GIF",
+        .Bmp => "BMP",
+        .Tiff => "TIFF",
+        .WebP => "WebP",
+        .Icon => "Windows icon",
+        .IsoBaseMedia => if e == ".mov" {
+            "QuickTime"
+        } else if e == ".3gp" || e == ".3g2" {
+            "3GPP"
+        } else if e == ".heic" || e == ".heif" {
+            "HEIF"
+        } else if e == ".avif" {
+            "AVIF"
+        } else {
+            "ISO Base Media"
+        },
+        .Matroska => "Matroska / WebM",
+        .Avi => "AVI",
+        .Asf => "ASF / Windows Media",
+        .Unknown => "Unknown",
+    }
+}
+
+pub fn mime_type(format: Format, extension: str) -> str {
+    let e = std.text.lower(extension)
+    match format {
+        .Jpeg => "image/jpeg",
+        .Png => "image/png",
+        .Gif => "image/gif",
+        .Bmp => "image/bmp",
+        .Tiff => "image/tiff",
+        .WebP => "image/webp",
+        .Icon => "image/x-icon",
+        .Matroska => "video/x-matroska",
+        .Avi => "video/x-msvideo",
+        .Asf => "video/x-ms-asf",
+        .IsoBaseMedia => if e == ".mov" {
+            "video/quicktime"
+        } else if e == ".3gp" {
+            "video/3gpp"
+        } else if e == ".3g2" {
+            "video/3gpp2"
+        } else if e == ".heic" || e == ".heif" {
+            "image/heif"
+        } else if e == ".avif" {
+            "image/avif"
+        } else {
+            "video/mp4"
+        },
+        .Unknown => "application/octet-stream",
+    }
+}
+
+priv fn birth_time(move dir: std.os.DirFd, raw: [u8]) -> Option<std.time.Timestamp> needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(raw)
+    buf.push_bytes(std.bytes.of_str("\u{0}"))
+    let stx = std.os.zero_statx()
+    let found: Option<std.time.Timestamp> = .None
+    try {
+        dir.statx_in(buf, 0u64, raw.len(), 0i32, STATX_BIRTH, mut stx)?
+        if (stx.mask & STATX_BIRTH) != 0u32 {
+            found = Option.Some(std.time.Timestamp { ns: stx.btime_sec * 1000000000i64 + stx.btime_nsec.to_i64() })
+        }
+    } catch {
+        std.os.Errno { .. } => { found = Option.None }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    found
+}
+
+/// The creation time, where the file system records one.
+pub fn created_time(path: std.path.OsPath) -> Option<std.time.Timestamp> needs { std.os.Libc } {
+    let raw = path.view_of()
+    let base: str = if raw.len() > 0u64 && raw[0u64] == '/' { "/" } else { "." }
+    try {
+        birth_time(move std.os.DirFd.open_dir(base)?, raw)
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+}
+
+priv fn read_format(mut src: Source, format: Format, mut c: Collector) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match format {
+        .Jpeg => read_jpeg(mut src, mut c)?,
+        .Png => read_png(mut src, mut c)?,
+        .Gif => read_gif(mut src, mut c)?,
+        .Bmp => {
+            let head = src.bytes(54u64)?
+            read_bmp(head.view_of(), mut c)
+        }
+        .Tiff => if src.len > MAXIMUM_TIFF_READ_SIZE {
+            c.add("TIFF", "Metadata Notice", "The TIFF is too large for the built-in metadata reader.")
+        } else {
+            let whole = src.bytes(src.len)?
+            read_tiff(whole.view_of(), mut c, "TIFF")
+        },
+        .WebP => read_webp(mut src, mut c)?,
+        .Icon => read_icon(mut src, mut c)?,
+        .IsoBaseMedia => read_iso(mut src, mut c)?,
+        .Matroska => read_matroska(mut src, mut c)?,
+        .Avi => read_avi(mut src, mut c)?,
+        .Asf => read_asf(mut src, mut c)?,
+        .Unknown => {}
+    }
+}
+
+/// Everything the window and the command line show about one file.
+pub struct Report { pub items: Vec<Item>, pub format: Format, pub can_strip: bool }
+
+pub fn read_file(path: std.path.OsPath) -> Report needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { MetaError } {
+    let OpenFile { fd, info } = open_regular(path)?
+    let src = Source.from_fd(move fd, info.len)
+    let c = Collector.new()
+    let extension = extension_of(path)
+    let head = std.bytes.Bytes.new()
+    let format = Format.Unknown
+    try {
+        let _got = read_range(src.fd, 0u64, DETECT_BYTES, mut head)?
+        format = detect(head.view_of(), extension)
+        c.add("File", "File Name", file_name_of(path))
+        c.add("File", "File Size", format_file_size(info.len))
+        c.add("File", "File Type", format_name(format, extension))
+        let bare = extension.clone()
+        while bare.len() > 0u64 && bare.byte(0u64) == '.' {
+            bare = utf8_or_latin1(part(std.bytes.of_str(bare), 1u64, bare.len()))
+        }
+        c.add("File", "File Type Extension", std.text.upper(bare))
+        c.add("File", "MIME Type", mime_type(format, extension))
+        if created_time(path) is .Some(t) {
+            if local_text(t) is .Some(text) { c.add("File System", "Created", text) }
+        }
+        if local_text(info.modified) is .Some(text) { c.add("File System", "Modified", text) }
+        read_format(mut src, format, mut c)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            Source.close(move src)
+            fail MetaError.Other { message: io_message(kind) }
+        }
+    }
+    Source.close(move src)
+    let can_strip = can_strip_format(format, path)
+    let Collector { items, seen } = move c
+    Report { items: move items, format, can_strip }
+}
