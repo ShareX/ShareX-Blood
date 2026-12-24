@@ -1,0 +1,537 @@
+/// Typed command line for `history`:
+/// default opens the window; `--list`, `--stats`, `--stats-json`, `--snapshot`, `--add`, `--edit`, `--delete`, `--job`, `--version`.
+/// Contract: `contracts/history.md`.
+namespace history_app.cli
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { start: history_app.window.Start }
+}
+
+priv const HELP: str = "history: ShareX task history, thumbnail grid, stats, and History.db tools\n\nUsage:\n  history [window options]          Open the standalone window\n  history --list [filters]          List matching items (text or --json)\n  history --stats                   Print ShareX OutputStats plain-text report\n  history --stats-json              Print Stats dashboard JSON summary\n  history --snapshot OUT            Write a consistent copy of History.db to OUT\n  history --add [fields]            Add a history item (flags or JSON on stdin)\n  history --edit ID [fields]        Edit an existing history item\n  history --delete ID...            Delete items by Id (add --with-files to delete files)\n  history --job                     Read one JSON request on stdin, answer on stdout\n  history --version                 Print 'history 0.1.0 contract 1'\n\nOptions:\n  --db PATH          Path to History.db (default: $$HOME/Documents/ShareX/History.db)\n  --tab NAME         Initial window tab: history (default) or stats\n  --view NAME        Initial History view: list, grid, or grid-preview (default: last used)\n  --search TEXT      Search file names, paths, URLs, host, and tags (* and ? wildcards)\n  --media KIND       all (default), images, or videos\n  --favorites        Favorites only\n  --uploaded         Uploaded items only\n  --type TYPE        Filter by Type (case-insensitive)\n  --host HOST        Filter by Host substring\n  --url TEXT         Filter by URL substring\n  --from YYYY-MM-DD  Start date filter\n  --to YYYY-MM-DD    End date filter\n  --hide-missing     Skip entries whose file is missing on disk\n  --limit N          Page size (default 60, max 10000)\n  --offset N         Page offset (default 0)\n  --json             Output JSON for --list\n  --with-files       With --delete, also delete existing files on disk\n  --file-name NAME   FileName for --add / --edit\n  --file-path PATH   FilePath for --add / --edit\n  --item-type TYPE   Type for --add / --edit\n  --item-host HOST   Host for --add / --edit\n  --item-url URL     URL for --add / --edit\n  --thumbnail-url U  ThumbnailURL for --add / --edit\n  --deletion-url U   DeletionURL for --add / --edit\n  --shortened-url U  ShortenedURL for --add / --edit\n  --tag TEXT         Set or clear Tag for --add / --edit\n  --favorite BOOL    Set or clear Favorite (true|false) for --add / --edit\n  -h, --help         Show this help\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if raw.len() == 0u64 {
+        return .Window { start: history_app.window.default_start(history.default_db_path()) }
+    }
+    let first = std.text.from_utf8_lossy(raw[0u64].view_of())
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("history: --version takes no extra arguments") } }
+        return .Exit { code: write_out("history ${history_app.VERSION} contract ${history_app.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" {
+        return .Exit { code: write_out(HELP) }
+    }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("history: --job takes its arguments from stdin JSON") } }
+        return .Exit { code: run_job() }
+    }
+
+    let db_path = history.default_db_path()
+    let tab: history_app.window.AppTab = .History
+    let start_view: Option<history_app.window.ViewMode> = .None
+    let start_media: history.MediaFilter = .All
+    let theme: blood_sheet.ThemeMode = .Dark
+    let mode = "window"
+    let json_out = false
+    let with_files = false
+    let snap_out = ""
+    let edit_id: i64 = 0
+    let delete_ids: Vec<i64> = Vec.new()
+
+    let search = ""
+    let media: history.MediaFilter = .All
+    let favorites_only = false
+    let uploaded_only = false
+    let f_type = ""
+    let f_host = ""
+    let f_url = ""
+    let f_from: Option<history.NaiveDate> = .None
+    let f_to: Option<history.NaiveDate> = .None
+    let hide_missing = false
+    let limit: u64 = 60u64
+    let offset: u64 = 0u64
+
+    let set_file_name: Option<str> = .None
+    let set_file_path: Option<str> = .None
+    let set_item_type: Option<str> = .None
+    let set_item_host: Option<str> = .None
+    let set_item_url: Option<str> = .None
+    let set_thumb_url: Option<str> = .None
+    let set_del_url: Option<str> = .None
+    let set_short_url: Option<str> = .None
+    let set_tag: Option<str> = .None
+    let set_fav: Option<bool> = .None
+    let any_field_flag = false
+
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg = std.text.from_utf8_lossy(raw[i].view_of())
+        if arg == "--help" || arg == "-h" {
+            return .Exit { code: write_out(HELP) }
+        }
+        if arg == "--db" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --db requires PATH") } }
+            db_path = v
+            i = i + 2u64
+            continue
+        }
+        if arg == "--tab" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --tab requires history or stats") } }
+            let lv = history.lower_ascii(v)
+            if lv == "history" { tab = .History }
+            else if lv == "images" || lv == "image-history" {
+                // Canary's Image history entry opens the same History as thumbnails of images.
+                tab = .History
+                start_view = .Some(.GridPreview)
+                start_media = .Images
+            }
+            else if lv == "stats" { tab = .Stats }
+            else { return .Exit { code: refuse("history: unknown tab '$v'") } }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--view" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --view requires list, grid, or grid-preview") } }
+            let lv = history.lower_ascii(v)
+            if lv == "list" { start_view = .Some(.List) }
+            else if lv == "grid" { start_view = .Some(.Grid) }
+            else if lv == "grid-preview" { start_view = .Some(.GridPreview) }
+            else { return .Exit { code: refuse("history: unknown --view '$v'") } }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--theme" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --theme requires dark or light") } }
+            let lv = history.lower_ascii(v)
+            if lv == "dark" { theme = .Dark }
+            else if lv == "light" { theme = .Light }
+            else { return .Exit { code: refuse("history: unknown --theme '$v'") } }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--list" { mode = "list"; i = i + 1u64; continue }
+        if arg == "--stats" { mode = "stats"; i = i + 1u64; continue }
+        if arg == "--stats-json" { mode = "stats-json"; i = i + 1u64; continue }
+        if arg == "--snapshot" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --snapshot requires OUT") } }
+            mode = "snapshot"
+            snap_out = v
+            i = i + 2u64
+            continue
+        }
+        if arg == "--add" { mode = "add"; i = i + 1u64; continue }
+        if arg == "--edit" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --edit requires ID") } }
+            let .Some(id) = parse_i64_pos(v) else { return .Exit { code: refuse("history: invalid --edit ID '$v'") } }
+            mode = "edit"
+            edit_id = id
+            i = i + 2u64
+            continue
+        }
+        if arg == "--delete" {
+            mode = "delete"
+            i = i + 1u64
+            while i < raw.len() {
+                let dv = std.text.from_utf8_lossy(raw[i].view_of())
+                if dv.starts_with("--") { break }
+                let .Some(id) = parse_i64_pos(dv) else { return .Exit { code: refuse("history: invalid --delete ID '$dv'") } }
+                delete_ids.push(id)
+                i = i + 1u64
+            }
+            if delete_ids.len() == 0u64 { return .Exit { code: refuse("history: --delete requires at least one ID") } }
+            continue
+        }
+        if arg == "--with-files" { with_files = true; i = i + 1u64; continue }
+        if arg == "--json" { json_out = true; i = i + 1u64; continue }
+        if arg == "--search" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --search requires TEXT") } }
+            search = v; i = i + 2u64; continue
+        }
+        if arg == "--media" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --media requires all, images, or videos") } }
+            match parse_media(v) {
+                .Some(m) => media = m
+                .None => return .Exit { code: refuse("history: unknown --media '$v'") }
+            }
+            i = i + 2u64; continue
+        }
+        if arg == "--favorites" { favorites_only = true; i = i + 1u64; continue }
+        if arg == "--uploaded" { uploaded_only = true; i = i + 1u64; continue }
+        if arg == "--type" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --type requires TYPE") } }
+            f_type = v; i = i + 2u64; continue
+        }
+        if arg == "--host" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --host requires HOST") } }
+            f_host = v; i = i + 2u64; continue
+        }
+        if arg == "--url" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --url requires TEXT") } }
+            f_url = v; i = i + 2u64; continue
+        }
+        if arg == "--from" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --from requires YYYY-MM-DD") } }
+            let .Some(d) = history.parse_naive_date(v) else { return .Exit { code: refuse("history: invalid --from date '$v'") } }
+            f_from = .Some(d); i = i + 2u64; continue
+        }
+        if arg == "--to" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --to requires YYYY-MM-DD") } }
+            let .Some(d) = history.parse_naive_date(v) else { return .Exit { code: refuse("history: invalid --to date '$v'") } }
+            f_to = .Some(d); i = i + 2u64; continue
+        }
+        if arg == "--hide-missing" { hide_missing = true; i = i + 1u64; continue }
+        if arg == "--limit" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --limit requires N") } }
+            let .Some(n) = parse_u64(v) else { return .Exit { code: refuse("history: invalid --limit '$v'") } }
+            if n == 0u64 || n > 10000u64 { return .Exit { code: refuse("history: --limit must be 1..=10000") } }
+            limit = n; i = i + 2u64; continue
+        }
+        if arg == "--offset" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --offset requires N") } }
+            let .Some(n) = parse_u64(v) else { return .Exit { code: refuse("history: invalid --offset '$v'") } }
+            offset = n; i = i + 2u64; continue
+        }
+        if arg == "--file-name" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --file-name requires NAME") } }
+            set_file_name = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--file-path" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --file-path requires PATH") } }
+            set_file_path = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--item-type" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --item-type requires TYPE") } }
+            set_item_type = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--item-host" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --item-host requires HOST") } }
+            set_item_host = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--item-url" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --item-url requires URL") } }
+            set_item_url = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--thumbnail-url" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --thumbnail-url requires URL") } }
+            set_thumb_url = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--deletion-url" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --deletion-url requires URL") } }
+            set_del_url = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--shortened-url" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --shortened-url requires URL") } }
+            set_short_url = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--tag" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --tag requires TEXT") } }
+            set_tag = .Some(v); any_field_flag = true; i = i + 2u64; continue
+        }
+        if arg == "--favorite" {
+            let .Some(v) = take_val(raw, i) else { return .Exit { code: refuse("history: --favorite requires true or false") } }
+            let lv = history.lower_ascii(v)
+            if lv == "true" || lv == "1" { set_fav = .Some(true) }
+            else if lv == "false" || lv == "0" { set_fav = .Some(false) }
+            else { return .Exit { code: refuse("history: invalid --favorite '$v'") } }
+            any_field_flag = true; i = i + 2u64; continue
+        }
+        return .Exit { code: refuse("history: unknown option '$arg' (try --help)") }
+    }
+
+    if mode == "window" {
+        return .Window { start: history_app.window.Start { db_path, tab, theme, view: start_view, media: start_media } }
+    }
+    if mode == "list" {
+        let q = history.HistoryPageQuery {
+            search, media, favorites_only, uploaded_only,
+            advanced: history.AdvancedHistoryQuery {
+                url: f_url, kind: f_type, host: f_host,
+                from_date: f_from, to_date: f_to,
+                hide_missing_files: hide_missing,
+            },
+            limit, offset,
+        }
+        return .Exit { code: cmd_list(db_path, q, json_out) }
+    }
+    if mode == "stats" {
+        return .Exit { code: cmd_stats(db_path, false) }
+    }
+    if mode == "stats-json" {
+        return .Exit { code: cmd_stats(db_path, true) }
+    }
+    if mode == "snapshot" {
+        return .Exit { code: cmd_snapshot(db_path, snap_out) }
+    }
+    if mode == "add" {
+        let it = if !any_field_flag {
+            match read_stdin_item_json() {
+                .Ok(parsed) => {
+                    if parsed.date_time.len() == 0u64 { parsed.date_time = history.now_dotnet_local() }
+                    parsed
+                }
+                .Err(msg) => return .Exit { code: refuse("history: --add: $msg") }
+            }
+        } else {
+            let row = history.HistoryItem {
+                date_time: history.now_dotnet_local()
+                file_name: set_file_name ?? ""
+                file_path: set_file_path ?? ""
+                kind: set_item_type ?? "Image"
+                host: set_item_host ?? ""
+                url: set_item_url ?? ""
+                thumbnail_url: set_thumb_url ?? ""
+                deletion_url: set_del_url ?? ""
+                shortened_url: set_short_url ?? ""
+            }
+            match set_tag { .Some(t) => history.item_set_tag(mut row, t), .None => () }
+            match set_fav { .Some(f) => history.item_set_favorite(mut row, f), .None => () }
+            row
+        }
+        return .Exit { code: cmd_add(db_path, move it) }
+    }
+    if mode == "edit" {
+        if !any_field_flag {
+            match read_stdin_item_json() {
+                .Ok(parsed) => {
+                    parsed.id = edit_id
+                    return .Exit { code: cmd_edit_replace(db_path, parsed) }
+                }
+                .Err(msg) => return .Exit { code: refuse("history: --edit: $msg") }
+            }
+        }
+        return .Exit { code: cmd_edit(db_path, edit_id, set_file_name, set_file_path, set_item_type, set_item_host, set_item_url, set_thumb_url, set_del_url, set_short_url, set_tag, set_fav) }
+    }
+    if mode == "delete" {
+        return .Exit { code: cmd_delete(db_path, delete_ids.view_of(), with_files) }
+    }
+    .Exit { code: 2u8 }
+}
+
+priv fn cmd_list(db_path: str, q: view history.HistoryPageQuery, json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let run = try {
+        let h = history.open_readonly(db_path)?
+        defer history.close(move h)
+        history.query_page(mut h, q)?
+    }
+    match run {
+        .Ok(page) => {
+            if json_out {
+                let body = encode_page_json(page)
+                return write_out("$body\n")
+            }
+            let out = "Total: ${page.total}\n"
+            for i in 0..page.items.len() {
+                let it = page.items[i]
+                let fav = if history.item_favorite(it) { "*" } else { " " }
+                out.push("${it.id}\t$fav\t${history.format_short_date_str(it.date_time)}\t${it.kind}\t${it.file_name}\t${it.host}\t${it.url}\n")
+            }
+            write_out(out)
+        }
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn cmd_stats(db_path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let run = try {
+        let h = history.open_readonly(db_path)?
+        defer history.close(move h)
+        history.load_all(mut h)?
+    }
+    match run {
+        .Ok(items) => {
+            if as_json {
+                let stats = history.calculate_stats(items.view_of(), history.now_parsed_local())
+                return write_out("${encode_stats_json(stats)}\n")
+            }
+            write_out(history.output_stats(items.view_of()))
+        }
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn cmd_snapshot(db_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try history.snapshot_db(db_path, out_path)) {
+        .Ok(_) => write_out("snapshot: $out_path\n")
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn cmd_add(db_path: str, move it: history.HistoryItem) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let run = try {
+        let h = history.open_rw(db_path)?
+        defer history.close(move h)
+        let batch: Vec<history.HistoryItem> = [it]
+        history.append_items(mut h, move batch)?
+    }
+    match run {
+        .Ok(added) => write_out("${encode_item_json(added[0u64])}\n")
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn cmd_edit_replace(db_path: str, item: view history.HistoryItem) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !history.is_regular_file(db_path) {
+        return fail_hist(history.Error.NotFound)
+    }
+    let run = try {
+        let h = history.open_rw(db_path)?
+        defer history.close(move h)
+        history.edit_item(mut h, item)?
+        history.clone_item(item)
+    }
+    match run {
+        .Ok(saved) => write_out("${encode_item_json(saved)}\n")
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn cmd_edit(
+    db_path: str, id: i64,
+    fn_opt: Option<str>, fp_opt: Option<str>, kind_opt: Option<str>, host_opt: Option<str>,
+    url_opt: Option<str>, th_opt: Option<str>, del_opt: Option<str>, sh_opt: Option<str>,
+    tag_opt: Option<str>, fav_opt: Option<bool>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !history.is_regular_file(db_path) {
+        return fail_hist(history.Error.NotFound)
+    }
+    let run = try {
+        let h = history.open_rw(db_path)?
+        defer history.close(move h)
+        let found = history.get_item(mut h, id)?
+        let .Some(it) = found else { fail history.Error.NotFound }
+        match fn_opt { .Some(v) => it.file_name = v.clone(), .None => () }
+        match fp_opt { .Some(v) => it.file_path = v.clone(), .None => () }
+        match kind_opt { .Some(v) => it.kind = v.clone(), .None => () }
+        match host_opt { .Some(v) => it.host = v.clone(), .None => () }
+        match url_opt { .Some(v) => it.url = v.clone(), .None => () }
+        match th_opt { .Some(v) => it.thumbnail_url = v.clone(), .None => () }
+        match del_opt { .Some(v) => it.deletion_url = v.clone(), .None => () }
+        match sh_opt { .Some(v) => it.shortened_url = v.clone(), .None => () }
+        match tag_opt { .Some(v) => history.item_set_tag(mut it, v), .None => () }
+        match fav_opt { .Some(v) => history.item_set_favorite(mut it, v), .None => () }
+        history.edit_item(mut h, it)?
+        it
+    }
+    match run {
+        .Ok(saved) => write_out("${encode_item_json(saved)}\n")
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn join_cli_ids(ids: [i64]) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out
+}
+
+priv fn cmd_delete(db_path: str, ids: [i64], with_files: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !history.is_regular_file(db_path) {
+        return fail_hist(history.Error.NotFound)
+    }
+    if with_files {
+        let run = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            history.delete_many_with_files(mut h, ids)
+        }
+        return match run {
+            .Ok(out) => {
+                if out.failed_ids.len() == 0u64 {
+                    write_out("deleted=${out.deleted_ids.len()} files_removed=${out.files_removed}\n")
+                } else {
+                    let del_s = join_cli_ids(out.deleted_ids.view_of())
+                    let fail_s = join_cli_ids(out.failed_ids.view_of())
+                    let locked = false
+                    for i in 0..out.failed_reasons.len() {
+                        if out.failed_reasons[i] == "database is locked" { locked = true }
+                    }
+                    let _ = write_out("deleted=${out.deleted_ids.len()} files_removed=${out.files_removed} failed=${out.failed_ids.len()} deleted_ids=$del_s failed_ids=$fail_s\n")
+                    let first_r = if out.failed_reasons.len() > 0u64 { out.failed_reasons[0u64] } else { "i/o error" }
+                    std.sys.Stdio.eprintln("history: failed to delete ID(s) $fail_s ($first_r)")
+                    if locked { 3u8 } else { 1u8 }
+                }
+            }
+            .Err(e) => fail_hist(e)
+        }
+    }
+    let run = try {
+        let h = history.open_rw(db_path)?
+        defer history.close(move h)
+        history.take_items(mut h, ids)?
+    }
+    match run {
+        .Ok(removed) => write_out("deleted=${removed.len()} files_removed=0\n")
+        .Err(e) => fail_hist(e)
+    }
+}
+
+priv fn read_stdin_item_json() -> Result<history.HistoryItem, str> needs { std.sys.Stdio } {
+    let raw_bytes = try {
+        std.sys.Stdio.read_all_bytes(MAX_REQUEST)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read stdin")
+    }
+    let text = std.text.from_utf8_lossy(raw_bytes.view_of())
+    if text.trim().len() == 0u64 {
+        return .Err("expected flags or item JSON on stdin")
+    }
+    decode_job_item_bytes(raw_bytes.view_of())
+}
+
+pub fn parse_media(s: str) -> Option<history.MediaFilter> {
+    let k = history.lower_ascii(s.trim())
+    if k == "" || k == "all" { .Some(.All) }
+    else if k == "images" || k == "image" { .Some(.Images) }
+    else if k == "videos" || k == "video" || k == "videosandgifs" || k == "gifs" { .Some(.VideosAndGifs) }
+    else { .None }
+}
+
+priv fn take_val(raw: [std.bytes.Bytes], i: u64) -> Option<str> {
+    if i + 1u64 >= raw.len() { return .None }
+    .Some(std.text.from_utf8_lossy(raw[i + 1u64].view_of()))
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_pos(s: str) -> Option<i64> {
+    let n = parse_u64(s)?
+    if n == 0u64 || n > 9223372036854775807u64 { return .None }
+    .Some(n.to_i64())
+}
+
+priv fn fail_hist(e: history.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("history: ${history.error_text(e)}")
+    if e is .Busy { 3u8 } else { 1u8 }
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("history: could not write to stdout: $kind")
+            1u8
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message.trim_end())
+    2u8
+}

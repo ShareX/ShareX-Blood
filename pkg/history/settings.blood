@@ -1,0 +1,537 @@
+/// Persistence for the History settings in `HistorySettings.json`
+/// (stored beside `History.db` inside the ShareX folder, never touching `ApplicationConfig.json`).
+/// Uses ShareX Canary's exact PascalCase JSON key names and preserves unknown keys verbatim.
+namespace history
+
+/// Default settings path beside `db_path` (e.g. `$HOME/Documents/ShareX/HistorySettings.json`).
+pub fn settings_path_for_db(db_path: str) -> str {
+    let dir = folder_of(db_path)
+    if dir.len() == 0u64 {
+        "HistorySettings.json"
+    } else if dir.ends_with("/") {
+        "${dir}HistorySettings.json"
+    } else {
+        "$dir/HistorySettings.json"
+    }
+}
+
+pub fn load_settings_file(path: str) -> HistorySettingsFile needs { std.sys.Fs } {
+    if !is_regular_file(path) {
+        return HistorySettingsFile {}
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return HistorySettingsFile { backup_before_save: true }
+        std.Malformed { .. } => return HistorySettingsFile { backup_before_save: true }
+    }
+    parse_settings_json(raw)
+}
+
+pub fn save_settings_file(path: str, sf: view HistorySettingsFile) needs { std.sys.Fs } fails { Error } {
+    let dir = folder_of(path)
+    if dir.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    if sf.backup_before_save && is_regular_file(path) {
+        let bak = "$path.bak"
+        let renamed = try std.sys.Fs.rename_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(bak))
+        match renamed {
+            .Ok(_) => ()
+            .Err(_) => fail Error.Io
+        }
+    }
+    let json = format_settings_json(sf)
+    let bytes = std.bytes.of_str(json)
+    let saved = try std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(path), bytes.view_of())
+    match saved {
+        .Ok(_) => ()
+        .Err(_) => fail Error.Io
+    }
+}
+
+pub fn column_layout_to_settings(l: view ColumnLayout) -> Vec<HistoryColumnSetting> {
+    let cols = all_columns()
+    let out: Vec<HistoryColumnSetting> = Vec.new()
+    for i in 0..11u64 {
+        out.push(HistoryColumnSetting {
+            name: column_name(cols[i]),
+            visible: l.visible[i],
+            width: l.widths[i].to_f64(),
+        })
+    }
+    out
+}
+
+pub fn column_layout_from_settings(saved: Option<Vec<HistoryColumnSetting>>) -> ColumnLayout {
+    let layout = default_column_layout()
+    let .Some(list) = saved else { return layout }
+    let cols = all_columns()
+    for i in 0..list.len() {
+        let entry = list[i]
+        for ci in 0..11u64 {
+            if column_name(cols[ci]) == entry.name {
+                if ci > 0u64 {
+                    layout.visible[ci] = entry.visible
+                }
+                if entry.width >= 16.0 && entry.width <= 2000.0 {
+                    layout.widths[ci] = entry.width.to_f32()
+                }
+                break
+            }
+        }
+    }
+    if column_visible_count(layout) == 0u64 {
+        layout.visible[2u64] = true
+    }
+    layout
+}
+
+pub fn format_settings_json(sf: view HistorySettingsFile) -> str {
+    let out = "{\n"
+    out.push("  \"HistorySettings\": ")
+    out.push(format_history_settings_json(sf.history))
+    out.push(",\n  \"ImageHistorySettings\": ")
+    out.push(format_image_settings_json(sf.image_history))
+    out.push(",\n  \"TaskViewMode\": ")
+    out.push(json_escape(match sf.task_view_mode { .ListView => "ListView", .ThumbnailView => "ThumbnailView" }))
+    for i in 0..sf.other.len() {
+        out.push(",\n  ")
+        out.push(json_escape(sf.other[i].key))
+        out.push(": ")
+        out.push(sf.other[i].raw_json)
+    }
+    out.push("\n}\n")
+    out
+}
+
+pub fn format_history_settings_json(hs: view HistorySettings) -> str {
+    let out = "{"
+    out.push("\"RememberWindowState\":")
+    out.push(fmt_bool(hs.remember_window_state))
+    out.push(",\"WindowState\":")
+    out.push(format_window_state_json(hs.window_state, hs.ws_other.view_of()))
+    out.push(",\"SplitterDistance\":${hs.splitter_distance}")
+    out.push(",\"RememberSearchText\":")
+    out.push(fmt_bool(hs.remember_search_text))
+    out.push(",\"SearchText\":")
+    out.push(json_escape(hs.search_text))
+    out.push(",\"Favorites\":")
+    out.push(fmt_bool(hs.favorites))
+    out.push(",\"HistoryListWidth\":${fmt_f64(hs.history_list_width)}")
+    out.push(",\"PreviewBelowList\":")
+    out.push(fmt_bool(hs.preview_below_list))
+    out.push(",\"HistoryListHeight\":${fmt_f64(hs.history_list_height)}")
+    out.push(",\"Columns\":")
+    match hs.columns {
+        .None => out.push("null")
+        .Some(cols) => {
+            out.push("[")
+            for i in 0..cols.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("{\"Name\":")
+                out.push(json_escape(cols[i].name))
+                out.push(",\"Visible\":")
+                out.push(fmt_bool(cols[i].visible))
+                out.push(",\"Width\":${fmt_f64(cols[i].width)}")
+                for j in 0..cols[i].other.len() {
+                    out.push(",")
+                    out.push(json_escape(cols[i].other[j].key))
+                    out.push(":")
+                    out.push(cols[i].other[j].raw_json)
+                }
+                out.push("}")
+            }
+            out.push("]")
+        }
+    }
+    for i in 0..hs.other.len() {
+        out.push(",")
+        out.push(json_escape(hs.other[i].key))
+        out.push(":")
+        out.push(hs.other[i].raw_json)
+    }
+    out.push("}")
+    out
+}
+
+pub fn format_image_settings_json(im: view ImageHistorySettings) -> str {
+    let out = "{"
+    out.push("\"RememberWindowState\":")
+    out.push(fmt_bool(im.remember_window_state))
+    out.push(",\"WindowState\":")
+    out.push(format_window_state_json(im.window_state, im.ws_other.view_of()))
+    out.push(",\"ThumbnailSize\":{\"Width\":${im.thumb_width},\"Height\":${im.thumb_height}}")
+    out.push(",\"ThumbnailHeaderPosition\":")
+    out.push(json_escape(match im.header_position { .None => "None", .Top => "Top", .Bottom => "Bottom" }))
+    out.push(",\"MaxItemCount\":${im.max_item_count}")
+    out.push(",\"AutoLoadMoreItems\":")
+    out.push(fmt_bool(im.load_near_end))
+    out.push(",\"FilterMissingFiles\":")
+    out.push(fmt_bool(im.filter_missing_files))
+    out.push(",\"ImageOnly\":")
+    out.push(fmt_bool(im.image_only))
+    out.push(",\"RememberSearchText\":")
+    out.push(fmt_bool(im.remember_search_text))
+    out.push(",\"SearchText\":")
+    out.push(json_escape(im.search_text))
+    out.push(",\"Favorites\":")
+    out.push(fmt_bool(im.favorites))
+    for i in 0..im.other.len() {
+        out.push(",")
+        out.push(json_escape(im.other[i].key))
+        out.push(":")
+        out.push(im.other[i].raw_json)
+    }
+    out.push("}")
+    out
+}
+
+priv fn format_window_state_json(ws: view WindowState, extra: [ExtraJsonField]) -> str {
+    let out = "{\"Location\":{\"X\":${ws.location.x},\"Y\":${ws.location.y}},\"Size\":{\"Width\":${ws.size.width},\"Height\":${ws.size.height}},\"IsMaximized\":${fmt_bool(ws.is_maximized)}"
+    for i in 0..extra.len() {
+        out.push(",")
+        out.push(json_escape(extra[i].key))
+        out.push(":")
+        out.push(extra[i].raw_json)
+    }
+    out.push("}")
+    out
+}
+
+priv fn fmt_bool(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn fmt_f64(v: f64) -> str {
+    let i = v.to_i64()
+    if i.to_f64() == v {
+        "$i.0"
+    } else {
+        "$v"
+    }
+}
+
+priv fn is_valid_json_object(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() == 0u64 { return true }
+    let bytes = std.bytes.of_str(s)
+    match (try std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_DEPTH)) {
+        .Ok(val) => val is .Object { .. }
+        .Err(_) => false
+    }
+}
+
+pub fn parse_settings_json(raw: str) -> HistorySettingsFile {
+    let out = HistorySettingsFile {}
+    if raw.trim().len() > 0u64 && !is_valid_json_object(raw) {
+        out.backup_before_save = true
+        return out
+    }
+    let pairs = parse_object_raw(raw)
+    for i in 0..pairs.len() {
+        let e = pairs[i]
+        if e.key == "HistorySettings" {
+            out.history = parse_history_settings_raw(e.raw_json)
+        } else if e.key == "ImageHistorySettings" {
+            out.image_history = parse_image_settings_raw(e.raw_json)
+        } else if e.key == "TaskViewMode" {
+            out.task_view_mode = if raw_str(e.raw_json, "") == "ThumbnailView" { .ThumbnailView } else { .ListView }
+        } else {
+            extra_set(mut out.other, e.key, e.raw_json)
+        }
+    }
+    out
+}
+
+priv fn parse_history_settings_raw(raw: str) -> HistorySettings {
+    let hs = HistorySettings {}
+    let pairs = parse_object_raw(raw)
+    for i in 0..pairs.len() {
+        let e = pairs[i]
+        if e.key == "RememberWindowState" { hs.remember_window_state = raw_bool(e.raw_json, hs.remember_window_state) }
+        else if e.key == "WindowState" {
+            let (ws, extra) = parse_window_state_raw(e.raw_json)
+            hs.window_state = ws
+            hs.ws_other = move extra
+        }
+        else if e.key == "SplitterDistance" { hs.splitter_distance = raw_i32(e.raw_json, hs.splitter_distance) }
+        else if e.key == "RememberSearchText" { hs.remember_search_text = raw_bool(e.raw_json, hs.remember_search_text) }
+        else if e.key == "SearchText" { hs.search_text = raw_str(e.raw_json, hs.search_text) }
+        else if e.key == "Favorites" { hs.favorites = raw_bool(e.raw_json, hs.favorites) }
+        else if e.key == "HistoryListWidth" { hs.history_list_width = raw_f64(e.raw_json, hs.history_list_width) }
+        else if e.key == "PreviewBelowList" { hs.preview_below_list = raw_bool(e.raw_json, hs.preview_below_list) }
+        else if e.key == "HistoryListHeight" { hs.history_list_height = raw_f64(e.raw_json, hs.history_list_height) }
+        else if e.key == "Columns" { hs.columns = parse_columns_raw(e.raw_json) }
+        else { extra_set(mut hs.other, e.key, e.raw_json) }
+    }
+    hs
+}
+
+priv fn parse_image_settings_raw(raw: str) -> ImageHistorySettings {
+    let im = ImageHistorySettings {}
+    let pairs = parse_object_raw(raw)
+    for i in 0..pairs.len() {
+        let e = pairs[i]
+        if e.key == "RememberWindowState" { im.remember_window_state = raw_bool(e.raw_json, im.remember_window_state) }
+        else if e.key == "WindowState" {
+            let (ws, extra) = parse_window_state_raw(e.raw_json)
+            im.window_state = ws
+            im.ws_other = move extra
+        }
+        else if e.key == "ThumbnailSize" {
+            let sz = parse_size_raw(e.raw_json)
+            im.thumb_width = clamp_u32(sz.width, 50u32, 1000u32, 250u32)
+            im.thumb_height = clamp_u32(sz.height, 50u32, 1000u32, 150u32)
+        } else if e.key == "ThumbnailHeaderPosition" {
+            let hv = raw_str(e.raw_json, "Top")
+            if eq_ignore_ascii_case(hv, "None") { im.header_position = .None }
+            else if eq_ignore_ascii_case(hv, "Bottom") { im.header_position = .Bottom }
+            else { im.header_position = .Top }
+        } else if e.key == "MaxItemCount" {
+            let v = raw_i32(e.raw_json, 500)
+            let clamped = if v < 1 { 1 } else if v > 5000 { 5000 } else { v }
+            im.max_item_count = clamped.to_u64()
+        } else if e.key == "AutoLoadMoreItems" { im.load_near_end = raw_bool(e.raw_json, im.load_near_end) }
+        else if e.key == "FilterMissingFiles" { im.filter_missing_files = raw_bool(e.raw_json, im.filter_missing_files) }
+        else if e.key == "ImageOnly" { im.image_only = raw_bool(e.raw_json, im.image_only) }
+        else if e.key == "RememberSearchText" { im.remember_search_text = raw_bool(e.raw_json, im.remember_search_text) }
+        else if e.key == "SearchText" { im.search_text = raw_str(e.raw_json, im.search_text) }
+        else if e.key == "Favorites" { im.favorites = raw_bool(e.raw_json, im.favorites) }
+        else { extra_set(mut im.other, e.key, e.raw_json) }
+    }
+    im
+}
+
+priv fn clamp_u32(v: i32, lo: u32, hi: u32, fallback: u32) -> u32 {
+    if v <= 0 { return fallback }
+    let u = v.to_u32()
+    if u < lo { lo } else if u > hi { hi } else { u }
+}
+
+priv fn parse_window_state_raw(raw: str) -> (WindowState, Vec<ExtraJsonField>) {
+    let ws = WindowState {}
+    let extra: Vec<ExtraJsonField> = Vec.new()
+    let pairs = parse_object_raw(raw)
+    for i in 0..pairs.len() {
+        let e = pairs[i]
+        if e.key == "Location" {
+            let lp = parse_object_raw(e.raw_json)
+            for j in 0..lp.len() {
+                if lp[j].key == "X" { ws.location.x = raw_i32(lp[j].raw_json, 0) }
+                else if lp[j].key == "Y" { ws.location.y = raw_i32(lp[j].raw_json, 0) }
+            }
+        } else if e.key == "Size" {
+            ws.size = parse_size_raw(e.raw_json)
+        } else if e.key == "IsMaximized" {
+            ws.is_maximized = raw_bool(e.raw_json, false)
+        } else {
+            extra_set(mut extra, e.key, e.raw_json)
+        }
+    }
+    (ws, extra)
+}
+
+priv fn parse_size_raw(raw: str) -> WindowSize {
+    let sz = WindowSize {}
+    let pairs = parse_object_raw(raw)
+    for i in 0..pairs.len() {
+        if pairs[i].key == "Width" { sz.width = raw_i32(pairs[i].raw_json, 0) }
+        else if pairs[i].key == "Height" { sz.height = raw_i32(pairs[i].raw_json, 0) }
+    }
+    sz
+}
+
+priv fn parse_columns_raw(raw: str) -> Option<Vec<HistoryColumnSetting>> {
+    let s = raw.trim()
+    if s == "null" || s.len() < 2u64 || s.byte(0u64) != '[' {
+        return .None
+    }
+    let items = parse_array_raw(s)
+    let out: Vec<HistoryColumnSetting> = Vec.new()
+    for i in 0..items.len() {
+        let cs = HistoryColumnSetting {}
+        let pairs = parse_object_raw(items[i])
+        for j in 0..pairs.len() {
+            if pairs[j].key == "Name" { cs.name = raw_str(pairs[j].raw_json, "") }
+            else if pairs[j].key == "Visible" { cs.visible = raw_bool(pairs[j].raw_json, true) }
+            else if pairs[j].key == "Width" { cs.width = raw_f64(pairs[j].raw_json, 100.0) }
+            else { extra_set(mut cs.other, pairs[j].key, pairs[j].raw_json) }
+        }
+        if cs.name.len() > 0u64 {
+            out.push(move cs)
+        }
+    }
+    .Some(out)
+}
+
+// --- Lossless JSON slicing helpers (preserve unknown keys verbatim) ---
+
+priv fn s_skip_ws(s: str, p_in: u64) -> u64 {
+    let p = p_in
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p = p + 1u64 }
+        else { break }
+    }
+    p
+}
+
+priv fn s_skip_string(s: str, p_in: u64) -> Option<u64> {
+    if p_in >= s.len() || s.byte(p_in) != '"' { return .None }
+    let p = p_in + 1u64
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '\\' {
+            p = p + 2u64
+        } else if b == '"' {
+            return .Some(p + 1u64)
+        } else {
+            p = p + 1u64
+        }
+    }
+    .None
+}
+
+priv fn s_skip_value(s: str, p_in: u64) -> Option<u64> {
+    let p = s_skip_ws(s, p_in)
+    if p >= s.len() { return .None }
+    let b = s.byte(p)
+    if b == '"' { return s_skip_string(s, p) }
+    if b == '{' || b == '[' {
+        let depth: i32 = 1
+        let q = p + 1u64
+        while q < s.len() && depth > 0 {
+            let c = s.byte(q)
+            if c == '"' {
+                let .Some(next) = s_skip_string(s, q) else { return .None }
+                q = next
+                continue
+            }
+            if c == '{' || c == '[' { depth = depth + 1 }
+            else if c == '}' || c == ']' { depth = depth - 1 }
+            q = q + 1u64
+        }
+        return if depth == 0 { .Some(q) } else { .None }
+    }
+    let q = p
+    while q < s.len() {
+        let c = s.byte(q)
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        q = q + 1u64
+    }
+    if q == p { .None } else { .Some(q) }
+}
+
+priv fn parse_object_raw(raw: str) -> Vec<ExtraJsonField> {
+    let out: Vec<ExtraJsonField> = Vec.new()
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != '{' { return out }
+    let p = s_skip_ws(s, 1u64)
+    if p < s.len() && s.byte(p) == '}' { return out }
+    loop {
+        p = s_skip_ws(s, p)
+        if p >= s.len() || s.byte(p) != '"' { return out }
+        let .Some(k_end) = s_skip_string(s, p) else { return out }
+        let key = raw_str(substr(s, p, k_end), "")
+        p = s_skip_ws(s, k_end)
+        if p >= s.len() || s.byte(p) != ':' { return out }
+        let v_start = s_skip_ws(s, p + 1u64)
+        let .Some(v_end) = s_skip_value(s, v_start) else { return out }
+        let v_raw = substr(s, v_start, v_end).trim()
+        out.push(ExtraJsonField { key, raw_json: v_raw })
+        p = s_skip_ws(s, v_end)
+        if p >= s.len() || s.byte(p) == '}' { return out }
+        if s.byte(p) != ',' { return out }
+        p = p + 1u64
+    }
+}
+
+priv fn parse_array_raw(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != '[' { return out }
+    let p = s_skip_ws(s, 1u64)
+    if p < s.len() && s.byte(p) == ']' { return out }
+    loop {
+        let v_start = s_skip_ws(s, p)
+        let .Some(v_end) = s_skip_value(s, v_start) else { return out }
+        out.push(substr(s, v_start, v_end).trim())
+        p = s_skip_ws(s, v_end)
+        if p >= s.len() || s.byte(p) == ']' { return out }
+        if s.byte(p) != ',' { return out }
+        p = p + 1u64
+    }
+}
+
+priv fn raw_bool(raw: str, fallback: bool) -> bool {
+    let s = raw.trim()
+    if s == "true" { true } else if s == "false" { false } else { fallback }
+}
+
+priv fn raw_i32(raw: str, fallback: i32) -> i32 {
+    let s = raw.trim()
+    if s.len() == 0u64 { return fallback }
+    let neg = s.byte(0u64) == '-'
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    let limit: u64 = if neg { 2147483648u64 } else { 2147483647u64 }
+    let acc: u64 = 0u64
+    let any = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '.' { break }
+        if b < '0' || b > '9' { return fallback }
+        let d = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 { return fallback }
+        acc = acc * 10u64 + d
+        any = true
+        i = i + 1u64
+    }
+    if !any { return fallback }
+    if neg {
+        if acc == 2147483648u64 { -2147483648i32 } else { -(acc.to_i32()) }
+    } else {
+        acc.to_i32()
+    }
+}
+
+priv fn raw_f64(raw: str, fallback: f64) -> f64 {
+    let s = raw.trim()
+    if s.len() == 0u64 { return fallback }
+    let neg = s.byte(0u64) == '-'
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let div: f64 = 1.0
+    let in_frac = false
+    let any = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '.' && !in_frac {
+            in_frac = true
+            i = i + 1u64
+            continue
+        }
+        if b < '0' || b > '9' { break }
+        let d = (b - '0').to_f64()
+        if in_frac {
+            div = div * 10.0
+            frac = frac + d / div
+        } else {
+            whole = whole * 10.0 + d
+        }
+        any = true
+        i = i + 1u64
+    }
+    if !any { return fallback }
+    let v = whole + frac
+    if neg { -v } else { v }
+}
+
+priv fn raw_str(raw: str, fallback: str) -> str {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != '"' { return fallback.clone() }
+    let parsed = parse_tags_json("{\"v\":$s}")
+    match tag_get(parsed.view_of(), "v") {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}

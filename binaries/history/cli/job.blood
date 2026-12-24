@@ -1,0 +1,598 @@
+/// `--job`: Contract 1 JSON request on stdin, JSON response on stdout.
+namespace history_app.cli
+
+const MAX_REQUEST: u64 = 16777216u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequestHeader {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Db")
+    db: Option<str> = .None
+    @std.Json(rename: "Output")
+    output: Option<str> = .None
+    @std.Json(rename: "Id")
+    id: Option<i64> = .None
+    @std.Json(rename: "Ids")
+    ids: Vec<i64> = Vec.new()
+    @std.Json(rename: "WithFiles")
+    with_files: bool = false
+    @std.Json(rename: "Item")
+    item: Option<std.json.Value> = .None
+    @std.Json(rename: "Items")
+    items: Vec<std.json.Value> = Vec.new()
+    @std.Json(rename: "Search")
+    search: str = ""
+    @std.Json(rename: "Media")
+    media: str = "all"
+    @std.Json(rename: "FavoritesOnly")
+    favorites_only: bool = false
+    @std.Json(rename: "UploadedOnly")
+    uploaded_only: bool = false
+    @std.Json(rename: "Type")
+    kind: str = ""
+    @std.Json(rename: "Host")
+    host: str = ""
+    @std.Json(rename: "Url")
+    url: str = ""
+    @std.Json(rename: "FromDate")
+    from_date: Option<str> = .None
+    @std.Json(rename: "ToDate")
+    to_date: Option<str> = .None
+    @std.Json(rename: "HideMissingFiles")
+    hide_missing_files: bool = false
+    @std.Json(rename: "Limit")
+    limit: u64 = 60u64
+    @std.Json(rename: "Offset")
+    offset: u64 = 0u64
+    @std.Json(rename: "Folder")
+    folder: Option<str> = .None
+    @std.Json(rename: "ImagesOnly")
+    images_only: bool = false
+    @std.Json(rename: "SkipDuplicates")
+    skip_duplicates: bool = true
+}
+
+priv fn json_val_as_str(v: view std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        .Null => .Some("")
+        _ => .None
+    }
+}
+
+priv fn json_val_as_i64(v: view std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => (try std.num.parse_i64(value.text)).ok()
+        _ => .None
+    }
+}
+
+priv fn decode_job_tags_val(v: view std.json.Value) -> Result<Vec<history.TagEntry>, str> {
+    let tags: Vec<history.TagEntry> = Vec.new()
+    match v {
+        .Null => .Ok(tags)
+        // Output shape: {"Favorite":null,"Tag":"foo"}
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                match values.get(i) {
+                    .Null => history.tag_set(mut tags, k, .None)
+                    .Str { value } => history.tag_set(mut tags, k, .Some(value.clone()))
+                    _ => return .Err("Tags object values must be string or null")
+                }
+            }
+            .Ok(tags)
+        }
+        // Alternate list shape: [{"Key":"Favorite","Value":null}]
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Object { keys, values } => {
+                        let key_opt: Option<str> = .None
+                        let val_opt: Option<str> = .None
+                        for j in 0..keys.len() {
+                            let fk = keys.get(j)
+                            if fk == "Key" {
+                                match json_val_as_str(values.get(j)) {
+                                    .Some(s) => key_opt = .Some(s)
+                                    .None => return .Err("Tag Key must be string")
+                                }
+                            } else if fk == "Value" {
+                                match values.get(j) {
+                                    .Null => val_opt = .None
+                                    .Str { value } => val_opt = .Some(value.clone())
+                                    _ => return .Err("Tag Value must be string or null")
+                                }
+                            } else {
+                                return .Err("unknown Tag field '$fk'")
+                            }
+                        }
+                        let .Some(k) = key_opt else { return .Err("missing Tag Key") }
+                        history.tag_set(mut tags, k, val_opt)
+                    }
+                    _ => return .Err("Tag entry must be object")
+                }
+            }
+            .Ok(tags)
+        }
+        _ => .Err("Tags must be an object or array")
+    }
+}
+
+pub fn decode_job_item_val(v: view std.json.Value) -> Result<history.HistoryItem, str> {
+    let it = history.HistoryItem {}
+    let fav_field: Option<bool> = .None
+    let saw_favorite_tag = false
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let fv = values.get(i)
+                if k == "Id" {
+                    let .Some(n) = json_val_as_i64(fv) else { return .Err("Item.Id must be integer") }
+                    it.id = n
+                } else if k == "FileName" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.FileName must be string") }
+                    it.file_name = s
+                } else if k == "FilePath" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.FilePath must be string") }
+                    it.file_path = s
+                } else if k == "DateTime" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.DateTime must be string") }
+                    it.date_time = s
+                } else if k == "Type" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.Type must be string") }
+                    it.kind = s
+                } else if k == "Host" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.Host must be string") }
+                    it.host = s
+                } else if k == "URL" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.URL must be string") }
+                    it.url = s
+                } else if k == "ThumbnailURL" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.ThumbnailURL must be string") }
+                    it.thumbnail_url = s
+                } else if k == "DeletionURL" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.DeletionURL must be string") }
+                    it.deletion_url = s
+                } else if k == "ShortenedURL" {
+                    let .Some(s) = json_val_as_str(fv) else { return .Err("Item.ShortenedURL must be string") }
+                    it.shortened_url = s
+                } else if k == "Favorite" {
+                    match fv {
+                        .Bool { value } => fav_field = .Some(value)
+                        .Null => ()
+                        _ => return .Err("Item.Favorite must be boolean")
+                    }
+                } else if k == "Tags" {
+                    match decode_job_tags_val(fv) {
+                        .Ok(parsed_tags) => {
+                            saw_favorite_tag = history.tag_contains(parsed_tags.view_of(), "Favorite")
+                            it.tags = move parsed_tags
+                        }
+                        .Err(msg) => return .Err(msg)
+                    }
+                } else {
+                    return .Err("unknown Item field '$k'")
+                }
+            }
+        }
+        _ => return .Err("Item must be a JSON object")
+    }
+    match fav_field {
+        .Some(true) => if !saw_favorite_tag { history.item_set_favorite(mut it, true) }
+        .Some(false) => if !saw_favorite_tag { history.item_set_favorite(mut it, false) }
+        .None => ()
+    }
+    .Ok(it)
+}
+
+pub fn decode_job_item_bytes(bytes: [u8]) -> Result<history.HistoryItem, str> {
+    let val = match (try std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)) {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid JSON item")
+    }
+    decode_job_item_val(val)
+}
+
+pub fn encode_item_json(it: view history.HistoryItem) -> str {
+    let tags_json = history.format_tags_json(it.tags.view_of())
+    let tj = if tags_json.len() == 0u64 { "{}" } else { tags_json }
+    let fav = if history.item_favorite(it) { "true" } else { "false" }
+    "{\"Id\":${it.id},\"FileName\":${history.json_escape(it.file_name)},\"FilePath\":${history.json_escape(it.file_path)},\"DateTime\":${history.json_escape(it.date_time)},\"Type\":${history.json_escape(it.kind)},\"Host\":${history.json_escape(it.host)},\"URL\":${history.json_escape(it.url)},\"ThumbnailURL\":${history.json_escape(it.thumbnail_url)},\"DeletionURL\":${history.json_escape(it.deletion_url)},\"ShortenedURL\":${history.json_escape(it.shortened_url)},\"Favorite\":$fav,\"Tags\":$tj}"
+}
+
+pub fn encode_items_array(items: [history.HistoryItem]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_item_json(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn encode_page_json(page: view history.HistoryPage) -> str {
+    "{\"Total\":${page.total},\"Items\":${encode_items_array(page.items.view_of())}}"
+}
+
+priv fn encode_tally(t: history.Tally) -> str {
+    "{\"Images\":${t.images},\"Recordings\":${t.recordings},\"Other\":${t.other},\"Total\":${history.tally_total(t)}}"
+}
+
+priv fn encode_entries(entries: [history.StatsEntry]) -> str {
+    let out = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"Name\":${history.json_escape(entries[i].name)},\"Count\":${entries[i].count}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn encode_stats_json(s: view history.HistoryStats) -> str {
+    let first_str = match s.first_day {
+        .Some(d) => history.json_escape(history.format_naive_date(d))
+        .None => "null"
+    }
+    let busy_str = match s.busiest_day {
+        .Some(d) => history.json_escape(history.format_naive_date(d))
+        .None => "null"
+    }
+    let hours = "["
+    for h in 0..24u64 {
+        if h > 0u64 { hours.push(",") }
+        hours.push(encode_tally(s.hours[h]))
+    }
+    hours.push("]")
+    let wds = "["
+    for w in 0..7u64 {
+        if w > 0u64 { wds.push(",") }
+        wds.push(encode_tally(s.weekdays[w]))
+    }
+    wds.push("]")
+    "{\"Today\":${history.json_escape(history.format_naive_date(s.today))},\"FirstDay\":$first_str,\"DaysCounted\":${history.stats_days_counted(s)},\"Total\":${encode_tally(s.total)},\"TodayTally\":${encode_tally(s.today_tally)},\"Past7Days\":${s.past_7_days},\"Previous7Days\":${s.previous_7_days},\"Streak\":${s.streak},\"LongestStreak\":${s.longest_streak},\"LongestStreakEnd\":${history.json_escape(history.format_naive_date(s.longest_streak_end))},\"BusiestDay\":$busy_str,\"BusiestDayCount\":${s.busiest_day_count},\"Hours\":$hours,\"Weekdays\":$wds,\"TopApps\":${encode_entries(s.apps.view_of())},\"Destinations\":${encode_entries(s.destinations.view_of())},\"FileTypes\":${encode_entries(s.file_types.view_of())}}"
+}
+
+priv fn job_err(code: str, msg: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    let line = "{\"Contract\":${history_app.CONTRACT},\"Ok\":false,\"Error\":{\"Code\":${history.json_escape(code)},\"Message\":${history.json_escape(msg)}}}\n"
+    let _ = write_out(line)
+    exit_code
+}
+
+priv fn job_hist_err(e: history.Error) -> u8 needs { std.sys.Stdio } {
+    let (code, exit_code) = match e {
+        .Busy => ("locked", 3u8)
+        .NotFound => ("not-found", 1u8)
+        .AlreadyExists => ("already-exists", 1u8)
+        .Usage => ("bad-request", 2u8)
+        .Io => ("io-error", 1u8)
+        _ => ("db-error", 1u8)
+    }
+    job_err(code, history.error_text(e), exit_code)
+}
+
+priv fn job_ok(action: str, fields: str) -> u8 needs { std.sys.Stdio } {
+    let sep = if fields.len() > 0u64 { ",$fields" } else { "" }
+    write_out("{\"Contract\":${history_app.CONTRACT},\"Ok\":true,\"Action\":${history.json_escape(action)}$sep}\n")
+}
+
+pub fn run_job() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let raw_bytes = try {
+        std.sys.Stdio.read_all_bytes(MAX_REQUEST)?
+    } catch {
+        std.sys.IoError { .. } => return job_err("bad-request", "could not read stdin", 2u8)
+    }
+    let text = std.text.from_utf8_lossy(raw_bytes.view_of())
+    if text.trim().len() == 0u64 {
+        return job_err("bad-request", "empty request", 2u8)
+    }
+    try {
+        let value = std.json.decode_value_bytes(raw_bytes.view_of(), std.json.MAX_DEPTH)?
+        let number = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if number != "${history_app.CONTRACT}" {
+            return job_err("unsupported-contract", "expected Contract ${history_app.CONTRACT}", 2u8)
+        }
+    } catch {
+        std.json.Bad { .. } => return job_err("bad-request", "invalid JSON request", 2u8)
+        std.NotFound { .. } => return job_err("bad-request", "missing Contract", 2u8)
+    }
+    let req: JobRequestHeader = try {
+        std.json.decode_bytes<JobRequestHeader>(raw_bytes.view_of())?
+    } catch {
+        e => return job_err("bad-request", "invalid JSON request: $e", 2u8)
+    }
+    let db_path = match req.db {
+        .Some(p) if p.trim().len() > 0u64 => p
+        _ => history.default_db_path()
+    }
+    let act = req.action
+
+    if act == "list" || act == "search" {
+        let .Some(media) = parse_media(req.media) else {
+            return job_err("bad-request", "unknown Media value '${req.media}'", 2u8)
+        }
+        if req.limit == 0u64 || req.limit > 10000u64 {
+            return job_err("bad-request", "Limit must be 1..=10000", 2u8)
+        }
+        let from_d: Option<history.NaiveDate> = match req.from_date {
+            .Some(s) if s.trim().len() > 0u64 => match history.parse_naive_date(s) {
+                .Some(d) => .Some(d)
+                .None => return job_err("bad-request", "invalid FromDate '$s'", 2u8)
+            }
+            _ => .None
+        }
+        let to_d: Option<history.NaiveDate> = match req.to_date {
+            .Some(s) if s.trim().len() > 0u64 => match history.parse_naive_date(s) {
+                .Some(d) => .Some(d)
+                .None => return job_err("bad-request", "invalid ToDate '$s'", 2u8)
+            }
+            _ => .None
+        }
+        let q = history.HistoryPageQuery {
+            search: req.search, media,
+            favorites_only: req.favorites_only, uploaded_only: req.uploaded_only,
+            advanced: history.AdvancedHistoryQuery {
+                url: req.url, kind: req.kind, host: req.host,
+                from_date: from_d, to_date: to_d,
+                hide_missing_files: req.hide_missing_files,
+            },
+            limit: req.limit, offset: req.offset,
+        }
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.query_page(mut h, q)?
+        }
+        return match res {
+            .Ok(page) => job_ok(act, "\"Total\":${page.total},\"Items\":${encode_items_array(page.items.view_of())}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "get" {
+        let .Some(id) = req.id else { return job_err("bad-request", "missing Id", 2u8) }
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.get_item(mut h, id)?
+        }
+        return match res {
+            .Ok(.Some(it)) => job_ok(act, "\"Item\":${encode_item_json(it)}")
+            .Ok(.None) => job_ok(act, "\"Item\":null")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "count" {
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.count_all(mut h)?
+        }
+        return match res {
+            .Ok(n) => job_ok(act, "\"Count\":$n")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "distinct" {
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.distinct_hosts_and_types(mut h)?
+        }
+        return match res {
+            .Ok((hosts, types)) => {
+                let hs = "["
+                for i in 0..hosts.len() { if i > 0u64 { hs.push(",") }; hs.push(history.json_escape(hosts[i])) }
+                hs.push("]")
+                let ts = "["
+                for i in 0..types.len() { if i > 0u64 { ts.push(",") }; ts.push(history.json_escape(types[i])) }
+                ts.push("]")
+                job_ok(act, "\"Hosts\":$hs,\"Types\":$ts")
+            }
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "stats" {
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.load_all(mut h)?
+        }
+        return match res {
+            .Ok(items) => job_ok(act, "\"Text\":${history.json_escape(history.output_stats(items.view_of()))}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "dashboard-stats" {
+        let res = try {
+            let h = history.open_readonly(db_path)?
+            defer history.close(move h)
+            history.load_all(mut h)?
+        }
+        return match res {
+            .Ok(items) => {
+                let stats = history.calculate_stats(items.view_of(), history.now_parsed_local())
+                job_ok(act, "\"Stats\":${encode_stats_json(stats)}")
+            }
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "snapshot" {
+        let .Some(out) = req.output else { return job_err("bad-request", "missing Output", 2u8) }
+        return match (try history.snapshot_db(db_path, out)) {
+            .Ok(_) => job_ok(act, "\"Output\":${history.json_escape(out)}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "add" {
+        let .Some(jv) = req.item else { return job_err("bad-request", "missing Item", 2u8) }
+        let it = match decode_job_item_val(jv) {
+            .Ok(parsed) => parsed
+            .Err(msg) => return job_err("bad-request", msg, 2u8)
+        }
+        if it.date_time.len() == 0u64 { it.date_time = history.now_dotnet_local() }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            let batch: Vec<history.HistoryItem> = [it]
+            history.append_items(mut h, move batch)?
+        }
+        return match res {
+            .Ok(added) => job_ok(act, "\"Item\":${encode_item_json(added[0u64])}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "edit" {
+        let .Some(jv) = req.item else { return job_err("bad-request", "missing Item", 2u8) }
+        let it = match decode_job_item_val(jv) {
+            .Ok(parsed) => parsed
+            .Err(msg) => return job_err("bad-request", msg, 2u8)
+        }
+        if it.id <= 0 { return job_err("bad-request", "Item.Id must be > 0", 2u8) }
+        if !history.is_regular_file(db_path) {
+            return job_hist_err(history.Error.NotFound)
+        }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            history.edit_item(mut h, it)?
+            it
+        }
+        return match res {
+            .Ok(saved) => job_ok(act, "\"Item\":${encode_item_json(saved)}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "toggle-favorite" {
+        let .Some(id) = req.id else { return job_err("bad-request", "missing Id", 2u8) }
+        if !history.is_regular_file(db_path) {
+            return job_hist_err(history.Error.NotFound)
+        }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            history.toggle_favorite(mut h, id)?
+        }
+        return match res {
+            .Ok(.Some(fav)) => job_ok(act, "\"Id\":$id,\"Favorite\":${if fav { "true" } else { "false" }}")
+            .Ok(.None) => job_err("not-found", "item not found", 1u8)
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "delete" {
+        if req.ids.len() == 0u64 { return job_err("bad-request", "Ids must be non-empty", 2u8) }
+        if !history.is_regular_file(db_path) {
+            return job_hist_err(history.Error.NotFound)
+        }
+        if req.with_files {
+            let res = try {
+                let h = history.open_rw(db_path)?
+                defer history.close(move h)
+                history.delete_many_with_files(mut h, req.ids.view_of())
+            }
+            return match res {
+                .Ok(out) => {
+                    let del_ids_json = encode_i64_array(out.deleted_ids.view_of())
+                    let fail_ids_json = encode_i64_array(out.failed_ids.view_of())
+                    let failed_json = encode_failed_array(out.failed_ids.view_of(), out.failed_reasons.view_of())
+                    let fields = "\"Deleted\":${out.deleted_ids.len()},\"DeletedIds\":$del_ids_json,\"FilesRemoved\":${out.files_removed},\"FailedIds\":$fail_ids_json,\"Failed\":$failed_json,\"Removed\":${encode_items_array(out.removed_items.view_of())}"
+                    if out.failed_ids.len() == 0u64 {
+                        job_ok(act, fields)
+                    } else {
+                        let locked = false
+                        for i in 0..out.failed_reasons.len() {
+                            if out.failed_reasons[i] == "database is locked" { locked = true }
+                        }
+                        let code = if locked { "locked" } else { "io-error" }
+                        let first_r = if out.failed_reasons.len() > 0u64 { out.failed_reasons[0u64] } else { "i/o error" }
+                        let line = "{\"Contract\":${history_app.CONTRACT},\"Ok\":false,\"Action\":${history.json_escape(act)},$fields,\"Error\":{\"Code\":${history.json_escape(code)},\"Message\":${history.json_escape(first_r)}}}\n"
+                        let _ = write_out(line)
+                        if locked { 3u8 } else { 1u8 }
+                    }
+                }
+                .Err(e) => job_hist_err(e)
+            }
+        }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            history.take_items(mut h, req.ids.view_of())?
+        }
+        return match res {
+            .Ok(removed) => job_ok(act, "\"Deleted\":${removed.len()},\"FilesRemoved\":0,\"Removed\":${encode_items_array(removed.view_of())}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "restore" {
+        if req.items.len() == 0u64 { return job_err("bad-request", "Items must be non-empty", 2u8) }
+        let batch: Vec<history.HistoryItem> = Vec.new()
+        for i in 0..req.items.len() {
+            match decode_job_item_val(req.items[i]) {
+                .Ok(parsed) => batch.push(move parsed)
+                .Err(msg) => return job_err("bad-request", msg, 2u8)
+            }
+        }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            history.restore_items(mut h, batch.view_of())?
+        }
+        return match res {
+            .Ok(restored) => job_ok(act, "\"Items\":${encode_items_array(restored.view_of())}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    if act == "import-folder" {
+        let .Some(folder) = req.folder else { return job_err("bad-request", "missing Folder", 2u8) }
+        let res = try {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            let existing = if req.skip_duplicates { history.load_all(mut h)? } else { Vec.new() }
+            let found = history.scan_import_folder(folder, req.images_only, req.skip_duplicates, existing.view_of())?
+            history.append_items(mut h, move found)?
+        }
+        return match res {
+            .Ok(added) => job_ok(act, "\"Imported\":${added.len()},\"Items\":${encode_items_array(added.view_of())}")
+            .Err(e) => job_hist_err(e)
+        }
+    }
+
+    job_err("bad-request", "unknown Action '$act'", 2u8)
+}
+
+priv fn encode_i64_array(ids: [i64]) -> str {
+    let out = "["
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn encode_failed_array(ids: [i64], reasons: [str]) -> str {
+    let out = "["
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(",") }
+        let r = if i < reasons.len() { reasons[i] } else { "error" }
+        out.push("{\"Id\":${ids[i]},\"Reason\":${history.json_escape(r)}}")
+    }
+    out.push("]")
+    out
+}

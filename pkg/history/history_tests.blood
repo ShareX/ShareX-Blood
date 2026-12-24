@@ -1,0 +1,346 @@
+namespace history
+
+test "dotnet dates round trip and parse unspecified" {
+    let .Some(d) = parse_date("2026-11-19T01:43:12.1234567+02:00") else { assert false; return }
+    assert format_dotnet_date(d) == "2026-11-19T01:43:12.1234567+02:00"
+    let .Some(u) = parse_date("2025-01-02T03:04:05.1230000") else { assert false; return }
+    assert u.year == 2025 && u.month == 1u32 && u.day == 2u32 && u.ticks == 1230000u32
+    assert weekday_from_sunday(NaiveDate { year: 2026, month: 12u32, day: 24u32 }) == 4u64
+}
+
+test "tags json preserves sorted keys and null flags" {
+    let tags: Vec<TagEntry> = Vec.new()
+    tag_set(mut tags, "WindowTitle", .Some("Notepad \"1\""))
+    tag_set(mut tags, "Favorite", .None)
+    tag_set(mut tags, "ProcessName", .Some("code"))
+    let json = format_tags_json(tags.view_of())
+    assert json == "{\"Favorite\":null,\"ProcessName\":\"code\",\"WindowTitle\":\"Notepad \\\"1\\\"\"}"
+    let back = parse_tags_json(json)
+    assert back.len() == 3u64
+    assert tag_contains(back.view_of(), "Favorite")
+    assert tag_get(back.view_of(), "WindowTitle") == .Some("Notepad \"1\"")
+    let empty: Vec<TagEntry> = Vec.new()
+    assert format_tags_json(empty.view_of()) == ""
+}
+
+test "wildcards and extensions match canary" {
+    assert wildcard_match("sam", "Sample_01.png")
+    assert wildcard_match("s*png", "Sample_01.png")
+    assert wildcard_match("_0?.", "Sample_01.png")
+    assert !wildcard_match("_0?.j", "Sample_01.png")
+    assert wildcard_match("", "x")
+    assert wildcard_match("*", "")
+    assert file_name_extension("a.png") == "png"
+    assert file_name_extension("a.tar.gz") == "tar.gz"
+    assert file_name_extension("noext") == ""
+    assert sql_like_pattern("_%a\\") == "%\\_\\%a\\\\%"
+}
+
+test "output_stats matches canary golden fixture byte for byte" {
+    provide { std.sys.SystemFs } {
+        let expected = std.sys.Fs.read_text("fixtures/history/stats_expected.txt")?
+        let h = open_readonly("fixtures/history/History.db")?
+        defer close(move h)
+        let items = load_all(mut h)?
+        let got = output_stats(items.view_of())
+        assert got == expected
+    }
+}
+
+test "dashboard stats calculate streaks peaks and totals" {
+    let items: Vec<HistoryItem> = [
+        HistoryItem { file_name: "a.png", kind: "Image", date_time: "2026-11-18T09:00:00.0000000+00:00" },
+        HistoryItem { file_name: "b.mp4", kind: "Video", date_time: "2026-11-19T10:00:00.0000000+00:00" },
+        HistoryItem { file_name: "c.gif", kind: "Image", date_time: "2026-11-19T10:00:00.0000000+00:00" },
+        HistoryItem { file_name: "d.zip", kind: "File", date_time: "2026-11-10T22:00:00.0000000+00:00" },
+    ]
+    let .Some(now_dt) = parse_date("2026-11-19T12:00:00.0000000+00:00") else { assert false; return }
+    let s = calculate_stats(items.view_of(), now_dt)
+    assert s.total.images == 1u64 && s.total.recordings == 2u64 && s.total.other == 1u64
+    assert s.streak == 2u64
+    assert tally_total(s.today_tally) == 2u64
+    assert s.past_7_days == 3u64
+    assert s.previous_7_days == 1u64
+    assert s.busiest_day_count == 2u64
+    assert stats_peak_hour(s, .All) == .Some(10u64)
+    assert stats_days_counted(s) == 10u64
+}
+
+test "db paging, filters, undo delete, restore, and snapshot work on canary copy" {
+    provide { std.sys.SystemFs } {
+        let src_bytes = std.sys.Fs.read("fixtures/history/History.db")?
+        let dir = "/tmp/blood-history-pkg-test"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let db_path = "$dir/History.db"
+        let snap_path = "$dir/snap.db"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(db_path))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-wal"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-shm"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(snap_path))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$snap_path-wal"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$snap_path-shm"))
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(db_path), src_bytes.view_of())?
+
+        let h = open_rw(db_path)?
+        defer close(move h)
+        assert count_all(mut h)? == 40u64
+
+        let q = HistoryPageQuery { favorites_only: true, limit: 10u64, offset: 0u64 }
+        let fav_page = query_page(mut h, q)?
+        assert fav_page.total == 6u64
+
+        let qw = HistoryPageQuery { search: "Sample_0?", limit: 20u64, offset: 0u64 }
+        let w_page = query_page(mut h, qw)?
+        assert w_page.total == 9u64
+
+        let extra: Vec<HistoryItem> = [
+            HistoryItem {
+                file_name: "clip_%1.gif",
+                kind: "Image",
+                host: "Blood",
+                date_time: "2026-12-24T08:00:00.1234567+08:00",
+            }
+        ]
+        item_set_favorite(mut extra[0u64], true)
+        let added = append_items(mut h, move extra)?
+        let new_id = added[0u64].id
+        assert new_id == 41
+
+        let toggled = toggle_favorite(mut h, new_id)?
+        assert toggled == .Some(false)
+
+        let ids: Vec<i64> = [new_id]
+        let removed = take_items(mut h, ids.view_of())?
+        assert removed.len() == 1u64
+        assert removed[0u64].file_name == "clip_%1.gif"
+        assert count_all(mut h)? == 40u64
+
+        let restored = restore_items(mut h, removed.view_of())?
+        assert restored[0u64].id == new_id
+        assert count_all(mut h)? == 41u64
+
+        snapshot_db(db_path, snap_path)?
+        let exists_err = try snapshot_db(db_path, snap_path)
+        assert exists_err is .Err(.AlreadyExists)
+
+        // Finding 2: copy ONLY the snapshot main file with no -wal or -shm beside it.
+        let alone_dir = "$dir/alone"
+        let _ = try std.sys.Fs.make_dir_all(alone_dir)
+        let alone_db = "$alone_dir/snap.db"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(alone_db))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$alone_db-wal"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$alone_db-shm"))
+        let main_bytes = std.sys.Fs.read(snap_path)?
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(alone_db), main_bytes.view_of())?
+
+        let snap = open_readonly(alone_db)?
+        defer close(move snap)
+        assert count_all(mut snap)? == 41u64
+
+        // Finding 11: edit of a missing ID returns Error.NotFound.
+        let missing = HistoryItem { id: 99999, file_name: "ghost.png" }
+        let edit_err = try edit_item(mut h, missing)
+        assert edit_err is .Err(.NotFound)
+    }
+}
+
+test "damaged settings file is backed up to .bak before first save" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/blood-history-settings-bak-test"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let cfg_path = "$dir/HistorySettings.json"
+        let bak_path = "$cfg_path.bak"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(cfg_path))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(bak_path))
+
+        let broken = "{\"HistorySettings\":{\"SplitterDistance\":9999999999999999999999999"
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(cfg_path), std.bytes.of_str(broken).view_of())?
+
+        let loaded = load_settings_file(cfg_path)
+        assert loaded.backup_before_save
+        assert !is_regular_file(bak_path)
+
+        save_settings_file(cfg_path, loaded)?
+        assert is_regular_file(bak_path)
+        assert std.sys.Fs.read_text(bak_path)? == broken
+
+        let fresh = load_settings_file(cfg_path)
+        assert !fresh.backup_before_save
+
+        // Overflowing integers fall back cleanly without trapping.
+        let big = parse_settings_json("{\"HistorySettings\":{\"SplitterDistance\":99999999999999999999999,\"WindowState\":{\"Location\":{\"X\":0,\"Y\":0},\"Size\":{\"Width\":1000,\"Height\":700},\"IsMaximized\":false,\"FutureWs\":7},\"Columns\":[{\"Name\":\"FileName\",\"Visible\":true,\"Width\":200.0,\"FutureCol\":\"x\"}]}}")
+        assert big.history.splitter_distance == 550
+        assert extra_get(big.history.ws_other.view_of(), "FutureWs") == .Some("7")
+        let saved_big = format_settings_json(big)
+        assert saved_big.contains("\"FutureWs\":7")
+        assert saved_big.contains("\"FutureCol\":\"x\"")
+    }
+}
+
+test "split_file_name_ext keeps dotfiles and double extensions intact" {
+    let (s1, e1) = split_file_name_ext("/a.b/c.tar.gz")
+    assert s1 == "c.tar" && e1 == "gz"
+    let (s2, e2) = split_file_name_ext("/home/u/.bashrc")
+    assert s2 == ".bashrc" && e2 == ""
+    let (s3, e3) = split_file_name_ext("/dir.with.dots/noext")
+    assert s3 == "noext" && e3 == ""
+}
+
+test "delete with files refuses empty folder and preserves row" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/blood-history-empty-dir-del-test"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let db_path = "$dir/History.db"
+        let empty_dir = "$dir/empty-sub"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(db_path))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-wal"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-shm"))
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+
+        let h = open_rw(db_path)?
+        defer close(move h)
+        let items: Vec<HistoryItem> = [
+            HistoryItem { file_name: "empty-sub", file_path: empty_dir.clone(), kind: "File", host: "Local", date_time: "2026-12-24T08:00:00.0000000+00:00" }
+        ]
+        let added = append_items(mut h, move items)?
+        let res = try delete_entry_and_file(mut h, added[0u64].id)
+        assert res is .Err(.Io)
+        assert is_existing_dir(empty_dir)
+        assert count_all(mut h)? == 1u64
+    }
+}
+
+test "scan_import_folder handles symlink loops and records file mtime" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/blood-history-import-loop-test"
+        let sub = "$dir/sub"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(sub)
+        let fpath = "$sub/shot.png"
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(fpath), std.bytes.of_str("png").view_of())?
+        let old_ts = std.time.Timestamp { ns: 1577836800_000_000_000 }
+        let _ = try std.sys.Fs.set_times(fpath, .At { value: old_ts }, .At { value: old_ts })
+        let _ = try std.sys.Fs.symlink(dir, "$sub/loop")
+
+        let existing: Vec<HistoryItem> = Vec.new()
+        let found = scan_import_folder(dir, false, true, existing.view_of())?
+        assert found.len() == 1u64
+        assert found[0u64].file_name == "shot.png"
+        assert found[0u64].date_time.starts_with("2020-01-01") || found[0u64].date_time.starts_with("2019-12-31")
+    }
+}
+
+test "settings round trip preserves Canary PascalCase keys and unknown keys" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/blood-history-settings-test"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let cfg_path = "$dir/HistorySettings.json"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(cfg_path))
+
+        let input = "{\"HistorySettings\":{\"RememberWindowState\":true,\"WindowState\":{\"Location\":{\"X\":10,\"Y\":20},\"Size\":{\"Width\":1024,\"Height\":768},\"IsMaximized\":false},\"SplitterDistance\":420,\"RememberSearchText\":true,\"SearchText\":\"shot*\",\"Favorites\":true,\"HistoryListWidth\":640.0,\"PreviewBelowList\":true,\"HistoryListHeight\":320.0,\"Columns\":[{\"Name\":\"FileName\",\"Visible\":true,\"Width\":250.0},{\"Name\":\"Tag\",\"Visible\":true,\"Width\":140.0}],\"FutureHistKey\":{\"a\":1}},\"ImageHistorySettings\":{\"RememberWindowState\":false,\"WindowState\":{\"Location\":{\"X\":0,\"Y\":0},\"Size\":{\"Width\":900,\"Height\":600},\"IsMaximized\":true},\"ThumbnailSize\":{\"Width\":180,\"Height\":120},\"ThumbnailHeaderPosition\":\"Bottom\",\"MaxItemCount\":120,\"AutoLoadMoreItems\":false,\"FilterMissingFiles\":true,\"ImageOnly\":false,\"RememberSearchText\":true,\"SearchText\":\"cat\",\"Favorites\":true,\"FutureImgKey\":42},\"TaskViewMode\":\"ThumbnailView\",\"TopUnknown\":\"keep\"}"
+        let parsed = parse_settings_json(input)
+        assert parsed.history.remember_search_text
+        assert parsed.history.search_text == "shot*"
+        assert parsed.history.preview_below_list
+        assert parsed.history.window_state.size.width == 1024
+        assert parsed.history.window_state.size.height == 768
+        assert parsed.history.splitter_distance == 420
+        assert parsed.image_history.thumb_width == 180u32
+        assert parsed.image_history.thumb_height == 120u32
+        assert parsed.image_history.header_position is .Bottom
+        assert parsed.image_history.max_item_count == 120u64
+        assert !parsed.image_history.load_near_end
+        assert parsed.image_history.filter_missing_files
+        assert !parsed.image_history.image_only
+        assert extra_get(parsed.history.other.view_of(), "FutureHistKey") == .Some("{\"a\":1}")
+        assert extra_get(parsed.image_history.other.view_of(), "FutureImgKey") == .Some("42")
+        assert extra_get(parsed.other.view_of(), "TopUnknown") == .Some("\"keep\"")
+
+        save_settings_file(cfg_path, parsed)?
+        let reloaded = load_settings_file(cfg_path)
+        assert reloaded.history.search_text == "shot*"
+        assert reloaded.history.favorites
+        assert reloaded.task_view_mode is .ThumbnailView
+        assert parse_settings_json("{}").task_view_mode is .ListView
+        assert reloaded.history.window_state.size.width == 1024
+        assert reloaded.image_history.thumb_width == 180u32
+        assert reloaded.image_history.max_item_count == 120u64
+        assert extra_get(reloaded.history.other.view_of(), "FutureHistKey") == .Some("{\"a\":1}")
+        assert extra_get(reloaded.image_history.other.view_of(), "FutureImgKey") == .Some("42")
+        assert extra_get(reloaded.other.view_of(), "TopUnknown") == .Some("\"keep\"")
+
+        let layout = column_layout_from_settings(reloaded.history.columns)
+        assert layout.visible[10u64]
+        assert layout.widths[2u64] == 250.0
+        assert layout.widths[10u64] == 140.0
+        assert settings_path_for_db("/tmp/foo/History.db") == "/tmp/foo/HistorySettings.json"
+    }
+}
+
+test "is_allowed_http_url allows only http and https" {
+    assert is_allowed_http_url("https://example.com/a.png")
+    assert is_allowed_http_url("http://localhost:8080/test?x=1")
+    assert is_allowed_http_url("  https://sharex.dev/  ")
+    assert !is_allowed_http_url("file:///etc/passwd")
+    assert !is_allowed_http_url("javascript:alert(1)")
+    assert !is_allowed_http_url("data:text/html,hi")
+    assert !is_allowed_http_url("ftp://example.com/a")
+    assert !is_allowed_http_url("https://")
+    assert !is_allowed_http_url("https:///path")
+    assert !is_allowed_http_url("-e")
+    assert !is_allowed_http_url("https://bad host/a")
+    assert !is_allowed_http_url("")
+}
+
+test "partial delete reports deleted and failed items" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/blood-history-partial-del-test"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let db_path = "$dir/History.db"
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(db_path))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-wal"))
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$db_path-shm"))
+
+        let block_dir = "$dir/item3-dir"
+        let _ = try std.sys.Fs.make_dir_all(block_dir)
+        let inner = "$block_dir/keep.txt"
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(inner), std.bytes.of_str("keep").view_of())?
+
+        let paths: Vec<str> = Vec.new()
+        let items: Vec<HistoryItem> = Vec.new()
+        for i in 1..6 {
+            let fp = if i == 3 {
+                block_dir.clone()
+            } else {
+                let p = "$dir/f$i.txt"
+                std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(p), std.bytes.of_str("x$i").view_of())?
+                p
+            }
+            paths.push(fp.clone())
+            items.push(HistoryItem {
+                file_name: "f$i.txt"
+                file_path: fp
+                kind: "Text"
+                host: "Local"
+                date_time: "2026-12-24T08:00:00.0000000+00:00"
+            })
+        }
+
+        let h = open_rw(db_path)?
+        defer close(move h)
+        let added = append_items(mut h, move items)?
+        let ids: Vec<i64> = Vec.new()
+        for i in 0..5u64 { ids.push(added[i].id) }
+
+        let outcome = delete_many_with_files(mut h, ids.view_of())
+        assert outcome.deleted_ids.len() == 4u64
+        assert outcome.files_removed == 4u64
+        assert outcome.failed_ids.len() == 1u64
+        assert outcome.failed_ids[0u64] == added[2u64].id
+        assert count_all(mut h)? == 1u64
+        assert get_item(mut h, added[2u64].id)? is .Some
+        assert !is_regular_file(paths[0u64])
+        assert !is_regular_file(paths[4u64])
+        assert is_regular_file(inner)
+    }
+}

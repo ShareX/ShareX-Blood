@@ -1,0 +1,176 @@
+/// Tests for `history` CLI and Contract 1 `--job` JSON interface.
+namespace history_app.cli
+
+priv fn args_of(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    for i in 0..words.len() {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(words[i])))
+    }
+    out
+}
+
+test "version prints exact contract string" {
+    let (code, stdout, stderr) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let next = run(args_of(["--version"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        (c, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code == 0u8
+    assert stdout == "history 0.1.0 contract 1\n"
+    assert stderr == ""
+}
+
+test "invalid arguments exit 2 with error message" {
+    let (code1, _out1, err1) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let next = run(args_of(["--bogus"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        (c, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code1 == 2u8
+    assert err1.contains("unknown option")
+
+    let (code2, _out2, err2) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let next = run(args_of(["--limit", "0"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        (c, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code2 == 2u8
+    assert err2.contains("--limit")
+}
+
+test "parse_media accepts expected names" {
+    assert parse_media("all") == .Some(.All)
+    assert parse_media("Images") == .Some(.Images)
+    assert parse_media("videos") == .Some(.VideosAndGifs)
+    assert parse_media("gifs") == .Some(.VideosAndGifs)
+    assert parse_media("audio") is .None
+}
+
+test "job rejects malformed JSON and wrong contract with exit 2" {
+    let (c1, out1) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed("{bad json")
+        let c = run_job()
+        (c, std.sys.Stdio.Capture.stdout_text()?)
+    }
+    assert c1 == 2u8
+    assert out1.contains("\"Code\":\"bad-request\"")
+
+    let (c2, out2) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed("{\"Contract\":99,\"Action\":\"count\"}")
+        let c = run_job()
+        (c, std.sys.Stdio.Capture.stdout_text()?)
+    }
+    assert c2 == 2u8
+    assert out2.contains("\"Code\":\"unsupported-contract\"")
+
+    let (c3, out3) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed("{\"Contract\":1,\"Action\":\"count\",\"UnknownField\":1}")
+        let c = run_job()
+        (c, std.sys.Stdio.Capture.stdout_text()?)
+    }
+    assert c3 == 2u8
+    assert out3.contains("\"Code\":\"bad-request\"")
+}
+
+test "cli limit overflow and empty stdin add are rejected cleanly" {
+    let (code_lim, _, err_lim) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let next = run(args_of(["--limit", "999999999999999999999999999"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        (c, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code_lim == 2u8
+    assert err_lim.contains("--limit")
+
+    let (code_add, _, err_add) = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed("")
+        let next = run(args_of(["--add"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        (c, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code_add == 2u8
+    assert err_add.contains("--add")
+}
+
+test "delete with mistyped db path does not create a database" {
+    let dir = "/tmp/blood-history-cli-missing-db"
+    let missing_db = "$dir/does-not-exist.db"
+    let (code, err) = provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let next = run(args_of(["--db", missing_db.clone(), "--delete", "1"]).view_of())
+        let c = match next { .Exit { code } => code, .Window { .. } => 99u8 }
+        assert !history.is_regular_file(missing_db)
+        (c, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    assert code == 1u8
+    assert err.contains("not found")
+}
+
+test "job delete with files reports partial failures and output round-trips to restore" {
+    let dir = "/tmp/blood-history-job-partial-test"
+    let db_path = "$dir/History.db"
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let f1 = "$dir/one.png"
+        let d2 = "$dir/two-dir"
+        let f3 = "$dir/three.png"
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(f1), std.bytes.of_str("1").view_of())?
+        let _ = try std.sys.Fs.make_dir_all(d2)
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(f3), std.bytes.of_str("3").view_of())?
+
+        let added = {
+            let h = history.open_rw(db_path)?
+            defer history.close(move h)
+            let items: Vec<history.HistoryItem> = [
+                history.HistoryItem { file_name: "one.png", file_path: f1.clone(), kind: "Image", host: "Local", date_time: "2026-12-24T08:00:00.0000000+08:00" },
+                history.HistoryItem { file_name: "two-dir", file_path: d2.clone(), kind: "File", host: "Local", date_time: "2026-12-24T08:01:00.0000000+08:00" },
+                history.HistoryItem { file_name: "three.png", file_path: f3.clone(), kind: "Image", host: "Local", date_time: "2026-12-24T08:02:00.0000000+08:00" },
+            ]
+            history.item_set_favorite(mut items[0u64], true)
+            history.item_set_tag(mut items[0u64], "keepme")
+            history.append_items(mut h, move items)?
+        }
+
+        let id1 = added[0u64].id
+        let id2 = added[1u64].id
+        let id3 = added[2u64].id
+
+        // Finding 3: partial delete reports both deleted and failed IDs, returns exit 1.
+        let req_del = "{\"Contract\":1,\"Action\":\"delete\",\"Db\":${history.json_escape(db_path)},\"Ids\":[$id1,$id2,$id3],\"WithFiles\":true}"
+        std.sys.Stdio.Capture.feed(req_del)
+        let del_code = run_job()
+        let del_out = std.sys.Stdio.Capture.stdout_text()?
+        assert del_code == 1u8
+        assert del_out.contains("\"Ok\":false")
+        assert del_out.contains("\"DeletedIds\":[$id1,$id3]")
+        assert del_out.contains("\"FailedIds\":[$id2]")
+        assert del_out.contains("\"FileName\":\"one.png\"")
+        assert del_out.contains("\"Tag\":\"keepme\"")
+        assert !history.is_regular_file(f1)
+        assert history.is_existing_dir(d2)
+        assert !history.is_regular_file(f3)
+
+        // Finding 4: Removed rows (output shape with Favorite + Tags object) feed straight into restore.
+        let one: Vec<history.HistoryItem> = [history.clone_item(added[0u64])]
+        let encoded_removed = encode_items_array(one.view_of())
+        let req_res = "{\"Contract\":1,\"Action\":\"restore\",\"Db\":${history.json_escape(db_path)},\"Items\":$encoded_removed}"
+        std.sys.Stdio.Capture.feed(req_res)
+        let res_code = run_job()
+        let res_out = std.sys.Stdio.Capture.stdout_text()?
+        assert res_code == 0u8
+        assert res_out.contains("\"Ok\":true")
+        assert res_out.contains("\"Tag\":\"keepme\"")
+        assert res_out.contains("\"Favorite\":true")
+
+        // Finding 4: output shape also feeds straight into edit.
+        let edited_item = history.clone_item(added[0u64])
+        edited_item.host = "Updated"
+        let req_edit = "{\"Contract\":1,\"Action\":\"edit\",\"Db\":${history.json_escape(db_path)},\"Item\":${encode_item_json(edited_item)}}"
+        std.sys.Stdio.Capture.feed(req_edit)
+        let edit_code = run_job()
+        let edit_out = std.sys.Stdio.Capture.stdout_text()?
+        assert edit_code == 0u8
+        assert edit_out.contains("\"Host\":\"Updated\"")
+    }
+}

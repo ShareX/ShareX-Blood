@@ -1,0 +1,202 @@
+/// Sibling tool handoffs and detached OS openers matching ShareX Canary's `menu.rs`.
+/// Spawns files, folders, validated `http`/`https` URLs, and sibling tools detached so the window never freezes.
+namespace history_app.window
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Handoff {
+    ShowImagePreview
+    UploadFile
+    EditImage
+    EditImageInPhotoEditor
+    EditVideo
+    EditAudio
+    TrimVideo
+    TrimAnimatedGif
+    PinToScreen
+    AnalyzeImage
+}
+
+pub fn all_handoffs() -> [Handoff; 10] {
+    [
+        .ShowImagePreview,
+        .UploadFile,
+        .EditImage,
+        .EditImageInPhotoEditor,
+        .EditVideo,
+        .EditAudio,
+        .TrimVideo,
+        .TrimAnimatedGif,
+        .PinToScreen,
+        .AnalyzeImage,
+    ]
+}
+
+pub fn handoff_label(h: Handoff) -> str {
+    match h {
+        .ShowImagePreview => "Image preview"
+        .UploadFile => "Upload file"
+        .EditImage => "Edit image"
+        .EditImageInPhotoEditor => "Photo editor"
+        .EditVideo => "Edit video"
+        .EditAudio => "Edit audio"
+        .TrimVideo => "Trim video"
+        .TrimAnimatedGif => "Trim GIF"
+        .PinToScreen => "Pin to screen"
+        .AnalyzeImage => "Analyze image"
+    }
+}
+
+pub fn handoff_binary(h: Handoff) -> str {
+    match h {
+        .ShowImagePreview => "image-viewer"
+        .UploadFile => "uploader"
+        .EditImage => "image-editor"
+        .EditImageInPhotoEditor => "photo-editor"
+        .EditVideo => "video-editor"
+        .EditAudio => "audio-editor"
+        .TrimVideo => "video-tools"
+        .TrimAnimatedGif => "gif-tools"
+        .PinToScreen => "pin-to-screen"
+        .AnalyzeImage => "analyze-image"
+    }
+}
+
+pub fn handoff_ctrl_key(h: Handoff) -> Option<u32> {
+    match h {
+        .UploadFile => .Some('u')
+        .EditImage => .Some('e')
+        .PinToScreen => .Some('p')
+        _ => .None
+    }
+}
+
+pub fn handoff_accepts(h: Handoff, path: str) -> bool needs { std.sys.Fs } {
+    if !history.is_regular_file(path) { return false }
+    match h {
+        .UploadFile => true
+        .EditVideo | .TrimVideo => history.is_video_path(path)
+        .EditAudio => history.is_audio_path(path)
+        .TrimAnimatedGif => history.is_gif_path(path)
+        _ => history.is_image_path(path)
+    }
+}
+
+pub fn self_exe_dir() -> str needs { std.sys.Process } {
+    match (try std.sys.Process.self_path()) {
+        .Ok(p) => history.folder_of(p)
+        .Err(_) => ""
+    }
+}
+
+pub fn find_sibling(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return .None }
+    let full = if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+    if history.is_regular_file(full) { .Some(full) } else { .None }
+}
+
+pub fn probe_handoffs(exe_dir: str) -> [bool; 10] needs { std.sys.Fs } {
+    let hs = all_handoffs()
+    let found: [bool; 10] = [false, false, false, false, false, false, false, false, false, false]
+    for i in 0..10u64 {
+        found[i] = find_sibling(exe_dir, handoff_binary(hs[i])) is .Some
+    }
+    found
+}
+
+pub fn handoff_disabled_reason(h: Handoff, present: bool, file_ok: bool) -> str {
+    if !file_ok { return "Select a matching local file" }
+    if !present { return "${handoff_binary(h)} not built yet" }
+    ""
+}
+
+priv fn platform_opener() -> Option<str> {
+    match std.os.target() {
+        .Linux => .Some("xdg-open")
+        .MacOs => .Some("open")
+        _ => .None
+    }
+}
+
+/// Spawns `program` with `args` detached (same pattern as `network-monitor/window/system.blood`).
+/// Waits up to 300 ms to catch immediate start failures; otherwise leaves the child running detached.
+/// Returns `""` on success or a human-readable error message.
+pub fn spawn_detached(program: str, args: [str], fail_label: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        hand_over(move child, fail_label)
+    } catch {
+        std.sys.IoError { kind, .. } => "Could not start $program: $kind",
+    }
+}
+
+priv fn hand_over(move child: std.sys.IoChild, fail_label: str) -> str needs { std.sys.Process } {
+    let finished: bool = try {
+        std.sys.IoChild.wait_within(mut child, 300_000_000u64)? is .Some(_)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if finished {
+        return try {
+            match std.sys.IoChild.close_exit(move child)? {
+                .Code { code: 0u8 } => "",
+                _ => fail_label.clone(),
+            }
+        } catch {
+            std.sys.IoError { .. } => fail_label.clone(),
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok { .. } => "",
+        .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+            std.sys.IoChild.abort(move leftover)
+            fail_label.clone()
+        }
+    }
+}
+
+/// Opens a local file or directory path with the desktop's opener, detached.
+pub fn open_local_path(path: str, label: str) -> str needs { std.sys.Process } {
+    let .Some(opener) = platform_opener() else {
+        return "Opening $label is not supported on this platform."
+    }
+    let args: Vec<str> = [path.clone()]
+    spawn_detached(opener, args.view_of(), "No program could open $label.")
+}
+
+/// Opens a URL only if it uses `http://` or `https://` with a valid host, detached.
+pub fn open_http_url(url: str) -> str needs { std.sys.Process } {
+    let trimmed = url.trim()
+    if !history.is_allowed_http_url(trimmed) {
+        return "Refused URL: only http:// and https:// URLs are allowed."
+    }
+    let .Some(opener) = platform_opener() else {
+        return "Opening URLs is not supported on this platform."
+    }
+    let args: Vec<str> = [trimmed]
+    spawn_detached(opener, args.view_of(), "No program could open the URL.")
+}
+
+/// Launches a sibling ShareX Blood tool detached, returning `""` on success or an error message.
+pub fn launch_handoff(exe_dir: str, h: Handoff, file_path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    if !handoff_accepts(h, file_path) {
+        return .Err("File missing or unsupported for ${handoff_label(h)}")
+    }
+    let .Some(bin) = find_sibling(exe_dir, handoff_binary(h)) else {
+        return .Err("${handoff_binary(h)} not built yet")
+    }
+    let args: Vec<str> = [file_path.clone()]
+    let err = spawn_detached(bin, args.view_of(), "Could not launch ${handoff_binary(h)}.")
+    if err.len() == 0u64 { .Ok(true) } else { .Err(err) }
+}

@@ -1,0 +1,745 @@
+namespace history
+
+pub const HISTORY_COLUMNS: str = "Id, FileName, FilePath, DateTime, Type, Host, URL, ThumbnailURL, DeletionURL, ShortenedURL, Tags"
+pub const SCHEMA_SQL: str = "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nCREATE TABLE IF NOT EXISTS History (\n    Id INTEGER PRIMARY KEY AUTOINCREMENT,\n    FileName TEXT,\n    FilePath TEXT,\n    DateTime TEXT,\n    Type TEXT,\n    Host TEXT,\n    URL TEXT,\n    ThumbnailURL TEXT,\n    DeletionURL TEXT,\n    ShortenedURL TEXT,\n    Tags TEXT\n);\nCREATE INDEX IF NOT EXISTS idx_history_datetime_id ON History (DateTime DESC, Id DESC);"
+
+priv const DEFAULT_BUSY_MS: i64 = 5000
+
+pub linear struct HistoryDb {
+    priv db: bsqlite.Database
+    priv readonly: bool
+}
+
+priv fn map_err(e: bsqlite.Error) -> Error {
+    match e {
+        .Busy => .Busy
+        .NotFound => .NotFound
+        .Io | .Full | .BrokenPipe => .Io
+        .Corrupt | .Truncated | .InvalidHeader => .Corrupt
+        .Unsupported => .Unsupported
+        .Usage => .Usage
+        _ => .Db
+    }
+}
+
+/// Default ShareX `History.db` path (`$HOME/Documents/ShareX/History.db`).
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0u64 {
+        "History.db"
+    } else {
+        "$home/Documents/ShareX/History.db"
+    }
+}
+
+/// Opens an existing `History.db` strictly read-only. Never migrates, vacuums, or rewrites it.
+pub fn open_readonly(path: str) -> HistoryDb needs { std.sys.Fs } fails { Error } {
+    if !is_regular_file(path) { fail Error.NotFound }
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail map_err(e) }
+    db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_MS))
+    HistoryDb { db, readonly: true }
+}
+
+/// Opens or creates a writable `History.db` matching ShareX Canary's schema and WAL settings.
+/// Omits `PRAGMA temp_store = MEMORY;` because `bsqlite` intentionally rejects it.
+pub fn open_rw(path: str) -> HistoryDb needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_err(e) }
+    db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_MS))
+    let ran = try {
+        let _ = db.exec(SCHEMA_SQL)?
+    }
+    match ran {
+        .Ok(_) => HistoryDb { db, readonly: false }
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail map_err(e)
+        }
+    }
+}
+
+pub fn close(move h: HistoryDb) needs { std.sys.Fs } {
+    let HistoryDb { db, .. } = move h
+    bsqlite.Database.close(move db)
+}
+
+priv fn opt_text(s: str) -> bsqlite.OwnedVal {
+    if s.len() == 0u64 { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(s) }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => match v {
+            .Text(b) => std.text.from_utf8_lossy(b.view_of())
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn read_item_row(rows: bsqlite.RowSet, row: u64) -> HistoryItem {
+    let tags_raw = cell_str(rows, row, 10u64)
+    HistoryItem {
+        id: cell_i64(rows, row, 0u64)
+        file_name: cell_str(rows, row, 1u64)
+        file_path: cell_str(rows, row, 2u64)
+        date_time: cell_str(rows, row, 3u64)
+        kind: cell_str(rows, row, 4u64)
+        host: cell_str(rows, row, 5u64)
+        url: cell_str(rows, row, 6u64)
+        thumbnail_url: cell_str(rows, row, 7u64)
+        deletion_url: cell_str(rows, row, 8u64)
+        shortened_url: cell_str(rows, row, 9u64)
+        tags: parse_tags_json(tags_raw)
+    }
+}
+
+priv fn read_all_rows(rows: bsqlite.RowSet) -> Vec<HistoryItem> {
+    let out: Vec<HistoryItem> = Vec.new()
+    for i in 0..rows.len() {
+        out.push(read_item_row(rows, i))
+    }
+    out
+}
+
+priv fn item_values(it: view HistoryItem) -> Vec<bsqlite.OwnedVal> {
+    let tags_json = format_tags_json(it.tags.view_of())
+    [
+        opt_text(it.file_name),
+        opt_text(it.file_path),
+        opt_text(it.date_time),
+        opt_text(it.kind),
+        opt_text(it.host),
+        opt_text(it.url),
+        opt_text(it.thumbnail_url),
+        opt_text(it.deletion_url),
+        opt_text(it.shortened_url),
+        opt_text(tags_json),
+    ]
+}
+
+pub fn load_all(mut h: HistoryDb) -> Vec<HistoryItem> needs { std.sys.Fs } fails { Error } {
+    let rows = try {
+        h.db.query("SELECT $HISTORY_COLUMNS FROM History")?
+    } catch { e => fail map_err(e) }
+    read_all_rows(rows)
+}
+
+pub fn count_all(mut h: HistoryDb) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = try {
+        h.db.query("SELECT COUNT(*) FROM History")?
+    } catch { e => fail map_err(e) }
+    let n = cell_i64(rows, 0u64, 0u64)
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+pub fn get_item(mut h: HistoryDb, id: i64) -> Option<HistoryItem> needs { std.sys.Fs } fails { Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = try {
+        h.db.query_params("SELECT $HISTORY_COLUMNS FROM History WHERE Id = ?", p.view_of())?
+    } catch { e => fail map_err(e) }
+    if rows.len() == 0u64 { .None } else { .Some(read_item_row(rows, 0u64)) }
+}
+
+priv fn ext_like_clause(file_expr: str, exts: [str]) -> str {
+    let out = ""
+    for i in 0..exts.len() {
+        if i > 0u64 { out.push(" OR ") }
+        out.push("$file_expr LIKE '%.${exts[i]}'")
+    }
+    out
+}
+
+priv fn build_sql_filters(q: view HistoryPageQuery, wildcard: bool) -> (str, Vec<bsqlite.OwnedVal>) {
+    let clauses: Vec<str> = Vec.new()
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    if q.favorites_only {
+        clauses.push("json_type(CASE WHEN json_valid(Tags) THEN Tags END, '$.Favorite') IS NOT NULL")
+    }
+    if q.uploaded_only {
+        clauses.push("(NULLIF(TRIM(URL), '') IS NOT NULL OR NULLIF(TRIM(ShortenedURL), '') IS NOT NULL)")
+    }
+    let file_expr = "LOWER(COALESCE(NULLIF(FileName, ''), FilePath, ''))"
+    match q.media {
+        .All => ()
+        .Images => {
+            let exts: [str; 6] = ["jpg", "jpeg", "png", "bmp", "ico", "webp"]
+            clauses.push("(($file_expr NOT LIKE '%.gif' AND Type = 'Image' COLLATE NOCASE) OR ${ext_like_clause(file_expr, exts)})")
+        }
+        .VideosAndGifs => {
+            let exts: [str; 21] = [
+                "gif", "mp4", "webm", "mkv", "avi", "vob", "ogv", "ogg", "mov", "qt", "wmv",
+                "m4p", "m4v", "mpg", "mp2", "mpeg", "mpe", "mpv", "m2v", "flv", "f4v",
+            ]
+            clauses.push("(Type = 'Video' COLLATE NOCASE OR ${ext_like_clause(file_expr, exts)})")
+        }
+    }
+    let adv_kind = q.advanced.kind.trim()
+    if adv_kind.len() > 0u64 {
+        clauses.push("Type = ? COLLATE NOCASE")
+        params.push(bsqlite.OwnedVal.text(adv_kind))
+    }
+    let adv_host = q.advanced.host.trim()
+    if adv_host.len() > 0u64 {
+        clauses.push("Host LIKE ? ESCAPE '\\'")
+        params.push(bsqlite.OwnedVal.text(sql_like_pattern(adv_host)))
+    }
+    let adv_url = q.advanced.url.trim()
+    if adv_url.len() > 0u64 {
+        clauses.push("URL LIKE ? ESCAPE '\\'")
+        params.push(bsqlite.OwnedVal.text(sql_like_pattern(adv_url)))
+    }
+    match q.advanced.from_date {
+        .Some(d) => {
+            clauses.push("DateTime >= ?")
+            params.push(bsqlite.OwnedVal.text(format_naive_date(d)))
+        }
+        .None => ()
+    }
+    match q.advanced.to_date {
+        .Some(d) => {
+            clauses.push("DateTime < ?")
+            params.push(bsqlite.OwnedVal.text(format_naive_date(date_add_days(d, 1))))
+        }
+        .None => ()
+    }
+    let s = q.search.trim()
+    if !wildcard && s.len() > 0u64 {
+        clauses.push("(FileName LIKE ? ESCAPE '\\' OR FilePath LIKE ? ESCAPE '\\' OR URL LIKE ? ESCAPE '\\' OR ShortenedURL LIKE ? ESCAPE '\\' OR Host LIKE ? ESCAPE '\\' OR Tags LIKE ? ESCAPE '\\')")
+        let pat = sql_like_pattern(s)
+        for _ in 0..6u64 {
+            params.push(bsqlite.OwnedVal.text(pat))
+        }
+    }
+    if clauses.len() == 0u64 {
+        return ("", params)
+    }
+    let where_sql = " WHERE "
+    for i in 0..clauses.len() {
+        if i > 0u64 { where_sql.push(" AND ") }
+        where_sql.push(clauses[i])
+    }
+    (where_sql, params)
+}
+
+priv fn has_wildcard(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' { return true }
+    }
+    false
+}
+
+/// Indexed paged query matching ShareX Canary's `History::query_page`.
+/// Runs `COUNT(*)` and the page `SELECT` inside one read transaction for consistency.
+pub fn query_page(mut h: HistoryDb, q: view HistoryPageQuery) -> HistoryPage needs { std.sys.Fs } fails { Error } {
+    let wildcard = has_wildcard(q.search)
+    let (filter_sql, params) = build_sql_filters(q, wildcard)
+    let select_sql = "SELECT $HISTORY_COLUMNS FROM History$filter_sql ORDER BY DateTime DESC, Id DESC"
+
+    let began = try {
+        let _ = h.db.exec("BEGIN")?
+    }
+    match began {
+        .Ok(_) => ()
+        .Err(e) => fail map_err(e)
+    }
+    let result = try {
+        if wildcard || q.advanced.hide_missing_files {
+            let rows = h.db.query_params(select_sql, params.view_of())?
+            let items: Vec<HistoryItem> = Vec.new()
+            let total: u64 = 0u64
+            let pat = q.search.trim()
+            for i in 0..rows.len() {
+                let it = read_item_row(rows, i)
+                if wildcard && !item_matches_wildcard(it, pat) { continue }
+                if q.advanced.hide_missing_files && item_file_missing(it) { continue }
+                if total >= q.offset && items.len() < q.limit {
+                    items.push(move it)
+                }
+                total = total + 1u64
+            }
+            HistoryPage { items, total }
+        } else {
+            let cnt_rows = h.db.query_params("SELECT COUNT(*) FROM History$filter_sql", params.view_of())?
+            let total_i = cell_i64(cnt_rows, 0u64, 0u64)
+            let total: u64 = if total_i < 0 { 0u64 } else { total_i.to_u64() }
+            let lim_i: i64 = if q.limit > 9223372036854775807u64 { 9223372036854775807 } else { q.limit.to_i64() }
+            let off_i: i64 = if q.offset > 9223372036854775807u64 { 9223372036854775807 } else { q.offset.to_i64() }
+            params.push(bsqlite.OwnedVal.Int(lim_i))
+            params.push(bsqlite.OwnedVal.Int(off_i))
+            let rows = h.db.query_params("$select_sql LIMIT ? OFFSET ?", params.view_of())?
+            HistoryPage { items: read_all_rows(rows), total }
+        }
+    }
+    let _ = try h.db.exec("COMMIT")
+    match result {
+        .Ok(page) => page
+        .Err(e) => fail map_err(e)
+    }
+}
+
+pub fn append_items(mut h: HistoryDb, move items: Vec<HistoryItem>) -> Vec<HistoryItem> needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        for i in 0..items.len() {
+            let v = item_values(items[i])
+            let _ = h.db.exec_params(
+                "INSERT INTO History (FileName, FilePath, DateTime, Type, Host, URL, ThumbnailURL, DeletionURL, ShortenedURL, Tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                v.view_of()
+            )?
+            items[i].id = h.db.last_insert_rowid()
+        }
+        let _ = h.db.exec("COMMIT")?
+    }
+    match ran {
+        .Ok(_) => items
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
+}
+
+pub fn edit_many(mut h: HistoryDb, items: [HistoryItem]) needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    for i in 0..items.len() {
+        let v = item_values(items[i])
+        v.push(bsqlite.OwnedVal.Int(items[i].id))
+        let res = try {
+            h.db.exec_params(
+                "UPDATE History SET FileName = ?, FilePath = ?, DateTime = ?, Type = ?, Host = ?, URL = ?, ThumbnailURL = ?, DeletionURL = ?, ShortenedURL = ?, Tags = ? WHERE Id = ?",
+                v.view_of()
+            )?
+        }
+        match res {
+            .Ok(changed) => {
+                if changed == 0 {
+                    let _ = try h.db.exec("ROLLBACK")
+                    fail Error.NotFound
+                }
+            }
+            .Err(e) => {
+                let _ = try h.db.exec("ROLLBACK")
+                fail map_err(e)
+            }
+        }
+    }
+    let committed = try { let _ = h.db.exec("COMMIT")? }
+    match committed {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
+}
+
+pub fn edit_item(mut h: HistoryDb, item: view HistoryItem) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<HistoryItem> = [clone_item(item)]
+    edit_many(mut h, list.view_of())?
+}
+
+pub fn toggle_favorite(mut h: HistoryDb, id: i64) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+        let rows = h.db.query_params("SELECT $HISTORY_COLUMNS FROM History WHERE Id = ?", p.view_of())?
+        if rows.len() == 0u64 {
+            let _ = h.db.exec("COMMIT")?
+            Option<bool>.None
+        } else {
+            let it = read_item_row(rows, 0u64)
+            let next = !item_favorite(it)
+            item_set_favorite(mut it, next)
+            let tags_json = format_tags_json(it.tags.view_of())
+            let up: Vec<bsqlite.OwnedVal> = [opt_text(tags_json), bsqlite.OwnedVal.Int(id)]
+            let _ = h.db.exec_params("UPDATE History SET Tags = ? WHERE Id = ?", up.view_of())?
+            let _ = h.db.exec("COMMIT")?
+            Option<bool>.Some(next)
+        }
+    }
+    match ran {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
+}
+
+pub fn delete_entry(mut h: HistoryDb, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let changed = try {
+        h.db.exec_params("DELETE FROM History WHERE Id = ?", p.view_of())?
+    } catch { e => fail map_err(e) }
+    changed != 0
+}
+
+/// Removes rows in one transaction and returns their full values via `DELETE ... RETURNING` for Undo.
+pub fn take_items(mut h: HistoryDb, ids: [i64]) -> Vec<HistoryItem> needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        let removed: Vec<HistoryItem> = Vec.new()
+        for i in 0..ids.len() {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(ids[i])]
+            let rows = h.db.returning_params("DELETE FROM History WHERE Id = ? RETURNING $HISTORY_COLUMNS", p.view_of())?
+            if rows.len() > 0u64 {
+                removed.push(read_item_row(rows, 0u64))
+            }
+        }
+        let _ = h.db.exec("COMMIT")?
+        removed
+    }
+    match ran {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
+}
+
+priv fn delete_entry_and_file_inner(mut h: HistoryDb, id: i64) -> (DeleteFileOutcome, Option<HistoryItem>) needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    // Take the write lock before removing the file so another writer cannot block the DB delete after unlink.
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+        let rows = try {
+            h.db.query_params("SELECT $HISTORY_COLUMNS FROM History WHERE Id = ?", p.view_of())?
+        } catch { e => fail map_err(e) }
+        if rows.len() == 0u64 {
+            let _ = try h.db.exec("COMMIT")
+            return (DeleteFileOutcome { entry_removed: false, file_removed: false }, .None)
+        }
+        let it = read_item_row(rows, 0u64)
+        let file_removed = false
+        if it.file_path.len() > 0u64 {
+            let target = std.path.OsPath.from_str(it.file_path)
+            match (try std.sys.Fs.stat_os(target)) {
+                .Ok(st) => {
+                    if !(st.kind is .File || st.kind is .Symlink) {
+                        fail Error.Io
+                    }
+                    match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(it.file_path))) {
+                        .Ok(_) => file_removed = true
+                        .Err(e) => {
+                            if !(e.kind is .NotFound) { fail Error.Io }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .NotFound) { fail Error.Io }
+                }
+            }
+        }
+        let changed = try {
+            h.db.exec_params("DELETE FROM History WHERE Id = ?", p.view_of())?
+        } catch { e => fail map_err(e) }
+        let committed = try { let _ = h.db.exec("COMMIT")? }
+        match committed {
+            .Ok(_) => ()
+            .Err(e) => fail map_err(e)
+        }
+        (
+            DeleteFileOutcome { entry_removed: changed != 0, file_removed },
+            if changed != 0 { Option<HistoryItem>.Some(move it) } else { Option<HistoryItem>.None },
+        )
+    }
+    match ran {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail e
+        }
+    }
+}
+
+pub fn delete_entry_and_file(mut h: HistoryDb, id: i64) -> DeleteFileOutcome needs { std.sys.Fs } fails { Error } {
+    let (out, _) = delete_entry_and_file_inner(mut h, id)?
+    out
+}
+
+/// Deletes multiple entries and their files on disk independently, recording every succeeded
+/// row and failed ID so a failure on item 3 of 5 reports plainly what was and was not deleted.
+/// Stops early on database lock (`Error.Busy`) and marks remaining IDs as failed.
+pub fn delete_many_with_files(mut h: HistoryDb, ids: [i64]) -> DeleteManyOutcome needs { std.sys.Fs } {
+    let out = DeleteManyOutcome {}
+    if h.readonly {
+        for i in 0..ids.len() {
+            out.failed_ids.push(ids[i])
+            out.failed_reasons.push("database is read-only")
+        }
+        return out
+    }
+    let locked = false
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if locked {
+            out.failed_ids.push(id)
+            out.failed_reasons.push("database is locked")
+            continue
+        }
+        match (try delete_entry_and_file_inner(mut h, id)) {
+            .Ok((res, item_opt)) => {
+                if res.entry_removed {
+                    out.deleted_ids.push(id)
+                    if res.file_removed {
+                        out.files_removed = out.files_removed + 1u64
+                    }
+                    match item_opt {
+                        .Some(it) => out.removed_items.push(move it)
+                        .None => ()
+                    }
+                } else {
+                    out.failed_ids.push(id)
+                    out.failed_reasons.push("entry not found")
+                }
+            }
+            .Err(e) => {
+                if e is .Busy { locked = true }
+                out.failed_ids.push(id)
+                out.failed_reasons.push(error_text(e))
+            }
+        }
+    }
+    out
+}
+
+/// Restores previously deleted items in one transaction, keeping original `Id` when unused.
+pub fn restore_items(mut h: HistoryDb, items: [HistoryItem]) -> Vec<HistoryItem> needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        let restored: Vec<HistoryItem> = Vec.new()
+        for i in 0..items.len() {
+            let it = clone_item(items[i])
+            let use_id = bsqlite.OwnedVal.Null
+            if it.id > 0 {
+                let chk_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(it.id)]
+                let chk = h.db.query_params("SELECT 1 FROM History WHERE Id = ?", chk_p.view_of())?
+                if chk.len() == 0u64 {
+                    use_id = bsqlite.OwnedVal.Int(it.id)
+                }
+            }
+            let vals: Vec<bsqlite.OwnedVal> = [use_id]
+            let rest = item_values(it)
+            for j in 0..rest.len() {
+                vals.push(rest[j].clone())
+            }
+            let _ = h.db.exec_params(
+                "INSERT INTO History (Id, FileName, FilePath, DateTime, Type, Host, URL, ThumbnailURL, DeletionURL, ShortenedURL, Tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vals.view_of()
+            )?
+            it.id = h.db.last_insert_rowid()
+            restored.push(move it)
+        }
+        let _ = h.db.exec("COMMIT")?
+        restored
+    }
+    match ran {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
+}
+
+pub fn distinct_hosts_and_types(mut h: HistoryDb) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let hosts = try {
+        h.db.query("SELECT DISTINCT Host COLLATE NOCASE FROM History WHERE TRIM(Host) <> '' ORDER BY Host COLLATE NOCASE")?
+    } catch { e => fail map_err(e) }
+    let types = try {
+        h.db.query("SELECT DISTINCT Type COLLATE NOCASE FROM History WHERE TRIM(Type) <> '' ORDER BY Type COLLATE NOCASE")?
+    } catch { e => fail map_err(e) }
+    let h_out: Vec<str> = Vec.new()
+    for i in 0..hosts.len() { h_out.push(cell_str(hosts, i, 0u64)) }
+    let t_out: Vec<str> = Vec.new()
+    for i in 0..types.len() { t_out.push(cell_str(types, i, 0u64)) }
+    (h_out, t_out)
+}
+
+priv fn remove_snapshot_artifacts(out_path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(out_path))
+    let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$out_path-wal"))
+    let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$out_path-shm"))
+}
+
+/// Copies `db_path` to a new standalone database at `out_path` inside a consistent read transaction.
+/// Checkpoints and truncates the WAL so `out_path` alone contains every table and row.
+/// Refuses if `out_path` already exists. (Used instead of `VACUUM INTO`, which `bsqlite` rejects.)
+pub fn snapshot_db(db_path: str, out_path: str) needs { std.sys.Fs } fails { Error } {
+    if is_regular_file(out_path) { fail Error.AlreadyExists }
+    let exists_any = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_path))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if exists_any { fail Error.AlreadyExists }
+
+    let src = open_readonly(db_path)?
+    defer close(move src)
+    let items: Vec<HistoryItem> = Vec.new()
+    let max_seq: i64 = 0
+    let began = try { let _ = src.db.exec("BEGIN")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let read_res = try {
+        let rows = src.db.query("SELECT $HISTORY_COLUMNS FROM History ORDER BY Id ASC")?
+        let loaded = read_all_rows(rows)
+        let seq_rows = try src.db.query("SELECT seq FROM sqlite_sequence WHERE name = 'History'")
+        match seq_rows {
+            .Ok(sr) if sr.len() > 0u64 => max_seq = cell_i64(sr, 0u64, 0u64)
+            _ => ()
+        }
+        loaded
+    }
+    let _ = try src.db.exec("COMMIT")
+    match read_res {
+        .Ok(loaded) => items = move loaded
+        .Err(e) => fail map_err(e)
+    }
+
+    let ok = false
+    let dst = open_rw(out_path)?
+    defer {
+        close(move dst)
+        if !ok { remove_snapshot_artifacts(out_path) }
+    }
+    let _ = restore_items(mut dst, items.view_of())?
+    if max_seq > 0 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(max_seq)]
+        let updated = try { let _ = dst.db.exec_params("UPDATE sqlite_sequence SET seq = ? WHERE name = 'History'", p.view_of())? }
+        match updated {
+            .Ok(_) => ()
+            .Err(e) => fail map_err(e)
+        }
+    }
+    // Flush every WAL frame into the main file so copying `out_path` alone is complete.
+    let cp = try {
+        dst.db.query("PRAGMA wal_checkpoint(TRUNCATE)")?
+    } catch { e => fail map_err(e) }
+    if cp.len() > 0u64 && cell_i64(cp, 0u64, 0u64) != 0 {
+        fail Error.Busy
+    }
+    ok = true
+}
+
+priv fn mark_dir_visited(path: str, st: std.sys.Stat, mut ids: Vec<std.sys.FileId>, mut paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    match st.file_id() {
+        .Some(fid) => {
+            for i in 0..ids.len() {
+                if ids[i] == fid { return false }
+            }
+            ids.push(fid)
+            true
+        }
+        .None => {
+            let key = match (try std.sys.Fs.resolve(path)) {
+                .Ok(r) => r
+                .Err(_) => path.clone()
+            }
+            for i in 0..paths.len() {
+                if paths[i] == key { return false }
+            }
+            paths.push(key)
+            true
+        }
+    }
+}
+
+/// Scans `folder` recursively and returns new `HistoryItem` entries matching Canary's `import_folder`.
+/// Guards against directory symlink loops and uses each file's modified time with local offset.
+pub fn scan_import_folder(
+    folder: str,
+    images_only: bool,
+    skip_duplicates: bool,
+    existing: [HistoryItem],
+) -> Vec<HistoryItem> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let trimmed = folder.trim()
+    if trimmed.len() == 0u64 { fail Error.NotFound }
+    let root_st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trimmed))?
+    } catch { _ => fail Error.NotFound }
+    if !(root_st.kind is .Dir) { fail Error.NotFound }
+
+    let visited_ids: Vec<std.sys.FileId> = Vec.new()
+    let visited_paths: Vec<str> = Vec.new()
+    let _ = mark_dir_visited(trimmed, root_st, mut visited_ids, mut visited_paths)
+
+    let stack: Vec<str> = [trimmed.clone()]
+    let out: Vec<HistoryItem> = Vec.new()
+    let now_str = now_dotnet_local()
+
+    while stack.len() > 0u64 {
+        let dir = stack.pop() ?? ""
+        let listing = match (try std.sys.Fs.list_lossless(dir)) {
+            .Ok(l) => l
+            .Err(_) => continue
+        }
+        for i in 0..listing.entries.len() {
+            let name = listing.entries[i].name
+            let full = if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+            let kind_opt = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
+            let .Ok(st) = kind_opt else { continue }
+            if st.kind is .Dir {
+                if mark_dir_visited(full, st, mut visited_ids, mut visited_paths) {
+                    stack.push(full)
+                }
+                continue
+            }
+            if !(st.kind is .File) { continue }
+            if images_only && !is_image_path(full) { continue }
+            if skip_duplicates {
+                let lf = lower_ascii(full)
+                let dup = false
+                for j in 0..existing.len() {
+                    if existing[j].file_path.len() > 0u64 && lower_ascii(existing[j].file_path) == lf {
+                        dup = true
+                        break
+                    }
+                }
+                if dup { continue }
+            }
+            let kind = if is_image_path(full) { "Image" }
+            else if is_text_path(full) { "Text" }
+            else { "File" }
+            let file_dt = if st.modified.ns != 0 {
+                format_dotnet_date(parsed_local_from_unix_ns(st.modified.ns))
+            } else {
+                now_str.clone()
+            }
+            out.push(HistoryItem {
+                id: 0
+                file_name: name.clone()
+                file_path: full
+                date_time: file_dt
+                kind
+                host: "File"
+                url: ""
+                thumbnail_url: ""
+                deletion_url: ""
+                shortened_url: ""
+                tags: Vec.new()
+            })
+        }
+    }
+    out
+}

@@ -83,10 +83,10 @@ history chart and a timestamped connection event log.
 ### History
 
 Browses ShareX's SQLite `History.db` directly with instant search, filters,
-multi-select, inline image and text previews, an Image History thumbnail grid,
-and a Stats view with activity heatmaps and PNG export.
+multi-select, and inline image and text previews. One History shows every item as
+a list or a thumbnail grid, and a Stats view adds activity heatmaps and PNG export.
 
-![History in Dark theme showing capture list and inline image preview](docs/assets/screenshots/history.png)
+![History in Dark theme showing the thumbnail grid with the preview pane](docs/assets/screenshots/history.png)
 
 ![History Stats in Dark theme showing 26-week activity heatmap, time-of-day chart and top destinations](docs/assets/screenshots/history-stats.png)
 
