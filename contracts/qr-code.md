@@ -32,7 +32,7 @@ Reference: `ShareX/ShareX-Canary` (`develop` commit `57405976191d4c0016de985d4dc
 | Window `Scan screen` | Full desktop capture | Done (`ui.read_screen`, Blood fork patch 10; says so when the desktop cannot be captured) |
 | Window `Scan region...` | Interactive region capture | Done (frozen picture over each display; drag to pick, Escape cancels) |
 | Window `Copy image` | Copy rendered QR image to clipboard | Done (PNG, Blood fork patches 5 and 11) |
-| Window `Upload` | Upload rendered QR image | Missing (disabled with plain reason; Wave 5 `uploader` not built yet and TLS is unaudited) |
+| Window `Upload` | Upload rendered QR image | Missing (disabled with plain reason; `uploader` not built yet) |
 | Window `Copy text` / `Paste text` | Copy or paste UTF-8 text via `pkg/ui` clipboard | New convenience on top of Canary |
 | Window `Dark` / `Light` theme | Blood Sheet Obsidian / Parchment palettes | New (matches `docs/theme.md`) |
 
