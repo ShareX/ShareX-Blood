@@ -38,7 +38,7 @@ pub fn detect_app_paths(args: [str]) -> AppPaths needs { std.sys.Env, std.sys.Fs
 }
 
 /// `detect_app_paths` with explicit `DetectEnv` for deterministic unit tests.
-pub fn detect_app_paths_in(args: [str], env: DetectEnv) -> AppPaths needs { std.sys.Env, std.sys.Fs } {
+pub fn detect_app_paths_in(args: [str], env: DetectEnv) -> AppPaths needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let has_sandbox: bool = has_flag(args, ["sandbox"])
     if has_sandbox {
         return AppPaths {
@@ -175,8 +175,8 @@ priv fn macos_app_bundle_parent(folder: str) -> Option<str> {
 
 /// `Documents/ShareX`, matching Canary's `default_personal_folder`.
 /// Never returns a relative `"ShareX"` folder when both `documents_dir` and `HOME` are missing.
-pub fn default_personal_folder() -> str needs { std.sys.Env, std.sys.Fs } {
-    default_personal_folder_from(documents_dir(), non_empty_env("HOME"))
+pub fn default_personal_folder() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    default_personal_folder_from(documents_dir(), home_or_account())
 }
 
 /// Pure helper for `default_personal_folder`.
@@ -195,13 +195,13 @@ pub fn default_personal_folder_from(docs: Option<str>, home: Option<str>) -> str
 /// `$XDG_CONFIG_HOME/user-dirs.dirs`, else `$HOME/Documents`.
 /// macOS: `$HOME/Documents`.
 /// Windows: `%USERPROFILE%\Documents` (approximate; `SHGetKnownFolderPath` is unavailable in Blood v0.0.22).
-pub fn documents_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn documents_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if std.os.windows() {
         let up: str = non_empty_env("USERPROFILE") ?? return .None
         return .Some(path_join(up, "Documents"))
     }
     if std.os.macos() {
-        let home: str = non_empty_env("HOME") ?? return .None
+        let home: str = home_or_account() ?? return .None
         return .Some(path_join(home, "Documents"))
     }
     let env_docs: Option<str> = std.sys.Env.var("XDG_DOCUMENTS_DIR")
@@ -209,7 +209,7 @@ pub fn documents_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         .Some(p) if p.starts_with("/") => return .Some(p.clone()),
         _ => {},
     }
-    let home: str = non_empty_env("HOME") ?? return .None
+    let home: str = home_or_account() ?? return .None
     let config_home: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
     let cfg_dir: str = xdg_config_folder(home, config_home)
     let user_dirs_text: Option<str> = read_user_dirs_text(cfg_dir)
@@ -230,14 +230,68 @@ priv fn abs_env_var(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
+/// Reads `user-dirs.dirs` as bytes: a line that is not UTF-8 is left out, the others still count.
 priv fn read_user_dirs_text(config_dir: str) -> Option<str> needs { std.sys.Fs } {
     let user_dirs_path: str = path_join(config_dir, "user-dirs.dirs")
     try {
-        .Some(std.sys.Fs.read_text(user_dirs_path)?)
+        let raw: Vec<u8> = std.sys.Fs.read(user_dirs_path)?
+        .Some(utf8_lines(raw.view_of()))
     } catch {
         std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
     }
+}
+
+/// The UTF-8 lines of `raw`, each ending in a newline.
+pub fn utf8_lines(raw: [u8]) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw[i] == '\n' {
+            // A line that is not UTF-8 becomes an empty one, which readers skip.
+            out.push(std.bytes.to_str(raw[start..i]) ?? "")
+            out.push("\n")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// The home folder: `HOME`, else the account record of the current user.
+pub fn home_or_account() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    match non_empty_env("HOME") {
+        .Some(h) => return .Some(h),
+        .None => {},
+    }
+    let uid: u32 = std.os.current_euid() ?? return .None
+    try {
+        let raw: Vec<u8> = std.sys.Fs.read("/etc/passwd")?
+        home_from_passwd(utf8_lines(raw.view_of()), std.text.show(uid))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The home folder of `uid` in `passwd(5)` text. Accounts that only a name service knows are not found.
+pub fn home_from_passwd(text: str, uid: str) -> Option<str> {
+    let lines: Vec<str> = text.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        let fields: Vec<str> = []
+        let start: u64 = 0u64
+        for j in 0..line.len() {
+            if line.byte(j) == ':' {
+                fields.push(line[start..j].clone())
+                start = j + 1u64
+            }
+        }
+        fields.push(line[start..line.len()].clone())
+        if fields.len() == 7u64 && fields[2] == uid && fields[5].starts_with("/") {
+            return .Some(fields[5].clone())
+        }
+    }
+    .None
 }
 
 /// Pure XDG user-dir lookup matching `dirs-sys::user_dir` (no env var override, no fallback).
@@ -351,15 +405,42 @@ priv fn parse_user_dirs_line(line: str, key: str) -> Option<str> {
     } else {
         return .None
     }
-    let end_rel: u64 = try {
-        value[start..value.len()].find("\"")?
-    } catch {
-        std.NotFound { .. } => return .None,
+    // A line that does not end in its closing quote is broken and is skipped.
+    let end: u64 = value.len()
+    while end > 0u64 && (value.byte(end - 1u64) == ' ' || value.byte(end - 1u64) == '\t' || value.byte(end - 1u64) == '\r') {
+        end -= 1u64
     }
-    if end_rel == 0u64 {
+    if end < start + 2u64 || value.byte(end - 1u64) != '"' {
         return .None
     }
-    .Some(value[0..(start + end_rel)].clone())
+    unescape_user_dir(value[0..(end - 1u64)].clone(), start)
+}
+
+/// Removes the shell escapes of a double-quoted value. `.None` when the closing quote was escaped.
+priv fn unescape_user_dir(value: str, start: u64) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..start {
+        out.push_byte(value.byte(i))
+    }
+    let i: u64 = start
+    while i < value.len() {
+        let c: u8 = value.byte(i)
+        if c == '\\' {
+            if i + 1u64 >= value.len() {
+                return .None
+            }
+            i += 1u64
+            out.push_byte(value.byte(i))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.bytes.to_str(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
 
 priv fn personal_path_config_file_in(application_folder: str, default_folder: str) -> str needs { std.sys.Fs } {
@@ -418,7 +499,7 @@ pub fn trim_unicode_whitespace(s: str) -> str {
     s[start..end].clone()
 }
 
-priv fn absolute_path_from(base: str, path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn absolute_path_from(base: str, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let expanded: str = expand_folder_variables(path)
     let joined: str = if is_absolute_path(expanded) {
         expanded
@@ -613,14 +694,14 @@ priv fn windows_start_menu(program_data: Option<str>, tail: [str]) -> Option<str
 /// Expands `%Name%` special folder tokens and `%ENV%` variables in a `PersonalPath.cfg` value,
 /// matching Canary's `expand_folder_variables`: known special folder names are looked up first
 /// and NEVER fall through to environment variables when unresolved (they remain literal).
-pub fn expand_folder_variables(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn expand_folder_variables(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if !path.contains("%") {
         return path.clone()
     }
     let home: Option<str> = if std.os.windows() {
         non_empty_env("USERPROFILE")
     } else {
-        non_empty_env("HOME")
+        home_or_account()
     }
     let docs: Option<str> = documents_dir()
     let config: Option<str> = if std.os.windows() {

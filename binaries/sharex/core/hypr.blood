@@ -1,0 +1,309 @@
+/// Hyprland's control socket: reading who holds a key, and the requests that bind and unbind ours.
+/// Nothing here writes to Hyprland's configuration files.
+namespace sharex.core
+
+/// One entry of `j/binds`.
+pub struct Bind {
+    pub modmask: u32
+    pub key: str
+    pub keycode: u64
+    pub description: str
+    pub dispatcher: str
+}
+
+pub fn parse_binds(json: str) -> Result<Vec<Bind>, str> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(trim_ascii(json))?
+    } catch {
+        std.json.Bad { .. } => return .Err("Hyprland did not list its key bindings"),
+    }
+    if !root.is_array() { return .Err("Hyprland did not list its key bindings") }
+    let out: Vec<Bind> = []
+    for i in 0..root.len() {
+        let item: std.json.Value = match root.at_view(i) {
+            .Some(v) => v.to_owned(),
+            .None => continue,
+        }
+        let mask: u64 = if item.get_view("modmask") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+        let code: u64 = if item.get_view("keycode") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+        out.push(Bind {
+            modmask: mask.to_u32()
+            key: json_str(item, "key") ?? ""
+            keycode: code
+            description: json_str(item, "description") ?? ""
+            dispatcher: json_str(item, "dispatcher") ?? ""
+        })
+    }
+    .Ok(out)
+}
+
+/// A combination as Hyprland names it.
+pub struct Chord {
+    pub code: u32
+    pub modmask: u32
+    pub keysym: str
+    pub ctrl: bool
+    pub shift: bool
+    pub alt: bool
+    pub win: bool
+}
+
+pub fn chord_of(key: Hotkey) -> Option<Chord> {
+    if !is_valid(key) { return .None }
+    let sym: str = keysym(key.code) ?? return .None
+    .Some(Chord { code: key.code, modmask: modmask(key), keysym: sym, ctrl: key.ctrl, shift: key.shift, alt: key.alt, win: key.win })
+}
+
+pub fn bind_on_chord(bind: Bind, chord: Chord) -> bool {
+    if bind.modmask != chord.modmask { return false }
+    if bind.key.len() > 0u64 {
+        if same_keysym_name(bind.key) == same_keysym_name(chord.keysym) { return true }
+        let by_code: u64 = xkb_keycode(chord.code)
+        return by_code > 0u64 && lower(bind.key) == "code:${by_code}"
+    }
+    bind.keycode > 0u64 && bind.keycode == xkb_keycode(chord.code)
+}
+
+/// The text that marks a binding as made by this program, for the settings folder `channel`.
+pub fn marker(channel: str) -> str {
+    "[sharex-blood:$channel:"
+}
+
+pub fn description(name: str, channel: str, id: str) -> str {
+    "ShareX Blood: ${clean_description(name)} ${marker(channel)}$id]"
+}
+
+priv fn clean_description(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == ',' || b == '#' {
+            out.push_byte(';')
+        } else if b >= ' ' && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? "task"
+}
+
+/// A binding with our marker: a Lua configuration reports no usable dispatcher argument, so the
+/// description is the only thing that tells.
+pub fn is_ours(bind: Bind, channel: str) -> bool {
+    bind.description.starts_with("ShareX Blood: ") && bind.description.ends_with("]") && bind.description.contains(marker(channel))
+}
+
+/// Who holds a chord.
+@derive(Eq, Show)
+pub enum Holder {
+    Free
+    /// Only our own bindings; safe to remove.
+    Ours { id: str }
+    /// Somebody else holds it, described as Hyprland says it. It stays theirs.
+    Theirs { by: str }
+}
+
+pub fn holder(binds: Vec<Bind>, chord: Chord, channel: str) -> Holder {
+    let ours: Option<str> = .None
+    for i in 0..binds.len() {
+        if !bind_on_chord(binds[i], chord) { continue }
+        if !is_ours(binds[i], channel) {
+            let by: str = if binds[i].description.len() > 0u64 {
+                binds[i].description.clone()
+            } else {
+                "a Hyprland binding without a description"
+            }
+            return .Theirs { by }
+        }
+        ours = .Some(id_of(binds[i], channel))
+    }
+    match ours {
+        .Some(id) => .Ours { id: id.clone() },
+        .None => .Free,
+    }
+}
+
+priv fn id_of(bind: Bind, channel: str) -> str {
+    let mark: str = marker(channel)
+    let text: str = bind.description.clone()
+    if text.len() < mark.len() + 1u64 { return "" }
+    let i: u64 = 0u64
+    while i + mark.len() < text.len() {
+        if text[i..i + mark.len()].clone() == mark { return text[i + mark.len()..text.len() - 1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+/// The bindings of other programs in `binds`, with those of `held` that are gone from it.
+/// A configuration reload drops every binding made at run time, so a key that another program held
+/// before the reload looks free afterwards. It is still treated as theirs.
+pub fn foreign_binds(binds: Vec<Bind>, held: Vec<Bind>, channel: str) -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    for i in 0..binds.len() {
+        if !is_ours(binds[i], channel) { out.push(copy_bind(binds[i])) }
+    }
+    let listed: u64 = out.len()
+    for i in 0..held.len() {
+        let there: bool = false
+        for j in 0..listed {
+            if same_bind(out[j], held[i]) { there = true }
+        }
+        if !there { out.push(copy_bind(held[i])) }
+    }
+    out
+}
+
+priv fn same_bind(a: Bind, b: Bind) -> bool {
+    a.modmask == b.modmask && a.keycode == b.keycode && a.key == b.key && a.description == b.description
+}
+
+priv fn copy_bind(b: Bind) -> Bind {
+    Bind { modmask: b.modmask, key: b.key.clone(), keycode: b.keycode, description: b.description.clone(), dispatcher: b.dispatcher.clone() }
+}
+
+const RELOAD_EVENT: str = "configreloaded>>"
+
+/// Looks for a reload in Hyprland's event lines. `rest` carries an unfinished line to the next
+/// call. Works on bytes: window titles in the stream need not be whole or valid text.
+pub fn saw_reload(mut rest: Vec<u8>, data: [u8]) -> bool {
+    let found: bool = false
+    for i in 0..data.len() {
+        if data[i] != '\n' {
+            // Only the start of a line matters.
+            if rest.len() <= RELOAD_EVENT.len() { rest.push(data[i]) }
+            continue
+        }
+        if starts_with_reload(rest) { found = true }
+        rest = []
+    }
+    found
+}
+
+priv fn starts_with_reload(line: Vec<u8>) -> bool {
+    if line.len() < RELOAD_EVENT.len() { return false }
+    for i in 0..RELOAD_EVENT.len() {
+        if line[i] != RELOAD_EVENT.byte(i) { return false }
+    }
+    true
+}
+
+/// The chords that hold only our bindings, to be removed before binding afresh and on exit.
+pub fn our_chords(binds: Vec<Bind>, channel: str) -> Vec<Chord> {
+    let out: Vec<Chord> = []
+    for i in 0..binds.len() {
+        if !is_ours(binds[i], channel) { continue }
+        let chord: Chord = match chord_from_bind(binds[i]) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let seen: bool = false
+        for j in 0..out.len() {
+            if out[j].modmask == chord.modmask && out[j].keysym == chord.keysym { seen = true }
+        }
+        if !seen && holder(binds, chord, channel) is .Ours { .. } { out.push(move chord) }
+    }
+    out
+}
+
+priv fn chord_from_bind(bind: Bind) -> Option<Chord> {
+    let want: str = lower(bind.key)
+    for code in 1u32..256u32 {
+        if keysym(code) is .Some(sym) && lower(sym) == want {
+            let m: u32 = bind.modmask
+            return chord_of(Hotkey { code, ctrl: (m & MOD_CTRL) != 0u32, shift: (m & MOD_SHIFT) != 0u32, alt: (m & MOD_ALT) != 0u32, win: (m & MOD_SUPER) != 0u32 })
+        }
+    }
+    .None
+}
+
+/// Escapes text for a double-quoted Lua string.
+pub fn lua_escape(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else if b >= ' ' && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// Quotes one word for the shell that Hyprland's `exec` uses.
+pub fn shell_quote(word: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..word.len() {
+        let b: u8 = word.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    std.bytes.to_str(out.view_of()) ?? "''"
+}
+
+/// The command a bound key runs. `.None` when a path holds a control character or the id is unsafe.
+pub fn hotkey_command(program: str, folder: str, id: str) -> Option<str> {
+    if !valid_id(id) || has_control(program) || has_control(folder) { return .None }
+    .Some("${shell_quote(program)} --folder ${shell_quote(folder)} --hotkey $id")
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < ' ' || text.byte(i) == 127u8 { return true }
+    }
+    false
+}
+
+priv fn mods_word(chord: Chord, joiner: str) -> str {
+    let out: str = ""
+    let parts: [(bool, str); 4] = [(chord.ctrl, "CTRL"), (chord.shift, "SHIFT"), (chord.alt, "ALT"), (chord.win, "SUPER")]
+    for i in 0..4u64 {
+        let (on, name) = parts[i]
+        if !on { continue }
+        if out.len() > 0u64 { out.push(joiner) }
+        out.push(name)
+    }
+    out
+}
+
+priv fn lua_chord(chord: Chord) -> str {
+    let mods: str = mods_word(chord, " + ")
+    if mods.len() == 0u64 { chord.keysym.clone() } else { "$mods + ${chord.keysym}" }
+}
+
+/// The socket request that binds `chord` to `command`.
+pub fn bind_request(lua: bool, chord: Chord, description: str, command: str) -> str {
+    if lua {
+        "/eval hl.bind(\"${lua_escape(lua_chord(chord))}\", hl.dsp.exec_cmd(\"${lua_escape(command)}\"), { description = \"${lua_escape(description)}\" })"
+    } else {
+        "/keyword bindd ${mods_word(chord, " ")}, ${chord.keysym}, $description, exec, ${hash_escape(command)}"
+    }
+}
+
+pub fn unbind_request(lua: bool, chord: Chord) -> str {
+    if lua {
+        "/eval hl.unbind(\"${lua_escape(lua_chord(chord))}\")"
+    } else {
+        "/keyword unbind ${mods_word(chord, " ")}, ${chord.keysym}"
+    }
+}
+
+/// In a classic configuration value `#` starts a comment unless doubled.
+priv fn hash_escape(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '#' { out.push_byte('#') }
+        out.push_byte(b)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}

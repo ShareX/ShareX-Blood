@@ -1,0 +1,138 @@
+/// The listening side of the single-instance channel: a lock file that says who runs, and a socket
+/// that takes one request line from each later start.
+namespace instance
+
+priv const SERVE_TIMEOUT_NS: u64 = 500_000_000u64
+priv const BACKLOG: i32 = 16i32
+priv const SOCKET_MODE: u32 = 0o600u32
+
+/// The channel held by the running program. The lock stays until the process ends.
+pub struct Listener {
+    lock: std.os.Fd
+    socket: std.os.Fd
+    path: str
+}
+
+pub enum ListenError {
+    AlreadyRunning
+    Failed { message: str }
+}
+
+/// Whether a program answers at `loc`. Only connects: the lock and the socket stay untouched, so
+/// asking cannot get in the way of a program that starts at the same moment.
+pub fn is_running(loc: Location) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() { return false }
+    match move connect_raw(loc) {
+        .Connected { fd } => {
+            std.os.close_quiet(move fd)
+            true
+        },
+        .WouldBlock { message: _ } => true,
+        .NotRunning { message: _ } => false,
+        .PermissionDenied { message: _ } => false,
+        .Failed { message: _ } => false,
+    }
+}
+
+/// Takes the channel at `loc`. A socket left by a killed run is replaced; the lock decides.
+pub fn listen(loc: Location) -> Result<Listener, ListenError> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return .Err(.Failed { message: "the single-instance channel is not supported on Windows yet" })
+    }
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Err(.Failed { message: "cannot determine the user id" }),
+    }
+    let dir: str = match usable_dir(loc, uid) {
+        .Ok(d) => d,
+        .Err(message) => return .Err(.Failed { message }),
+    }
+    let lock: std.os.Fd = try {
+        std.os.lock_file(path_join(dir, "${loc.key}.lock"))?
+    } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return .Err(.AlreadyRunning),
+        std.os.Errno { code } => return .Err(.Failed { message: (std.os.Errno { code }).message() }),
+    }
+    let path: str = path_join(dir, "${loc.key}.sock")
+    if std.sys.Fs.exists(path) ?? true {
+        let failure: str = try {
+            std.sys.Fs.remove(path)?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "cannot remove the old socket: $kind",
+        }
+        if failure.len() > 0u64 {
+            std.os.close_quiet(move lock)
+            return .Err(.Failed { message: failure })
+        }
+    }
+    try {
+        let socket: std.os.Fd = std.os.unix_listen_with_mode(path, BACKLOG, SOCKET_MODE)?
+        .Ok(Listener { lock, socket, path })
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move lock)
+            .Err(.Failed { message: (std.os.Errno { code }).message() })
+        },
+    }
+}
+
+/// The descriptor that turns readable when a later start connects.
+pub fn Listener.fd(l: Listener) -> i32 {
+    l.socket.borrow().raw_fd()
+}
+
+/// Takes one waiting connection and answers it. Call only when `fd` is readable: it waits otherwise.
+/// `.None` when the sender is another user or sent nothing usable.
+pub fn Listener.serve_one(l: Listener) -> Option<Request> needs { std.sys.Clock, std.os.Libc } {
+    try {
+        let conn: std.os.Fd = std.os.unix_accept(l.socket)?
+        let request: Option<Request> = serve_connection(conn)
+        std.os.close_quiet(move conn)
+        request
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn serve_connection(conn: std.os.Fd) -> Option<Request> needs { std.sys.Clock, std.os.Libc } {
+    let mine: u32 = std.os.current_euid() ?? return .None
+    try {
+        let peer: std.os.UnixPeer = std.os.unix_peer(conn)?
+        if peer.uid() != mine {
+            return .None
+        }
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let deadline: u64 = add_sat(std.sys.Clock.now(), SERVE_TIMEOUT_NS)
+    let parsed: Result<Request, str> = match read_line_deadline(conn, deadline) {
+        .Ok(line) => parse_request(line),
+        .Err(message) => .Err(message),
+    }
+    let reply: str = match parsed {
+        .Ok(_) => encode_reply(.Ok(())),
+        .Err(message) => encode_reply(.Err(message.clone())),
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(reply)
+    let _ = write_all_deadline(conn, bytes.view_of(), deadline)
+    match parsed {
+        .Ok(request) => .Some(request.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Stops listening and removes the socket. The lock goes with the descriptor.
+/// `false` when the socket file stays; the next `listen` replaces it.
+pub fn Listener.close(move l: Listener) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let Listener { lock, socket, path } = l
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.os.close_quiet(move socket)
+    std.os.close_quiet(move lock)
+    removed
+}

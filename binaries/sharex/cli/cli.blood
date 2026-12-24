@@ -1,0 +1,147 @@
+/// Command line modes. Everything here works without graphics.
+namespace sharex.cli
+
+const HELP: str = "sharex: ShareX Blood, the main program (hotkeys)\n\nUsage:\n  sharex                 Start and show the window (a second start shows it)\n  sharex --background    Start with the window hidden\n  sharex --hotkey ID     Run the hotkey ID in the running program (used by key bindings)\n  sharex --job           Read one JSON request on stdin, answer on stdout\n  sharex --version       Print 'sharex 0.1.0 contract 1'\n  sharex -h, --help      Show this help\n\nOptions:\n  --folder PATH          Use another settings folder\n\nExit codes: 0 done, 1 failed, 2 bad arguments.\n"
+
+priv const START_TRIES: u32 = 20u32
+priv const START_WAIT_NS: i64 = 50_000_000i64
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { start: sharex.window.Start }
+}
+
+@derive(Eq, Show)
+pub enum Mode {
+    Start { background: bool }
+    Hotkey { id: str }
+    Job
+    Help
+    Version
+}
+
+@derive(Eq, Show)
+pub struct Line {
+    pub mode: Mode
+    pub folder: str
+}
+
+pub fn parse_line(args: [str]) -> Result<Line, str> {
+    let mode: Mode = .Start { background: false }
+    let folder: str = ""
+    let i: u64 = 0u64
+    let seen: bool = false
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        let next: Option<str> = if i + 1u64 < args.len() { .Some(args[i + 1u64].clone()) } else { .None }
+        if arg == "--folder" {
+            folder = next ?? return .Err("--folder needs a path")
+            if !instance.is_absolute_path(folder) { return .Err("--folder needs a full path") }
+            i += 2u64
+            continue
+        }
+        if seen { return .Err("too many arguments") }
+        seen = true
+        if arg == "--background" {
+            mode = .Start { background: true }
+        } else if arg == "--hotkey" {
+            let id: str = next ?? return .Err("--hotkey needs an id")
+            if !sharex.core.valid_id(id) { return .Err("not a hotkey id") }
+            mode = .Hotkey { id }
+            i += 1u64
+        } else if arg == "--job" {
+            mode = .Job
+        } else if arg == "--help" || arg == "-h" {
+            mode = .Help
+        } else if arg == "--version" || arg == "-V" {
+            mode = .Version
+        } else {
+            return .Err("unknown argument: $arg")
+        }
+        i += 1u64
+    }
+    .Ok(Line { mode, folder })
+}
+
+pub fn run(argv: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let args: Vec<str> = []
+    for i in 0..argv.len() {
+        args.push(std.bytes.to_str(argv[i].view_of()) ?? return complain("an argument is not UTF-8", 2u8))
+    }
+    let line: Line = match parse_line(args) {
+        .Ok(l) => l.clone(),
+        .Err(message) => return complain(message, 2u8),
+    }
+    if line.mode is .Help { return say(HELP) }
+    if line.mode is .Version { return say("sharex ${sharex.VERSION} contract 1\n") }
+    let folder: str = if line.folder.len() > 0u64 {
+        line.folder.clone()
+    } else {
+        match sharex.host.default_folder() {
+            .Ok(f) => f.clone(),
+            .Err(e) => return complain(e, 1u8),
+        }
+    }
+    match line.mode {
+        .Hotkey { id } => hand_over(folder, ["--hotkey", id.clone()]),
+        .Job => .Exit { code: job(folder) },
+        .Start { background } => start(folder, background),
+        _ => .Exit { code: 0u8 },
+    }
+}
+
+priv fn say(text: str) -> Next needs { std.sys.Stdio } {
+    .Exit { code: if write_out(text) { 0u8 } else { 1u8 } }
+}
+
+priv fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn complain(message: str, code: u8) -> Next needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sharex: $message")
+    .Exit { code }
+}
+
+priv fn location(folder: str) -> Result<instance.Location, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    instance.location_for(folder, false)
+}
+
+/// Passes a request to the running program and ends.
+priv fn hand_over(folder: str, args: [str]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let loc: instance.Location = match location(folder) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return complain(e, 1u8),
+    }
+    match instance.send(loc, args) {
+        .Ok(()) => .Exit { code: 0u8 },
+        .Err(e) => complain(e.message(), 1u8),
+    }
+}
+
+/// Takes the channel and runs, or shows the program that holds it.
+priv fn start(folder: str, background: bool) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let loc: instance.Location = match location(folder) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return complain(e, 1u8),
+    }
+    match move instance.listen(loc) {
+        .Ok(listener) => .Window { start: sharex.window.Start { folder: folder.clone(), channel: loc.key.clone(), listener, background } },
+        .Err(.AlreadyRunning) => {
+            if background { return .Exit { code: 0u8 } }
+            // The other start may hold the lock but not listen yet.
+            for _ in 0u32..START_TRIES {
+                if instance.is_running(loc) { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: START_WAIT_NS })
+            }
+            hand_over(folder, ["--show"])
+        },
+        .Err(.Failed { message }) => complain(message, 1u8),
+    }
+}

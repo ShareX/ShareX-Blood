@@ -1,0 +1,243 @@
+namespace sharex
+
+priv fn config_of(text: str, seed: u64) -> core.Config {
+    match core.load_config(text, seed) {
+        .Ok(c) => c,
+        .Err(_) => core.Config { entries: [], raw: .Null },
+    }
+}
+
+priv fn binds_of(text: str) -> Vec<core.Bind> {
+    match core.parse_binds(text) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
+priv fn no_chord() -> core.Chord {
+    core.Chord { code: 0u32, modmask: 0u32, keysym: "", ctrl: false, shift: false, alt: false, win: false }
+}
+
+priv fn feed(mut rest: Vec<u8>, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    core.saw_reload(mut rest, bytes.view_of())
+}
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read("fixtures/sharex/$name")?
+        std.bytes.to_str(bytes.view_of()) ?? ""
+    } catch {
+        std.sys.IoError { kind, .. } => "cannot read the fixture: $kind",
+    }
+}
+
+test "canary file loads and saves without loss" {
+    provide { std.sys.SystemFs } {
+        let text: str = fixture("HotkeysConfig.json")
+        assert text.len() > 0u64
+        let config = config_of(text, 100u64)
+        assert config.entries.len() == 3u64
+        assert config.entries[0u64].job == "RectangleRegion"
+        assert core.display_key(config.entries[1u64].key) == "Ctrl + Alt + Win + F9"
+        assert config.entries[2u64].job == core.NONE
+        let saved: str = core.save_config(config)
+        for part in ["\"Extra\"", "UseDefaultAfterCaptureJob", "1.5", "\"Unknown\"", "SomethingFromTheFuture", "SomeFutureSetting", "99.0.0", "f9, Alt, Control", "PrintScreen, Control", "my region"] {
+            assert saved.contains(part)
+        }
+        // The third entry had no TaskSettings and gets none.
+        assert !saved.contains("\"None\",\n      \"Job\"")
+        let again = config_of(saved, 5u64)
+        assert again.entries.len() == 3u64
+        assert again.entries[0u64].id == config.entries[0u64].id
+        assert core.save_config(again) == saved
+    }
+}
+
+test "broken files and bad ids are refused" {
+    assert core.load_config("{ nope", 1u64) is .Err(_)
+    assert core.load_config("{\"Hotkeys\": 4}", 1u64) is .Err(_)
+    let config = config_of("{\"Hotkeys\":[{\"BloodId\":\"a'; rm\"},{\"BloodId\":\"ok1\"},{\"BloodId\":\"ok1\"}]}", 7u64)
+    assert config.entries[0u64].id == "h7"
+    assert config.entries[1u64].id == "ok1"
+    assert config.entries[2u64].id != "ok1"
+    assert core.index_of(config.entries, "nothing") is .None
+    assert core.index_of(config.entries, "ok1") is .Some(_)
+}
+
+test "defaults match canary" {
+    let config = core.default_config(1u64)
+    assert config.entries.len() == 5u64
+    assert core.format_key(config.entries[0u64].key) == "PrintScreen, Control"
+    assert core.format_key(config.entries[1u64].key) == "PrintScreen"
+    assert core.format_key(config.entries[2u64].key) == "PrintScreen, Alt"
+    assert core.format_key(config.entries[3u64].key) == "PrintScreen, Shift"
+    assert core.format_key(config.entries[4u64].key) == "PrintScreen, Shift, Control"
+    assert core.work(config.entries[3u64].job) is .NotBuilt
+    assert core.work(config.entries[4u64].job) is .NotBuilt
+}
+
+test "key names and modifiers" {
+    let key = core.parse_key("printscreen, Shift, Control") ?? core.Hotkey {}
+    assert key.code == 44u32
+    assert key.ctrl && key.shift && !key.alt
+    assert core.modmask(key) == 5u32
+    assert core.display_key(key) == "Ctrl + Shift + Print Screen"
+    assert (core.keysym(44u32) ?? "") == "Print"
+    assert (core.keysym(65u32) ?? "") == "a"
+    assert (core.keysym(101u32) ?? "") == "KP_5"
+    assert (core.key_code("D4") ?? 0u32) == 52u32
+    assert (core.key_code("Oem3") ?? 0u32) == 192u32
+    assert (core.key_code("123") ?? 0u32) == 123u32
+    assert core.parse_key("Blorp") is .None
+    assert !core.is_valid(core.parse_key("ShiftKey") ?? core.Hotkey {})
+    assert !core.is_valid(core.parse_key("None") ?? core.Hotkey {})
+    assert core.key_label(34u32) == "Page Down"
+    for code in 1u32..256u32 {
+        if core.key_name(code) is .Some(name) {
+            assert (core.key_code(name) ?? 0u32) == code
+        }
+    }
+}
+
+test "jobs and capture requests" {
+    assert core.all_jobs().len() == 87u64
+    let pairs: [(str, str); 7] = [
+        ("PrintScreen", "FullScreen"), ("ActiveWindow", "ActiveWindow"), ("CustomWindow", "CustomWindow"),
+        ("ActiveMonitor", "ActiveMonitor"), ("RectangleRegion", "Region"), ("CustomRegion", "CustomRegion"),
+        ("LastRegion", "LastRegion"),
+    ]
+    for i in 0..7u64 {
+        let (job, action) = pairs[i]
+        match core.work(job) {
+            .Capture { action: a } => assert a == action,
+            _ => assert false,
+        }
+    }
+    assert core.capture_request("Region") == "{\"Contract\":1,\"Action\":\"Region\"}\n"
+    assert core.work("OCR") is .NotBuilt
+    assert core.work("SomethingFromTheFuture") is .NotBuilt
+    assert core.job_name("SomethingFromTheFuture") == "SomethingFromTheFuture"
+    assert core.parse_capture_answer("{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":\"cancelled\"}}") == .Cancelled
+    assert core.parse_capture_answer("{\"Contract\":1,\"Ok\":true,\"File\":\"/a.png\",\"Copied\":true}") == .Saved { file: "/a.png", copied: true }
+    assert core.parse_capture_answer("") is .Failed { .. }
+}
+
+test "key holders from a recorded answer" {
+    provide { std.sys.SystemFs } {
+        let binds = binds_of(fixture("binds.json"))
+        assert binds.len() == 7u64
+        let held = core.chord_of(core.Hotkey { code: 44u32, ctrl: true }) ?? no_chord()
+        assert core.holder(binds, held, "abc") == .Theirs { by: "Another program's screenshot" }
+        let ours = core.chord_of(core.Hotkey { code: 44u32 }) ?? no_chord()
+        assert core.holder(binds, ours, "abc") == .Ours { id: "h2" }
+        // Our binding and a foreign one on the same key: it is not ours to remove.
+        let shared = core.chord_of(core.Hotkey { code: 120u32, ctrl: true, alt: true, win: true }) ?? no_chord()
+        assert core.holder(binds, shared, "abc") is .Theirs { .. }
+        let digit = core.chord_of(core.Hotkey { code: 49u32, win: true }) ?? no_chord()
+        assert core.holder(binds, digit, "abc") is .Theirs { .. }
+        let other_folder = core.chord_of(core.Hotkey { code: 121u32, win: true }) ?? no_chord()
+        assert core.holder(binds, other_folder, "abc") is .Theirs { .. }
+        let free = core.chord_of(core.Hotkey { code: 44u32, alt: true }) ?? no_chord()
+        assert core.holder(binds, free, "abc") == .Free
+        let mine = core.our_chords(binds, "abc")
+        assert mine.len() == 2u64
+    }
+}
+
+test "keys named by number or by another name are held" {
+    let binds = binds_of("[{\"modmask\":64,\"key\":\"\",\"keycode\":20,\"description\":\"Shrink\"},{\"modmask\":64,\"key\":\"code:67\",\"description\":\"One\"},{\"modmask\":64,\"key\":\"Prior\",\"description\":\"Up\"},{\"modmask\":64,\"key\":\"\",\"keycode\":38,\"description\":\"A\"}]")
+    for code in [189u32, 112u32, 33u32, 65u32] {
+        let chord = core.chord_of(core.Hotkey { code, win: true }) ?? no_chord()
+        assert core.holder(binds, chord, "abc") is .Theirs { .. }
+    }
+    let free = core.chord_of(core.Hotkey { code: 187u32, win: true }) ?? no_chord()
+    assert core.holder(binds, free, "abc") == .Free
+    for code in 1u32..256u32 {
+        let number = core.xkb_keycode(code)
+        if number == 0u64 { continue }
+        assert core.keysym(code) is .Some(_)
+        for other in 1u32..code {
+            assert core.xkb_keycode(other) != number
+        }
+    }
+}
+
+test "a reload is seen in split and broken event lines" {
+    let rest: Vec<u8> = []
+    assert !feed(mut rest, "activewindow>>a,configreloaded>>\nconfigre")
+    assert feed(mut rest, "loaded>>\nwindowtitle>>1")
+    let broken: Vec<u8> = [0xffu8, 0xc3u8, '\n']
+    assert !core.saw_reload(mut rest, broken.view_of())
+    assert feed(mut rest, "configreloaded>>\n")
+    assert !feed(mut rest, "workspace>>2\n")
+}
+
+test "a key held before a reload stays with its owner" {
+    let config = config_of("{\"Hotkeys\":[{\"BloodId\":\"h1\",\"HotkeyInfo\":{\"Hotkey\":\"PrintScreen\"},\"TaskSettings\":{\"Job\":\"PrintScreen\"}},{\"BloodId\":\"h2\",\"HotkeyInfo\":{\"Hotkey\":\"F9, Alt\"},\"TaskSettings\":{\"Job\":\"RectangleRegion\"}}]}", 1u64)
+    let none: Vec<core.Bind> = []
+    let before = binds_of("[{\"modmask\":0,\"key\":\"Print\",\"description\":\"Other\"},{\"modmask\":8,\"key\":\"F9\",\"description\":\"ShareX Blood: Capture region [sharex-blood:abc:h2]\"}]")
+    let held = core.foreign_binds(before, none, "abc")
+    assert held.len() == 1u64
+    // The reload dropped every binding made at run time.
+    let after = core.plan_with_held(config.entries, none, held, "abc", false)
+    assert after[0u64].state is .Failed { .. }
+    assert after[0u64].chord is .None
+    assert after[1u64].state == .Registered
+    // Still kept back after a second reload, and listed once when its owner returns.
+    assert core.foreign_binds(none, held, "abc").len() == 1u64
+    assert core.foreign_binds(before, held, "abc").len() == 1u64
+}
+
+test "nothing reaches a command unescaped" {
+    assert core.lua_escape("a\"b\\c\nd\u{7}") == "a\\\"b\\\\c d"
+    assert core.shell_quote("it's $$HOME") == "'it'\\''s $$HOME'"
+    assert core.hotkey_command("/opt/sharex", "/tmp/a\nb", "h1") is .None
+    assert core.hotkey_command("/opt/sharex", "/tmp", "h1; rm") is .None
+    let command = core.hotkey_command("/opt/sharex", "/tmp/q\"x #1", "h1") ?? ""
+    let chord = core.chord_of(core.Hotkey { code: 120u32, ctrl: true, alt: true, win: true }) ?? no_chord()
+    let lua = core.bind_request(true, chord, core.description("a\"b, c", "abc", "h1"), command)
+    assert lua.starts_with("/eval hl.bind(\"CTRL + ALT + SUPER + F9\", hl.dsp.exec_cmd(\"")
+    assert lua.contains("q\\\"x #1")
+    assert lua.contains("a\\\"b; c")
+    let classic = core.bind_request(false, chord, core.description("x", "abc", "h1"), command)
+    assert classic.starts_with("/keyword bindd CTRL ALT SUPER, F9, ShareX Blood: x [sharex-blood:abc:h1], exec, ")
+    assert classic.contains("##1")
+    assert core.unbind_request(true, chord) == "/eval hl.unbind(\"CTRL + ALT + SUPER + F9\")"
+    assert core.unbind_request(false, chord) == "/keyword unbind CTRL ALT SUPER, F9"
+}
+
+test "plan: unknown ids, shared keys, foreign keys and switch-off" {
+    let config = config_of("{\"Hotkeys\":[{\"BloodId\":\"h1\",\"HotkeyInfo\":{\"Hotkey\":\"F9, Alt\"},\"TaskSettings\":{\"Job\":\"RectangleRegion\"}},{\"BloodId\":\"h2\",\"HotkeyInfo\":{\"Hotkey\":\"F9, Alt\"},\"TaskSettings\":{\"Job\":\"PrintScreen\"}},{\"BloodId\":\"h3\",\"HotkeyInfo\":{\"Hotkey\":\"PrintScreen, Control\"},\"TaskSettings\":{\"Job\":\"ActiveWindow\"}},{\"BloodId\":\"h4\",\"HotkeyInfo\":{\"Hotkey\":\"F10\"},\"TaskSettings\":{\"Job\":\"OCR\"}},{\"BloodId\":\"h5\",\"HotkeyInfo\":{\"Hotkey\":\"F12\"},\"TaskSettings\":{\"Job\":\"DisableHotkeys\"}}]}", 1u64)
+    assert core.index_of(config.entries, "h9") is .None
+    let binds = binds_of("[{\"modmask\":4,\"key\":\"Print\",\"description\":\"Other\"}]")
+    let on = core.plan(config.entries, binds, "abc", false)
+    assert on[0u64].state == .Registered
+    assert on[1u64].state == .Failed { reason: "same key as Capture region" }
+    assert on[2u64].state == .Failed { reason: "in use by Other" }
+    assert on[3u64].state == .NotBuilt
+    assert on[3u64].chord is .None
+    let off = core.plan(config.entries, binds, "abc", true)
+    assert off[0u64].state == .Off
+    assert off[4u64].state == .Registered
+    assert core.current(config.entries, binds, "abc", false)[0u64] == .NotRegistered
+}
+
+test "typed characters name their keys" {
+    assert core.code_of_char(97u32) == .Some(65u32)
+    assert core.code_of_char(33u32) == .Some(49u32)
+    assert core.code_of_char(63u32) == .Some(191u32)
+    assert core.code_of_char(233u32) is .None
+}
+
+test "command line and job requests" {
+    assert cli.parse_line([]) == .Ok(cli.Line { mode: .Start { background: false }, folder: "" })
+    assert cli.parse_line(["--folder", "/x", "--hotkey", "h1"]) == .Ok(cli.Line { mode: .Hotkey { id: "h1" }, folder: "/x" })
+    assert cli.parse_line(["--hotkey", "a b"]) is .Err(_)
+    assert cli.parse_line(["--folder", "relative"]) is .Err(_)
+    assert cli.parse_line(["--job", "--help"]) is .Err(_)
+    assert cli.parse_job("{\"Contract\":1,\"Action\":\"List\"}") == .Ok(.List)
+    assert cli.parse_job("{\"Contract\":1,\"Action\":\"Run\",\"Job\":\"OCR\"}") == .Ok(.Run { job: "OCR" })
+    assert cli.parse_job("{\"Contract\":2,\"Action\":\"List\"}") is .Err(_)
+    assert cli.parse_job("{\"Contract\":1,\"Action\":\"List\",\"Job\":\"x\"}") is .Err(_)
+}

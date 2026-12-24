@@ -1,0 +1,177 @@
+/// `--job`: one JSON request on standard input, one answer on standard output.
+namespace sharex.cli
+
+priv const MAX_REQUEST: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub enum Request {
+    List
+    Run { job: str }
+}
+
+/// The request, or the error code and message to answer with.
+pub fn parse_job(text: str) -> Result<Request, (str, str)> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(sharex.core.trim_ascii(text))?
+    } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "the request is not JSON")),
+    }
+    let keys: Vec<str> = match v {
+        .Object { keys, values: _ } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+            out
+        },
+        _ => return .Err(("bad-request", "the request is not an object")),
+    }
+    let contract: u64 = if v.get_view("Contract") is .Some(c) { c.as_u64() ?? 0u64 } else { 0u64 }
+    if contract != 1u64 { return .Err(("unsupported-contract", "Contract must be 1")) }
+    let action: str = sharex.core.json_str(v, "Action") ?? return .Err(("bad-request", "Action is missing"))
+    for i in 0..keys.len() {
+        let known: bool = keys[i] == "Contract" || keys[i] == "Action" || (action == "Run" && keys[i] == "Job")
+        if !known { return .Err(("bad-request", "unknown field ${keys[i]}")) }
+    }
+    if action == "List" { return .Ok(.List) }
+    if action == "Run" {
+        let job: str = sharex.core.json_str(v, "Job") ?? return .Err(("bad-request", "Job is missing"))
+        return .Ok(.Run { job })
+    }
+    .Err(("bad-request", "unknown action"))
+}
+
+priv fn quote(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+priv fn refuse(code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let _ = write_out("{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${quote(code)},\"Message\":${quote(message)}}}\n")
+    if code == "bad-request" || code == "unsupported-contract" { 2u8 } else { 1u8 }
+}
+
+priv fn job(folder: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let text: str = try {
+        let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(MAX_REQUEST)?
+        std.bytes.to_str(raw.view_of()) ?? ""
+    } catch {
+        std.sys.IoError { .. } => return refuse("bad-request", "cannot read the request"),
+    }
+    match parse_job(text) {
+        .Err(e) => refuse(e.0, e.1),
+        .Ok(.List) => list(folder),
+        .Ok(.Run { job }) => run_task(folder, job),
+    }
+}
+
+priv fn list(folder: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let options: sharex.host.Options = sharex.host.load_options(folder)
+    let config: sharex.core.Config = match sharex.host.read_text(sharex.host.config_path(folder)) {
+        .Ok(.Some(t)) => match sharex.core.load_config(t, 0u64) {
+            .Ok(c) => c.clone(),
+            .Err(e) => return refuse("io-error", e),
+        },
+        .Ok(.None) => sharex.core.default_config(0u64),
+        .Err(e) => return refuse("io-error", e),
+    }
+    let loc: instance.Location = match location(folder) {
+        .Ok(l) => l.clone(),
+        .Err(e) => return refuse("io-error", e),
+    }
+    let channel: str = loc.key.clone()
+    let running: bool = instance.is_running(loc)
+    let states: Vec<sharex.core.State> = match sharex.host.hypr_dir() {
+        .Some(dir) => match sharex.host.read_binds(dir) {
+            .Ok(binds) => sharex.core.current(config.entries, binds, channel, options.disabled),
+            .Err(e) => return refuse("io-error", e),
+        },
+        .None => {
+            let none: Vec<sharex.core.Bind> = []
+            let steps: Vec<sharex.core.Step> = sharex.core.plan(config.entries, none, channel, options.disabled)
+            let out: Vec<sharex.core.State> = []
+            for i in 0..steps.len() {
+                let state: sharex.core.State = if steps[i].chord is .Some(_) { .Unsupported } else { steps[i].state.clone() }
+                out.push(move state)
+            }
+            out
+        },
+    }
+    let rows: str = ""
+    for i in 0..config.entries.len() {
+        if i > 0u64 { rows.push(",") }
+        let id: str = config.entries[i].id.clone()
+        let job: str = config.entries[i].job.clone()
+        rows.push("{\"Id\":${quote(id)},\"Key\":${quote(sharex.core.display_key(config.entries[i].key))},\"Job\":${quote(job)},\"Name\":${quote(sharex.core.job_name(job))},\"State\":${quote(sharex.core.state_word(states[i]))},\"Reason\":${quote(sharex.core.state_reason(states[i]))}}")
+    }
+    let answer: str = "{\"Contract\":1,\"Ok\":true,\"Action\":\"List\",\"Running\":$running,\"Enabled\":${!options.disabled},\"Hotkeys\":[$rows]}\n"
+    if write_out(answer) { 0u8 } else { 1u8 }
+}
+
+priv fn done(job: str) -> u8 needs { std.sys.Stdio } {
+    let _ = write_out("{\"Contract\":1,\"Ok\":true,\"Action\":\"Run\",\"Job\":${quote(job)}}\n")
+    0u8
+}
+
+priv fn run_task(folder: str, job: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let tools: str = sharex.host.load_options(folder).tools_folder.clone()
+    match sharex.core.work(job) {
+        .Capture { action } => {
+            let program: str = sharex.host.find_tool("capture", tools) ?? return refuse("no-tool", "the capture tool was not found")
+            match move sharex.host.start_capture(program, action) {
+                .Err(e) => refuse("io-error", e),
+                .Ok(child) => capture_answer(move child),
+            }
+        },
+        .Tool { program } => {
+            let path: str = sharex.host.find_tool(program, tools) ?? return refuse("no-tool", "$program was not found")
+            let args: [str; 0] = []
+            start_and_leave(sharex.host.spawn_tool(path, args), job)
+        },
+        .OpenScreenshotsFolder => start_and_leave(sharex.host.open_screenshots(), job),
+        .NotBuilt => refuse("not-built", "this task is not built yet"),
+        _ => {
+            let loc: instance.Location = match location(folder) {
+                .Ok(l) => l.clone(),
+                .Err(e) => return refuse("io-error", e),
+            }
+            match instance.send(loc, ["--task", job.clone()]) {
+                .Ok(()) => done(job),
+                .Err(e) => refuse("not-running", e.message()),
+            }
+        },
+    }
+}
+
+priv fn start_and_leave(move result: Result<std.sys.IoChild, str>, job: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    match move result {
+        .Err(e) => refuse("io-error", e),
+        .Ok(child) => {
+            sharex.host.let_go(move child)
+            done(job)
+        },
+    }
+}
+
+/// Passes the capture tool's answer through.
+priv fn capture_answer(move child: std.sys.IoChild) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            child.read_stdout_some(mut data)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 || data.len() > MAX_REQUEST { break }
+    }
+    let code: u8 = try {
+        match child.wait()? {
+            .Code { code } => code,
+            _ => 1u8,
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+    if data.len() == 0u64 { return refuse("io-error", "the capture tool gave no answer") }
+    let _ = write_out(std.bytes.to_str(data.view_of()) ?? "")
+    code
+}

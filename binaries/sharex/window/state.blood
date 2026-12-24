@@ -1,0 +1,237 @@
+/// What the window shows and the changes to it that need no outside world.
+namespace sharex.window
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub config: sharex.core.Config
+    pub states: Vec<sharex.core.State> = []
+    pub selected: u64 = 0u64
+    pub disabled: bool = false
+    pub category: sharex.core.Category = .ScreenCapture
+    pub recording: bool = false
+    pub other_keys: bool = false
+    pub reset_armed: bool = false
+    pub import_path: ui.TextField = ui.TextField {}
+    pub tools_folder: ui.TextField = ui.TextField {}
+    pub status: str = ""
+    /// Why the settings file cannot be read; while set, nothing is saved.
+    pub problem: str = ""
+    /// Hotkeys can be registered on this desktop.
+    pub hypr: bool = false
+    pub program: str = "sharex"
+}
+
+pub enum Msg {
+    Theme { mode: blood_sheet.ThemeMode }
+    Select { index: u64 }
+    Add
+    Remove
+    Duplicate
+    Move { down: bool }
+    Reset
+    ToggleEnabled
+    RecordStart
+    RecordStop
+    Recorded { code: u32, ctrl: bool, shift: bool, alt: bool, win: bool }
+    ToggleModifier { which: u32 }
+    OtherKeys
+    PickKey { code: u32 }
+    ShowCategory { category: sharex.core.Category }
+    SetJob { index: u64 }
+    RunSelected
+    ImportPathChanged { change: ui.FieldChange }
+    Import
+    ToolsChanged { change: ui.FieldChange }
+    ToolsSave
+    Exit
+    Closed
+    Request
+    Desktop
+    Poll
+}
+
+/// What a change to the state asks of the outside.
+@derive(Copy, Eq)
+pub struct Effects {
+    pub save: bool = false
+    pub rebind: bool = false
+}
+
+priv const BOTH: Effects = Effects { save: true, rebind: true }
+
+/// Applies an edit of the hotkey list. `seed` makes new ids.
+pub fn edit(mut s: State, msg: Msg, seed: u64) -> Effects {
+    let armed: bool = s.reset_armed
+    s.reset_armed = false
+    let at: u64 = s.selected
+    let count: u64 = s.config.entries.len()
+    match msg {
+        .Select { index } => {
+            s.selected = index
+            s.status = ""
+            if index < count { show_category(mut s, index) }
+        }
+        .Add => {
+            let entry: sharex.core.Entry = sharex.core.new_entry(s.config.entries, seed, sharex.core.Hotkey {}, sharex.core.NONE)
+            s.config.entries.push(move entry)
+            s.selected = count
+            return .{ save: true, rebind: true }
+        }
+        .Remove => {
+            if at >= count { return .{} }
+            rebuild(mut s, at, .Remove, seed)
+            if s.selected >= s.config.entries.len() && s.selected > 0u64 { s.selected -= 1u64 }
+            return .{ save: true, rebind: true }
+        }
+        .Duplicate => {
+            if at >= count { return .{} }
+            rebuild(mut s, at, .Copy, seed)
+            s.selected = at + 1u64
+            return .{ save: true, rebind: true }
+        }
+        .Move { down } => {
+            if at >= count || (down && at + 1u64 >= count) || (!down && at == 0u64) { return .{} }
+            let first: u64 = if down { at } else { at - 1u64 }
+            rebuild(mut s, first, .Swap, seed)
+            s.selected = if down { at + 1u64 } else { at - 1u64 }
+            return .{ save: true, rebind: true }
+        }
+        .Reset => {
+            if !armed {
+                s.reset_armed = true
+                s.status = "Press Reset again to replace the list with the default hotkeys."
+                return .{}
+            }
+            let fresh: sharex.core.Config = sharex.core.default_config(seed)
+            let raw: std.json.Value = s.config.raw.clone()
+            s.config = sharex.core.Config { entries: fresh.entries.clone(), raw }
+            s.selected = 0u64
+            s.status = "The default hotkeys are back."
+            return .{ save: true, rebind: true }
+        }
+        .ToggleModifier { which } => {
+            if at >= count { return .{} }
+            let key: sharex.core.Hotkey = s.config.entries[at].key
+            if which == 0u32 { key.ctrl = !key.ctrl }
+            if which == 1u32 { key.shift = !key.shift }
+            if which == 2u32 { key.alt = !key.alt }
+            if which == 3u32 { key.win = !key.win }
+            set_key(mut s, at, key)
+            return .{ save: true, rebind: true }
+        }
+        .PickKey { code } => {
+            if at >= count { return .{} }
+            let key: sharex.core.Hotkey = s.config.entries[at].key
+            key.code = code
+            set_key(mut s, at, key)
+            return .{ save: true, rebind: true }
+        }
+        .Recorded { code, ctrl, shift, alt, win } => {
+            if at >= count { return .{} }
+            set_key(mut s, at, sharex.core.Hotkey { code, ctrl, shift, alt, win })
+            return .{ save: true }
+        }
+        .SetJob { index } => {
+            if at >= count { return .{} }
+            let jobs: Vec<sharex.core.Job> = sharex.core.all_jobs()
+            let id: str = if index < jobs.len() { jobs[index].id.clone() } else { sharex.core.NONE }
+            set_job(mut s, at, id)
+            return .{ save: true, rebind: true }
+        }
+        .OtherKeys => { s.other_keys = !s.other_keys }
+        .ShowCategory { category } => { s.category = category }
+        .Theme { mode } => { s.theme = mode }
+        _ => {}
+    }
+    .{}
+}
+
+priv fn show_category(mut s: State, index: u64) {
+    let id: str = s.config.entries[index].job.clone()
+    let jobs: Vec<sharex.core.Job> = sharex.core.all_jobs()
+    for i in 0..jobs.len() {
+        if jobs[i].id == id { s.category = jobs[i].category }
+    }
+}
+
+@derive(Copy)
+priv enum Change {
+    Remove
+    Copy
+    Swap
+}
+
+priv fn copy_of(e: sharex.core.Entry) -> sharex.core.Entry {
+    sharex.core.Entry { id: e.id.clone(), key: e.key, job: e.job.clone(), description: e.description.clone(), raw: e.raw.clone() }
+}
+
+priv fn rebuild(mut s: State, at: u64, change: Change, seed: u64) {
+    let out: Vec<sharex.core.Entry> = []
+    for i in 0..s.config.entries.len() {
+        if i == at {
+            match change {
+                .Remove => {}
+                .Copy => {
+                    out.push(copy_of(s.config.entries[i]))
+                    let extra: sharex.core.Entry = copy_of(s.config.entries[i])
+                    extra.id = sharex.core.fresh_id(s.config.entries, seed)
+                    out.push(move extra)
+                }
+                .Swap => {
+                    out.push(copy_of(s.config.entries[i + 1u64]))
+                    out.push(copy_of(s.config.entries[i]))
+                }
+            }
+        } else if !(change is .Swap && i == at + 1u64) {
+            out.push(copy_of(s.config.entries[i]))
+        }
+    }
+    s.config.entries = out
+}
+
+priv fn replace(mut s: State, at: u64, move entry: sharex.core.Entry) {
+    let out: Vec<sharex.core.Entry> = []
+    for i in 0..s.config.entries.len() {
+        if i != at { out.push(copy_of(s.config.entries[i])) } else { out.push(copy_of(entry)) }
+    }
+    s.config.entries = out
+}
+
+priv fn set_key(mut s: State, at: u64, key: sharex.core.Hotkey) {
+    let entry: sharex.core.Entry = copy_of(s.config.entries[at])
+    entry.key = key
+    replace(mut s, at, move entry)
+}
+
+priv fn set_job(mut s: State, at: u64, id: str) {
+    let entry: sharex.core.Entry = copy_of(s.config.entries[at])
+    entry.job = id.clone()
+    replace(mut s, at, move entry)
+}
+
+/// Turns a key press in the key box into a change, or `.None` to leave the press alone.
+/// The toolkit names Linux's Ctrl `cmd`, Super `ctrl` and Alt `opt`.
+pub fn recorded(code: u32, mods: ui.Mods) -> Msg {
+    .Recorded { code, ctrl: mods.cmd, shift: mods.shift, alt: mods.opt, win: mods.ctrl }
+}
+
+pub fn code_of_key(key: ui.KeyIn) -> Option<u32> {
+    match key {
+        .Tab => .Some(9u32),
+        .Enter => .Some(13u32),
+        .Backspace => .Some(8u32),
+        .Space => .Some(32u32),
+        .Delete => .Some(46u32),
+        .Home => .Some(36u32),
+        .End => .Some(35u32),
+        .PageUp => .Some(33u32),
+        .PageDown => .Some(34u32),
+        .Left => .Some(37u32),
+        .Up => .Some(38u32),
+        .Right => .Some(39u32),
+        .Down => .Some(40u32),
+        .F { n } => .Some(111u32 + n.to_u32()),
+        .Char { ch } => sharex.core.code_of_char(ch),
+        _ => .None,
+    }
+}

@@ -1,0 +1,191 @@
+/// Talking to Hyprland's control socket. The requests themselves are built in `core/hypr.blood`.
+namespace sharex.host
+
+priv const TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const MAX_ANSWER: u64 = 4_194_304u64
+
+/// The folder of this Hyprland session's sockets, when we run under one.
+pub fn hypr_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? return .None
+    let signature: str = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? return .None
+    if signature.len() == 0u64 || signature.contains("/") || !instance.is_absolute_path(runtime) { return .None }
+    let dir: str = instance.path_join(instance.path_join(runtime, "hypr"), signature)
+    if instance.path_exists_following_links(instance.path_join(dir, ".socket.sock")) { .Some(dir) } else { .None }
+}
+
+/// Sends one request and returns the whole answer.
+pub fn hypr_request(dir: str, text: str) -> Result<str, str> needs { std.sys.Clock, std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_connect_nonblocking(instance.path_join(dir, ".socket.sock"))?
+        let answer: Result<str, str> = exchange(fd, text)
+        std.os.close_quiet(move fd)
+        answer
+    } catch {
+        std.os.Errno { code } => .Err("cannot reach Hyprland: ${(std.os.Errno { code }).message()}"),
+    }
+}
+
+/// Waits for `events` on the socket; false once `deadline` has passed.
+priv fn wait_for(fd: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.sys.Clock, std.os.Libc } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+    let batch: std.os.PollBatch = std.os.poll_batch(fd.borrow().raw_fd(), events)
+    let ready: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), ms.to_i32())
+    !(ready is .Ok(0i32))
+}
+
+priv fn exchange(fd: std.os.Fd, text: str) -> Result<str, str> needs { std.sys.Clock, std.os.Libc } {
+    let deadline: u64 = std.sys.Clock.now() + TIMEOUT_NS
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let view: [u8] = data.view_of()
+    let sent: u64 = 0u64
+    while sent < view.len() {
+        if std.sys.Clock.now() >= deadline { return .Err("Hyprland did not take the request in time") }
+        let wrote: Result<u64, std.os.Errno> = try std.os.send(fd, view[sent..view.len()])
+        match wrote {
+            .Ok(0u64) => return .Err("Hyprland closed the connection"),
+            .Ok(n) => sent += n,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let _ = wait_for(fd, std.os.POLLOUT, deadline)
+            },
+            .Err(std.os.Errno { code }) => return .Err((std.os.Errno { code }).message()),
+        }
+    }
+    let answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0u8; 4096]
+    loop {
+        if std.sys.Clock.now() >= deadline { return .Err("Hyprland did not answer in time") }
+        let got: Result<u64, std.os.Errno> = try std.os.recv(fd, mut buf)
+        match got {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                answer.push_bytes(buf[0..n])
+                if answer.len() > MAX_ANSWER { return .Err("Hyprland's answer is too large") }
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let _ = wait_for(fd, std.os.POLLIN, deadline)
+            },
+            .Err(std.os.Errno { code }) => return .Err((std.os.Errno { code }).message()),
+        }
+    }
+    try {
+        .Ok(std.bytes.to_str(answer.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("Hyprland's answer is not text"),
+    }
+}
+
+/// Which syntax the running configuration takes.
+pub fn is_lua(dir: str) -> Result<bool, str> needs { std.sys.Clock, std.os.Libc } {
+    let text: str = hypr_request(dir, "j/status")?
+    try {
+        let v: std.json.Value = std.json.Value.parse(sharex.core.trim_ascii(text))?
+        .Ok(sharex.core.json_str(v, "configProvider") == .Some("lua"))
+    } catch {
+        std.json.Bad { .. } => .Ok(false),
+    }
+}
+
+pub fn read_binds(dir: str) -> Result<Vec<sharex.core.Bind>, str> needs { std.sys.Clock, std.os.Libc } {
+    let text: str = hypr_request(dir, "j/binds")?
+    sharex.core.parse_binds(text)
+}
+
+/// Removes the bindings that are ours alone.
+pub fn remove_ours(dir: str, channel: str) -> Result<(), str> needs { std.sys.Clock, std.os.Libc } {
+    let binds: Vec<sharex.core.Bind> = read_binds(dir)?
+    let chords: Vec<sharex.core.Chord> = sharex.core.our_chords(binds, channel)
+    if chords.len() == 0u64 { return .Ok(()) }
+    let lua: bool = is_lua(dir)?
+    for i in 0..chords.len() {
+        let answer: str = hypr_request(dir, sharex.core.unbind_request(lua, chords[i]))?
+        if sharex.core.trim_ascii(answer) != "ok" { return .Err("Hyprland refused to remove a binding: ${sharex.core.trim_ascii(answer)}") }
+    }
+    .Ok(())
+}
+
+pub struct Bound {
+    /// One per entry.
+    pub states: Vec<sharex.core.State>
+    /// What other programs hold, with what they held before a reload.
+    pub foreign: Vec<sharex.core.Bind>
+}
+
+/// Removes our old bindings and makes the ones the settings ask for. Keys in `held`, which other
+/// programs had before a reload, are left alone.
+pub fn bind_all(
+    dir: str,
+    entries: Vec<sharex.core.Entry>,
+    program: str,
+    folder: str,
+    channel: str,
+    disabled: bool,
+    held: Vec<sharex.core.Bind>,
+) -> Result<Bound, str> needs { std.sys.Clock, std.os.Libc } {
+    remove_ours(dir, channel)?
+    let lua: bool = is_lua(dir)?
+    let binds: Vec<sharex.core.Bind> = read_binds(dir)?
+    let steps: Vec<sharex.core.Step> = sharex.core.plan_with_held(entries, binds, held, channel, disabled)
+    let out: Vec<sharex.core.State> = []
+    for i in 0..steps.len() {
+        let state: sharex.core.State = match steps[i].chord {
+            .None => steps[i].state.clone(),
+            .Some(chord) => match sharex.core.hotkey_command(program, folder, entries[i].id) {
+                .None => .Failed { reason: "the program's path cannot go into a key binding" },
+                .Some(command) => {
+                    let text: str = sharex.core.description(sharex.core.job_name(entries[i].job), channel, entries[i].id)
+                    match hypr_request(dir, sharex.core.bind_request(lua, chord, text, command)) {
+                        .Ok(answer) if sharex.core.trim_ascii(answer) == "ok" => .Registered,
+                        .Ok(answer) => .Failed { reason: "Hyprland said: ${sharex.core.trim_ascii(answer)}" },
+                        .Err(message) => .Failed { reason: message.clone() },
+                    }
+                },
+            },
+        }
+        out.push(move state)
+    }
+    .Ok(Bound { states: out, foreign: sharex.core.foreign_binds(binds, held, channel) })
+}
+
+/// Hyprland's event stream, to notice a configuration reload.
+pub fn open_events(dir: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    try {
+        .Some(std.os.unix_connect_nonblocking(instance.path_join(dir, ".socket2.sock"))?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+@derive(Copy)
+pub struct Events {
+    pub reloaded: bool
+    pub closed: bool
+}
+
+/// Reads what is waiting on the event stream. `rest` keeps an unfinished line between calls.
+pub fn read_events(fd: std.os.Fd, mut rest: Vec<u8>) -> Events needs { std.os.Libc } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let reloaded: bool = false
+    let closed: bool = false
+    for _ in 0u32..64u32 {
+        let got: Result<u64, std.os.Errno> = try std.os.recv(fd, mut buf)
+        match got {
+            .Ok(0u64) => {
+                closed = true
+                break
+            },
+            .Ok(n) => {
+                if sharex.core.saw_reload(mut rest, buf[0..n]) { reloaded = true }
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(std.os.Errno { code }) => {
+                closed = code != std.os.EAGAIN
+                break
+            },
+        }
+    }
+    Events { reloaded, closed }
+}
