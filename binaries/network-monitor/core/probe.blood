@@ -1,0 +1,408 @@
+/// One check of a target: every endpoint at once, the fastest reply wins. Nothing here waits
+/// longer than the caller asks, so a window can call [[poll_round]] between frames.
+///
+/// Each endpoint is pinged over an unprivileged ICMP datagram socket from `std.os.Libc`; when
+/// the system refuses such a socket (Linux `net.ipv4.ping_group_range`) the `ping` command is
+/// run instead, with fixed arguments and no shell.
+namespace network_monitor.core
+
+@derive(Copy, std.Eq)
+pub enum Method {
+    Auto,
+    Icmp,
+    Command,
+}
+
+pub fn method_key(m: Method) -> str {
+    match m { .Auto => "auto", .Icmp => "icmp", .Command => "command" }
+}
+
+pub fn parse_method(text: str) -> Option<Method> {
+    match text { "auto" => .Some(.Auto), "icmp" => .Some(.Icmp), "command" => .Some(.Command), _ => .None }
+}
+
+@derive(Copy)
+priv struct IcmpJob {
+    raw: i32,
+    index: u64,
+    ip: [u8; 4],
+    sequence: u16,
+    sent_ns: u64,
+}
+
+priv struct PingJob {
+    child: std.sys.IoChild,
+    index: u64,
+    sent_ns: u64,
+    done: bool,
+}
+
+pub struct Round {
+    /// Wall-clock milliseconds when the check started; its result carries this time.
+    priv at_ms: i64,
+    /// The ICMP identifier of this check's requests.
+    priv identifier: u16,
+    priv names: Vec<str>,
+    /// Failure text per endpoint, empty while it is still waiting.
+    priv errors: Vec<str>,
+    priv icmp: Vec<IcmpJob>,
+    priv pings: Vec<PingJob>,
+    priv best_ms: Option<f64>,
+    priv best_name: str,
+    pub used: str,
+}
+
+/// What a finished check found.
+pub struct Outcome {
+    pub success: bool,
+    pub latency_ms: Option<f64>,
+    /// The endpoint that answered, or why none did.
+    pub detail: str,
+}
+
+/// The fastest of the replies, or every endpoint's failure once, in endpoint order.
+pub fn settle(best_ms: Option<f64>, best_name: str, errors: [str]) -> Outcome {
+    if best_ms is .Some(ms) {
+        return Outcome { success: true, latency_ms: .Some(ms), detail: best_name.clone() }
+    }
+    let detail = ""
+    for i in 0..errors.len {
+        if errors[i].len == 0u64 { continue }
+        let seen = false
+        for j in 0..i {
+            if errors[j] == errors[i] { seen = true }
+        }
+        if seen { continue }
+        if detail.len > 0u64 { detail.push("; ") }
+        detail.push(errors[i])
+    }
+    if detail.len == 0u64 { detail = "No endpoint responded." }
+    Outcome { success: false, latency_ms: .None, detail }
+}
+
+pub fn timed_out_text(name: str) -> str {
+    "$name timed out."
+}
+
+/// An empty round, stamped with the time the check starts.
+pub fn new_round() -> Round needs { std.sys.Clock } {
+    Round {
+        at_ms: now_ms(),
+        identifier: ((std.sys.Clock.now() / 1_000u64) & 0xffffu64).to_u16(),
+        names: Vec.new(),
+        errors: Vec.new(),
+        icmp: Vec.new(),
+        pings: Vec.new(),
+        best_ms: .None,
+        best_name: "",
+        used: "",
+    }
+}
+
+/// The result of a finished round, at the round's start time.
+pub fn round_result(round: Round, outcome: Outcome) -> ProbeResult {
+    ProbeResult { at_ms: round.at_ms, success: outcome.success, latency_ms: outcome.latency_ms, detail: outcome.detail.clone() }
+}
+
+pub fn start_round(target: Target, method: Method, seq_base: u16) -> Round needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let round = new_round()
+    let list = endpoints(target)
+    for i in 0..list.len() {
+        round.names.push(list[i].name.clone())
+        round.errors.push("")
+        let raw: i32 = if method is .Command { -1i32 } else { open_icmp() }
+        if raw >= 0i32 {
+            let sequence = seq_base.wrapping_add((i & 0xffffu64).to_u16())
+            let sent_ns = std.sys.Clock.now()
+            let failure = send_echo(raw, list[i].ip, round.identifier, sequence)
+            if failure.len > 0u64 {
+                close_raw(raw)
+                let name = list[i].name.clone()
+                round.errors[i] = "$name: $failure"
+            } else {
+                round.used = "icmp"
+                round.icmp.push(IcmpJob { raw, index: i, ip: list[i].ip, sequence, sent_ns })
+            }
+        } else if method is .Icmp {
+            let name = list[i].name.clone()
+            round.errors[i] = "$name: ICMP sockets are not permitted."
+        } else {
+            let sent_ns = std.sys.Clock.now()
+            try {
+                let child = spawn_ping(list[i].host)?
+                round.used = "command"
+                round.pings.push(PingJob { child, index: i, sent_ns, done: false })
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    let name = list[i].name.clone()
+                    round.errors[i] = "$name: ping could not be started ($kind)"
+                }
+            }
+        }
+    }
+    round
+}
+
+/// `SIOCGSTAMPNS`: when the kernel received the datagram last read from a socket (Linux).
+priv const SIOCGSTAMPNS: u64 = 0x8907u64
+
+/// A non-blocking, close-on-exec ICMP datagram socket, or -1 when the system refuses one.
+priv fn open_icmp() -> i32 needs { std.os.Libc } {
+    let kind = std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK
+    let raw: i32 = try {
+        std.os.Libc.socket(std.os.AF_INET, kind, 1i32)?
+    } catch {
+        std.os.Errno { .. } => -1i32,
+    }
+    if raw < 0i32 { return raw }
+    if std.os.target() is .MacOs {
+        // macOS takes neither flag in `socket`, so both are set here.
+        try {
+            let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            let flags = std.os.Libc.fcntl(raw, std.os.F_GETFL, 0i32)?
+            let _ = std.os.Libc.fcntl(raw, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+        } catch {
+            std.os.Errno { .. } => {
+                close_raw(raw)
+                return -1i32
+            }
+        }
+    }
+    // The first request turns on arrival stamps for the packets that follow.
+    let _ = arrival_stamp_ns(raw)
+    raw
+}
+
+/// The wall-clock time the kernel received the last datagram, or 0 when it does not say.
+priv fn arrival_stamp_ns(raw: i32) -> u64 needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return 0u64 }
+    let value: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    try {
+        let _ = std.os.Libc.ioctl(raw, SIOCGSTAMPNS, mut value)?
+        value.load_u64_le(0u64).saturating_mul(1_000_000_000u64).saturating_add(value.load_u64_le(8u64))
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+}
+
+/// The time from sending to arrival, given the time from sending to reading (`read_ns`), the
+/// wall clock at the read and the kernel's arrival stamp. A missing stamp, or one that a clock
+/// change made impossible, leaves `read_ns`.
+pub fn arrival_ns(read_ns: u64, wall_now_ns: u64, stamp_ns: u64) -> u64 {
+    if stamp_ns == 0u64 || stamp_ns > wall_now_ns || wall_now_ns - stamp_ns > read_ns { return read_ns }
+    read_ns - (wall_now_ns - stamp_ns)
+}
+
+priv fn close_raw(raw: i32) needs { std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(raw))
+}
+
+/// Sends one echo request. Returns "" or why it could not be sent.
+priv fn send_echo(raw: i32, ip: [u8; 4], identifier: u16, sequence: u16) -> str needs { std.os.Libc } {
+    let packet = echo_request(identifier, sequence)
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(ip), 0u16)
+    let fd = std.os.from_raw(raw)
+    let failure: str = try {
+        let _ = std.os.send_to(fd, addr, packet.view_of())?
+        ""
+    } catch {
+        std.os.Errno { code } => {
+            let why = std.sys.io_of(code, "")
+            "$why"
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    failure
+}
+
+priv fn readable(raw: i32, wait_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(raw, std.os.POLLIN)
+    try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), wait_ms)? > 0i32
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// What one read of an ICMP socket found.
+pub enum Received {
+    /// This request's reply.
+    Reply,
+    /// A packet that is not the reply, to be read past.
+    Stray,
+    /// Nothing more has arrived.
+    Empty,
+    Failed(str),
+}
+
+/// What a failed read means: no packet yet, a stray one, or a failure of this endpoint.
+pub fn receive_error(code: i32) -> Received {
+    if code == std.os.EAGAIN { return .Empty }
+    if code == std.os.EMSGSIZE || code == std.os.EAFNOSUPPORT { return .Stray }
+    let why = std.sys.io_of(code, "")
+    .Failed("$why")
+}
+
+/// Reads one datagram.
+priv fn receive(job: IcmpJob, identifier: u16) -> Received needs { std.os.Libc } {
+    let fd = std.os.from_raw(job.raw)
+    let into = std.bytes.Bytes.new()
+    let answer: Received = try {
+        let info = std.os.recv_from_into(fd, mut into, 2048u64)?
+        let from_host = match info.addr {
+            .V4 { ip, .. } => ip.bits() == std.sys.Ipv4Addr.from_octets(job.ip).bits()
+            _ => false
+        }
+        // macOS hands over the IPv4 header and keeps the identifier; Linux does neither.
+        let mac = std.os.target() is .MacOs
+        let expected: Option<u16> = if mac { .Some(identifier) } else { .None }
+        if from_host && is_reply(into.view_of(), expected, job.sequence, mac) { .Reply } else { .Stray }
+    } catch {
+        std.os.Errno { code } => receive_error(code),
+    }
+    let _ = std.os.into_raw(move fd)
+    answer
+}
+
+priv fn spawn_ping(host: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ping")
+    cmd.args.push("-n")
+    cmd.args.push("-c")
+    cmd.args.push("1")
+    // The wait for a reply is -W in seconds on Linux (iputils, BusyBox) and -t on macOS.
+    cmd.args.push(if std.os.target() is .MacOs { "-t" } else { "-W" })
+    cmd.args.push("2")
+    cmd.args.push(host.clone())
+    let env: Vec<str> = Vec.new()
+    env.push("LC_ALL=C")
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    })?
+}
+
+/// Reads what has arrived, waiting at most about `wait_ms`. Returns the outcome once the
+/// check is over; the caller then hands the round to [[end_round]].
+pub fn poll_round(mut round: Round, wait_ms: u64) -> Option<Outcome> needs { std.os.Libc, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    loop {
+        sweep_icmp(mut round)
+        sweep_pings(mut round)
+        let waiting = !round.icmp.is_empty() || pinging(round)
+        if round.best_ms is .Some(_) || !waiting {
+            return .Some(settle(round.best_ms, round.best_name, round.errors.view_of()))
+        }
+        if std.sys.Clock.now() - began >= wait_ms * 1_000_000u64 { return .None }
+        // A short sleep keeps a reply's measured time within about a quarter of a millisecond.
+        let nap = if round.icmp.is_empty() { 1_000_000i64 } else { 250_000i64 }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+    }
+}
+
+priv fn pinging(round: Round) -> bool {
+    for i in 0..round.pings.len() {
+        if !round.pings[i].done { return true }
+    }
+    false
+}
+
+priv fn reply(mut round: Round, index: u64, ms: f64) {
+    let faster = match round.best_ms { .Some(best) => ms < best, .None => true }
+    if faster {
+        round.best_ms = .Some(ms)
+        round.best_name = round.names[index].clone()
+    }
+}
+
+priv fn sweep_icmp(mut round: Round) needs { std.os.Libc, std.sys.Clock } {
+    let keep: Vec<IcmpJob> = Vec.new()
+    for i in 0..round.icmp.len() {
+        let job = round.icmp[i]
+        let done = false
+        // At most a few stray packets per pass, so a flood cannot hold the caller.
+        for _ in 0..8u64 {
+            if done || !readable(job.raw, 0i32) { break }
+            match receive(job, round.identifier) {
+                .Reply => {
+                    // Timed at arrival, so a caller that was busy drawing adds nothing.
+                    let read_ns = std.sys.Clock.now() - job.sent_ns
+                    let wall = std.time.wall_ns()
+                    let elapsed = arrival_ns(read_ns, if wall > 0i64 { wall.to_u64() } else { 0u64 }, arrival_stamp_ns(job.raw))
+                    reply(mut round, job.index, elapsed.to_f64() / 1_000_000.0)
+                    done = true
+                }
+                .Failed(why) => {
+                    let name = round.names[job.index].clone()
+                    round.errors[job.index] = "$name: $why"
+                    done = true
+                }
+                .Empty => break
+                .Stray => ()
+            }
+        }
+        if !done && std.sys.Clock.now() - job.sent_ns >= PROBE_TIMEOUT_NS {
+            round.errors[job.index] = timed_out_text(round.names[job.index])
+            done = true
+        }
+        if done { close_raw(job.raw) } else { keep.push(job) }
+    }
+    round.icmp = move keep
+}
+
+/// Looks at each `ping` in place: it stays in the round, marked done, until [[end_round]].
+priv fn sweep_pings(mut round: Round) needs { std.sys.Clock } {
+    for i in 0..round.pings.len() {
+        if round.pings[i].done { continue }
+        let index = round.pings[i].index
+        let name = round.names[index].clone()
+        let elapsed = std.sys.Clock.now() - round.pings[i].sent_ns
+        try {
+            if std.sys.IoChild.wait_within(mut round.pings[i].child, 0u64)? is .Some(exit) {
+                round.pings[i].done = true
+                let out = read_all(mut round.pings[i].child, false)?
+                match exit {
+                    .Code { code: 0u8 } => reply(mut round, index, reply_time(out) ?? (elapsed.to_f64() / 1_000_000.0))
+                    // 1 is "no reply"; anything else is an error the command explains.
+                    .Code { code: 1u8 } => round.errors[index] = timed_out_text(name)
+                    _ => {
+                        let text = read_all(mut round.pings[i].child, true)?
+                        let why = std.text.trim(text)
+                        round.errors[index] = "$name: $why"
+                    }
+                }
+            } else if elapsed >= PROBE_TIMEOUT_NS + 500_000_000u64 {
+                round.pings[i].done = true
+                round.errors[index] = timed_out_text(name)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                round.pings[i].done = true
+                round.errors[index] = "$name: $kind"
+            }
+        }
+    }
+}
+
+/// Everything a finished child wrote, up to 4 KiB.
+priv fn read_all(mut child: std.sys.IoChild, errors: bool) -> str fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.new()
+    for _ in 0..16u64 {
+        let n = if errors { std.sys.IoChild.read_stderr_some(mut child, mut into)? } else { std.sys.IoChild.read_stdout_some(mut child, mut into)? }
+        if n == 0u64 || into.len() > 4096u64 { break }
+    }
+    std.text.from_utf8_lossy(into.view_of())
+}
+
+/// Stops whatever is still in flight and lets the round go. Every round ends here.
+pub fn end_round(move round: Round) needs { std.os.Libc, std.sys.Process } {
+    for i in 0..round.icmp.len() { close_raw(round.icmp[i].raw) }
+    let Round { at_ms: _, identifier: _, names: _, errors: _, icmp: _, pings, best_ms: _, best_name: _, used: _ } = move round
+    std.Vec.drain_with(move pings, |move job: PingJob| {
+        let PingJob { child, index: _, sent_ns: _, done: _ } = move job
+        std.sys.IoChild.abort(move child)
+    })
+}

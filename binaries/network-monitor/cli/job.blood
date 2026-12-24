@@ -1,0 +1,173 @@
+/// `--job`: one Contract 1 JSON request on stdin, one JSON response on stdout.
+namespace network_monitor.cli
+
+priv const MAX_REQUEST: u64 = 65536u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Target")
+    target: str = "automatic"
+    @std.Json(rename: "Method")
+    method: str = "auto"
+    @std.Json(rename: "Count")
+    count: Option<u64> = .None
+    @std.Json(rename: "Interval")
+    interval: Option<u64> = .None
+    @std.Json(rename: "LogPath")
+    log_path: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SampleBody {
+    @std.Json(rename: "Time")
+    time: str
+    @std.Json(rename: "Success")
+    success: bool
+    @std.Json(rename: "LatencyMs")
+    latency_ms: Option<f64> = .None
+    @std.Json(rename: "Detail")
+    detail: str
+}
+
+@derive(std.Json)
+priv struct OkResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Samples")
+    samples: Vec<SampleBody>
+    @std.Json(rename: "Events")
+    events: Vec<str>
+    @std.Json(rename: "Average")
+    average: Option<f64> = .None
+    @std.Json(rename: "Availability")
+    availability: Option<f64> = .None
+    @std.Json(rename: "Disconnects")
+    disconnects: u64
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailedResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Error")
+    error: ErrorBody
+}
+
+priv fn run_job() -> u8 needs { network_monitor.core.Pinger, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return failed(EXIT_USAGE, "bad-request", "The request could not be read"),
+    }
+    answer_request(raw.view_of())
+}
+
+pub fn answer_request(raw: [u8]) -> u8 needs { network_monitor.core.Pinger, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let number = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if number != "${network_monitor.CONTRACT}" {
+            return failed(EXIT_USAGE, "unsupported-contract", "This program speaks contract ${network_monitor.CONTRACT}")
+        }
+    } catch {
+        std.json.Bad { .. } => return failed(EXIT_USAGE, "bad-request", "The request is not a JSON object"),
+        std.NotFound { .. } => return failed(EXIT_USAGE, "bad-request", "The request has no Contract"),
+    }
+    let req: Request = try { std.json.decode_bytes<Request>(raw)? } catch {
+        std.json.Bad { .. } => return failed(EXIT_USAGE, "bad-request", "The request has a missing, unknown or mistyped field"),
+    }
+    let target = match network_monitor.core.parse_target(req.target) {
+        .Some(t) => t
+        .None => return failed(EXIT_USAGE, "bad-request", "Unknown Target")
+    }
+    let method = match network_monitor.core.parse_method(req.method) {
+        .Some(m) => m
+        .None => return failed(EXIT_USAGE, "bad-request", "Unknown Method")
+    }
+    if req.action == "Probe" {
+        if !(req.count is .None) || !(req.interval is .None) || !(req.log_path is .None) {
+            return failed(EXIT_USAGE, "bad-request", "Probe takes only Target and Method")
+        }
+        let result = network_monitor.core.Pinger.check(target, method, 1u16)
+        let history = network_monitor.core.History {}
+        network_monitor.core.add_sample(mut history, result.at_ms, result.latency_ms)
+        let results: Vec<network_monitor.core.ProbeResult> = Vec.new()
+        results.push(move result)
+        return answer("Probe", results, history)
+    }
+    if req.action != "Run" { return failed(EXIT_USAGE, "bad-request", "Unknown Action") }
+    let count = req.count ?? DEFAULT_COUNT
+    if count < 1u64 || count > MAX_COUNT { return failed(EXIT_USAGE, "bad-request", "Count must be in 1..=10000") }
+    let interval = match req.interval {
+        .None => network_monitor.core.DEFAULT_INTERVAL
+        .Some(secs) => match network_monitor.core.interval_index(secs) {
+            .Some(i) => i
+            .None => return failed(EXIT_USAGE, "bad-request", "Interval must be 1, 2, 5, 10 or 30")
+        }
+    }
+    let log: Option<str> = match req.log_path {
+        .Some(p) => {
+            if p.len == 0u64 { return failed(EXIT_USAGE, "bad-request", "LogPath is empty") }
+            for i in 0..p.len {
+                if p.byte(i) == '\0' { return failed(EXIT_USAGE, "bad-request", "LogPath contains a NUL byte") }
+            }
+            .Some(p.clone())
+        }
+        .None => .None
+    }
+    let report = network_monitor.core.monitor_run(network_monitor.core.RunOptions { target, method, interval, count, log })
+    if !(report.log_error is .None) { return failed(EXIT_FAILED, "write-failed", "Could not write the log") }
+    answer("Run", report.results, report.history)
+}
+
+priv fn answer(action: str, results: Vec<network_monitor.core.ProbeResult>, history: network_monitor.core.History) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let samples: Vec<SampleBody> = Vec.new()
+    for i in 0..results.len() {
+        let r = results[i]
+        samples.push(SampleBody {
+            time: network_monitor.core.time_text(r.at_ms, network_monitor.core.local_offset(r.at_ms))
+            success: r.success
+            latency_ms: r.latency_ms
+            detail: r.detail.clone()
+        })
+    }
+    let totals = network_monitor.core.summary(history, .Session, network_monitor.core.now_ms())
+    let json = std.json.encode<OkResp>(OkResp {
+        contract: network_monitor.CONTRACT
+        ok: true
+        action: action.clone()
+        samples
+        events: event_lines(history)
+        average: totals.average_ms
+        availability: totals.availability
+        disconnects: network_monitor.core.disconnects(history)
+    })
+    write_out("$json\n")
+}
+
+priv fn failed(code: u8, error_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let json = std.json.encode<FailedResp>(FailedResp {
+        contract: network_monitor.CONTRACT
+        ok: false
+        error: ErrorBody { code: error_code.clone(), message: message.clone() }
+    })
+    let _ = write_out("$json\n")
+    code
+}

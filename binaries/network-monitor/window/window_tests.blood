@@ -1,0 +1,177 @@
+/// The window's state without a window: fake clock, in-memory files.
+namespace network_monitor.window
+
+priv fn answered(at_ms: i64, latency: Option<f64>) -> network_monitor.core.ProbeResult {
+    network_monitor.core.ProbeResult { at_ms, success: !(latency is .None), latency_ms: latency }
+}
+
+priv fn step(mut s: State, latency: Option<f64>, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    // Jump to the planned check, then record its answer.
+    if s.monitor.phase is .Waiting { at_ns, confirming: _ } {
+        let now = std.sys.Clock.now()
+        if at_ns > now { std.sys.Clock.sleep(std.time.nanos(at_ns - now)) }
+    }
+    assert network_monitor.core.take_due(mut s.monitor, std.sys.Clock.now())
+    record(mut s, answered(network_monitor.core.now_ms(), latency), path)
+}
+
+test "chart height and rows follow the window" {
+    assert chart_height(540.0) == 90.0
+    assert chart_height(680.0) == 160.0
+    assert visible_rows(680.0) == 8u64
+    assert visible_rows(540.0) == 4u64
+}
+
+test "results fill the cards, the event list and the log, and Clear log empties them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        try {
+            let path = "/logs/NetworkMonitor.log"
+            let s = State {}
+            apply_pure(mut s, .StartPause)
+            assert network_monitor.core.running(s.monitor)
+            step(mut s, .Some(12.0), path)
+            assert s.current == "12 ms" && s.average == "12 ms" && s.availability == "100.0%"
+            assert s.rows.len() == 1u64 && s.rows[0u64].connected
+            // The first failure only schedules the repeat.
+            step(mut s, .None, path)
+            assert s.rows.len() == 1u64 && s.current == "-"
+            step(mut s, .None, path)
+            assert s.rows.len() == 2u64 && s.disconnects == 1u64
+            assert !s.rows[0u64].connected
+            assert s.chart is .Some(c) && c.points.len() == 3u64
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains(" - Connected.\n") && text.contains(" - Disconnected.\n")
+            assert clipboard_text(s).contains(" - Connected.")
+
+            clear_log(mut s, path)
+            assert s.rows.len() == 0u64 && s.disconnects == 0u64 && !s.message_is_error
+            assert std.sys.Fs.read_text(path)? == ""
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "start, pause, target, interval, range and theme" {
+    provide { std.sys.Clock.Test } {
+        let s = State {}
+        apply_pure(mut s, .StartPause)
+        apply_pure(mut s, .StartPause)
+        assert !network_monitor.core.running(s.monitor)
+        assert s.monitor.history.status == .Paused
+        apply_pure(mut s, .SetTarget { index: 3u64 })
+        assert s.monitor.target == .Quad9
+        apply_pure(mut s, .SetInterval { index: 4u64 })
+        assert s.monitor.interval == 4u64
+        apply_pure(mut s, .SetInterval { index: 9u64 })
+        assert s.monitor.interval == 4u64
+        apply_pure(mut s, .SetRange { index: 4u64 })
+        assert s.range == .Session
+        apply_pure(mut s, .ToggleTheme { mode: .Light })
+        assert s.theme is .Light
+        apply_pure(mut s, .Scroll { delta: 5i64 })
+        assert s.scroll == 0u64
+    }
+}
+
+test "a failed check says why, and a paused monitor says Paused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/logs/NetworkMonitor.log"
+        let s = State {}
+        apply_pure(mut s, .StartPause)
+        step(mut s, .Some(12.0), path)
+        assert shown_status(s) == .Connected
+        assert network_monitor.core.take_due(mut s.monitor, std.sys.Clock.now() + 10_000_000_000u64)
+        let lost = network_monitor.core.ProbeResult { at_ms: network_monitor.core.now_ms(), success: false, detail: "Quad9 timed out." }
+        record(mut s, lost, path)
+        let (why, is_error) = bottom_line(s)
+        assert why == "Quad9 timed out." && is_error
+        // A message from a button is not hidden by it.
+        s.message = "Log cleared."
+        let (said, said_error) = bottom_line(s)
+        assert said == "Log cleared." && !said_error
+        clear_message(mut s)
+        step(mut s, .Some(9.0), path)
+        let (after, _) = bottom_line(s)
+        assert after == ""
+        apply_pure(mut s, .StartPause)
+        assert shown_status(s) == .Paused
+        apply_pure(mut s, .StartPause)
+        assert shown_status(s) == .Connected
+    }
+}
+
+test "failure reasons are short enough for the smallest window" {
+    assert short_reason("Cloudflare: ping: connect: Network is unreachable; Quad9: ping: connect: Network is unreachable") == "Network is unreachable"
+    assert short_reason("Cloudflare timed out.; Quad9: ping: connect: Network is unreachable") == "Cloudflare timed out.; Quad9: Network is unreachable"
+    assert short_reason("Cloudflare timed out.; Google DNS timed out.; Quad9 timed out.") == "Cloudflare timed out.; Google DNS timed out.; Quad9 timed out."
+    assert short_reason("Quad9: ping: connect: Network is unreachable") == "Quad9: Network is unreachable"
+    assert short_reason("No endpoint responded.") == "No endpoint responded."
+}
+
+test "the chart draws replies in one colour and failures in another" {
+    let points: Vec<network_monitor.core.Point> = Vec.new()
+    points.push(network_monitor.core.Point { x: 0.0, y: 1.0, ok: true })
+    points.push(network_monitor.core.Point { x: 1.0, y: 0.0, ok: false })
+    let img = chart_image(network_monitor.core.Chart { start_ms: 0i64, end_ms: 1000i64, max_ms: 50.0, points }, 100u32, 50u32, .Dark)
+    assert img.pixels.len() == 100u64 * 50u64 * 4u64
+    // Bottom left is a reply (Blood crimson), bottom right a failure (amber).
+    let left = 49u64 * 100u64 * 4u64
+    let right = left + 99u64 * 4u64
+    assert img.pixels[left] == 0xdcu8 && img.pixels[left + 2u64] == 0x3au8
+    assert img.pixels[right] == 0xe0u8 && img.pixels[right + 2u64] == 0x57u8
+}
+
+priv fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .CopyAll => { s.message = "copy" }
+        .ClearLog => { s.message = "clear" }
+        .OpenLog => { s.message = "open" }
+        _ => { provide { std.sys.Clock.Test } { apply_pure(mut s, msg) } }
+    }
+    cmds
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut s, ui.Input.Down { x, y }, draw_window, on_msg)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw_window, on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_window)
+}
+
+test "every button answers a click and the wheel scrolls the events" {
+    let s = State { viewport_w: 1280.0, viewport_h: 800.0 }
+    for i in 0..30u64 { s.rows.push(EventRow { time: "row $i", connected: true }) }
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_window)
+
+    w.input_with(mut s, ui.Input.Wheel { x: 300.0, y: 560.0, dy: 24.0 }, draw_window, on_msg)
+    assert s.scroll == 3u64
+
+    let root = ui.key("root")
+    let body = root.child("body")
+    let events = body.child("events_head")
+    let themes = root.child("title_strip").child("theme_tabs")
+    click(mut w, mut s, mut sh, events.child("copy"))
+    assert s.message == "copy"
+    click(mut w, mut s, mut sh, root.child("interval_row").child("every_2").child("btn"))
+    assert s.monitor.interval == 2u64
+    click(mut w, mut s, mut sh, root.child("target_row").child("target_3").child("btn"))
+    assert s.monitor.target == .Quad9
+    click(mut w, mut s, mut sh, body.child("history_head").child("range_1").child("btn"))
+    assert s.range == .Last15
+    click(mut w, mut s, mut sh, events.child("clear"))
+    assert s.message == "clear"
+    click(mut w, mut s, mut sh, events.child("open"))
+    assert s.message == "open"
+    click(mut w, mut s, mut sh, themes.child("light").child("btn"))
+    assert s.theme is .Light
+    click(mut w, mut s, mut sh, themes.child("dark").child("btn"))
+    assert s.theme is .Dark
+    click(mut w, mut s, mut sh, root.child("target_row").child("start_pause"))
+    assert network_monitor.core.running(s.monitor)
+    click(mut w, mut s, mut sh, root.child("target_row").child("start_pause"))
+    assert !network_monitor.core.running(s.monitor)
+}

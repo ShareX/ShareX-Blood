@@ -1,0 +1,326 @@
+/// Ported from ShareX-Canary `network_monitor.rs` and `sys/unix.rs` tests (commit
+/// 08df9b4ce8c361e8b35231beebb5124737eaf144); each test carries the Canary test's name.
+/// No sockets, no internet, no real clock.
+namespace network_monitor.core
+
+/// 2026-11-23 09:00:00 UTC in milliseconds.
+pub const T0_MS: i64 = 1_795_424_400_000i64
+
+priv fn at(seconds: i64) -> i64 { T0_MS + seconds * 1000i64 }
+
+priv fn result(seconds: i64, latency_ms: Option<f64>) -> ProbeResult {
+    ProbeResult { at_ms: at(seconds), success: !(latency_ms is .None), latency_ms }
+}
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/network-monitor/$name")?
+}
+
+/// One check through the monitor, with its repeat when the monitor asks for one.
+priv fn check(mut m: Monitor, first: ProbeResult, retry: ProbeResult) -> Option<Event> {
+    let now = match m.phase { .Waiting { at_ns, confirming: _ } => at_ns, _ => 0u64 }
+    assert take_due(mut m, now)
+    let event = finish(mut m, first, now)
+    if m.phase is .Waiting { at_ns, confirming } && confirming {
+        assert at_ns == now + CONFIRM_DELAY_NS
+        assert !take_due(mut m, at_ns - 1u64)
+        assert take_due(mut m, at_ns)
+        return finish(mut m, retry, at_ns)
+    }
+    event
+}
+
+test "records_a_change_of_connection_once" {
+    let m = Monitor {}
+    start(mut m, 0u64)
+    assert m.history.status == .Checking
+    let first = check(mut m, result(0i64, .Some(12.0)), result(1i64, .None))
+    assert first is .Some(e) && e.connected && e.at_ms == at(0i64)
+    assert m.history.status == .Connected
+    assert check(mut m, result(2i64, .Some(14.0)), result(3i64, .None)) is .None
+
+    // A failure followed by a reply on the repeat is not a disconnect, but both are samples.
+    assert check(mut m, result(4i64, .None), result(5i64, .Some(20.0))) is .None
+    assert sample_count(m.history) == 4u64
+    assert disconnects(m.history) == 0u64
+
+    let lost = check(mut m, result(6i64, .None), result(7i64, .None))
+    assert lost is .Some(e2) && !e2.connected && e2.at_ms == at(7i64)
+    assert m.history.status == .Disconnected
+    // While down, a failure is not repeated.
+    assert !needs_confirmation(m.history, false)
+    assert check(mut m, result(8i64, .None), result(9i64, .Some(1.0))) is .None
+    assert disconnects(m.history) == 1u64
+    assert current_latency(m.history) is .None
+
+    let back = check(mut m, result(10i64, .Some(9.0)), result(11i64, .None))
+    assert back is .Some(e3) && e3.connected
+    assert m.history.events.len() == 3u64
+    assert m.history.events[0u64].connected && !m.history.events[1u64].connected
+    assert current_latency(m.history) is .Some(ms) && ms == 9.0
+}
+
+test "pause_shows_paused_only_before_the_first_result" {
+    let h = History {}
+    pause(mut h)
+    assert h.status == .Paused
+    let _ = apply(mut h, at(0i64), false)
+    pause(mut h)
+    assert h.status == .Disconnected
+}
+
+test "keeps_the_newest_thousand_events_and_a_day_of_samples" {
+    let h = History {}
+    for i in 0..1005i64 {
+        let _ = apply(mut h, at(i), i % 2i64 == 0i64)
+    }
+    assert h.events.len() == 1000u64
+    assert h.events[0u64].at_ms == at(1004i64)
+
+    let s = History {}
+    add_sample(mut s, at(0i64), .Some(1.0))
+    add_sample(mut s, at(60i64), .Some(1.0))
+    add_sample(mut s, at(24i64 * 3600i64 + 30i64), .Some(1.0))
+    assert sample_count(s) == 2u64
+    assert s.samples[s.first].at_ms == at(60i64)
+}
+
+test "summarises_the_selected_range" {
+    let h = History {}
+    let empty = summary(h, .Session, at(0i64))
+    assert empty.average_ms is .None && empty.availability is .None
+    add_sample(mut h, at(0i64), .Some(100.0))
+    add_sample(mut h, at(400i64), .Some(10.0))
+    add_sample(mut h, at(410i64), .None)
+    add_sample(mut h, at(420i64), .Some(20.0))
+    let all = summary(h, .Session, at(420i64))
+    assert all.average_ms is .Some(a) && a == 130.0 / 3.0
+    assert all.availability is .Some(p) && p == 75.0
+    // The first sample is more than 5 minutes old.
+    let last = summary(h, .Last5, at(420i64))
+    assert last.average_ms is .Some(b) && b == 15.0
+    assert last.availability is .Some(q) && std.f64.round(q * 100.0) == 6667.0
+
+    let down = History {}
+    add_sample(mut down, at(0i64), .None)
+    let only = summary(down, .Session, at(0i64))
+    assert only.average_ms is .None
+    assert only.availability is .Some(z) && z == 0.0
+}
+
+test "lays_out_the_chart" {
+    let h = History {}
+    assert chart(h, .Last5, at(0i64)) is .None
+    add_sample(mut h, at(0i64), .Some(30.0))
+    let one = chart(h, .Session, at(0i64))
+    assert one is .Some(c) && c.start_ms == at(-60i64) && c.max_ms == 50.0 && c.points.len() == 1u64 && c.points[0u64].x == 1.0 && c.points[0u64].y == 0.6 && c.points[0u64].ok
+
+    add_sample(mut h, at(60i64), .Some(51.0))
+    add_sample(mut h, at(120i64), .None)
+    let three = chart(h, .Session, at(120i64))
+    assert three is .Some(d) && d.start_ms == at(0i64) && d.end_ms == at(120i64) && d.max_ms == 75.0
+    assert three is .Some(e) && e.points[1u64].x == 0.5 && e.points[1u64].y == 51.0 / 75.0 && e.points[1u64].ok
+    assert three is .Some(f) && f.points[2u64].x == 1.0 && f.points[2u64].y == 0.0 && !f.points[2u64].ok
+
+    // Samples after now are left out.
+    let five = chart(h, .Last5, at(60i64))
+    assert five is .Some(g) && g.start_ms == at(-240i64) && g.points.len() == 2u64 && g.points[0u64].x == 0.8
+}
+
+test "picks_the_fastest_reply" {
+    let none: [str; 3] = ["", "", ""]
+    let fast = settle(.Some(8.0), "Google DNS", none)
+    assert fast.success && fast.detail == "Google DNS"
+    let errors: [str; 3] = ["Cloudflare timed out.", "Google DNS: unreachable", "Quad9 timed out."]
+    let lost = settle(.None, "", errors)
+    assert !lost.success && lost.latency_ms is .None
+    assert lost.detail == "Cloudflare timed out.; Google DNS: unreachable; Quad9 timed out."
+    let nothing: [str; 0] = []
+    assert settle(.None, "", nothing).detail == "No endpoint responded."
+    assert timed_out_text("Quad9") == "Quad9 timed out."
+}
+
+test "writes_and_clears_the_log" {
+    let expected: str = provide { std.sys.SystemFs } {
+        fixture("log.txt")?
+    }
+    assert expected.len > 0u64
+    provide { std.sys.MemFs } {
+        try {
+            let path = "/data/sharex-canary/Logs/NetworkMonitor.log"
+            append_event(path, Event { at_ms: at(0i64), connected: true }, 0i64)?
+            append_event(path, Event { at_ms: at(65i64), connected: false }, 0i64)?
+            assert std.sys.Fs.read_text(path)? == expected
+            ensure_log(path)?
+            assert std.sys.Fs.read_text(path)? == expected
+            clear_log(path)?
+            assert std.sys.Fs.read_text(path)? == ""
+            ensure_log(path)?
+            assert std.sys.Fs.read_text(path)? == ""
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "copies_the_events_oldest_first" {
+    let expected: str = provide { std.sys.SystemFs } {
+        fixture("copy.txt")?
+    }
+    assert expected.len > 0u64
+    let h = History {}
+    let _ = apply(mut h, at(0i64), true)
+    let _ = apply(mut h, at(5i64), false)
+    let offsets: [i64; 2] = [0i64, 0i64]
+    assert copy_text(h.events.view_of(), offsets) == expected
+    clear_events(mut h)
+    assert h.events.len() == 0u64 && h.connected is .Some(false)
+}
+
+test "reads_the_reply_time" {
+    let text: str = provide { std.sys.SystemFs } {
+        fixture("ping_replies.txt")?
+    }
+    assert text.len > 0u64
+    let seen = 0u64
+    for line in text.split("\n") {
+        if seen == 0u64 { assert reply_time(line) is .Some(a) && a == 12.3 }
+        if seen == 1u64 { assert reply_time(line) is .Some(b) && b == 1.0 }
+        if seen == 2u64 { assert reply_time(line) is .None }
+        seen += 1u64
+    }
+    assert seen >= 3u64
+}
+
+test "echo request and checksum, RFC 1071" {
+    let packet = echo_request(0x1234u16, 7u16)
+    assert packet.len() == 40u64
+    assert packet[0u64] == 8u8 && packet[1u64] == 0u8
+    assert packet[4u64] == 0x12u8 && packet[5u64] == 0x34u8 && packet[6u64] == 0u8 && packet[7u64] == 7u8
+    assert checksum(packet.view_of()) == 0u16
+    let words: [u8; 8] = [0x00u8, 0x01u8, 0xF2u8, 0x03u8, 0xF4u8, 0xF5u8, 0xF6u8, 0xF7u8]
+    assert checksum(words) == 0x220Du16
+    // A reply is the same packet with type 0.
+    packet[0u64] = 0u8
+    assert is_reply(packet.view_of(), .None, 7u16, false)
+    assert is_reply(packet.view_of(), .Some(0x1234u16), 7u16, false)
+    assert !is_reply(packet.view_of(), .None, 8u16, false)
+    packet[0u64] = 8u8
+    assert !is_reply(packet.view_of(), .None, 7u16, false)
+}
+
+/// An echo reply, behind a 20-byte IPv4 header when `header` is set.
+priv fn reply_packet(header: bool) -> Vec<u8> {
+    let echo = echo_request(0x1234u16, 7u16)
+    echo[0u64] = 0u8
+    let out: Vec<u8> = Vec.new()
+    if header {
+        for _ in 0..20u64 { out.push(0u8) }
+        out[0u64] = 0x45u8
+        out[9u64] = 1u8
+    }
+    for i in 0..echo.len() { out.push(echo[i]) }
+    out
+}
+
+test "an ICMP reply must match exactly" {
+    let bare = reply_packet(false)
+    let full = reply_packet(true)
+    assert is_reply(full.view_of(), .Some(0x1234u16), 7u16, true)
+    // A header is stripped only where one is expected.
+    assert !is_reply(full.view_of(), .None, 7u16, false)
+    assert !is_reply(bare.view_of(), .None, 7u16, true)
+    assert !is_reply(full.view_of(), .Some(0x1235u16), 7u16, true)
+
+    full[0u64] = 0x44u8
+    assert !is_reply(full.view_of(), .None, 7u16, true)
+    full[0u64] = 0x4fu8
+    assert !is_reply(full.view_of(), .None, 7u16, true)
+    full[0u64] = 0x45u8
+    full[9u64] = 17u8
+    assert !is_reply(full.view_of(), .None, 7u16, true)
+
+    bare[1u64] = 1u8
+    assert !is_reply(bare.view_of(), .None, 7u16, false)
+    bare[1u64] = 0u8
+    bare.push(0u8)
+    assert !is_reply(bare.view_of(), .None, 7u16, false)
+}
+
+test "a stray or missing packet does not fail the check" {
+    assert receive_error(std.os.EAGAIN) is .Empty
+    assert receive_error(std.os.EMSGSIZE) is .Stray
+    assert receive_error(std.os.EAFNOSUPPORT) is .Stray
+    assert receive_error(std.os.ECONNREFUSED) is .Failed(_)
+}
+
+test "a reply is timed at its arrival, not at the read" {
+    assert arrival_ns(17_000_000u64, 1_000_017_000_000u64, 1_000_010_000_000u64) == 10_000_000u64
+    // No stamp, a stamp from the future and one older than the request keep the read time.
+    assert arrival_ns(17u64, 100u64, 0u64) == 17u64
+    assert arrival_ns(17u64, 100u64, 101u64) == 17u64
+    assert arrival_ns(17u64, 100u64, 50u64) == 17u64
+}
+
+test "a result carries the time its check started" {
+    provide { std.sys.Clock.Test, std.os.Libc, std.sys.SystemProcess } {
+        let round = new_round()
+        let started = now_ms()
+        std.sys.Clock.sleep(std.time.nanos(1_500_000_000u64))
+        assert now_ms() == started + 1500i64
+        let result = round_result(round, Outcome { success: false, latency_ms: .None, detail: "late" })
+        assert result.at_ms == started && result.detail == "late"
+        end_round(move round)
+    }
+}
+
+test "a run stops at the first log write error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Silent } {
+            std.sys.Fs.make_dir_all("/logs/a.log")?
+            let report = monitor_run(RunOptions { interval: 2u64, count: 3u64, log: .Some("/logs/a.log") })
+            assert !(report.log_error is .None)
+            // The first disconnect is the first line written: its check and repeat, nothing after.
+            assert report.results.len() == 2u64
+        }
+    }
+}
+
+test "intervals, targets and number text" {
+    assert interval_secs(DEFAULT_INTERVAL) == 2u64
+    let secs: [u64; 5] = [1u64, 2u64, 5u64, 10u64, 30u64]
+    for i in 0..5u64 { assert interval_secs(i) == secs[i] }
+    assert endpoints(.Automatic).len() == 3u64
+    assert endpoints(.Google)[0u64].host == "8.8.8.8"
+    assert PROBE_TIMEOUT_NS == 2_000_000_000u64
+    assert ms_text(.Some(12.5)) == "13 ms"
+    assert ms_text(.None) == "-"
+    assert percent_text(.Some(200.0 / 3.0)) == "66.7%"
+    assert percent_text(.Some(100.0)) == "100.0%"
+}
+
+test "interface counters skip loopback" {
+    let text = "Inter-|   Receive  |  Transmit\n face |bytes packets|bytes packets\n    lo: 500 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n  eth0: 1000 2 0 0 0 0 0 0 2000 3 0 0 0 0 0 0\n wlan0: 24 1 0 0 0 0 0 0 48 1 0 0 0 0 0 0\n"
+    assert parse_counters(text) is .Some(c) && c.received == 1024u64 && c.sent == 2048u64
+    assert parse_counters("nothing") is .None
+    assert rate_text(0u64, 2048u64, 1_000_000_000u64) == "2.0 KB/s"
+    assert rate_text(0u64, 3_145_728u64, 1_000_000_000u64) == "3.0 MB/s"
+}
+
+priv layer Silent: Pinger {
+    fn check(target: Target, method: Method, sequence: u16) -> ProbeResult {
+        ProbeResult { at_ms: T0_MS, success: false, detail: "Cloudflare timed out." }
+    }
+}
+
+test "a run repeats a failed check after one second and spaces the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Silent } {
+            let report = monitor_run(RunOptions { interval: 2u64, count: 3u64 })
+            // Failed check, its repeat, then two more without a repeat while down.
+            assert report.results.len() == 4u64
+            assert report.history.events.len() == 1u64
+            assert std.sys.Clock.now() == 11_000_000_000u64
+        }
+    }
+}

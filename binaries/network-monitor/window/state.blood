@@ -1,0 +1,210 @@
+/// The window's state and the changes that need no window host, so tests drive them directly.
+namespace network_monitor.window
+
+pub const DEFAULT_W: f32 = 960.0
+pub const DEFAULT_H: f32 = 680.0
+pub const MIN_W: f32 = 740.0
+pub const MIN_H: f32 = 540.0
+pub const EVENT_ROW_H: f32 = 20.0
+
+@derive(Copy)
+pub enum Msg {
+    Noop,
+    ToggleTheme { mode: blood_sheet.ThemeMode },
+    Resize { w: f32, h: f32, scale: f32 },
+    StartPause,
+    SetTarget { index: u64 },
+    SetInterval { index: u64 },
+    SetRange { index: u64 },
+    Scroll { delta: i64 },
+    CopyAll,
+    ClearLog,
+    OpenLog,
+    Tick,
+}
+
+/// One line of the event list, formatted once.
+pub struct EventRow {
+    pub time: str,
+    pub connected: bool,
+}
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark,
+    pub viewport_w: f32 = DEFAULT_W,
+    pub viewport_h: f32 = DEFAULT_H,
+    pub scale: f32 = 1.0,
+    pub monitor: network_monitor.core.Monitor = network_monitor.core.Monitor {},
+    pub range: network_monitor.core.TimeRange = .Last5,
+    pub scroll: u64 = 0u64,
+    pub current: str = "-",
+    pub average: str = "-",
+    pub availability: str = "-",
+    pub disconnects: u64 = 0u64,
+    pub rows: Vec<EventRow> = Vec.new(),
+    pub chart: Option<network_monitor.core.Chart> = .None,
+    pub chart_dirty: bool = true,
+    pub tex_id: ui.ImageId = ui.ImageId.none(),
+    pub message: str = "",
+    pub message_is_error: bool = false,
+    /// Why the last check failed; empty after a reply. Shown when there is no other message.
+    pub check_error: str = "",
+    /// Interface traffic, the extra over Canary; empty where it cannot be read.
+    pub traffic: str = "",
+}
+
+/// Height of the latency chart in points for a window `h` tall.
+pub fn chart_height(h: f32) -> f32 {
+    std.num.max<f32>(90.0, std.num.min<f32>(180.0, h - 520.0))
+}
+
+/// Event rows that fit below everything else.
+pub fn visible_rows(h: f32) -> u64 {
+    let room = h - 352.0 - chart_height(h)
+    if room < EVENT_ROW_H { return 1u64 }
+    (room / EVENT_ROW_H).to_u64()
+}
+
+/// Recomputes what the window shows from the history.
+pub fn refresh(mut s: State) needs { std.sys.Clock } {
+    let now = network_monitor.core.now_ms()
+    let totals = network_monitor.core.summary(s.monitor.history, s.range, now)
+    s.current = network_monitor.core.ms_text(network_monitor.core.current_latency(s.monitor.history))
+    s.average = network_monitor.core.ms_text(totals.average_ms)
+    s.availability = network_monitor.core.percent_text(totals.availability)
+    s.disconnects = network_monitor.core.disconnects(s.monitor.history)
+    let rows: Vec<EventRow> = Vec.new()
+    for i in 0..s.monitor.history.events.len() {
+        let e = s.monitor.history.events[i]
+        rows.push(EventRow {
+            time: network_monitor.core.time_text(e.at_ms, network_monitor.core.local_offset(e.at_ms)),
+            connected: e.connected,
+        })
+    }
+    s.rows = move rows
+    s.chart = network_monitor.core.chart(s.monitor.history, s.range, now)
+    s.chart_dirty = true
+    clamp_scroll(mut s)
+}
+
+priv fn clamp_scroll(mut s: State) {
+    let shown = visible_rows(s.viewport_h)
+    let most = if s.rows.len() > shown { s.rows.len() - shown } else { 0u64 }
+    if s.scroll > most { s.scroll = most }
+}
+
+/// Every message that touches only the state and the clock.
+pub fn apply_pure(mut s: State, move msg: Msg) needs { std.sys.Clock } {
+    match move msg {
+        .ToggleTheme { mode } => {
+            s.theme = mode
+            s.chart_dirty = true
+        }
+        .Resize { w, h, scale } => {
+            if w > 0.0 { s.viewport_w = w }
+            if h > 0.0 { s.viewport_h = h }
+            if scale > 0.0 && std.f32.is_finite(scale) { s.scale = scale }
+            s.chart_dirty = true
+            clamp_scroll(mut s)
+        }
+        .StartPause => {
+            s.check_error = ""
+            if network_monitor.core.running(s.monitor) {
+                network_monitor.core.stop(mut s.monitor)
+            } else {
+                network_monitor.core.start(mut s.monitor, std.sys.Clock.now())
+            }
+        }
+        .SetTarget { index } => s.monitor.target = network_monitor.core.target_at(index),
+        .SetInterval { index } => {
+            if index < network_monitor.core.INTERVAL_COUNT { s.monitor.interval = index }
+        }
+        .SetRange { index } => {
+            s.range = network_monitor.core.range_at(index)
+            refresh(mut s)
+        }
+        .Scroll { delta } => {
+            let next = s.scroll.to_i64().saturating_add(delta)
+            s.scroll = if next < 0i64 { 0u64 } else { next.to_u64() }
+            clamp_scroll(mut s)
+        }
+        _ => (),
+    }
+}
+
+/// Takes one finished check: records it, appends a change to the log and refreshes the view.
+pub fn record(mut s: State, result: network_monitor.core.ProbeResult, log_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.check_error = if result.success { "" } else { short_reason(result.detail) }
+    let event = network_monitor.core.finish(mut s.monitor, result, std.sys.Clock.now())
+    if event is .Some(e) {
+        try {
+            network_monitor.core.append_event(log_path, e, network_monitor.core.local_offset(e.at_ms))?
+            clear_message(mut s)
+        } catch {
+            std.sys.IoError { kind, .. } => report_failure(mut s, "Could not write the log: $kind"),
+        }
+    }
+    refresh(mut s)
+}
+
+/// Clear log: empties the file and the event list.
+pub fn clear_log(mut s: State, log_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        network_monitor.core.clear_log(log_path)?
+        network_monitor.core.clear_events(mut s.monitor.history)
+        s.message = "Log cleared."
+        s.message_is_error = false
+    } catch {
+        std.sys.IoError { kind, .. } => report_failure(mut s, "Could not clear the log: $kind"),
+    }
+    refresh(mut s)
+}
+
+/// A failure in a few words, so it fits the smallest window: only the last part of each
+/// target's error, and one reason instead of three when all targets agree.
+pub fn short_reason(detail: str) -> str {
+    let parts = detail.split("; ")
+    let out = ""
+    let first = ""
+    let same = parts.len() > 1u64
+    for i in 0..parts.len() {
+        let bits = parts[i].split(": ")
+        let last = bits[bits.len() - 1u64]
+        if i == 0u64 { first = last.clone() }
+        if bits.len() < 2u64 || last != first { same = false }
+        let sep = if i == 0u64 { "" } else { "; " }
+        let one = if bits.len() < 2u64 { last.clone() } else { "${bits[0u64]}: $last" }
+        out = "$out$sep$one"
+    }
+    if same { first } else { out }
+}
+
+/// The status the window shows. Unlike Canary, a paused monitor never claims a live connection.
+pub fn shown_status(s: State) -> network_monitor.core.Status {
+    if network_monitor.core.running(s.monitor) { s.monitor.history.status } else { .Paused }
+}
+
+/// The bottom line and whether it is an error: a message first, else why the last check failed.
+pub fn bottom_line(s: State) -> (str, bool) {
+    if s.message.len > 0u64 { return (s.message.clone(), s.message_is_error) }
+    (s.check_error.clone(), true)
+}
+
+/// The text Copy all puts on the clipboard.
+pub fn clipboard_text(s: State) -> str needs { std.sys.Clock } {
+    let offsets: Vec<i64> = Vec.new()
+    for i in 0..s.monitor.history.events.len() {
+        offsets.push(network_monitor.core.local_offset(s.monitor.history.events[i].at_ms))
+    }
+    network_monitor.core.copy_text(s.monitor.history.events.view_of(), offsets.view_of())
+}
+
+pub fn report_failure(mut s: State, move why: str) {
+    s.message = why
+    s.message_is_error = true
+}
+
+pub fn clear_message(mut s: State) {
+    s.message = ""
+    s.message_is_error = false
+}

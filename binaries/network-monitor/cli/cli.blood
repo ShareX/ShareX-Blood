@@ -1,0 +1,184 @@
+/// Command line of `network-monitor`: no arguments opens the window.
+/// Contract: `contracts/network-monitor.md`.
+namespace network_monitor.cli
+
+@derive(Copy)
+pub enum Next {
+    Exit { code: u8 }
+    Window,
+}
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_DISCONNECTED: u8 = 3u8
+
+pub const DEFAULT_COUNT: u64 = 5u64
+pub const MAX_COUNT: u64 = 10_000u64
+
+priv const HELP: str = "network-monitor: watches the internet connection\n\nUsage:\n  network-monitor                 Open the window\n  network-monitor --probe         Check once\n  network-monitor --run           Watch for a set number of checks\n  network-monitor --job           Read one JSON request on stdin, answer on stdout\n  network-monitor --version       Print 'network-monitor 0.1.0 contract 1'\n\nOptions for --probe and --run:\n  --target NAME     automatic (default), cloudflare, google or quad9\n  --method NAME     auto (default), icmp or command\n\nOptions for --run:\n  --count N         Checks to make (default 5, range 1..=10000)\n  --interval SECS   1, 2 (default), 5, 10 or 30\n  --log FILE        Add connection changes to this log file\n  -h, --help        Show this help\n\nExit codes: 0 done, 1 failed, 2 bad arguments, 3 --probe found no connection.\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { network_monitor.core.Pinger, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if raw.len() == 0u64 { return .Window }
+    let first = std.text.from_utf8_lossy(raw[0].view_of())
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--version takes no extra arguments") } }
+        return .Exit { code: write_out("network-monitor ${network_monitor.VERSION} contract ${network_monitor.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" { return .Exit { code: write_out(HELP) } }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--job takes its arguments from stdin JSON") } }
+        return .Exit { code: run_job() }
+    }
+    if first == "--probe" { return .Exit { code: command(raw, true) } }
+    if first == "--run" { return .Exit { code: command(raw, false) } }
+    .Exit { code: refuse("unknown option '$first' (try --help)") }
+}
+
+priv fn command(raw: [std.bytes.Bytes], probe: bool) -> u8 needs { network_monitor.core.Pinger, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let options = network_monitor.core.RunOptions {
+        interval: network_monitor.core.DEFAULT_INTERVAL,
+        count: DEFAULT_COUNT,
+    }
+    let i = 1u64
+    while i < raw.len() {
+        let flag = std.text.from_utf8_lossy(raw[i].view_of())
+        if flag == "--help" || flag == "-h" { return write_out(HELP) }
+        let known = flag == "--target" || flag == "--method" || (!probe && (flag == "--count" || flag == "--interval" || flag == "--log"))
+        if !known { return refuse("unknown option '$flag' (try --help)") }
+        if i + 1u64 >= raw.len() { return refuse("$flag requires a value") }
+        let value = std.text.from_utf8_lossy(raw[i + 1u64].view_of())
+        if flag == "--target" {
+            match network_monitor.core.parse_target(value) {
+                .Some(t) => options.target = t
+                .None => return refuse("unknown target '$value'")
+            }
+        } else if flag == "--method" {
+            match network_monitor.core.parse_method(value) {
+                .Some(m) => options.method = m
+                .None => return refuse("unknown method '$value'")
+            }
+        } else if flag == "--count" {
+            match parse_count(value) {
+                .Some(n) => options.count = n
+                .None => return refuse("invalid --count '$value' (expected 1..=10000)")
+            }
+        } else if flag == "--interval" {
+            match parse_interval(value) {
+                .Some(n) => options.interval = n
+                .None => return refuse("invalid --interval '$value' (expected 1, 2, 5, 10 or 30)")
+            }
+        } else {
+            let kept = std.bytes.of_str(value)
+            if value.len == 0u64 || !same_bytes(kept.view_of(), raw[i + 1u64].view_of()) {
+                return refuse("--log requires a UTF-8 file path")
+            }
+            options.log = .Some(value.clone())
+        }
+        i += 2u64
+    }
+    if probe { probe_once(options) } else { watch(options) }
+}
+
+priv fn probe_once(options: network_monitor.core.RunOptions) -> u8 needs { network_monitor.core.Pinger, std.sys.Stdio } {
+    let result = network_monitor.core.Pinger.check(options.target, options.method, 1u16)
+    let line = if result.success {
+        let latency = network_monitor.core.ms_text(result.latency_ms)
+        "Connected. $latency (${result.detail})\n"
+    } else {
+        "Disconnected. ${result.detail}\n"
+    }
+    let wrote = write_out(line)
+    if wrote != 0u8 { return wrote }
+    if result.success { 0u8 } else { EXIT_DISCONNECTED }
+}
+
+priv fn watch(options: network_monitor.core.RunOptions) -> u8 needs { network_monitor.core.Pinger, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let report = network_monitor.core.monitor_run(options)
+    let out = ""
+    for i in 0..report.results.len() {
+        let r = report.results[i]
+        let time = network_monitor.core.time_text(r.at_ms, network_monitor.core.local_offset(r.at_ms))
+        let latency = network_monitor.core.ms_text(r.latency_ms)
+        let word = network_monitor.core.status_word(r.success)
+        out.push("$time  $latency  $word ${r.detail}\n")
+    }
+    out.push("Events:\n")
+    let lines = event_lines(report.history)
+    for i in 0..lines.len() {
+        out.push("${lines[i]}\n")
+    }
+    let totals = network_monitor.core.summary(report.history, .Session, network_monitor.core.now_ms())
+    let average = network_monitor.core.ms_text(totals.average_ms)
+    let availability = network_monitor.core.percent_text(totals.availability)
+    let drops = network_monitor.core.disconnects(report.history)
+    out.push("Average latency: $average\nAvailability: $availability\nDisconnects: $drops\n")
+    let wrote = write_out(out)
+    if report.log_error is .Some(why) {
+        std.sys.Stdio.eprintln("network-monitor: could not write the log: $why")
+        return EXIT_FAILED
+    }
+    wrote
+}
+
+/// Log lines of the events, oldest first.
+pub fn event_lines(h: network_monitor.core.History) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = Vec.new()
+    let i = h.events.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = h.events[i]
+        out.push(network_monitor.core.log_line(e, network_monitor.core.local_offset(e.at_ms)))
+    }
+    out
+}
+
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.len == 0u64 || text.len > 9u64 { return .None }
+    let n = 0u64
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn parse_count(text: str) -> Option<u64> {
+    match parse_number(text) {
+        .Some(n) if n >= 1u64 && n <= MAX_COUNT => .Some(n)
+        _ => .None
+    }
+}
+
+/// Seconds as typed, to the interval index.
+priv fn parse_interval(text: str) -> Option<u64> {
+    match parse_number(text) {
+        .Some(n) => network_monitor.core.interval_index(n)
+        .None => .None
+    }
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("network-monitor: could not write to stdout: $kind")
+            EXIT_FAILED
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("network-monitor: $message")
+    EXIT_USAGE
+}

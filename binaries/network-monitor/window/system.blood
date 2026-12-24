@@ -1,0 +1,112 @@
+/// The window's effects: opening the log and reading the interface counters.
+namespace network_monitor.window
+
+/// An opener that was started and has not yet been seen to fail.
+pub struct Opener {
+    priv child: std.sys.IoChild,
+    priv since_ns: u64,
+}
+
+/// How long an opener is watched for a failure before it is left to run.
+priv const OPENER_WATCH_NS: u64 = 2_000_000_000u64
+priv const NO_OPENER: str = "No program could open the log."
+
+/// Makes sure the log exists and hands it to the desktop's opener, without waiting for it.
+/// Returns "" or why not; [[check_openers]] reports a later failure.
+pub fn open_log(path: str, mut openers: Vec<Opener>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        network_monitor.core.ensure_log(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return "Could not create the log: $kind",
+    }
+    let opener: str = match std.os.target() {
+        .Linux => "xdg-open",
+        .MacOs => "open",
+        _ => return "Opening the log is not supported here.",
+    }
+    let cmd = std.sys.command(opener)
+    cmd.args.push(path.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        openers.push(Opener { child, since_ns: std.sys.Clock.now() })
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "Could not run $opener: $kind",
+    }
+}
+
+/// Looks at each started opener without waiting. Returns "" or that one of them failed.
+pub fn check_openers(mut openers: Vec<Opener>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let why = ""
+    let keep: Vec<Opener> = Vec.new()
+    let now = std.sys.Clock.now()
+    loop {
+        try {
+            let Opener { child, since_ns } = openers.pop()?
+            let finished: bool = try {
+                std.sys.IoChild.wait_within(mut child, 0u64)? is .Some(_)
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if finished {
+                let failed: bool = try {
+                    !(std.sys.IoChild.close_exit(move child)? is .Code { code: 0u8 })
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                if failed { why = NO_OPENER }
+            } else if now - since_ns >= OPENER_WATCH_NS {
+                why = leave_running(move child)
+            } else {
+                keep.push(Opener { child, since_ns })
+            }
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+    loop {
+        try {
+            openers.push(keep.pop()?)
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+    std.Vec.drain_with(move keep, |move o: Opener| {
+        let Opener { child, since_ns: _ } = move o
+        let _ = leave_running(move child)
+    })
+    why
+}
+
+/// The window is closing: leave every opener running.
+pub fn release_openers(move openers: Vec<Opener>) needs { std.sys.Process } {
+    std.Vec.drain_with(move openers, |move o: Opener| {
+        let Opener { child, since_ns: _ } = move o
+        let _ = leave_running(move child)
+    })
+}
+
+priv fn leave_running(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok { .. } => "",
+        .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+            std.sys.IoChild.abort(move leftover)
+            NO_OPENER
+        }
+    }
+}
+
+/// "Traffic on this computer: 1.2 KB/s down, 0.3 KB/s up" from two readings.
+pub fn traffic_text(before: network_monitor.core.Counters, after: network_monitor.core.Counters, elapsed_ns: u64) -> str {
+    let down = network_monitor.core.rate_text(before.received, after.received, elapsed_ns)
+    let up = network_monitor.core.rate_text(before.sent, after.sent, elapsed_ns)
+    "Extra, all interfaces: $down down, $up up"
+}

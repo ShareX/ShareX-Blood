@@ -1,0 +1,247 @@
+/// `ui.app.Runner` loop. A check in flight is polled a few milliseconds at a time, so the
+/// window keeps answering while a reply is slow or never comes.
+namespace network_monitor.window
+
+priv const TITLE: str = "ShareX - Network Monitor"
+priv const TRAFFIC_EVERY_NS: u64 = 1_000_000_000u64
+
+/// What the loop keeps beside the state: the check in flight and the traffic readings.
+priv struct Runtime {
+    state: State,
+    log_path: str,
+    flight: Vec<network_monitor.core.Round> = Vec.new(),
+    openers: Vec<Opener> = Vec.new(),
+    sequence: u16 = 1u16,
+    counters: Option<network_monitor.core.Counters> = .None,
+    counted_ns: u64 = 0u64,
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+    let rt = Runtime { state: State {}, log_path: network_monitor.core.default_log_path() }
+    // ShareX starts monitoring as soon as the window opens.
+    network_monitor.core.start(mut rt.state.monitor, std.sys.Clock.now())
+    let code = event_loop(mut rt)
+    finish(move rt)
+    code
+}
+
+/// The window is gone: end whatever check is still in flight.
+priv fn finish(move rt: Runtime) needs { std.os.Libc, std.sys.Process } {
+    let Runtime { flight, openers, state: _, log_path: _, sequence: _, counters: _, counted_ns: _ } = move rt
+    std.Vec.drain_with(move flight, |move round| network_monitor.core.end_round(move round))
+    release_openers(move openers)
+}
+
+priv fn cancel(mut rt: Runtime) needs { std.os.Libc, std.sys.Process } {
+    loop {
+        try {
+            network_monitor.core.end_round(rt.flight.pop()?)
+        } catch {
+            std.NotFound { .. } => return,
+        }
+    }
+}
+
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    defer {
+        let handle = r.window_handle(ui.app.MAIN)
+        if handle != 0u64 && !rt.state.tex_id.is_none() {
+            let _ = ui.WindowHost.release_image(handle, rt.state.tex_id.raw.to_u64())
+            rt.state.tex_id = ui.ImageId.none()
+        }
+        if !clean { r.abort_turn() }
+    }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_window(rt.state, mut r.sh)
+        // A tick that changes nothing does not redraw (see `.On` below).
+        if rt.flight.len() > 0u64 {
+            r.sh.every("probe", std.time.Duration { ns: probe_every_ns() }, .Tick)
+        } else if rt.openers.len() > 0u64 {
+            r.sh.every("opener", std.time.Duration { ns: 100_000_000i64 }, .Tick)
+        } else if network_monitor.core.running(rt.state.monitor) {
+            // Wake seldom until the next check is close.
+            if rt.state.monitor.phase is .Waiting { at_ns, confirming: _ } && at_ns > std.sys.Clock.now() + 500_000_000u64 {
+                r.sh.every("wait", std.time.Duration { ns: 500_000_000i64 }, .Tick)
+            } else {
+                r.sh.every("due", std.time.Duration { ns: 100_000_000i64 }, .Tick)
+            }
+        } else {
+            r.sh.every("idle", std.time.Duration { ns: 1_000_000_000i64 }, .Tick)
+        }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                std.sys.Stdio.eprintln("network-monitor: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            if info.w != rt.state.viewport_w || info.h != rt.state.viewport_h || info.scale != rt.state.scale {
+                apply_pure(mut rt.state, .Resize { w: info.w, h: info.h, scale: info.scale })
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    sync_chart(mut rt.state, handle)
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(rt.state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    if msg is .Tick && !tick(mut rt) {
+                        // Nothing to show: finish the message without marking the window dirty.
+                        pump = r.end_windowless_on(ui.Cmds.new<Msg>())
+                    } else {
+                        let sink = r.begin_on_any(slot)
+                        handle_msg(mut rt, move msg, handle)
+                        sync_chart(mut rt.state, handle)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(rt.state, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn declare_window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H },
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }),
+        },
+        theme: blood_sheet.host_theme(s.theme),
+        capacity: 4096u64,
+    }
+    sh.window_with(ui.app.MAIN, TITLE, spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h, scale: info.scale })
+}
+
+/// Uploads the chart when the data, size or theme changed.
+priv fn sync_chart(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || !s.chart_dirty { return }
+    match s.chart {
+        .Some(c) => {
+            let w = std.num.max<f32>(100.0, s.viewport_w - 32.0) * s.scale
+            let h = chart_height(s.viewport_h) * s.scale
+            let img = chart_image(c, std.f32.round(w).to_u32(), std.f32.round(h).to_u32(), s.theme)
+            let raw = ui.WindowHost.image(handle, s.tex_id.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            s.tex_id = ui.ImageId { raw: raw.to_u32() }
+        }
+        .None => (),
+    }
+    s.chart_dirty = false
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+    match move msg {
+        // Already run by the loop, which needs to know whether it changed anything.
+        .Tick => (),
+        .StartPause => {
+            apply_pure(mut rt.state, .StartPause)
+            // Pausing drops the check in flight.
+            if !network_monitor.core.running(rt.state.monitor) { cancel(mut rt) }
+        }
+        .CopyAll => {
+            let text = clipboard_text(rt.state)
+            if text.len == 0u64 { return }
+            if ui.engine.host_clipboard_write(handle, text) {
+                rt.state.message = "Copied to clipboard."
+                rt.state.message_is_error = false
+            } else {
+                report_failure(mut rt.state, "Could not copy to the clipboard.")
+            }
+        }
+        .ClearLog => clear_log(mut rt.state, rt.log_path),
+        .OpenLog => {
+            let why = open_log(rt.log_path, mut rt.openers)
+            if why.len > 0u64 { report_failure(mut rt.state, move why) } else { clear_message(mut rt.state) }
+        }
+        other => apply_pure(mut rt.state, move other),
+    }
+}
+
+/// On Linux the kernel stamps each reply, so polling rarely costs no accuracy.
+priv fn probe_every_ns() -> i64 { if std.os.target() is .Linux { 10_000_000i64 } else { 1_000_000i64 } }
+
+/// Moves the check, the traffic reading and the openers along. Returns whether the window
+/// has something new to show.
+priv fn tick(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    let changed = false
+    if rt.flight.len() == 0u64 && network_monitor.core.take_due(mut rt.state.monitor, now) {
+        rt.flight.push(network_monitor.core.start_round(rt.state.monitor.target, .Auto, rt.sequence))
+        rt.sequence = rt.sequence.wrapping_add(3u16)
+        changed = true
+    }
+    if rt.flight.len() > 0u64 {
+        // Without the kernel's stamp, the reply is timed by waiting for it here.
+        let wait_ms = if std.os.target() is .Linux { 0u64 } else { 8u64 }
+        if network_monitor.core.poll_round(mut rt.flight[0u64], wait_ms) is .Some(outcome) {
+            let result = network_monitor.core.round_result(rt.flight[0u64], outcome)
+            cancel(mut rt)
+            record(mut rt.state, result, rt.log_path)
+            changed = true
+        }
+    }
+    let why = check_openers(mut rt.openers)
+    if why.len > 0u64 {
+        report_failure(mut rt.state, move why)
+        changed = true
+    }
+    if rt.counted_ns == 0u64 || now - rt.counted_ns >= TRAFFIC_EVERY_NS {
+        let fresh = network_monitor.core.read_counters()
+        let text = if fresh is .Some(after) && rt.counters is .Some(before) {
+            traffic_text(before, after, now - rt.counted_ns)
+        } else {
+            ""
+        }
+        if text != rt.state.traffic {
+            rt.state.traffic = move text
+            changed = true
+        }
+        rt.counters = fresh
+        rt.counted_ns = now
+    }
+    changed
+}

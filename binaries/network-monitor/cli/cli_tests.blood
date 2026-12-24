@@ -1,0 +1,123 @@
+/// The command line and `--job`, with a fake probe and a fake clock.
+namespace network_monitor.cli
+
+priv fn args_of(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    for i in 0..words.len() {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(words[i])))
+    }
+    out
+}
+
+priv layer Up: network_monitor.core.Pinger {
+    fn check(target: network_monitor.core.Target, method: network_monitor.core.Method, sequence: u16) -> network_monitor.core.ProbeResult {
+        network_monitor.core.ProbeResult { at_ms: 1_795_424_400_000i64, success: true, latency_ms: .Some(12.0), detail: "Quad9" }
+    }
+}
+
+priv layer Down: network_monitor.core.Pinger {
+    fn check(target: network_monitor.core.Target, method: network_monitor.core.Method, sequence: u16) -> network_monitor.core.ProbeResult {
+        network_monitor.core.ProbeResult { at_ms: 1_795_424_400_000i64, success: false, detail: "Quad9 timed out." }
+    }
+}
+
+priv fn code_of(next: Next) -> u8 {
+    match next { .Exit { code } => code, .Window => 99u8 }
+}
+
+priv fn invoke(words: [str]) -> (u8, str, str) needs { network_monitor.core.Pinger } fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let code = code_of(run(args_of(words).view_of()))
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn job(request: str) -> (u8, str) needs { network_monitor.core.Pinger } fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let code = answer_request(std.bytes.of_str(request).view_of())
+        (code, std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+test "version and no arguments" {
+    provide { Up } {
+        let none: [str; 0] = []
+        assert invoke(none)?.0 == 99u8
+        let version: [str; 1] = ["--version"]
+        let (code, out, err) = invoke(version)?
+        assert code == 0u8 && out == "network-monitor 0.1.0 contract 1\n" && err == ""
+    }
+}
+
+test "probe says connected or disconnected" {
+    provide { Up } {
+        let words: [str; 1] = ["--probe"]
+        let (code, out, _) = invoke(words)?
+        assert code == 0u8 && out == "Connected. 12 ms (Quad9)\n"
+        provide { Down } {
+            let (lost, text, _) = invoke(words)?
+            assert lost == EXIT_DISCONNECTED && text == "Disconnected. Quad9 timed out.\n"
+        }
+    }
+}
+
+test "a run prints its checks, events and totals" {
+    provide { Up } {
+        let words: [str; 5] = ["--run", "--count", "2", "--interval", "5"]
+        let (code, out, _) = invoke(words)?
+        assert code == 0u8
+        assert out.contains("Events:\n")
+        assert out.contains(" - Connected.\n")
+        assert out.contains("Average latency: 12 ms\nAvailability: 100.0%\nDisconnects: 0\n")
+    }
+}
+
+test "bad arguments exit 2" {
+    provide { Up } {
+        let unknown: [str; 1] = ["--nope"]
+        assert invoke(unknown)?.0 == EXIT_USAGE
+        let zero: [str; 3] = ["--run", "--count", "0"]
+        assert invoke(zero)?.0 == EXIT_USAGE
+        let odd: [str; 3] = ["--run", "--interval", "3"]
+        assert invoke(odd)?.0 == EXIT_USAGE
+        let target: [str; 3] = ["--probe", "--target", "example"]
+        assert invoke(target)?.0 == EXIT_USAGE
+        let log: [str; 3] = ["--probe", "--log", "a"]
+        assert invoke(log)?.0 == EXIT_USAGE
+        let missing: [str; 2] = ["--run", "--log"]
+        let (code, out, err) = invoke(missing)?
+        assert code == EXIT_USAGE && out == "" && err == "network-monitor: --log requires a value\n"
+    }
+}
+
+test "job answers probe and run" {
+    provide { Up } {
+        let (code, out) = job("{\"Contract\":1,\"Action\":\"Probe\",\"Target\":\"quad9\"}")?
+        assert code == 0u8
+        assert out.contains("\"Contract\":1") && out.contains("\"Ok\":true") && out.contains("\"Action\":\"Probe\"")
+        assert out.contains("\"Success\":true") && out.contains("\"Disconnects\":0")
+        let (ran, text) = job("{\"Contract\":1,\"Action\":\"Run\",\"Count\":2,\"Interval\":1,\"LogPath\":\"/logs/a.log\"}")?
+        assert ran == 0u8 && text.contains("\"Action\":\"Run\"") && text.contains(" - Connected.")
+    }
+}
+
+test "job refuses bad requests" {
+    provide { Up } {
+        let (code, out) = job("{\"Contract\":2,\"Action\":\"Probe\"}")?
+        assert code == EXIT_USAGE && out.contains("\"Code\":\"unsupported-contract\"")
+        let bad: [str; 6] = [
+            "nope",
+            "{\"Action\":\"Probe\"}",
+            "{\"Contract\":1,\"Action\":\"Probe\",\"Extra\":1}",
+            "{\"Contract\":1,\"Action\":\"Probe\",\"Count\":2}",
+            "{\"Contract\":1,\"Action\":\"Run\",\"Interval\":3}",
+            "{\"Contract\":1,\"Action\":\"Stop\"}",
+        ]
+        for i in 0..bad.len() {
+            let (c, text) = job(bad[i])?
+            assert c == EXIT_USAGE && text.contains("\"Code\":\"bad-request\"")
+        }
+        let (nul, why) = job("{\"Contract\":1,\"Action\":\"Run\",\"LogPath\":\"/logs/a\\u0000b\"}")?
+        assert nul == EXIT_USAGE && why.contains("LogPath contains a NUL byte")
+    }
+}

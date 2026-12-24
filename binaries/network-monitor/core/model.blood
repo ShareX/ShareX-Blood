@@ -1,0 +1,301 @@
+/// Network Monitor rules, ported from ShareX-Canary `crates/sharex-tools/src/network_monitor.rs`
+/// (commit 08df9b4ce8c361e8b35231beebb5124737eaf144). Pure: no sockets, files or clocks.
+namespace network_monitor.core
+
+pub const PROBE_TIMEOUT_NS: u64 = 2_000_000_000u64
+pub const CONFIRM_DELAY_NS: u64 = 1_000_000_000u64
+pub const MAX_EVENTS: u64 = 1000u64
+pub const MAX_SAMPLE_AGE_MS: i64 = 86_400_000i64
+pub const DEFAULT_INTERVAL: u64 = 1u64
+pub const INTERVAL_COUNT: u64 = 5u64
+
+pub fn interval_secs(index: u64) -> u64 {
+    match index { 0u64 => 1u64, 1u64 => 2u64, 2u64 => 5u64, 3u64 => 10u64, _ => 30u64 }
+}
+
+pub fn interval_index(secs: u64) -> Option<u64> {
+    for i in 0..INTERVAL_COUNT {
+        if interval_secs(i) == secs { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum Target {
+    Automatic,
+    Cloudflare,
+    Google,
+    Quad9,
+}
+
+pub fn target_index(t: Target) -> u64 {
+    match t { .Automatic => 0u64, .Cloudflare => 1u64, .Google => 2u64, .Quad9 => 3u64 }
+}
+
+pub fn target_at(i: u64) -> Target {
+    match i { 0u64 => .Automatic, 1u64 => .Cloudflare, 2u64 => .Google, _ => .Quad9 }
+}
+
+pub fn target_label(t: Target) -> str {
+    match t {
+        .Automatic => "Automatic (recommended)",
+        .Cloudflare => "Cloudflare (1.1.1.1)",
+        .Google => "Google DNS (8.8.8.8)",
+        .Quad9 => "Quad9 (9.9.9.9)",
+    }
+}
+
+/// The short name used by `--target` and the job request.
+pub fn target_key(t: Target) -> str {
+    match t { .Automatic => "automatic", .Cloudflare => "cloudflare", .Google => "google", .Quad9 => "quad9" }
+}
+
+pub fn parse_target(text: str) -> Option<Target> {
+    for i in 0..4u64 {
+        if target_key(target_at(i)) == text { return .Some(target_at(i)) }
+    }
+    .None
+}
+
+pub struct Endpoint {
+    pub name: str,
+    pub host: str,
+    pub ip: [u8; 4],
+}
+
+pub fn endpoints(t: Target) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = Vec.new()
+    if t is .Automatic || t is .Cloudflare {
+        out.push(Endpoint { name: "Cloudflare", host: "1.1.1.1", ip: [1u8, 1u8, 1u8, 1u8] })
+    }
+    if t is .Automatic || t is .Google {
+        out.push(Endpoint { name: "Google DNS", host: "8.8.8.8", ip: [8u8, 8u8, 8u8, 8u8] })
+    }
+    if t is .Automatic || t is .Quad9 {
+        out.push(Endpoint { name: "Quad9", host: "9.9.9.9", ip: [9u8, 9u8, 9u8, 9u8] })
+    }
+    out
+}
+
+/// One finished check. `at_ms` is wall-clock milliseconds since 1970 (UTC).
+pub struct ProbeResult {
+    pub at_ms: i64,
+    pub success: bool,
+    pub latency_ms: Option<f64> = .None,
+    pub detail: str = "",
+}
+
+@derive(Copy)
+pub struct Sample {
+    pub at_ms: i64,
+    pub latency_ms: Option<f64>,
+}
+
+@derive(Copy)
+pub struct Event {
+    pub at_ms: i64,
+    pub connected: bool,
+}
+
+pub fn status_word(connected: bool) -> str {
+    if connected { "Connected." } else { "Disconnected." }
+}
+
+@derive(Copy, std.Eq)
+pub enum Status {
+    Checking,
+    Paused,
+    Connected,
+    Disconnected,
+}
+
+pub fn status_label(s: Status) -> str {
+    match s {
+        .Checking => "Checking...",
+        .Paused => "Paused",
+        .Connected => "Connected.",
+        .Disconnected => "Disconnected.",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum TimeRange {
+    Last5,
+    Last15,
+    LastHour,
+    Last6Hours,
+    Session,
+}
+
+pub fn range_at(i: u64) -> TimeRange {
+    match i { 0u64 => .Last5, 1u64 => .Last15, 2u64 => .LastHour, 3u64 => .Last6Hours, _ => .Session }
+}
+
+pub fn range_label(r: TimeRange) -> str {
+    match r {
+        .Last5 => "Last 5 minutes",
+        .Last15 => "Last 15 minutes",
+        .LastHour => "Last hour",
+        .Last6Hours => "Last 6 hours",
+        .Session => "Session",
+    }
+}
+
+pub fn range_ms(r: TimeRange) -> Option<i64> {
+    match r {
+        .Last5 => .Some(300_000i64),
+        .Last15 => .Some(900_000i64),
+        .LastHour => .Some(3_600_000i64),
+        .Last6Hours => .Some(21_600_000i64),
+        .Session => .None,
+    }
+}
+
+/// Samples (a day of them), events (newest 1000) and the connection state.
+pub struct History {
+    pub samples: Vec<Sample> = Vec.new(),
+    /// Samples before this index are older than a day; they are dropped in batches.
+    pub first: u64 = 0u64,
+    /// Newest first.
+    pub events: Vec<Event> = Vec.new(),
+    pub connected: Option<bool> = .None,
+    pub status: Status = .Checking,
+}
+
+@derive(Copy)
+pub struct Summary {
+    pub average_ms: Option<f64>,
+    pub availability: Option<f64>,
+}
+
+@derive(Copy)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+    pub ok: bool,
+}
+
+pub struct Chart {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub max_ms: f64,
+    pub points: Vec<Point>,
+}
+
+pub fn sample_count(h: History) -> u64 {
+    h.samples.len() - h.first
+}
+
+pub fn add_sample(mut h: History, at_ms: i64, latency_ms: Option<f64>) {
+    h.samples.push(Sample { at_ms, latency_ms })
+    let cutoff = at_ms - MAX_SAMPLE_AGE_MS
+    while h.first < h.samples.len() && h.samples[h.first].at_ms < cutoff {
+        h.first += 1u64
+    }
+    if h.first > 4096u64 && h.first * 2u64 > h.samples.len() {
+        let kept: Vec<Sample> = Vec.with_capacity(h.samples.len() - h.first)
+        for i in h.first..h.samples.len() { kept.push(h.samples[i]) }
+        h.samples = move kept
+        h.first = 0u64
+    }
+}
+
+/// Whether a failed check must be repeated before a disconnect is recorded.
+pub fn needs_confirmation(h: History, success: bool) -> bool {
+    !success && !(h.connected is .Some(false))
+}
+
+/// Records the settled answer. Returns the event when the connection state changed.
+pub fn apply(mut h: History, at_ms: i64, success: bool) -> Option<Event> {
+    let same = match h.connected { .Some(c) => c == success, .None => false }
+    h.connected = .Some(success)
+    h.status = if success { .Connected } else { .Disconnected }
+    if same { return .None }
+    let event = Event { at_ms, connected: success }
+    let next: Vec<Event> = Vec.new()
+    next.push(event)
+    for i in 0..h.events.len() {
+        if next.len() >= MAX_EVENTS { break }
+        next.push(h.events[i])
+    }
+    h.events = move next
+    .Some(event)
+}
+
+pub fn pause(mut h: History) {
+    if h.connected is .None { h.status = .Paused }
+}
+
+/// Clear log empties the event list; the connection state stays.
+pub fn clear_events(mut h: History) {
+    h.events = Vec.new()
+}
+
+pub fn disconnects(h: History) -> u64 {
+    let n = 0u64
+    for i in 0..h.events.len() {
+        if !h.events[i].connected { n += 1u64 }
+    }
+    n
+}
+
+pub fn current_latency(h: History) -> Option<f64> {
+    if sample_count(h) == 0u64 { return .None }
+    h.samples[h.samples.len() - 1u64].latency_ms
+}
+
+pub fn summary(h: History, range: TimeRange, now_ms: i64) -> Summary {
+    let from: Option<i64> = match range_ms(range) { .Some(d) => .Some(now_ms - d), .None => .None }
+    let total = 0u64
+    let good = 0u64
+    let sum = 0.0
+    for i in h.first..h.samples.len() {
+        let s = h.samples[i]
+        if from is .Some(f) && s.at_ms < f { continue }
+        total += 1u64
+        if s.latency_ms is .Some(ms) {
+            good += 1u64
+            sum += ms
+        }
+    }
+    Summary {
+        average_ms: if good == 0u64 { .None } else { .Some(sum / good.to_f64()) },
+        availability: if total == 0u64 { .None } else { .Some(good.to_f64() * 100.0 / total.to_f64()) },
+    }
+}
+
+/// Canary's chart layout: x over the visible window, y over `max(50, ceil(worst / 25) * 25)`.
+pub fn chart(h: History, range: TimeRange, now_ms: i64) -> Option<Chart> {
+    let start = match range_ms(range) {
+        .Some(d) => now_ms - d,
+        .None => if sample_count(h) == 0u64 { now_ms - 60_000i64 } else { h.samples[h.first].at_ms },
+    }
+    let observed = 0.0
+    let seen = 0u64
+    for i in h.first..h.samples.len() {
+        let s = h.samples[i]
+        if s.at_ms < start || s.at_ms > now_ms { continue }
+        seen += 1u64
+        if s.latency_ms is .Some(ms) && ms > observed { observed = ms }
+    }
+    if seen == 0u64 { return .None }
+    let from = if now_ms - start < 1000i64 { now_ms - 60_000i64 } else { start }
+    let steps = std.f64.ceil(observed / 25.0) * 25.0
+    let max_ms = if steps > 50.0 { steps } else { 50.0 }
+    let span = (now_ms - from).to_f64()
+    let points: Vec<Point> = Vec.with_capacity(seen)
+    for i in h.first..h.samples.len() {
+        let s = h.samples[i]
+        if s.at_ms < start || s.at_ms > now_ms { continue }
+        let x = clamp01((s.at_ms - from).to_f64() / span)
+        match s.latency_ms {
+            .Some(ms) => points.push(Point { x, y: clamp01(ms / max_ms), ok: true })
+            .None => points.push(Point { x, y: 0.0, ok: false })
+        }
+    }
+    .Some(Chart { start_ms: from, end_ms: now_ms, max_ms, points })
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
