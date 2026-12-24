@@ -1,0 +1,279 @@
+/// Unit and golden-fixture tests for `pkg/slots`, ported from ShareX Canary's
+/// `sharex-updater/src/slots.rs`.
+namespace slots
+
+priv fn make_test_root(name: str) -> SlotStore needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Error } {
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.is_empty() => v,
+        _ => "/tmp",
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: u64 = unix_nanos()
+    let path: str = path_join(base, "sharex-blood-slots-$name-$pid-$stamp")
+    let _ = try { std.sys.Fs.remove_tree(path)? }
+    create_dir_all_with_mode(path, PRIVATE_DIR)?
+    SlotStore.new(path)
+}
+
+priv fn cleanup_root(store: SlotStore) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(store.root)? }
+}
+
+priv fn write_slot_program(store: SlotStore, slot: Slot, content: [u8]) -> Digest needs { std.sys.Fs } fails { Error } {
+    let dir: str = store.slot_dir(slot)
+    create_dir_all_with_mode(dir, PRIVATE_DIR)?
+    let exe: str = store.executable_of(slot)
+    let buf: Vec<u8> = []
+    for i in 0..content.len {
+        buf.push(content[i])
+    }
+    try {
+        std.sys.Fs.write(exe, buf)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("writing $exe: ${kind.message()}"),
+    }
+    Digest.of(content)
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/sharex-launcher/$name")?
+}
+
+test "golden fixture files decode and re-encode byte-for-byte like Canary" {
+    provide { std.sys.SystemFs } {
+        let names: [str; 7] = [
+            "fresh.json",
+            "pending.json",
+            "one_failure.json",
+            "two_failures.json",
+            "rolled_back.json",
+            "promoted.json",
+            "portable_adopted.json",
+        ]
+        for i in 0..7u64 {
+            let expected: str = read_fixture(names[i])?
+            let state: SlotState = decode_state(std.bytes.of_str(expected).view_of())?
+            let actual: str = encode_state(state)
+            assert actual == expected
+        }
+    }
+}
+
+test "decode_state rejects damaged JSON, unknown fields, duplicates, bad slot, and bad digest" {
+    let bad_inputs: [str; 8] = [
+        "{not json",
+        "[]",
+        "{\"active\":\"A\",\"active_version\":\"0.1.0\",\"last_seq\":0,\"extra\":1}",
+        "{\"active\":\"A\",\"active_version\":\"0.1.0\",\"last_seq\":0,\"last_seq\":1}",
+        "{\"active\":\"C\",\"active_version\":\"0.1.0\",\"last_seq\":0}",
+        "{\"active\":\"A\",\"active_version\":\"0.1.0\",\"active_sha256\":\"nothex\",\"last_seq\":0}",
+        "{\"active\":\"A\",\"active_version\":\"0.1.0\",\"last_seq\":0,\"pending\":{\"slot\":\"B\",\"version\":\"0.2.0\",\"seq\":1,\"attempts\":0,\"max_attempts\":2,\"exe_sha256\":\"00\"}}",
+        "{\"active\":\"A\",\"active_version\":\"0.1.0\",\"last_seq\":0,\"pending\":{\"slot\":\"B\",\"version\":\"0.2.0\",\"seq\":1,\"attempts\":0,\"max_attempts\":2,\"exe_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"bad\":true}}",
+    ]
+    for i in 0..8u64 {
+        let res = try { decode_state(std.bytes.of_str(bad_inputs[i]).view_of())? }
+        assert res is .Err(_)
+    }
+}
+
+test "validate_exe_rel_path accepts normal paths and rejects traversal or separators" {
+    assert validate_exe_rel_path("sharex")? == "sharex"
+    assert validate_exe_rel_path("app/sharex")? == "app/sharex"
+    assert validate_exe_rel_path("ShareX-0.3.0-linux-x64/app/sharex")? == "ShareX-0.3.0-linux-x64/app/sharex"
+
+    let bad: [str; 6] = ["", "/etc/passwd", "../sharex", "app/../sharex", "app\\sharex", "app/./sharex"]
+    for i in 0..6u64 {
+        let res = try { validate_exe_rel_path(bad[i])? }
+        assert res is .Err(_)
+    }
+}
+
+test "fresh root loads default state and saves atomically without leaving temp files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("fresh")?
+        defer cleanup_root(store)
+
+        let state: SlotState = store.load()?
+        assert state.active == .A
+        assert state.pending is .None
+
+        state.active_version = "0.2.0"
+        state.last_seq = 3u64
+        store.save(state)?
+
+        let read: SlotState = store.load()?
+        assert read.active_version == "0.2.0"
+        assert read.last_seq == 3u64
+
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(store.root)?
+        for i in 0..entries.len() {
+            assert !entries[i].name.contains(".new-")
+        }
+    }
+}
+
+test "stale temp file does not block next atomic save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("stale-temp")?
+        defer cleanup_root(store)
+
+        let stale: str = path_join(store.root, ".$STATE_FILE.new-${std.sys.Process.pid()}")
+        std.sys.Fs.write(stale, std.bytes.of_str("half a state"))?
+
+        let state: SlotState = store.load()?
+        state.active_version = "0.2.0"
+        store.save(state)?
+
+        let read: SlotState = store.load()?
+        assert read.active_version == "0.2.0"
+    }
+}
+
+test "symlinked state file and symlinked root are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("link-state")?
+        defer cleanup_root(store)
+
+        let target: str = path_join(store.root, "elsewhere.json")
+        std.sys.Fs.write(target, std.bytes.of_str("{}"))?
+        std.sys.Fs.symlink(target, path_join(store.root, STATE_FILE))?
+
+        let res = try { store.load()? }
+        assert res is .Err(.State { .. })
+
+        let real_root: SlotStore = make_test_root("link-root-real")?
+        defer cleanup_root(real_root)
+        let link_path: str = "${real_root.root}-symlink"
+        let _ = try { std.sys.Fs.remove(link_path)? }
+        std.sys.Fs.symlink(real_root.root, link_path)?
+        defer { let _ = try { std.sys.Fs.remove(link_path)? } }
+
+        let linked_store: SlotStore = SlotStore.new(link_path)
+        let res2 = try { linked_store.load()? }
+        assert res2 is .Err(.State { .. })
+    }
+}
+
+test "world-writable root is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("world-writable")?
+        defer cleanup_root(store)
+
+        let fd: std.os.Fd = std.sys.Fs.open(store.root, std.sys.OpenHow.Read)?
+        let m1 = try { std.sys.set_file_mode(fd, 0o777u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m1 is .Ok(_)
+
+        let res = try { store.load()? }
+        assert res is .Err(.State { .. })
+
+        let fd2: std.os.Fd = std.sys.Fs.open(store.root, std.sys.OpenHow.Read)?
+        let m2 = try { std.sys.set_file_mode(fd2, 0o700u32)? }
+        std.sys.Fs.close_quiet(move fd2)
+        assert m2 is .Ok(_)
+    }
+}
+
+test "staging, promotion, and two-failure rollback match Canary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("state-machine")?
+        defer cleanup_root(store)
+
+        let state: SlotState = store.load()?
+        let digest_b: Digest = write_slot_program(store, .B, std.bytes.of_str("the new program").view_of())?
+        store.stage_complete(mut state, .B, "0.3.0", 17u64, digest_b)?
+        assert state.pending is .Some(_)
+        assert state.active == .A
+
+        // First boot increments attempts to 1 and persists it.
+        let plan1: BootPlan = match store.begin_boot(mut state)? {
+            .Some(p) => p,
+            .None => fail state_err("expected boot plan 1"),
+        }
+        assert plan1.slot == .B
+        assert plan1.version == "0.3.0"
+        let reloaded1: SlotState = store.load()?
+        match reloaded1.pending {
+            .Some(p) => assert p.attempts == 1u32,
+            .None => fail state_err("expected pending"),
+        }
+
+        // Second boot increments attempts to 2.
+        let plan2: BootPlan = match store.begin_boot(mut state)? {
+            .Some(p) => p,
+            .None => fail state_err("expected boot plan 2"),
+        }
+        assert plan2.slot == .B
+        let reloaded2: SlotState = store.load()?
+        match reloaded2.pending {
+            .Some(p) => assert p.attempts == 2u32,
+            .None => fail state_err("expected pending"),
+        }
+
+        // Third boot adds 0.3.0 to failed_versions, clears pending, and returns None.
+        let plan3: Option<BootPlan> = store.begin_boot(mut state)?
+        assert plan3 is .None
+        assert state.pending is .None
+        assert state.is_failed_version("0.3.0")
+        assert !state.is_failed_version("0.4.0")
+
+        // Stage again and verify healthy promotion.
+        store.stage_complete(mut state, .B, "0.4.0", 18u64, digest_b)?
+        let _ = store.begin_boot(mut state)?
+        let old: Option<Slot> = store.mark_healthy(mut state)?
+        assert old == .Some(.A)
+        assert state.active == .B
+        assert state.active_version == "0.4.0"
+        assert state.last_seq == 18u64
+        assert state.pending is .None
+        assert state.active_sha256 == .Some(digest_b)
+    }
+}
+
+test "verify_executable accepts matching digest and rejects tampered bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("verify")?
+        defer cleanup_root(store)
+
+        let digest_b: Digest = write_slot_program(store, .B, std.bytes.of_str("the new program").view_of())?
+        let verified: str = store.verify_executable(.B, digest_b)?
+        assert verified == store.executable_of(.B)
+
+        let wrong: Digest = Digest.of(std.bytes.of_str("something else").view_of())
+        let res = try { store.verify_executable(.B, wrong)? }
+        assert res is .Err(.Digest { .. })
+    }
+}
+
+test "collect_slot removes ShareX slots and empty folders but preserves foreign files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("collect")?
+        defer cleanup_root(store)
+
+        let _ = write_slot_program(store, .A, std.bytes.of_str("old").view_of())?
+        assert store.collect_slot(.A)?
+        assert !std.sys.Fs.exists(store.slot_dir(.A))?
+        assert !store.collect_slot(.A)?
+
+        let dir: str = store.slot_dir(.B)
+        create_dir_all_with_mode(dir, PRIVATE_DIR)?
+        let foreign: str = path_join(dir, "notes.txt")
+        std.sys.Fs.write(foreign, std.bytes.of_str("mine"))?
+        assert !store.slot_is_free(.B)?
+        assert !store.collect_slot(.B)?
+        assert std.sys.Fs.read_text(foreign)? == "mine"
+
+        std.sys.Fs.remove(foreign)?
+        assert store.collect_slot(.B)?
+    }
+}
+
+test "path helpers handle component boundaries cleanly" {
+    assert path_parent("/a/b/c") == .Some("/a/b")
+    assert path_parent("/a") == .Some("/")
+    assert path_parent("/") is .None
+    assert path_starts_with("/home/user/.local/bin/sharex", "/home/user/.local")
+    assert !path_starts_with("/home/user/.local2/bin/sharex", "/home/user/.local")
+    assert strip_prefix_path("/root/slot_a/sharex", "/root") == .Some("slot_a/sharex")
+    assert strip_prefix_path("/root2/slot_a/sharex", "/root") is .None
+}

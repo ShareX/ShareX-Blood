@@ -31,6 +31,7 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | [Network Monitor](#network-monitor) | [`binaries/network-monitor`](binaries/network-monitor) | [`contracts/network-monitor.md`](contracts/network-monitor.md) | Live ICMP latency chart, availability stats and disconnect log |
 | [History](#history) | [`binaries/history`](binaries/history) | [`contracts/history.md`](contracts/history.md) | SQLite capture history browser, image grid and activity stats |
 | [Color Picker](#color-picker) | [`binaries/color-picker`](binaries/color-picker) | [`contracts/color-picker.md`](contracts/color-picker.md) | Screen color picking with a magnifier, OKLCH, contrast fixes and palettes |
+| [ShareX Launcher](#sharex-launcher) | [`binaries/sharex-launcher`](binaries/sharex-launcher) | [`contracts/sharex-launcher.md`](contracts/sharex-launcher.md) | Checks, starts, updates and rolls back ShareX (no window) |
 
 ### Folder Indexer
 
@@ -99,6 +100,15 @@ the nearest shade that passes, builds harmonies, and saves palettes that export
 to CSS, JSON or GIMP. Screen picking works on Linux for now.
 
 ![Color Picker in Dark theme showing OKLCH harmonies for a royal blue](docs/assets/screenshots/color-picker.png)
+
+### ShareX Launcher
+
+The small program that starts ShareX. It checks the installed version's SHA-256
+digest, runs it, switches to a waiting update after a clean exit, and goes back
+to the previous version when the new one fails twice. Like Canary's launcher it
+has no window and passes every argument on to ShareX, so `--job` does not apply;
+`--sharex-launcher-info` prints its status as JSON. On Windows it does not start
+ShareX yet, because signature checks are still missing.
 
 ## The goal
 

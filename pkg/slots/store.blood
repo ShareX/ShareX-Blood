@@ -1,0 +1,342 @@
+/// `SlotStore`: manages A/B slot directories, atomic `slots.json` persistence, verification, and cleanup.
+/// Matches ShareX Canary's `sharex_updater::slots::SlotStore`.
+namespace slots
+
+pub struct SlotStore {
+    pub root: str
+}
+
+pub fn SlotStore.new(root: str) -> SlotStore {
+    SlotStore { root: root.clone() }
+}
+
+pub fn SlotStore.slot_dir(store: SlotStore, slot: Slot) -> str {
+    path_join(store.root, slot.directory())
+}
+
+pub fn SlotStore.executable_of(store: SlotStore, slot: Slot) -> str {
+    path_join(store.slot_dir(slot), slot_executable_name())
+}
+
+pub fn SlotStore.executable_path(store: SlotStore, slot: Slot, exe_rel_path: Option<str>) -> str fails { Error } {
+    let rel: str = match exe_rel_path {
+        .Some(r) => validate_exe_rel_path(r)?,
+        .None => slot_executable_name(),
+    }
+    path_join(store.slot_dir(slot), rel)
+}
+
+/// Finds the executable of a slot when `exe_rel_path` may not be recorded yet
+/// (for example a Linux tarball unpacked as `<slot>/ShareX-*-linux-*/app/sharex`).
+pub fn SlotStore.resolve_executable(store: SlotStore, slot: Slot, exe_rel_path: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+    if exe_rel_path is .Some(rel) {
+        return store.executable_path(slot, .Some(rel.clone()))?
+    }
+    let direct: str = store.executable_of(slot)
+    if symlink_metadata_or_none(direct)? is .Some(_) {
+        return direct
+    }
+    let slot_dir: str = store.slot_dir(slot)
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(slot_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries is .Some(items) {
+        for i in 0..items.len() {
+            let candidate: str = path_join(path_join(path_join(slot_dir, items[i].name), "app"), slot_executable_name())
+            let meta: Option<std.sys.Stat> = try {
+                symlink_metadata_or_none(candidate)?
+            } catch {
+                Error.Io { .. } | Error.Digest { .. } | Error.State { .. } => .None,
+            }
+            if meta is .Some(st) {
+                if st.kind is .File {
+                    return candidate
+                }
+            }
+        }
+    }
+    direct
+}
+
+/// Checks that the slot root is a real directory owned by the current user and not world-writable.
+pub fn SlotStore.check_root(store: SlotStore) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    assert_no_symlink_components(store.root)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(store.root)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("reading ${store.root}: ${kind.message()}"),
+    }
+    if !(st.kind is .Dir) {
+        fail state_err("${store.root} is not a folder")
+    }
+    if is_world_writable(store.root)? {
+        fail state_err("${store.root} may be written by anybody")
+    }
+    if !is_owned_by_user(store.root)? {
+        fail state_err("${store.root} belongs to another user")
+    }
+}
+
+/// Reads `slots.json`. A root without `slots.json` returns `SlotState.default()`.
+pub fn SlotStore.load(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    store.check_root()?
+    let path: str = path_join(store.root, STATE_FILE)
+    let meta: Option<std.sys.Stat> = symlink_metadata_or_none(path)?
+    let st: std.sys.Stat = match meta {
+        .None => return SlotState.default(),
+        .Some(s) => s,
+    }
+    if st.kind is .Symlink {
+        fail state_err("\"$path\" is a link")
+    }
+    if !(st.kind is .File) {
+        fail state_err("\"$path\" is not a file")
+    }
+    if !is_owned_by_user(path)? {
+        fail state_err("\"$path\" belongs to another user")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("reading $path: ${kind.message()}"),
+    }
+    decode_state(bytes.view_of())?
+}
+
+/// Atomically writes `slots.json` via a unique private temp file (`0600`), `fsync`, `rename`, and `sync_dir`.
+pub fn SlotStore.save(store: SlotStore, state: SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let text: str = encode_state(state)
+    let path: str = path_join(store.root, STATE_FILE)
+    let (pid, nonce) = std.sys.Fs.temp_seed(STATE_FILE)
+    let stamp: u64 = unix_nanos()
+    let temp: str = path_join(store.root, ".$STATE_FILE.new-$pid-$stamp-$nonce")
+
+    let write_err: Option<Error> = try {
+        let fd: std.os.Fd = create_private_file_excl(temp)?
+        let io_e: Option<Error> = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(io_err("writing $temp: ${kind.message()}")),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if io_e is .Some(e) {
+            fail e
+        }
+        rename_path(temp, path)?
+        sync_dir(store.root)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if write_err is .Some(e) {
+        let rm_res = try { std.sys.Fs.remove(temp)? }
+        match rm_res {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        fail e
+    }
+}
+
+/// Stages a new version into `slot` (must not be the active slot) with default top-level executable path.
+pub fn SlotStore.stage_complete(
+    store: SlotStore,
+    mut state: SlotState,
+    slot: Slot,
+    version: str,
+    seq: u64,
+    exe_sha256: Digest,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.stage_complete_with_path(mut state, slot, version, seq, exe_sha256, .None)?
+}
+
+/// Stages a new version into `slot` (must not be the active slot) with optional `exe_rel_path`.
+pub fn SlotStore.stage_complete_with_path(
+    store: SlotStore,
+    mut state: SlotState,
+    slot: Slot,
+    version: str,
+    seq: u64,
+    exe_sha256: Digest,
+    exe_rel_path: Option<str>,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    if slot == state.active {
+        fail state_err("the active slot ${slot.as_code()} may not hold the new payload")
+    }
+    let clean_rel: Option<str> = match exe_rel_path {
+        .Some(rel) => .Some(validate_exe_rel_path(rel)?),
+        .None => .None,
+    }
+    state.pending = .Some(PendingSlot {
+        slot,
+        version: version.clone(),
+        seq,
+        attempts: 0u32,
+        max_attempts: MAX_ATTEMPTS,
+        exe_sha256,
+        exe_rel_path: clean_rel,
+    })
+    store.save(state)?
+}
+
+/// Begins a boot: tries `pending` if it has attempts remaining, incrementing and saving `attempts`
+/// before launch. If `pending.attempts >= pending.max_attempts`, adds its version to `failed_versions`,
+/// clears `pending`, saves state, and returns `None` so the active slot runs instead.
+pub fn SlotStore.begin_boot(store: SlotStore, mut state: SlotState) -> Option<BootPlan> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    let pending: PendingSlot = match state.pending {
+        .Some(p) => PendingSlot.clone_val(p),
+        .None => return .None,
+    }
+    if pending.attempts >= pending.max_attempts {
+        if !state.is_failed_version(pending.version) {
+            state.failed_versions.push(pending.version.clone())
+        }
+        state.pending = .None
+        store.save(state)?
+        return .None
+    }
+    let exe_path: str = store.executable_path(pending.slot, pending.exe_rel_path)?
+    let next_attempts: u32 = pending.attempts + 1u32
+    state.pending = .Some(PendingSlot {
+        slot: pending.slot,
+        version: pending.version.clone(),
+        seq: pending.seq,
+        attempts: next_attempts,
+        max_attempts: pending.max_attempts,
+        exe_sha256: pending.exe_sha256,
+        exe_rel_path: match pending.exe_rel_path {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+    })
+    store.save(state)?
+    .Some(BootPlan {
+        slot: pending.slot,
+        version: pending.version,
+        exe_path,
+        exe_rel_path: pending.exe_rel_path,
+        exe_sha256: pending.exe_sha256,
+    })
+}
+
+/// Promotes the pending slot to active after a healthy exit (`code == 0`).
+/// Returns the previous active slot to be cleaned up on a later start.
+pub fn SlotStore.mark_healthy(store: SlotStore, mut state: SlotState) -> Option<Slot> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    let pending: PendingSlot = match state.pending {
+        .Some(p) => PendingSlot.clone_val(p),
+        .None => return .None,
+    }
+    let old: Slot = state.active
+    state.active = pending.slot
+    state.active_version = pending.version
+    state.active_sha256 = .Some(pending.exe_sha256)
+    state.active_exe_rel_path = pending.exe_rel_path
+    if pending.seq > state.last_seq {
+        state.last_seq = pending.seq
+    }
+    state.pending = .None
+    store.save(state)?
+    .Some(old)
+}
+
+/// Records the active slot executable digest on a first non-portable start.
+pub fn SlotStore.remember_active_digest(store: SlotStore, mut state: SlotState, digest: Digest) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    state.active_sha256 = .Some(digest)
+    store.save(state)?
+}
+
+/// Verifies the executable of `slot` at the default top-level path against `expected`.
+pub fn SlotStore.verify_executable(store: SlotStore, slot: Slot, expected: Digest) -> str needs { std.sys.Fs } fails { Error } {
+    store.verify_executable_at(slot, .None, expected)?
+}
+
+/// Verifies that the executable has no symlink components under `store.root`, is a regular file,
+/// and hashes to `expected`.
+pub fn SlotStore.verify_executable_at(
+    store: SlotStore,
+    slot: Slot,
+    exe_rel_path: Option<str>,
+    expected: Digest,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let path: str = store.resolve_executable(slot, exe_rel_path)?
+    let relative: str = match strip_prefix_path(path, store.root) {
+        .Some(r) => r,
+        .None => fail state_err("\"$path\" is outside ${store.root}"),
+    }
+    assert_no_symlink_under(store.root, relative)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("reading $path: ${kind.message()}"),
+    }
+    if st.kind is .Symlink {
+        fail state_err("\"$path\" is a link")
+    }
+    if !(st.kind is .File) {
+        fail state_err("\"$path\" is not a file")
+    }
+    let digest: Digest = digest_of_file(path)?
+    if digest != expected {
+        fail digest_err("\"$path\" hashes to ${digest.to_hex()}, the state says ${expected.to_hex()}")
+    }
+    path
+}
+
+/// Whether `slot` may be removed or overwritten: absent, empty, or holds ShareX's executable.
+pub fn SlotStore.slot_is_free(store: SlotStore, slot: Slot) -> bool needs { std.sys.Fs } fails { Error } {
+    let path: str = store.slot_dir(slot)
+    let st: std.sys.Stat = match symlink_metadata_or_none(path)? {
+        .None => return true,
+        .Some(s) => s,
+    }
+    if !(st.kind is .Dir) {
+        return false
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if entries.is_empty() {
+        return true
+    }
+    let resolved: str = store.resolve_executable(slot, .None)?
+    let in_app: str = path_join(path_join(path, "app"), slot_executable_name())
+    let candidates: [str; 2] = [resolved, in_app]
+    for i in 0..2u64 {
+        let meta: Option<std.sys.Stat> = try {
+            symlink_metadata_or_none(candidates[i])?
+        } catch {
+            Error.Io { .. } | Error.Digest { .. } | Error.State { .. } => .None,
+        }
+        if meta is .Some(ms) {
+            if ms.kind is .File {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Moves `slot` aside and removes it, only when `slot_is_free(slot)` is true.
+pub fn SlotStore.collect_slot(store: SlotStore, slot: Slot) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let path: str = store.slot_dir(slot)
+    if symlink_metadata_or_none(path)? is .None {
+        return false
+    }
+    if !store.slot_is_free(slot)? {
+        return false
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: u64 = unix_nanos()
+    let old: str = path_join(store.root, ".old-$pid-$stamp")
+    rename_path(path, old)?
+    remove_dir_all(old)?
+    true
+}

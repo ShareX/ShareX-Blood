@@ -1,0 +1,177 @@
+# ShareX Launcher contract 1
+
+`sharex-launcher` is the small, stable program the user starts to launch ShareX. It picks the right
+version from two folders (`slot_a`, `slot_b`), verifies its SHA-256 digest right before launch,
+runs it, promotes a waiting update after a clean exit, and rolls back to the previous slot when a
+new version fails twice. It stays separate from `sharex` so `sharex` can be replaced safely.
+
+## Modes
+
+| Started with | What it does |
+|---|---|
+| `--sharex-launcher-info` (sole argument) | **New.** Prints the launcher version and read-only JSON status of the resolved slot root and slots, then exits `0`. Creates no folders, takes no locks, writes no state, and starts no program. |
+| Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots and passes every argument byte through unchanged. |
+
+**Why window and `--job` modes do not apply:** In ShareX Canary, `sharex-launcher` has no window
+and owns no flags except those inspected without swallowing them (`-restart-after` triggers lock
+waiting and is still forwarded to ShareX). `--version`, `--job`, and every other flag belong to
+`sharex` itself, so the launcher must pass them straight through unchanged.
+
+## `--sharex-launcher-info` output (new)
+
+Read-only UTF-8 JSON on stdout, no byte order mark:
+
+```json
+{
+  "contract": 1,
+  "version": "0.1.0",
+  "launcher_path": "/home/user/.local/bin/sharex",
+  "slot_root": "/home/user/.local/share/sharex/updater",
+  "portable": false,
+  "state_exists": true,
+  "state_error": null,
+  "state": {
+    "active": "A",
+    "active_version": "0.1.0",
+    "active_sha256": "...",
+    "active_exe_rel_path": null,
+    "last_seq": 0,
+    "pending": null,
+    "failed_versions": []
+  }
+}
+```
+
+When `slots.json` cannot be read safely (damaged JSON, symlink, wrong owner, world-writable root),
+`state` is `null`, `state_error` carries the reason, and the command exits `1` (while also printing
+`sharex-launcher: <reason>` to stderr). When `slots.json` does not exist yet on a valid (or missing)
+root, `state_exists` is `false`, `state` is `null`, `state_error` is `null`, and exit code is `0`.
+
+## Exit codes and errors
+
+| Exit code | Meaning |
+|---|---|
+| `0..=255` | Passed through from the launched `sharex` process (on POSIX, killed by a signal or unknown wait status exits `1`). |
+| `0` | `--sharex-launcher-info` succeeded. |
+| `1` | Launcher error (path resolution, invalid/unsafe slot root or state, digest mismatch, symlink refusal, missing executable, spawn failure, or Windows unverified signature refusal). |
+
+Errors written to stderr always start with `sharex-launcher: `.
+
+## Slot root discovery
+
+Checked in this exact order:
+
+1. **Test/debug override (`SHAREX_SLOT_ROOT`):** In Canary debug builds, a non-empty
+   `SHAREX_SLOT_ROOT` wins. Release builds must ignore it. Because Blood v0.0.22 has no build-mode
+   intrinsic (`is_debug`), the built `sharex-launcher` binary **never** reads `SHAREX_SLOT_ROOT`.
+   `pkg/slots` exposes `slot_root_with_override(launcher, env_override)` so unit tests can verify
+   the rule directly.
+2. **`slot-root` file beside the launcher:** If `<launcher_dir>/slot-root` exists and is readable,
+   trailing `\n` characters are trimmed; if the path is absolute, it is used.
+3. **Linux `~/.local` installs:** On Linux, if the launcher path starts with `$HOME/.local`, the
+   root is `($XDG_DATA_HOME if non-empty else $HOME/.local/share)/sharex/updater`.
+4. **Launcher's own folder:** Parent directory of the launcher (or `.` when it has none).
+
+## State file (`slots.json`)
+
+Bidirectionally compatible with Canary's `SlotStore` (`crates/sharex-updater/src/slots.rs`):
+
+- `active`: `"A"` or `"B"`
+- `active_version`: string (default `"0.0.0"`)
+- `active_sha256`: 64-char lowercase hex SHA-256 string or `null` (default `null`)
+- `active_exe_rel_path`: relative path string, omitted when absent (`None`)
+- `last_seq`: unsigned 64-bit integer (default `0`)
+- `pending`: `null` or object with:
+  - `slot`: `"A"` or `"B"`
+  - `version`: string
+  - `seq`: unsigned 64-bit integer
+  - `attempts`: unsigned 32-bit integer
+  - `max_attempts`: unsigned 32-bit integer (default `2`)
+  - `exe_sha256`: 64-char lowercase hex SHA-256 string
+  - `exe_rel_path`: relative path string, omitted when absent (`None`)
+- `failed_versions`: array of version strings (default `[]`)
+
+Unknown fields and duplicate keys are rejected. Damaged JSON, non-UTF-8 content, invalid hex
+digests, or wrong field types are rejected without modifying or overwriting `slots.json`.
+
+Writes are atomic: create `.<slots.json>.new-<pid>-<stamp>-<count>` exclusively with mode `0600`,
+write JSON, sync file (`SyncMode.Stable`), close, rename over `slots.json`, and sync the slot root
+directory. On failure, the temporary file is removed.
+
+## Locking and lifecycle
+
+- `running.lock` and `restart.lock` live in the slot root (`O_RDWR | O_CREAT`, no truncate,
+  close-on-exec).
+- If any argument matches `restart-after` after stripping leading `-` or `/` characters (ASCII
+  case-insensitive), the launcher waits for an exclusive lock on `restart.lock`, then waits for an
+  exclusive lock on `running.lock`, releases `restart.lock`, and owns the state for this run.
+- Otherwise it tries non-blocking exclusive locks on `restart.lock` then `running.lock`. If either
+  is held (`WouldBlock`), it runs `launch_beside`: reads `running.slot` (defaulting to
+  `state.active`), verifies the executable if a digest is recorded (resolving without digest on a
+  first start), starts the child, and changes no state.
+- On the first launcher:
+  1. In portable mode, adopt `<root>/app/<exe>` into the inactive slot if present (saving state
+     before renaming `app`).
+  2. Call `begin_boot`: if `pending.attempts >= pending.max_attempts`, push `pending.version` to
+     `failed_versions` (if absent), clear `pending`, save state, and fall back to `active`.
+     Otherwise validate `exe_rel_path`, increment `pending.attempts`, and save state before launch.
+  3. Determine expected SHA-256. In non-portable mode with no recorded digest, hash the resolved
+     executable and persist `active_sha256` (first-start rule). In portable mode with no recorded
+     digest, refuse with `there is no ShareX under <root> that can be checked; unzip the ShareX zip over this folder again`.
+  4. Verify no symlink/junction components at `root` or any component below it, verify the target is
+     a regular file, and verify its SHA-256 matches the expected digest right before launch.
+  5. Check signature match against the launcher (POSIX: no-op; Windows: see Gaps below, refuses
+     until Blood exposes Authenticode verification and file pinning).
+  6. When `pending` is `None`, try to collect the inactive slot (`slot_is_free` check, rename to
+     `.old-<pid>-<stamp>`, remove tree). Errors during cleanup do not fail the launch.
+  7. Write `running.slot` (`slot_a` or `slot_b`).
+  8. Spawn child with absolute program path, raw argument bytes unchanged, working directory set
+     to the executable's parent directory (fallback slot dir / root) on Unix, and environment:
+     - `SHAREX_LAUNCHER_PATH`: launcher path
+     - `SHAREX_SLOT_ROOT`: slot root (empty when running without slots)
+     - `SHAREX_ACTIVE_SLOT`: `slot_a` / `slot_b` (empty when running without slots)
+     - `SHAREX_LAUNCHER_NO_UPDATES`: `""` (or `"1"` when running without slots)
+     - `PATH`: entries starting with `slot_root` removed (left unchanged if none matched)
+  9. If child exited `0`, reload `slots.json` from disk and call `mark_healthy` only if
+     `pending` still matches the `(slot, version)` that was started.
+
+## Portable mode
+
+Active when `launcher.parent() == root` and either running on Windows or `<root>/Portable` is a
+regular file. Failures during `check_root`, locking, `load`, or `adopt_shipped_app` fall back to
+`launch_without_slots`: prints `sharex-launcher: starting without update slots: <reason>` to stderr,
+runs `<root>/app/<exe>` (rejecting symlinks and non-files) or a trusted state-recorded slot whose
+digest still matches (never guessing an unrecorded slot), and sets `SHAREX_SLOT_ROOT=""`,
+`SHAREX_ACTIVE_SLOT=""`, and `SHAREX_LAUNCHER_NO_UPDATES="1"`.
+
+## Reference and provenance
+
+Reference: `ShareX/ShareX-Canary` commit `eeed78a2729cb8668c70b5257b222263434f28da`:
+- `crates/sharex-launcher/src/{main,lib}.rs`, `src/sys/{mod,unix,windows}.rs`, `tests/boot.rs`, `build.rs`
+- `crates/sharex-updater/src/{slots,swap,mode,version,manifest,error}.rs`, `src/sys/{mod,unix,windows}.rs`
+
+Golden fixtures in `fixtures/sharex-launcher/` were captured directly from Canary at that commit.
+
+## Known gaps and intentional differences
+
+- **New `--sharex-launcher-info` flag:** Read-only JSON status; Canary has no equivalent flag.
+- **No `cfg!(debug_assertions)` in Blood v0.0.22:** The built launcher binary always ignores
+  `SHAREX_SLOT_ROOT`. Tests verify the override logic via `pkg/slots` and drive the built binary
+  using `slot-root`, `HOME`/`XDG_DATA_HOME`, and `Portable`.
+- **SHA-256 uses `std.crypto.Sha256`:** Blood's `std.crypto` is marked pre-alpha and unaudited
+  (same implementation used by `binaries/hash-checker`).
+- **Owner and world-writable checks on Linux use `std.os.Libc`:** `std.sys.Stat` lacks `uid`, so
+  `pkg/slots` calls `std.os.lstat` and `std.os.current_euid()` directly on POSIX.
+- **Windows security checks refuse (fail closed) instead of passing silently:** Blood v0.0.22 does
+  not expose:
+  - `SetDefaultDllDirectories` / `/DEPENDENTLOADFLAG:0x800` DLL search path restriction
+  - `AttachConsole(ATTACH_PARENT_PROCESS)` parent console attachment
+  - `WinVerifyTrust` / `CertNameToStrW` Authenticode signature and same-publisher verification
+  - `CreateFileW` with `FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT` executable pinning
+  - Windows DACL (`GetNamedSecurityInfoW`) / token SID / `FILE_ATTRIBUTE_REPARSE_POINT` junction checks
+  - On Windows, `check_signed_like_launcher` returns an explicit refusal error rather than running
+    an unverified binary, and `check_root` fails closed because owner/ACL checks are unavailable.
+- **No Windows or macOS build/runtime test** was performed on this Linux host.
+- **Resource/icon metadata:** `binaries/sharex-launcher/app.rc` embeds `ShareX.ico` via
+  `ShareX.rc` for Windows builds (per `docs/releases.md`). On Linux, `.desktop` packaging is not
+  yet built in this repo.

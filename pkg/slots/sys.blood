@@ -1,0 +1,412 @@
+/// Platform helpers for `pkg/slots` and `sharex-launcher`.
+/// Matches ShareX Canary's `sharex-updater/src/sys/{mod,unix,windows}.rs` and
+/// `sharex-launcher/src/sys/{mod,unix,windows}.rs`.
+namespace slots
+
+pub const PRIVATE_DIR: u32 = 0o700u32
+pub const SLOT_DIR: u32 = 0o755u32
+pub const PRIVATE_FILE: u32 = 0o600u32
+pub const DATA_FILE: u32 = 0o644u32
+pub const EXECUTABLE_FILE: u32 = 0o755u32
+
+pub const LAUNCHER_PATH_ENV: str = "SHAREX_LAUNCHER_PATH"
+pub const SLOT_ROOT_ENV: str = "SHAREX_SLOT_ROOT"
+pub const ACTIVE_SLOT_ENV: str = "SHAREX_ACTIVE_SLOT"
+pub const NO_UPDATES_ENV: str = "SHAREX_LAUNCHER_NO_UPDATES"
+
+pub fn slot_executable_name() -> str {
+    if std.os.windows() {
+        "sharex.exe"
+    } else {
+        "sharex"
+    }
+}
+
+pub fn is_absolute_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    if std.os.windows() {
+        let len = p.len()
+        if len >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/') {
+            return true
+        }
+        if len >= 2u64 && ((p.byte(0u64) == '\\' && p.byte(1u64) == '\\') || (p.byte(0u64) == '/' && p.byte(1u64) == '/')) {
+            return true
+        }
+        false
+    } else {
+        p.starts_with("/")
+    }
+}
+
+pub fn path_join(base: str, leaf: str) -> str {
+    if base.is_empty() {
+        return leaf.clone()
+    }
+    if leaf.is_empty() {
+        return base.clone()
+    }
+    if is_absolute_path(leaf) {
+        return leaf.clone()
+    }
+    let out = base.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(leaf)
+    out
+}
+
+/// Parent directory of `path`, matching `std::path::Path::parent` for POSIX paths.
+pub fn path_parent(path: str) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    let len = path.len()
+    // Strip trailing slashes, keeping at least one if root.
+    let end = loop (i: u64 = len) {
+        if i <= 1u64 {
+            break i
+        }
+        if path.byte(i - 1u64) == '/' {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    if end == 1u64 && path.byte(0u64) == '/' {
+        return .None
+    }
+    let slash: Option<u64> = loop (j: u64 = end) {
+        if j == 0u64 {
+            break Option.None
+        }
+        if path.byte(j - 1u64) == '/' {
+            break Option.Some(j - 1u64)
+        }
+        continue(j - 1u64)
+    }
+    match slash {
+        .None => .Some(""),
+        .Some(0u64) => .Some("/"),
+        .Some(pos) => {
+            let trimmed = loop (k: u64 = pos) {
+                if k <= 1u64 {
+                    break k
+                }
+                if path.byte(k - 1u64) == '/' {
+                    continue(k - 1u64)
+                }
+                break k
+            }
+            .Some(path[0..trimmed].clone())
+        },
+    }
+}
+
+/// Component-aware prefix check (matches Rust's `Path::starts_with` on POSIX).
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    let p = strip_trailing_slashes(path)
+    let pref = strip_trailing_slashes(prefix)
+    if pref.is_empty() {
+        return false
+    }
+    if pref == "/" {
+        return p.starts_with("/")
+    }
+    if p == pref {
+        return true
+    }
+    if !p.starts_with(pref) {
+        return false
+    }
+    p.len() > pref.len() && p.byte(pref.len()) == '/'
+}
+
+/// Strips `prefix` from `path` on a component boundary, returning the relative remainder.
+pub fn strip_prefix_path(path: str, prefix: str) -> Option<str> {
+    let p = strip_trailing_slashes(path)
+    let pref = strip_trailing_slashes(prefix)
+    if pref.is_empty() || !path_starts_with(p, pref) {
+        return .None
+    }
+    if pref == "/" {
+        let rest = loop (i: u64 = 1u64) {
+            if i < p.len() && p.byte(i) == '/' {
+                continue(i + 1u64)
+            }
+            break i
+        }
+        return .Some(p[rest..p.len()].clone())
+    }
+    if p.len() == pref.len() {
+        return .Some("")
+    }
+    let start = loop (i: u64 = pref.len() + 1u64) {
+        if i < p.len() && p.byte(i) == '/' {
+            continue(i + 1u64)
+        }
+        break i
+    }
+    .Some(p[start..p.len()].clone())
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let len = p.len()
+    let end = loop (i: u64 = len) {
+        if i <= 1u64 {
+            break i
+        }
+        if p.byte(i - 1u64) == '/' {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    p[0..end].clone()
+}
+
+/// Returns `lstat` metadata for `path`, or `None` when the path does not exist.
+pub fn symlink_metadata_or_none(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => match kind {
+            .NotFound => .None,
+            _ => fail io_err("reading $ep: ${kind.message()}"),
+        },
+    }
+}
+
+/// Creates `path` with `mode` if it does not exist. Refuses a non-directory (including a symlink).
+pub fn create_dir_with_mode(path: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => {
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.stat(path)?
+                } catch {
+                    std.sys.IoError { kind: k2, .. } => fail io_err("reading $path: ${k2.message()}"),
+                }
+                if !(st.kind is .Dir) {
+                    fail io_err("$path is not a folder")
+                }
+            },
+            _ => fail io_err("creating $path: ${kind.message()}"),
+        },
+    }
+}
+
+/// Creates `path` and every missing parent directory with `mode`, stopping at the first existing
+/// entry so system symlinks above `path` are not walked. Refuses a symlink/non-directory at `path`.
+pub fn create_dir_all_with_mode(path: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || path == "/" {
+        return
+    }
+    if symlink_metadata_or_none(path)? is .Some(st) {
+        if st.kind is .Dir {
+            return
+        }
+        fail io_err("$path is not a folder")
+    }
+    match path_parent(path) {
+        .Some(parent) if !parent.is_empty() && parent != path => {
+            create_dir_all_with_mode(parent, mode)?
+        },
+        _ => {},
+    }
+    create_dir_with_mode(path, mode)?
+}
+
+/// Rejects `path` itself when it is a symlink (or reparse point on Windows).
+/// System-owned ancestors above the slot root are intentionally not rejected (matches Canary).
+pub fn assert_no_symlink_components(path: str) needs { std.sys.Fs } fails { Error } {
+    if std.os.windows() {
+        // Blood v0.0.22 does not expose FILE_ATTRIBUTE_REPARSE_POINT for junction detection.
+        // Fail closed rather than silently trusting a potential junction.
+        fail state_err("cannot check reparse points on Windows in this Blood version: $path")
+    }
+    match symlink_metadata_or_none(path)? {
+        .None => {},
+        .Some(st) => {
+            if st.kind is .Symlink {
+                fail state_err("$path is a link")
+            }
+        },
+    }
+}
+
+/// Rejects `root` itself and every component of `relative` below `root` when any is a symlink.
+pub fn assert_no_symlink_under(root: str, relative: str) needs { std.sys.Fs } fails { Error } {
+    assert_no_symlink_components(root)?
+    if relative.is_empty() {
+        return
+    }
+    let parts: Vec<str> = relative.split("/")
+    let current = root.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." {
+            continue
+        }
+        current = path_join(current, part)
+        assert_no_symlink_components(current)?
+    }
+}
+
+/// Whether `path` may be written by other users (`S_IWOTH` on POSIX).
+/// Fails closed on Windows because Blood v0.0.22 has no DACL/SID inspection API.
+pub fn is_world_writable(path: str) -> bool needs { std.os.Libc } fails { Error } {
+    if std.os.windows() {
+        fail state_err("cannot inspect Windows ACLs for $path in this Blood version")
+    }
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { code } => fail io_err("reading $path: ${(std.os.Errno { code }).message()}"),
+    }
+    (std.sys.stat_mode(st) & 0o002u16) != 0u16
+}
+
+/// Whether `path` belongs to the effective user running the launcher (`stat_uid == geteuid`).
+/// Fails closed on Windows because Blood v0.0.22 has no token SID/owner inspection API.
+pub fn is_owned_by_user(path: str) -> bool needs { std.os.Libc } fails { Error } {
+    if std.os.windows() {
+        fail state_err("cannot inspect Windows owner SID for $path in this Blood version")
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => fail state_err("cannot determine current user id for $path"),
+    }
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { code } => fail io_err("reading $path: ${(std.os.Errno { code }).message()}"),
+    }
+    std.sys.stat_uid(st) == euid
+}
+
+/// Creates a new file readable/writable only by the user (`0600`), failing if it already exists.
+pub fn create_private_file_excl(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, PRIVATE_FILE)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("creating $path: ${kind.message()}"),
+    }
+}
+
+/// Renames `from` over `to`.
+pub fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("renaming $from to $to: ${kind.message()}"),
+    }
+}
+
+/// Flushes a directory so renames inside it survive a crash.
+/// Filesystems that do not support directory fsync (`EINVAL`, `ENOTSUP`) succeed.
+pub fn sync_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Other { code } if code == std.os.EINVAL || code == std.os.ENOTSUP => {},
+            .Invalid => {},
+            _ => fail io_err("flushing $path: ${kind.message()}"),
+        },
+    }
+}
+
+/// Removes a directory tree without following symlinks.
+pub fn remove_dir_all(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("removing $path: ${kind.message()}"),
+    }
+}
+
+/// Default slot root on Linux installs under `$HOME/.local`:
+/// `($XDG_DATA_HOME if non-empty else $HOME/.local/share)/sharex/updater`.
+/// Returns `None` on non-Linux targets or when the launcher is not under `$HOME/.local`.
+pub fn default_slot_root(launcher: str) -> Option<str> needs { std.sys.Env } {
+    if !std.os.linux() {
+        return .None
+    }
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => return .None,
+    }
+    let local: str = path_join(home, ".local")
+    if !path_starts_with(launcher, local) {
+        return .None
+    }
+    let data: str = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => path_join(local, "share"),
+    }
+    .Some(path_join(path_join(data, "sharex"), "updater"))
+}
+
+/// Verifies Authenticode publisher continuity on Windows.
+/// On POSIX systems there is no Authenticode signature, so this is a no-op.
+/// On Windows, Blood v0.0.22 lacks `WinVerifyTrust` and `pin_file`, so this fails closed.
+pub fn check_signed_like_launcher(_launcher: str, program: str) needs {} fails { Error } {
+    if std.os.windows() {
+        fail state_err("cannot verify Authenticode signature or pin $program on Windows in this Blood version")
+    }
+}
+
+/// Runs `program` with raw argument bytes unchanged, inherited stdio, `working_dir`, and `env`.
+/// Returns the child exit code, or `1` when killed by a signal or unknown wait status.
+pub fn run_child(
+    program: str,
+    raw_args: [std.bytes.Bytes],
+    working_dir: str,
+    move env: std.sys.EnvMap,
+) -> i32 needs { std.sys.Process } fails { Error } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let prog_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(program.len())
+    prog_bytes.push_str(program)
+    argv.push(move prog_bytes)
+    for i in 0..raw_args.len() {
+        let copy_arg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_args[i].len())
+        copy_arg.push_bytes(raw_args[i].view_of())
+        argv.push(move copy_arg)
+    }
+    let cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: working_dir.clone(),
+        env: .Some(env),
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let exit: std.sys.Exit = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("starting $program: ${kind.message()}"),
+    }
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => 1i32,
+        .Unknown => 1i32,
+    }
+}
+
+/// Current wall-clock timestamp in nanoseconds (for unique temporary/collection names).
+pub fn unix_nanos() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 {
+        0u64
+    } else {
+        ns.to_u64()
+    }
+}

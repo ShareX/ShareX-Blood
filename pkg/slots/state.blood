@@ -1,0 +1,292 @@
+/// A/B slot state model and strict JSON codec matching ShareX Canary's `slots.json`.
+namespace slots
+
+pub const STATE_FILE: str = "slots.json"
+pub const MAX_ATTEMPTS: u32 = 2u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Slot {
+    A
+    B
+}
+
+pub fn Slot.other(s: Slot) -> Slot {
+    match s {
+        .A => .B,
+        .B => .A,
+    }
+}
+
+pub fn Slot.directory(s: Slot) -> str {
+    match s {
+        .A => "slot_a",
+        .B => "slot_b",
+    }
+}
+
+pub fn Slot.as_code(s: Slot) -> str {
+    match s {
+        .A => "A",
+        .B => "B",
+    }
+}
+
+pub fn Slot.parse_code(text: str) -> Option<Slot> {
+    if text == "A" {
+        .Some(.A)
+    } else if text == "B" {
+        .Some(.B)
+    } else {
+        .None
+    }
+}
+
+@derive(std.Eq)
+pub struct PendingSlot {
+    pub slot: Slot
+    pub version: str
+    pub seq: u64
+    pub attempts: u32
+    pub max_attempts: u32
+    pub exe_sha256: Digest
+    pub exe_rel_path: Option<str>
+}
+
+pub fn PendingSlot.clone_val(p: PendingSlot) -> PendingSlot {
+    PendingSlot {
+        slot: p.slot,
+        version: p.version.clone(),
+        seq: p.seq,
+        attempts: p.attempts,
+        max_attempts: p.max_attempts,
+        exe_sha256: p.exe_sha256,
+        exe_rel_path: match p.exe_rel_path {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+    }
+}
+
+@derive(std.Eq)
+pub struct SlotState {
+    pub active: Slot
+    pub active_version: str
+    pub active_sha256: Option<Digest>
+    pub active_exe_rel_path: Option<str>
+    pub last_seq: u64
+    pub pending: Option<PendingSlot>
+    pub failed_versions: Vec<str>
+}
+
+pub fn SlotState.default() -> SlotState {
+    SlotState {
+        active: .A,
+        active_version: "0.0.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 0u64,
+        pending: .None,
+        failed_versions: [],
+    }
+}
+
+pub fn SlotState.is_failed_version(state: SlotState, version: str) -> bool {
+    for failed in state.failed_versions {
+        if failed == version {
+            return true
+        }
+    }
+    false
+}
+
+pub struct BootPlan {
+    pub slot: Slot
+    pub version: str
+    pub exe_path: str
+    pub exe_rel_path: Option<str>
+    pub exe_sha256: Digest
+}
+
+/// Validates that `rel` is a safe relative path with normal components only.
+/// Matches Canary's `validate_exe_rel_path`.
+pub fn validate_exe_rel_path(rel: str) -> str fails { Error } {
+    if rel.is_empty() || rel.contains("\\") || rel.starts_with("/") {
+        fail state_err("invalid executable path \"$rel\"")
+    }
+    if rel.contains("\u{0}") {
+        fail state_err("invalid executable path \"$rel\"")
+    }
+    let parts: Vec<str> = rel.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            fail state_err("invalid executable path \"$rel\"")
+        }
+        clean.push(part.clone())
+    }
+    if clean.is_empty() {
+        fail state_err("invalid executable path \"$rel\"")
+    }
+    std.text.join(clean, "/")
+}
+
+// Raw JSON shapes mirroring Canary's `serde(deny_unknown_fields)` types.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RawPendingSlot {
+    slot: str
+    version: str
+    seq: u64
+    attempts: u32
+    max_attempts: u32
+    exe_sha256: str
+    exe_rel_path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RawSlotState {
+    active: str
+    active_version: str
+    active_sha256: Option<str> = .None
+    active_exe_rel_path: Option<str> = .None
+    last_seq: u64
+    pending: Option<RawPendingSlot> = .None
+    failed_versions: Vec<str> = []
+}
+
+/// Parses `slots.json` strictly: rejects invalid UTF-8, malformed JSON, duplicate keys,
+/// unknown fields, missing required fields, and invalid digests.
+pub fn decode_state(bytes: [u8]) -> SlotState fails { Error } {
+    // Reject trailing junk / non-UTF-8 by decoding directly from raw bytes and checking value.
+    let _text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail state_err("the state file is not readable: invalid UTF-8"),
+    }
+    // Check there is a JSON object at top level (serde rejects non-object roots).
+    let raw: RawSlotState = try {
+        std.json.decode_bytes<RawSlotState>(bytes)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail state_err("the state file is not readable: expected $expected at byte $at"),
+    }
+    let active: Slot = match Slot.parse_code(raw.active) {
+        .Some(s) => s,
+        .None => fail state_err("the state file is not readable: unknown variant `${raw.active}`, expected `A` or `B`"),
+    }
+    let active_sha256: Option<Digest> = match raw.active_sha256 {
+        .Some(hex) => match Digest.parse_hex(hex) {
+            .Some(d) => .Some(d),
+            .None => fail state_err("the state file is not readable: \"$hex\" is not a SHA-256 digest"),
+        },
+        .None => .None,
+    }
+    let pending: Option<PendingSlot> = match raw.pending {
+        .Some(p) => {
+            let pslot: Slot = match Slot.parse_code(p.slot) {
+                .Some(s) => s,
+                .None => fail state_err("the state file is not readable: unknown variant `${p.slot}`, expected `A` or `B`"),
+            }
+            let psha: Digest = match Digest.parse_hex(p.exe_sha256) {
+                .Some(d) => d,
+                .None => fail state_err("the state file is not readable: \"${p.exe_sha256}\" is not a SHA-256 digest"),
+            }
+            .Some(PendingSlot {
+                slot: pslot,
+                version: p.version.clone(),
+                seq: p.seq,
+                attempts: p.attempts,
+                max_attempts: p.max_attempts,
+                exe_sha256: psha,
+                exe_rel_path: match p.exe_rel_path {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                },
+            })
+        },
+        .None => .None,
+    }
+    let failed: Vec<str> = []
+    for v in raw.failed_versions {
+        failed.push(v.clone())
+    }
+    SlotState {
+        active,
+        active_version: raw.active_version.clone(),
+        active_sha256,
+        active_exe_rel_path: match raw.active_exe_rel_path {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        last_seq: raw.last_seq,
+        pending,
+        failed_versions: failed,
+    }
+}
+
+/// Encodes `SlotState` in the exact pretty JSON format written by Canary's `serde_json::to_vec_pretty`:
+/// 2-space indent, `": "` separator, field order matching `SlotState`, omitting `*_exe_rel_path` when `None`,
+/// no trailing newline.
+pub fn encode_state(state: SlotState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"active\": \"")
+    out.push_str(state.active.as_code())
+    out.push_str("\",\n  \"active_version\": ")
+    std.json.push_str(mut out, state.active_version)
+    out.push_str(",\n  \"active_sha256\": ")
+    match state.active_sha256 {
+        .Some(d) => {
+            out.push_str("\"")
+            out.push_str(d.to_hex())
+            out.push_str("\"")
+        },
+        .None => out.push_str("null"),
+    }
+    if state.active_exe_rel_path is .Some(rel) {
+        out.push_str(",\n  \"active_exe_rel_path\": ")
+        std.json.push_str(mut out, rel)
+    }
+    out.push_str(",\n  \"last_seq\": ")
+    out.push_u64(state.last_seq)
+    out.push_str(",\n  \"pending\": ")
+    match state.pending {
+        .None => out.push_str("null"),
+        .Some(p) => {
+            out.push_str("{\n    \"slot\": \"")
+            out.push_str(p.slot.as_code())
+            out.push_str("\",\n    \"version\": ")
+            std.json.push_str(mut out, p.version)
+            out.push_str(",\n    \"seq\": ")
+            out.push_u64(p.seq)
+            out.push_str(",\n    \"attempts\": ")
+            out.push_u64(p.attempts.to_u64())
+            out.push_str(",\n    \"max_attempts\": ")
+            out.push_u64(p.max_attempts.to_u64())
+            out.push_str(",\n    \"exe_sha256\": \"")
+            out.push_str(p.exe_sha256.to_hex())
+            out.push_str("\"")
+            if p.exe_rel_path is .Some(rel) {
+                out.push_str(",\n    \"exe_rel_path\": ")
+                std.json.push_str(mut out, rel)
+            }
+            out.push_str("\n  }")
+        },
+    }
+    out.push_str(",\n  \"failed_versions\": ")
+    if state.failed_versions.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..state.failed_versions.len() {
+            if i > 0u64 {
+                out.push_str(",\n")
+            }
+            out.push_str("    ")
+            std.json.push_str(mut out, state.failed_versions[i])
+        }
+        out.push_str("\n  ]")
+    }
+    out.push_str("\n}")
+    out.to_str() ?? "{}"
+}

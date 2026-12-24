@@ -1,0 +1,788 @@
+/// Core launcher logic matching ShareX Canary's `crates/sharex-launcher/src/lib.rs`.
+namespace sharex_launcher
+
+pub const RUNNING_LOCK: str = "running.lock"
+pub const SLOT_ROOT_FILE: str = "slot-root"
+pub const RESTART_LOCK: str = "restart.lock"
+pub const RUNNING_SLOT: str = "running.slot"
+pub const SHIPPED_APP: str = "app"
+pub const PORTABLE_MARKER: str = "Portable"
+pub const INFO_FLAG: str = "--sharex-launcher-info"
+
+pub struct Launch {
+    pub slot: slots.Slot
+    pub version: str
+    pub exe_path: str
+    pub healthy: bool
+    pub code: i32
+}
+
+/// Returns `true` only when the sole argument is exactly `--sharex-launcher-info`.
+/// Every other argument belongs to ShareX and is forwarded unchanged.
+pub fn is_info_flag(raw_args: [std.bytes.Bytes]) -> bool {
+    if raw_args.len() != 1u64 {
+        return false
+    }
+    std.bytes.eq(raw_args[0].view_of(), std.bytes.of_str(INFO_FLAG).view_of())
+}
+
+/// Resolves the slot root for a release launcher binary.
+/// Never reads `SHAREX_SLOT_ROOT` because Blood v0.0.22 has no `cfg!(debug_assertions)` intrinsic.
+pub fn slot_root(launcher: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    slot_root_with_override(launcher, false, .None)
+}
+
+/// Resolves the slot root, honoring `env_override` only when `allow_env` is `true` (tests/debug).
+pub fn slot_root_with_override(launcher: str, allow_env: bool, env_override: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if allow_env {
+        if env_override is .Some(v) {
+            if !v.is_empty() {
+                return v.clone()
+            }
+        }
+    }
+    // Check `slot-root` file beside the launcher (absolute paths only).
+    if slots.path_parent(launcher) is .Some(folder) {
+        let marker: str = slots.path_join(folder, SLOT_ROOT_FILE)
+        let text: Option<str> = try {
+            .Some(std.sys.Fs.read_text(marker)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if text is .Some(raw) {
+            let trimmed: str = trim_trailing_newlines(raw)
+            if slots.is_absolute_path(trimmed) {
+                return trimmed
+            }
+        }
+    }
+    if slots.default_slot_root(launcher) is .Some(default_root) {
+        return default_root
+    }
+    match slots.path_parent(launcher) {
+        .Some(p) if !p.is_empty() => p,
+        _ => ".",
+    }
+}
+
+priv fn trim_trailing_newlines(s: str) -> str {
+    let end: u64 = loop (i: u64 = s.len()) {
+        if i == 0u64 {
+            break 0u64
+        }
+        if s.byte(i - 1u64) == '\n' {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    s[0..end].clone()
+}
+
+/// Returns `true` when the launcher sits directly in a portable folder.
+pub fn is_portable_folder(root: str, launcher: str) -> bool needs { std.sys.Fs } {
+    let parent_matches: bool = match slots.path_parent(launcher) {
+        .Some(p) => p == root,
+        .None => false,
+    }
+    if !parent_matches {
+        return false
+    }
+    if std.os.windows() {
+        return true
+    }
+    let meta: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(slots.path_join(root, PORTABLE_MARKER))?
+    } catch {
+        slots.Error.Io { .. } | slots.Error.Digest { .. } | slots.Error.State { .. } => .None,
+    }
+    match meta {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+/// Returns `true` when any argument matches `restart-after` after stripping leading `-` or `/`
+/// (ASCII case-insensitive), matching Canary's `running_lock`.
+pub fn is_restart_after(raw_args: [std.bytes.Bytes]) -> bool {
+    let target: [u8] = std.bytes.of_str("restart-after").view_of()
+    for i in 0..raw_args.len() {
+        let arg: [u8] = raw_args[i].view_of()
+        let start: u64 = loop (j: u64 = 0u64) {
+            if j < arg.len && (arg[j] == '-' || arg[j] == '/') {
+                continue(j + 1u64)
+            }
+            break j
+        }
+        let rest: [u8] = arg[start..arg.len]
+        if ascii_eq_ignore_case(rest, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+/// Starts ShareX from the slots, handling locks, portable adoption, verification, promotion, and rollback.
+pub fn launch(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> Result<Launch, slots.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    try {
+        .Ok(launch_inner(root, launcher, raw_args)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> Launch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { slots.Error } {
+    slots.create_dir_all_with_mode(root, slots.PRIVATE_DIR)?
+    let store: slots.SlotStore = slots.SlotStore.new(root)
+    let portable: bool = is_portable_folder(root, launcher)
+
+    let root_err: Option<slots.Error> = try {
+        store.check_root()?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if root_err is .Some(err) {
+        if portable {
+            return launch_without_slots(store, launcher, root, raw_args, err)?
+        }
+        fail err
+    }
+
+    let lock_res: Result<Option<std.os.Fd>, slots.Error> = try {
+        .Ok(running_lock(root, raw_args)?)
+    } catch {
+        e => .Err(e),
+    }
+    let lock_opt: Option<std.os.Fd> = match move lock_res {
+        .Ok(opt) => opt,
+        .Err(err) => {
+            if portable {
+                return launch_without_slots(store, launcher, root, raw_args, err)?
+            }
+            fail err
+        },
+    }
+
+    let state_res: Result<slots.SlotState, slots.Error> = try {
+        .Ok(store.load()?)
+    } catch {
+        e => .Err(e),
+    }
+    let state: slots.SlotState = match state_res {
+        .Ok(st) => st,
+        .Err(err) => {
+            match move lock_opt {
+                .Some(old_fd) => std.sys.Fs.close_quiet(move old_fd),
+                .None => {},
+            }
+            if portable {
+                return launch_without_slots(store, launcher, root, raw_args, err)?
+            }
+            fail err
+        },
+    }
+
+    let lock_fd: std.os.Fd = match move lock_opt {
+        .Some(fd) => fd,
+        .None => {
+            if portable && state.active_sha256 is .None && state.pending is .None {
+                let reason: slots.Error = slots.state_err("the update slots are not set up yet")
+                return launch_without_slots(store, launcher, root, raw_args, reason)?
+            }
+            return launch_beside(store, state, launcher, root, raw_args)?
+        },
+    }
+
+    // Hold `running.lock` until `launch_inner` finishes (including while the child runs).
+    let run_result: Result<Launch, slots.Error> = try {
+        .Ok(launch_primary(store, mut state, portable, launcher, root, raw_args)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+    match run_result {
+        .Ok(info) => info,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn launch_primary(
+    store: slots.SlotStore,
+    mut state: slots.SlotState,
+    portable: bool,
+    launcher: str,
+    root: str,
+    raw_args: [std.bytes.Bytes],
+) -> Launch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { slots.Error } {
+    if portable {
+        let adopt_err: Option<slots.Error> = try {
+            adopt_shipped_app(store, mut state)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if adopt_err is .Some(err) {
+            return launch_without_slots(store, launcher, root, raw_args, err)?
+        }
+    }
+
+    let plan: Option<slots.BootPlan> = store.begin_boot(mut state)?
+    let (slot, version, expected_opt, exe_rel_path): (slots.Slot, str, Option<slots.Digest>, Option<str>) = match plan {
+        .Some(p) => (p.slot, p.version, .Some(p.exe_sha256), p.exe_rel_path),
+        .None => (
+            state.active,
+            state.active_version.clone(),
+            state.active_sha256,
+            match state.active_exe_rel_path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+        ),
+    }
+
+    let expected: slots.Digest = match expected_opt {
+        .Some(d) => d,
+        .None => {
+            if portable {
+                fail nothing_to_check(root)
+            }
+            let resolved: str = store.resolve_executable(slot, exe_rel_path)?
+            let d: slots.Digest = slots.digest_of_file(resolved)?
+            store.remember_active_digest(mut state, d)?
+            d
+        },
+    }
+
+    let executable: str = store.verify_executable_at(slot, exe_rel_path, expected)?
+    slots.check_signed_like_launcher(launcher, executable)?
+
+    // Tidy the old inactive slot only after the active/pending executable passed verification.
+    if state.pending is .None {
+        let tidy_res = try { store.collect_slot(state.active.other())? }
+        match tidy_res {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+
+    write_running_slot(root, slot.directory())?
+
+    let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
+    let slot_dir: str = store.slot_dir(slot)
+    let cwd: str = working_folder(executable, slot_dir)
+    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+
+    let healthy: bool = code == 0i32
+    if healthy {
+        let current: slots.SlotState = store.load()?
+        let still_pending_same: bool = match current.pending {
+            .Some(p) => p.slot == slot && p.version == version,
+            .None => false,
+        }
+        if still_pending_same {
+            let mark_res = try { store.mark_healthy(mut current)? }
+            match mark_res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+
+    Launch {
+        slot,
+        version,
+        exe_path: executable,
+        healthy,
+        code,
+    }
+}
+
+priv fn write_running_slot(root: str, dir_name: str) needs { std.sys.Fs } fails { slots.Error } {
+    let path: str = slots.path_join(root, RUNNING_SLOT)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(dir_name))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail slots.io_err("noting the running slot: ${kind.message()}"),
+    }
+}
+
+/// Moves `<root>/app` of a freshly unzipped portable ShareX into the inactive slot and makes it active.
+/// Saves state BEFORE moving `app` so an interrupted start can always recover.
+pub fn adopt_shipped_app(store: slots.SlotStore, mut state: slots.SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { slots.Error } {
+    let exe_name: str = slots.slot_executable_name()
+    let relative: str = slots.path_join(SHIPPED_APP, exe_name)
+    let program: str = slots.path_join(store.root, relative)
+    let meta: Option<std.sys.Stat> = slots.symlink_metadata_or_none(program)?
+    match meta {
+        .Some(st) if st.kind is .File => {},
+        _ => return,
+    }
+    slots.assert_no_symlink_under(store.root, relative)?
+    let digest: slots.Digest = slots.digest_of_file(program)?
+
+    let check_slots: [slots.Slot; 2] = [.A, .B]
+    for i in 0..2u64 {
+        let s: slots.Slot = check_slots[i]
+        if !store.slot_is_free(s)? {
+            fail slots.state_err("${store.slot_dir(s)} holds files that are not ShareX's")
+        }
+    }
+
+    let slot: slots.Slot = state.active.other()
+    let _ = store.collect_slot(slot)?
+    let folder: str = store.slot_dir(slot)
+    slots.create_dir_all_with_mode(folder, slots.PRIVATE_DIR)?
+
+    state.active = slot
+    state.active_version = slots.SlotState.default().active_version
+    state.active_sha256 = .Some(digest)
+    state.active_exe_rel_path = .Some(relative.clone())
+    state.pending = .None
+    store.save(state)?
+
+    slots.rename_path(slots.path_join(store.root, SHIPPED_APP), slots.path_join(folder, SHIPPED_APP))?
+}
+
+/// Starts a portable ShareX outside its slots without changing anything on disk.
+priv fn launch_without_slots(
+    store: slots.SlotStore,
+    launcher: str,
+    root: str,
+    raw_args: [std.bytes.Bytes],
+    reason: slots.Error,
+) -> Launch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { slots.Error } {
+    std.sys.Stdio.eprintln("sharex-launcher: starting without update slots: ${reason.message()}")
+    let (slot, executable): (slots.Slot, str) = program_without_slots(store)?
+    slots.check_signed_like_launcher(launcher, executable)?
+    let cwd: str = working_folder(executable, root)
+    let env: std.sys.EnvMap = child_environment(launcher, root, .None)
+    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    Launch {
+        slot,
+        version: slots.SlotState.default().active_version,
+        exe_path: executable,
+        healthy: code == 0i32,
+        code,
+    }
+}
+
+/// Finds the program a portable ShareX runs without its slots: `<root>/app/<exe>` if present
+/// (refusing symlinks and non-files), else the trusted state-recorded slot when its digest matches.
+pub fn program_without_slots(store: slots.SlotStore) -> (slots.Slot, str) needs { std.sys.Fs, std.os.Libc } fails { slots.Error } {
+    let root: str = store.root
+    let relative: str = slots.path_join(SHIPPED_APP, slots.slot_executable_name())
+    let shipped: str = slots.path_join(root, relative)
+    if slots.symlink_metadata_or_none(shipped)? is .Some(st) {
+        slots.assert_no_symlink_under(root, relative)?
+        if !(st.kind is .File) {
+            fail slots.state_err("$shipped is not a file")
+        }
+        return (.A, shipped)
+    }
+    let state: slots.SlotState = store.load()?
+    let digest: slots.Digest = match state.active_sha256 {
+        .Some(d) => d,
+        .None => fail nothing_to_check(root),
+    }
+    let program: str = store.verify_executable_at(state.active, state.active_exe_rel_path, digest)?
+    (state.active, program)
+}
+
+priv fn nothing_to_check(root: str) -> slots.Error {
+    slots.state_err("there is no ShareX under $root that can be checked; unzip the ShareX zip over this folder again")
+}
+
+/// Working folder for the child: executable's parent directory (fallback `fallback`) on Unix.
+/// On Windows, Canary uses the caller's cwd (not yet wired here; gap noted in contract).
+priv fn working_folder(executable: str, fallback: str) -> str {
+    match slots.path_parent(executable) {
+        .Some(p) if !p.is_empty() => p,
+        _ => fallback.clone(),
+    }
+}
+
+/// Acquires `running.lock` and `restart.lock`. Returns `None` when another launcher already holds them.
+priv fn running_lock(root: str, raw_args: [std.bytes.Bytes]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { slots.Error } {
+    let run_path: str = slots.path_join(root, RUNNING_LOCK)
+    let rst_path: str = slots.path_join(root, RESTART_LOCK)
+    let file_fd: std.os.Fd = open_lock_file(root, run_path)?
+    let restart_fd: std.os.Fd = try {
+        open_lock_file(root, rst_path)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move file_fd)
+            fail e
+        },
+    }
+    let restarting: bool = is_restart_after(raw_args)
+    if restarting {
+        let err1: Option<slots.Error> = lock_blocking(root, restart_fd)
+        if err1 is .Some(e) {
+            std.sys.Fs.close_quiet(move restart_fd)
+            std.sys.Fs.close_quiet(move file_fd)
+            fail e
+        }
+        let err2: Option<slots.Error> = lock_blocking(root, file_fd)
+        std.sys.Fs.close_quiet(move restart_fd)
+        if err2 is .Some(e) {
+            std.sys.Fs.close_quiet(move file_fd)
+            fail e
+        }
+        return .Some(move file_fd)
+    }
+    let try1: LockTry = lock_nonblocking(root, restart_fd)
+    match try1 {
+        .Acquired => {},
+        .Busy => {
+            std.sys.Fs.close_quiet(move restart_fd)
+            std.sys.Fs.close_quiet(move file_fd)
+            return .None
+        },
+        .Failed { err } => {
+            std.sys.Fs.close_quiet(move restart_fd)
+            std.sys.Fs.close_quiet(move file_fd)
+            fail err
+        },
+    }
+    let try2: LockTry = lock_nonblocking(root, file_fd)
+    std.sys.Fs.close_quiet(move restart_fd)
+    match try2 {
+        .Acquired => .Some(move file_fd),
+        .Busy => {
+            std.sys.Fs.close_quiet(move file_fd)
+            .None
+        },
+        .Failed { err } => {
+            std.sys.Fs.close_quiet(move file_fd)
+            fail err
+        },
+    }
+}
+
+priv enum LockTry {
+    Acquired
+    Busy
+    Failed { err: slots.Error }
+}
+
+priv fn open_lock_file(root: str, path: str) -> std.os.Fd needs { std.sys.Fs } fails { slots.Error } {
+    try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail slots.io_err("locking $root: ${kind.message()}"),
+    }
+}
+
+priv fn lock_blocking(root: str, fd: std.os.Fd) -> Option<slots.Error> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(slots.io_err("locking $root: ${kind.message()}")),
+    }
+}
+
+priv fn lock_nonblocking(root: str, fd: std.os.Fd) -> LockTry needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .Acquired
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => .Busy,
+            _ => .Failed { err: slots.io_err("locking $root: ${kind.message()}") },
+        },
+    }
+}
+
+/// Runs the currently running slot beside the primary ShareX without modifying any state.
+priv fn launch_beside(
+    store: slots.SlotStore,
+    state: slots.SlotState,
+    launcher: str,
+    root: str,
+    raw_args: [std.bytes.Bytes],
+) -> Launch needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { slots.Error } {
+    let running: Option<str> = try {
+        .Some(std.sys.Fs.read_text(slots.path_join(root, RUNNING_SLOT))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let slot: slots.Slot = match running {
+        .Some(text) => {
+            let trimmed: str = text.trim()
+            if trimmed == "slot_a" {
+                .A
+            } else if trimmed == "slot_b" {
+                .B
+            } else {
+                state.active
+            }
+        },
+        .None => state.active,
+    }
+    let (version, expected, exe_rel_path): (str, Option<slots.Digest>, Option<str>) = match state.pending {
+        .Some(p) if p.slot == slot => (
+            p.version.clone(),
+            .Some(p.exe_sha256),
+            match p.exe_rel_path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+        ),
+        _ => (
+            state.active_version.clone(),
+            state.active_sha256,
+            match state.active_exe_rel_path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+        ),
+    }
+    let executable: str = match expected {
+        .Some(d) => store.verify_executable_at(slot, exe_rel_path, d)?,
+        .None => store.resolve_executable(slot, exe_rel_path)?,
+    }
+    slots.check_signed_like_launcher(launcher, executable)?
+    let cwd: str = working_folder(executable, root)
+    let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
+    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    Launch {
+        slot,
+        version,
+        exe_path: executable,
+        healthy: code == 0i32,
+        code,
+    }
+}
+
+/// Builds the child environment, always setting all four launcher variables and stripping slot
+/// directories from `PATH`.
+priv fn child_environment(launcher: str, root: str, slot: Option<slots.Slot>) -> std.sys.EnvMap needs { std.sys.Env } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let env: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), move entries)?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty_in(std.sys.EnvCase.host()),
+    }
+    let (slot_root_val, active_slot_val, no_updates_val): (str, str, str) = match slot {
+        .Some(s) => (root.clone(), s.directory(), ""),
+        .None => ("", "", "1"),
+    }
+    env = env_set_str(move env, slots.LAUNCHER_PATH_ENV, launcher)
+    env = env_set_str(move env, slots.SLOT_ROOT_ENV, slot_root_val)
+    env = env_set_str(move env, slots.ACTIVE_SLOT_ENV, active_slot_val)
+    env = env_set_str(move env, slots.NO_UPDATES_ENV, no_updates_val)
+
+    if std.sys.Env.var_bytes("PATH") is .Some(raw_path) {
+        if path_without_the_slots(root, raw_path.view_of()) is .Some(filtered) {
+            let key_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            key_b.push_str("PATH")
+            env = env_set_raw(move env, key_b.view_of(), filtered.view_of())
+        }
+    }
+    env
+}
+
+priv fn env_set_str(move env: std.sys.EnvMap, key: str, value: str) -> std.sys.EnvMap {
+    let key_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    key_b.push_str(key)
+    let val_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    val_b.push_str(value)
+    env_set_raw(move env, key_b.view_of(), val_b.view_of())
+}
+
+priv fn env_set_raw(move env: std.sys.EnvMap, key: [u8], value: [u8]) -> std.sys.EnvMap {
+    if key.len == 0u64 {
+        return env
+    }
+    for i in 0..key.len {
+        if key[i] == 0u8 || key[i] == '=' {
+            return env
+        }
+    }
+    for i in 0..value.len {
+        if value[i] == 0u8 {
+            return env
+        }
+    }
+    let out: std.sys.EnvMap = try {
+        env.set_bytes(key, value)?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty_in(std.sys.EnvCase.host()),
+    }
+    out
+}
+
+/// Removes any PATH entry that starts with `root` (component-aware), preserving raw bytes.
+/// Returns `None` when nothing was removed.
+pub fn path_without_the_slots(root: str, raw_path: [u8]) -> Option<std.bytes.Bytes> {
+    let sep: u8 = if std.os.windows() { ';' } else { ':' }
+    let root_bytes: [u8] = std.bytes.of_str(root).view_of()
+    let trimmed_root: [u8] = trim_trailing_sep(root_bytes)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let removed: bool = false
+    let first: bool = true
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw_path.len {
+        let at_end: bool = i == raw_path.len
+        if at_end || raw_path[i] == sep {
+            let entry: [u8] = raw_path[start..i]
+            if bytes_path_starts_with(entry, trimmed_root) {
+                removed = true
+            } else {
+                if !first {
+                    out.push_byte(sep)
+                }
+                out.push_bytes(entry)
+                first = false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if removed {
+        .Some(move out)
+    } else {
+        .None
+    }
+}
+
+priv fn trim_trailing_sep(p: [u8]) -> [u8] {
+    let end: u64 = loop (i: u64 = p.len) {
+        if i <= 1u64 {
+            break i
+        }
+        if p[i - 1u64] == '/' {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    p[0..end]
+}
+
+priv fn bytes_path_starts_with(entry: [u8], prefix: [u8]) -> bool {
+    if prefix.len == 0u64 || entry.len < prefix.len {
+        return false
+    }
+    if prefix.len == 1u64 && prefix[0] == '/' {
+        return entry[0] == '/'
+    }
+    for i in 0..prefix.len {
+        if entry[i] != prefix[i] {
+            return false
+        }
+    }
+    entry.len == prefix.len || entry[prefix.len] == '/'
+}
+
+/// Prints the read-only JSON status for `--sharex-launcher-info` without creating directories,
+/// acquiring locks, writing state, or launching ShareX.
+pub fn print_info(launcher: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let portable: bool = is_portable_folder(root, launcher)
+    let state_path: str = slots.path_join(root, slots.STATE_FILE)
+    let root_exists: bool = match try { slots.symlink_metadata_or_none(root)? } {
+        .Ok(opt) => opt is .Some(_),
+        .Err(_) => false,
+    }
+    let state_exists: bool = false
+    let state_opt: Option<slots.SlotState> = .None
+    let state_error: Option<str> = .None
+    if root_exists {
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        match try { store.check_root()? } {
+            .Err(err) => {
+                state_error = .Some(err.message())
+            },
+            .Ok(_) => {
+                let exists_res = try { slots.symlink_metadata_or_none(state_path)? }
+                match exists_res {
+                    .Err(err) => {
+                        state_error = .Some(err.message())
+                    },
+                    .Ok(.None) => {
+                        state_exists = false
+                    },
+                    .Ok(.Some(_)) => {
+                        state_exists = true
+                        match try { store.load()? } {
+                            .Ok(st) => { state_opt = .Some(st) },
+                            .Err(err) => { state_error = .Some(err.message()) },
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"contract\": ")
+    out.push_u64(CONTRACT.to_u64())
+    out.push_str(",\n  \"version\": ")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\n  \"launcher_path\": ")
+    std.json.push_str(mut out, launcher)
+    out.push_str(",\n  \"slot_root\": ")
+    std.json.push_str(mut out, root)
+    out.push_str(",\n  \"portable\": ")
+    out.push_str(if portable { "true" } else { "false" })
+    out.push_str(",\n  \"state_exists\": ")
+    out.push_str(if state_exists { "true" } else { "false" })
+    out.push_str(",\n  \"state_error\": ")
+    match state_error {
+        .Some(msg) => std.json.push_str(mut out, msg),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n  \"state\": ")
+    match state_opt {
+        .Some(st) => {
+            let encoded: str = slots.encode_state(st)
+            let lines: Vec<str> = encoded.split("\n")
+            for i in 0..lines.len() {
+                if i > 0u64 {
+                    out.push_str("\n  ")
+                }
+                out.push_str(lines[i])
+            }
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str("\n}\n")
+    let write_res = try { std.sys.Stdio.write_out(out.view_of())? }
+    match write_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Stdio.eprintln("sharex-launcher: writing output: ${err.kind.message()}")
+            return 1u8
+        },
+    }
+    match state_error {
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("sharex-launcher: $msg")
+            1u8
+        },
+        .None => 0u8,
+    }
+}

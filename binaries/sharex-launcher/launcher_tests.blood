@@ -1,0 +1,226 @@
+/// Unit tests for `sharex-launcher`, ported from ShareX Canary's
+/// `crates/sharex-launcher/src/lib.rs` and `tests/boot.rs`.
+namespace sharex_launcher
+
+priv fn make_test_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { slots.Error } {
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.is_empty() => v,
+        _ => "/tmp",
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: u64 = slots.unix_nanos()
+    let path: str = slots.path_join(base, "sharex-blood-launcher-$name-$pid-$stamp")
+    let _ = try { std.sys.Fs.remove_tree(path)? }
+    slots.create_dir_all_with_mode(path, slots.PRIVATE_DIR)?
+    path
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? }
+}
+
+priv fn unzip_app(root: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, slots.Error } {
+    let app: str = slots.path_join(root, SHIPPED_APP)
+    slots.create_dir_all_with_mode(app, slots.PRIVATE_DIR)?
+    std.sys.Fs.write(slots.path_join(app, slots.slot_executable_name()), std.bytes.of_str(content))?
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+test "a shipped app moves into a slot and a newer one takes its place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let root: str = make_test_dir("adopt")?
+        defer cleanup_dir(root)
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let exe: str = slots.slot_executable_name()
+        let state: slots.SlotState = slots.SlotState.default()
+
+        // Nothing shipped: nothing changes.
+        adopt_shipped_app(store, mut state)?
+        assert state.active == .A
+        assert state.active_sha256 is .None
+
+        unzip_app(root, "first")?
+        adopt_shipped_app(store, mut state)?
+        assert state.active == .B
+        assert state.active_exe_rel_path == .Some("app/$exe")
+        assert !std.sys.Fs.exists(slots.path_join(root, SHIPPED_APP))?
+        assert std.sys.Fs.read_text(slots.path_join(slots.path_join(store.slot_dir(.B), "app"), exe))? == "first"
+
+        state.last_seq = 7u64
+        state.failed_versions.push("9.9.9")
+        unzip_app(root, "second")?
+        adopt_shipped_app(store, mut state)?
+        assert state.active == .A
+        assert state.active_sha256 == .Some(slots.Digest.of(std.bytes.of_str("second").view_of()))
+        assert state.last_seq == 7u64
+        assert state.failed_versions.len() == 1u64
+        let reloaded: slots.SlotState = store.load()?
+        assert reloaded.active == .A
+        assert reloaded.active_sha256 == state.active_sha256
+    }
+}
+
+test "the state is saved before app moves so a cut-short start recovers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let root: str = make_test_dir("cut-short")?
+        defer cleanup_dir(root)
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let exe: str = slots.slot_executable_name()
+        unzip_app(root, "first")?
+        let app: str = slots.path_join(root, SHIPPED_APP)
+
+        // Lock `app` read-only so moving it across parents fails.
+        let fd: std.os.Fd = std.sys.Fs.open(app, std.sys.OpenHow.Read)?
+        let m1 = try { std.sys.set_file_mode(fd, 0o500u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m1 is .Ok(_)
+
+        let fresh: slots.SlotState = slots.SlotState.default()
+        let res = try { adopt_shipped_app(store, mut fresh)? }
+        assert res is .Err(_)
+
+        let saved: slots.SlotState = store.load()?
+        assert saved.active == .B
+        assert saved.active_sha256 == .Some(slots.Digest.of(std.bytes.of_str("first").view_of()))
+        let (_, prog1): (slots.Slot, str) = program_without_slots(store)?
+        assert prog1 == slots.path_join(app, exe)
+
+        // Unlock and finish the move on the next start.
+        let fd2: std.os.Fd = std.sys.Fs.open(app, std.sys.OpenHow.Read)?
+        let m2 = try { std.sys.set_file_mode(fd2, 0o700u32)? }
+        std.sys.Fs.close_quiet(move fd2)
+        assert m2 is .Ok(_)
+        adopt_shipped_app(store, mut saved)?
+        let (_, prog2): (slots.Slot, str) = program_without_slots(store)?
+        assert prog2 == slots.path_join(slots.path_join(store.slot_dir(saved.active), "app"), exe)
+    }
+}
+
+test "a slot is run without slots only when the state records it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let root: str = make_test_dir("recorded")?
+        defer cleanup_dir(root)
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let exe: str = slots.slot_executable_name()
+        let planted: str = slots.path_join(store.slot_dir(.A), "app")
+        slots.create_dir_all_with_mode(planted, slots.PRIVATE_DIR)?
+        std.sys.Fs.write(slots.path_join(planted, exe), std.bytes.of_str("planted"))?
+
+        let res1 = try { program_without_slots(store)? }
+        assert res1 is .Err(.State { .. })
+
+        unzip_app(root, "first")?
+        let state: slots.SlotState = slots.SlotState.default()
+        adopt_shipped_app(store, mut state)?
+        let (slot, program): (slots.Slot, str) = program_without_slots(store)?
+        assert slot == .B
+
+        std.sys.Fs.write(program, std.bytes.of_str("changed"))?
+        let res2 = try { program_without_slots(store)? }
+        assert res2 is .Err(.Digest { .. })
+    }
+}
+
+test "slot folders holding foreign files stop portable adoption" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let root: str = make_test_dir("foreign")?
+        defer cleanup_dir(root)
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let slot_b: str = store.slot_dir(.B)
+        slots.create_dir_all_with_mode(slot_b, slots.PRIVATE_DIR)?
+        let theirs: str = slots.path_join(slot_b, "notes.txt")
+        std.sys.Fs.write(theirs, std.bytes.of_str("mine"))?
+        unzip_app(root, "first")?
+
+        let state: slots.SlotState = slots.SlotState.default()
+        let res = try { adopt_shipped_app(store, mut state)? }
+        assert res is .Err(.State { .. })
+        assert std.sys.Fs.read_text(theirs)? == "mine"
+        assert std.sys.Fs.exists(slots.path_join(root, SHIPPED_APP))?
+        assert !std.sys.Fs.exists(slots.path_join(root, slots.STATE_FILE))?
+    }
+}
+
+test "a linked app folder is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let root: str = make_test_dir("linked")?
+        defer cleanup_dir(root)
+        let elsewhere: str = make_test_dir("linked-target")?
+        defer cleanup_dir(elsewhere)
+        unzip_app(elsewhere, "elsewhere")?
+        std.sys.Fs.symlink(slots.path_join(elsewhere, SHIPPED_APP), slots.path_join(root, SHIPPED_APP))?
+
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let res1 = try { program_without_slots(store)? }
+        assert res1 is .Err(.State { .. })
+        let st: slots.SlotState = slots.SlotState.default()
+        let res2 = try { adopt_shipped_app(store, mut st)? }
+        assert res2 is .Err(.State { .. })
+    }
+}
+
+test "only a folder with Portable marker beside launcher is portable on Unix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = make_test_dir("marker")?
+        defer cleanup_dir(root)
+        let launcher: str = slots.path_join(root, "sharex-launcher")
+        assert !is_portable_folder(root, launcher)
+        std.sys.Fs.write(slots.path_join(root, PORTABLE_MARKER), std.bytes.of_str(""))?
+        assert is_portable_folder(root, launcher)
+        assert !is_portable_folder(slots.path_join(root, "slots"), launcher)
+    }
+}
+
+test "slot_root ignores override in release mode and respects slot-root file and override when allowed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir: str = make_test_dir("slot-root")?
+        defer cleanup_dir(dir)
+        let launcher: str = slots.path_join(dir, "sharex-launcher")
+
+        assert slot_root_with_override(launcher, true, .Some("/tmp/override-slots")) == "/tmp/override-slots"
+        assert slot_root_with_override(launcher, false, .Some("/tmp/override-slots")) == dir
+
+        // Absolute `slot-root` file wins over default; relative one is ignored.
+        std.sys.Fs.write(slots.path_join(dir, SLOT_ROOT_FILE), std.bytes.of_str("/custom/slots\n"))?
+        assert slot_root(launcher) == "/custom/slots"
+        std.sys.Fs.write(slots.path_join(dir, SLOT_ROOT_FILE), std.bytes.of_str("relative/slots\n"))?
+        assert slot_root(launcher) == dir
+    }
+}
+
+test "slot directories are stripped from PATH without altering unrelated entries" {
+    let root: str = "/home/user/.local/share/sharex/updater"
+    let raw: [u8] = std.bytes.of_str("/usr/bin:/home/user/.local/share/sharex/updater/slot_a:/bin:/home/user/.local/share/sharex/updater2/bin").view_of()
+    let kept: std.bytes.Bytes = match path_without_the_slots(root, raw) {
+        .Some(b) => b,
+        .None => fail slots.state_err("expected slot_a to be removed"),
+    }
+    let text: str = kept.to_str()?
+    assert text == "/usr/bin:/bin:/home/user/.local/share/sharex/updater2/bin"
+
+    let clean: [u8] = std.bytes.of_str("/usr/bin:/bin").view_of()
+    assert path_without_the_slots(root, clean) is .None
+}
+
+test "is_restart_after and is_info_flag match exact argument rules" {
+    let a1: Vec<std.bytes.Bytes> = [bytes_of("-restart-after"), bytes_of("1234")]
+    assert is_restart_after(a1.view_of())
+    let a2: Vec<std.bytes.Bytes> = [bytes_of("/RESTART-AFTER")]
+    assert is_restart_after(a2.view_of())
+    let a3: Vec<std.bytes.Bytes> = [bytes_of("--version")]
+    assert !is_restart_after(a3.view_of())
+
+    let i1: Vec<std.bytes.Bytes> = [bytes_of("--sharex-launcher-info")]
+    assert is_info_flag(i1.view_of())
+    let i2: Vec<std.bytes.Bytes> = [bytes_of("--sharex-launcher-info"), bytes_of("extra")]
+    assert !is_info_flag(i2.view_of())
+    let i3: Vec<std.bytes.Bytes> = [bytes_of("--version")]
+    assert !is_info_flag(i3.view_of())
+    let i4: Vec<std.bytes.Bytes> = [bytes_of("--job")]
+    assert !is_info_flag(i4.view_of())
+}
