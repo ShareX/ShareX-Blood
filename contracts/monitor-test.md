@@ -124,7 +124,7 @@ Reference: ShareX Canary `574059761` (`crates/sharex-tools/src/monitor_test.rs`,
 | Display Diagnostics text report (`OtherSnapshot` format) | Done | Matches GPUI format with local time + offset, `geteuid() == 0` elevation, host CPU arch, interface language `en`, and `UI toolkit: blood (ShareX fork)`. |
 | Display Diagnostics monitor layout map & legend | Done | Drawn with `v.rect` (no `ui.canvas` 128-triangle cap). Shows every live monitor with connector name, scale, and reserved strips only when the OS reports a real work area. |
 | Display Diagnostics full multi-monitor enumeration on Linux | Done | Fork Patch 4 enumerates all Wayland `wl_output`s (v4 names + `xdg-output` logical bounds) and X11 RandR CRTCs/outputs; unknown primary/work-area values print `Unknown` instead of guessing. |
-| Display Diagnostics Windows-specific sections (GDI, DPI awareness, HDR, Taskbars) | Missing | Linux build only; Windows APIs are not available in Blood here. |
+| Display Diagnostics Windows-specific sections (GDI, DPI awareness, HDR, Taskbars) | Missing | Display listing, scales and work areas work on Windows through Fork Patch 6. The GDI, DPI awareness, HDR and taskbar sections are not built yet. |
 | Display Diagnostics Copy / Save / Refresh | Done | Copy via host clipboard; Save adds `.txt` to new names without an extension (matching Canary `write_diagnostics_report`), with in-window scrollable file browser and replace confirmation; Refresh re-probes displays and system. |
 | `--diagnose` and `--diagnose --export-profile` | Done | Pure Blood port of `sharex-session` matching Canary `574059761` fixtures, including `own_appimage` check so an inherited `$APPIMAGE` is ignored. Wayland globals remain `null` (matching Canary `Environment::from_process`). |
 | Dark / Light Blood Sheet theme | Done | Uses `pkg/blood_sheet` tokens and controls; not persisted across runs. |
@@ -132,13 +132,13 @@ Reference: ShareX Canary `574059761` (`crates/sharex-tools/src/monitor_test.rs`,
 
 ## Blood fork patch 4 (multi-monitor support)
 
-Implemented in `ShareX/blood` (`PATCHES.md` row 4, commit `bf4106c2`). Keeps the 64-byte `DisplayMetrics` layout and `toggle_fullscreen` unchanged, adds two flags (`DISPLAY_HAS_PRIMARY = 8`, `DISPLAY_HAS_WORK_AREA = 16`), and adds three `WindowHost` functions:
+Implemented in `ShareX/blood` (`PATCHES.md` row 4, commit `8af48520`). Keeps the 64-byte `DisplayMetrics` layout and `toggle_fullscreen` unchanged, adds two flags (`DISPLAY_HAS_PRIMARY = 8`, `DISPLAY_HAS_WORK_AREA = 16`), and adds three `WindowHost` functions:
 
 1. `blood_ui_displays(host, UiDisplayMetrics *out, uint64_t out_cap) -> uint64_t`
 2. `blood_ui_display_name(host, uint64_t display_index, uint8_t *out, uint64_t out_cap) -> uint64_t`
 3. `blood_ui_set_fullscreen_on(host, uint64_t enable, uint64_t display_index) -> uint64_t`
 
-macOS, Windows, Android, iOS, and headless Linux return `0` (with `ENOSYS` on headless Linux).
+Windows implements the same three functions through Fork Patch 6 (commit `f05b630b`). macOS, Android, iOS, and headless Linux return `0` (with `ENOSYS` on headless Linux).
 
 ## Intentional differences
 
