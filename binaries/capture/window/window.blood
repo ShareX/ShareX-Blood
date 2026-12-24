@@ -1,4 +1,5 @@
-/// The event loop: the main window, and one cover over each display while a region is picked.
+/// The event loop: the main window, delay and auto-capture timers, floating-window restore on
+/// Hyprland, and one cover over each display while a region is picked.
 namespace capture.window
 
 /// The compositor needs a moment to take the hidden window off the picture.
@@ -9,6 +10,7 @@ priv const RECOPY_NS: u64 = 3_000_000_000u64
 /// The preview is at most this large.
 priv const PREVIEW_SIDE: u64 = 1400u64
 priv const COVER_FAILED: str = "Could not cover every display."
+priv const RESTORE_MAX_TRIES: u64 = 12u64
 
 @derive(Copy, Eq)
 priv enum Win { Main, Cover { index: u32 } }
@@ -16,6 +18,8 @@ priv enum Win { Main, Cover { index: u32 } }
 @derive(Copy, Eq)
 priv enum Stage {
     Idle,
+    /// Counting down `rt.delay` before hiding/capturing.
+    Delaying,
     /// The main window is being hidden so that it is not in the picture.
     Hiding,
     Picking,
@@ -27,9 +31,17 @@ priv struct Runtime {
     /// Options changed while picking may be written back. A file that could not be read is only
     /// replaced after the person changed an option in the window.
     keep: bool = true,
-    /// `--region`: only the covers, no main window.
+    /// `--region` / `--last-region` (when none saved): only the covers, no main window.
     region_only: bool = false,
+    /// True when picking is filling the Custom region fields instead of taking a screenshot.
+    pick_custom: bool = false,
     stage: Stage = .Idle,
+    pending_action: capture.core.CaptureAction = .Region,
+    delay: capture.core.DelayState = capture.core.DelayState {},
+    auto: capture.core.AutoState = capture.core.AutoState {},
+    /// Captured before hiding so a floating window on Hyprland can be restored after re-showing.
+    own_geom: Option<capture.core.OwnWindowGeom> = .None,
+    restore_tries: u64 = 0u64,
     session: capture.core.Session = capture.core.Session {},
     textures: Vec<Textures> = Vec.new(),
     recopy: Option<u64> = .None,
@@ -47,10 +59,12 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock
             set_status(mut rt.state, "Saved options cannot be read ($reason). Changing an option replaces them.", true)
         }
     }
+    sync_fields_from_saved(mut rt.state)
+    rt.state.open_windows = capture.core.read_all_windows()
     event_loop(mut rt)
 }
 
-/// One capture without the main window. `saved` comes back with what was changed on the way.
+/// One interactive capture without the main window. `saved` comes back with what was changed on the way.
 pub fn run_region(mut saved: capture.core.Saved) -> capture.core.Captured needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let rt = Runtime { region_only: true }
     rt.state.saved = saved.clone()
@@ -77,9 +91,54 @@ priv fn begin_capture(mut rt: Runtime) -> Option<(str, str)> needs { std.sys.Env
     }
 }
 
-/// Takes the covers down and delivers the picture.
+/// Runs a non-interactive capture mode from the main window.
+priv fn run_direct_capture(mut rt: Runtime, action: capture.core.CaptureAction) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.desktop.Host } {
+    let desktop = match move capture.core.read_desktop() {
+        .Ok { desktop } => desktop
+        .Failed { code, message } => {
+            set_status(mut rt.state, message, code != "cancelled")
+            return
+        }
+    }
+    let result: Result<capture.core.Cut, (str, str)> = match action {
+        .FullScreen => capture.core.cut_full_screen(desktop)
+        .ActiveMonitor => {
+            let pick = capture.core.read_active_monitor(desktop)
+            capture.core.cut_monitor(desktop, pick.index)
+        }
+        .ActiveWindow => match capture.core.read_active_window(desktop) {
+            .Ok(w) => capture.core.cut_desk_rect(desktop, w.desk_rect, "Active window is outside the captured screen.")
+            .Err(e) => .Err(e)
+        }
+        .CustomWindow => match capture.core.read_custom_window(desktop, rt.state.saved.custom_window) {
+            .Ok(w) => capture.core.cut_desk_rect(desktop, w.desk_rect, "Window is outside the captured screen.")
+            .Err(e) => .Err(e)
+        }
+        .CustomRegion => {
+            let r = rt.state.saved.custom_region
+            if !r.is_valid() {
+                .Err(("no-target", "Custom region has zero size."))
+            } else {
+                capture.core.cut_desk_rect(desktop, r.to_rect(), "Custom region is outside the captured screen.")
+            }
+        }
+        .LastRegion => match rt.state.saved.last_region {
+            .Some(last) if last.is_valid() => capture.core.cut_desk_rect(desktop, last.to_rect(), "Last region is outside the captured screen.")
+            _ => .Err(("no-target", "No last region is saved yet."))
+        }
+        .Region => .Err(("bad-request", "Region capture requires the picker."))
+    }
+    match move result {
+        .Ok(c) => deliver_cut(mut rt, c, capture.core.action_name(action), false)
+        .Err((_, message)) => set_status(mut rt.state, message, true)
+    }
+}
+
+/// Takes the covers down and delivers the picture (or saves custom region when `pick_custom`).
 priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
     let s = std.mem.replace<capture.core.Session>(mut rt.session, capture.core.Session {})
+    let was_pick_custom = rt.pick_custom
+    rt.pick_custom = false
     rt.stage = .Idle
     rt.textures = Vec.new()
     let kept = rt.state.saved.clone()
@@ -89,18 +148,41 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     let .Some(c) = move done else {
         rt.outcome = .Failed { code: "cancelled", message: "Capture cancelled." }
         set_status(mut rt.state, "Capture cancelled.", false)
+        schedule_restore(mut rt)
         return
     }
     if rt.region_only {
         rt.outcome = .Ok { cut: move c }
         return
     }
+    if was_pick_custom {
+        let cr = capture.core.custom_rect_from_desk(c.desk)
+        rt.state.saved.custom_region = cr
+        rt.state.custom_x_field = make_field("${cr.x}")
+        rt.state.custom_y_field = make_field("${cr.y}")
+        rt.state.custom_w_field = make_field("${cr.w}")
+        rt.state.custom_h_field = make_field("${cr.h}")
+        rt.keep = true
+        store_options(mut rt)
+        set_status(mut rt.state, "Custom region set to ${cr.x}, ${cr.y}, ${cr.w} x ${cr.h}.", false)
+        schedule_restore(mut rt)
+        return
+    }
+    deliver_cut(mut rt, c, "Region", true)
+    schedule_restore(mut rt)
+}
+
+priv fn deliver_cut(mut rt: Runtime, c: capture.core.Cut, label: str, save_last_region: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    if save_last_region {
+        rt.state.saved.last_region = .Some(capture.core.saved_desk_rect(c.desk))
+        if rt.keep { store_options(mut rt) }
+    }
     let .Some(p) = capture.core.picture_of(c, PREVIEW_SIDE) else {
         set_status(mut rt.state, "The picture could not be made into a PNG file.", true)
         return
     }
     rt.state.path = ""
-    let said = "Captured ${p.w} x ${p.h}"
+    let said = "$label ${p.w} x ${p.h}"
     rt.state.last = .Some(move p)
     rt.state.preview_old = true
     let failed = ""
@@ -116,6 +198,52 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
         if problem == "" { said.push(", saved as ${rt.state.path}") } else { failed = problem }
     }
     if failed == "" { set_status(mut rt.state, "$said.", false) } else { set_status(mut rt.state, "$said. $failed", true) }
+}
+
+priv fn schedule_restore(mut rt: Runtime) {
+    if rt.own_geom is .Some(g) && g.floating {
+        rt.restore_tries = RESTORE_MAX_TRIES
+    } else {
+        rt.own_geom = .None
+        rt.restore_tries = 0u64
+    }
+}
+
+priv fn start_action(mut rt: Runtime, action: capture.core.CaptureAction, pick_custom: bool) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !(rt.stage is .Idle) { return }
+    rt.pending_action = action
+    rt.pick_custom = pick_custom
+    rt.recopy = .None
+    rt.lost_focus = false
+    let d = if pick_custom { 0.0 } else { capture.core.validate_delay(rt.state.saved.delay) ?? 0.0 }
+    if d > 0.0 {
+        let now = std.sys.Clock.now()
+        rt.delay = capture.core.delay_start(now, d, action)
+        rt.state.delay_active = true
+        rt.state.delay_text = capture.core.delay_label(rt.delay, now)
+        set_status(mut rt.state, rt.state.delay_text, false)
+        rt.stage = .Delaying
+    } else {
+        begin_hiding(mut rt)
+    }
+}
+
+priv fn begin_hiding(mut rt: Runtime) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    rt.state.delay_active = false
+    rt.state.delay_text = ""
+    rt.delay = capture.core.DelayState {}
+    rt.own_geom = capture.core.read_own_window(MAIN_TITLE)
+    rt.restore_tries = 0u64
+    rt.stage = .Hiding
+}
+
+priv fn needs_picker_ui(rt: Runtime) -> bool {
+    if rt.pick_custom { return true }
+    match rt.pending_action {
+        .Region => true
+        .LastRegion => rt.state.saved.last_region is .None
+        _ => false
+    }
 }
 
 /// Empty when it worked, else what went wrong.
@@ -153,6 +281,53 @@ priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
     true
 }
 
+priv fn tick_timers(mut rt: Runtime, mut r: ui.app.Runner<Win, Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.desktop.Host } {
+    let now = std.sys.Clock.now()
+    if rt.stage is .Delaying {
+        if capture.core.delay_due(rt.delay, now) {
+            begin_hiding(mut rt)
+            r.invalidate(.Main)
+            r.wake_now()
+        } else {
+            let next_text = capture.core.delay_label(rt.delay, now)
+            if next_text != rt.state.delay_text {
+                rt.state.delay_text = next_text.clone()
+                set_status(mut rt.state, next_text, false)
+                r.invalidate(.Main)
+            }
+        }
+    }
+    if rt.auto.running && rt.stage is .Idle {
+        if capture.core.auto_due(rt.auto, now) {
+            capture.core.auto_advance(mut rt.auto, now)
+            let action: capture.core.CaptureAction = if rt.auto.fullscreen { .FullScreen } else { .CustomRegion }
+            rt.pending_action = action
+            rt.pick_custom = false
+            if rt.state.saved.auto_minimize {
+                begin_hiding(mut rt)
+                r.wake_now()
+            } else {
+                run_direct_capture(mut rt, action)
+                capture.core.auto_settle(mut rt.auto, std.sys.Clock.now())
+            }
+            r.invalidate(.Main)
+        }
+        let next_auto = capture.core.auto_status_text(rt.auto, now)
+        if next_auto != rt.state.auto_text {
+            rt.state.auto_text = next_auto
+            r.invalidate(.Main)
+        }
+    }
+    let need_ms: u64 = if rt.restore_tries > 0u64 {
+        40u64
+    } else if rt.stage is .Delaying || rt.auto.running {
+        100u64
+    } else {
+        0u64
+    }
+    r.set_idle_wait_ms(need_ms)
+}
+
 priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -182,16 +357,41 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         if rt.stage is .Hiding {
             std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
             rt.stage = .Idle
-            if begin_capture(mut rt) is .Some((code, message)) { set_status(mut rt.state, message, code != "cancelled") }
+            if needs_picker_ui(rt) {
+                if begin_capture(mut rt) is .Some((code, message)) {
+                    rt.pick_custom = false
+                    set_status(mut rt.state, message, code != "cancelled")
+                    schedule_restore(mut rt)
+                }
+            } else {
+                run_direct_capture(mut rt, rt.pending_action)
+                capture.core.auto_settle(mut rt.auto, std.sys.Clock.now())
+                schedule_restore(mut rt)
+            }
             clean = true
             continue
+        }
+        if rt.stage is .Idle && rt.restore_tries > 0u64 && r.is_open(.Main) {
+            if rt.own_geom is .Some(g) {
+                if capture.core.restore_own_window(g, MAIN_TITLE) {
+                    rt.own_geom = .None
+                    rt.restore_tries = 0u64
+                } else {
+                    rt.restore_tries -= 1u64
+                    if rt.restore_tries == 0u64 { rt.own_geom = .None }
+                }
+            } else {
+                rt.restore_tries = 0u64
+            }
         }
         if rt.stage is .Picking && !covers_open(r, rt.session.desktop.shots.len()) {
             // One display left uncovered would look like a frozen screen: give all of them back.
             rt.session = capture.core.Session {}
             rt.stage = .Idle
+            rt.pick_custom = false
             rt.outcome = .Failed { code: "screen-unavailable", message: COVER_FAILED }
             set_status(mut rt.state, COVER_FAILED, true)
+            schedule_restore(mut rt)
             clean = true
             continue
         }
@@ -206,6 +406,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 if back || late { rt.recopy = .None }
             }
         }
+        tick_timers(mut rt, mut r)
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -249,7 +450,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     handle_msg(mut rt, move msg)
-                    if !(rt.stage is .Idle) || rt.recopy is .Some(_) || rt.region_only { r.wake_now() }
+                    if !(rt.stage is .Idle) || rt.recopy is .Some(_) || rt.region_only || rt.auto.running || rt.restore_tries > 0u64 { r.wake_now() }
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { slot, info } => {
@@ -266,14 +467,14 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
 
 priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
     if !rt.region_only {
-        sh.window_with(.Main, "ShareX - Capture", ui.app.WindowSpec {
+        sh.window_with(.Main, MAIN_TITLE, ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H },
                 min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }),
-                visible: rt.stage is .Idle,
+                visible: !(rt.stage is .Hiding) && !(rt.stage is .Picking),
             },
             theme: blood_sheet.host_theme(.Dark),
-            capacity: 2048u64,
+            capacity: 4096u64,
         })
         sh.on_change(|info| .Resize { w: info.w, h: info.h })
     }
@@ -298,17 +499,21 @@ priv fn sync_preview(mut s: State, handle: u64) needs { ui.WindowHost } {
     s.preview_old = false
 }
 
-priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.desktop.Host } {
     match move msg {
         .Resize { w, h } => {
             rt.state.w = w
             rt.state.h = h
         }
-        .Capture => {
-            if rt.stage is .Idle {
-                rt.stage = .Hiding
-                rt.recopy = .None
-                rt.lost_focus = false
+        .StartCapture { action } => start_action(mut rt, action, false)
+        .PickCustomRegion => start_action(mut rt, .Region, true)
+        .CancelDelay => {
+            if rt.stage is .Delaying {
+                rt.stage = .Idle
+                rt.delay = capture.core.DelayState {}
+                rt.state.delay_active = false
+                rt.state.delay_text = ""
+                set_status(mut rt.state, "Capture cancelled.", false)
             }
         }
         .Cap { msg: input } => {
@@ -324,6 +529,102 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.E
             rt.state.saved.shape = capture.core.shape_name(shape)
             rt.keep = true
             store_options(mut rt)
+        }
+        .DelayText { change } => {
+            let _ = rt.state.delay_field.apply_change(change)
+            if capture.core.parse_nonneg_f64(rt.state.delay_field.value) is .Some(secs) {
+                rt.state.saved.delay = secs
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .WindowTitleText { change } => {
+            let _ = rt.state.title_field.apply_change(change)
+            rt.state.saved.custom_window = rt.state.title_field.value.clone()
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .RefreshWindows => {
+            rt.state.open_windows = capture.core.read_all_windows()
+            set_status(mut rt.state, "Found ${rt.state.open_windows.len()} open window(s).", false)
+        }
+        .PickWindowTitle { index } => {
+            if index < rt.state.open_windows.len() {
+                let title = rt.state.open_windows[index].title.clone()
+                if title.is_empty() {
+                    set_status(mut rt.state, "That window has no title to match.", true)
+                } else {
+                    rt.state.saved.custom_window = title.clone()
+                    rt.state.title_field.set(title.clone())
+                    rt.keep = true
+                    store_options(mut rt)
+                    set_status(mut rt.state, "Selected window '$title'.", false)
+                }
+            }
+        }
+        .CustomXText { change } => {
+            let _ = rt.state.custom_x_field.apply_change(change)
+            if capture.core.parse_i64_trimmed(rt.state.custom_x_field.value) is .Some(v) {
+                rt.state.saved.custom_region.x = v
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .CustomYText { change } => {
+            let _ = rt.state.custom_y_field.apply_change(change)
+            if capture.core.parse_i64_trimmed(rt.state.custom_y_field.value) is .Some(v) {
+                rt.state.saved.custom_region.y = v
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .CustomWText { change } => {
+            let _ = rt.state.custom_w_field.apply_change(change)
+            if capture.core.parse_i64_trimmed(rt.state.custom_w_field.value) is .Some(v) && v >= 0i64 {
+                rt.state.saved.custom_region.w = v
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .CustomHText { change } => {
+            let _ = rt.state.custom_h_field.apply_change(change)
+            if capture.core.parse_i64_trimmed(rt.state.custom_h_field.value) is .Some(v) && v >= 0i64 {
+                rt.state.saved.custom_region.h = v
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .AutoMode { fullscreen } => {
+            rt.state.saved.auto_fullscreen = fullscreen
+            rt.auto.fullscreen = fullscreen
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .AutoIntervalText { change } => {
+            let _ = rt.state.auto_interval_field.apply_change(change)
+            if capture.core.parse_nonneg_f64(rt.state.auto_interval_field.value) is .Some(secs) {
+                rt.state.saved.auto_interval = capture.core.normalize_auto_interval(secs)
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .AutoToggle => {
+            if rt.auto.running {
+                rt.auto.running = false
+                rt.state.auto_running = false
+                rt.state.auto_text = "Ready."
+                set_status(mut rt.state, "Auto capture stopped.", false)
+            } else {
+                if !rt.state.saved.auto_fullscreen && !rt.state.saved.custom_region.is_valid() {
+                    set_status(mut rt.state, "Set or pick a custom region before starting auto capture.", true)
+                    return
+                }
+                let now = std.sys.Clock.now()
+                rt.auto = capture.core.auto_start(now, rt.state.saved.auto_interval, rt.state.saved.auto_fullscreen)
+                rt.state.auto_running = true
+                rt.state.auto_text = capture.core.auto_status_text(rt.auto, now)
+                set_status(mut rt.state, "Auto capture started.", false)
+            }
         }
         .CopyLast => {
             let problem = copy_last(rt.state)

@@ -23,6 +23,11 @@ pub struct HyprMonitor {
     pub name: str = "",
     pub x: f64 = 0.0,
     pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub transform: i64 = 0i64,
+    pub focused: bool = false,
     @std.Json(rename: "activeWorkspace")
     pub active: HyprSpace = HyprSpace {},
     @std.Json(rename: "specialWorkspace")
@@ -31,6 +36,7 @@ pub struct HyprMonitor {
 
 @derive(std.Json)
 pub struct HyprClient {
+    pub address: str = "",
     pub mapped: bool = false,
     pub hidden: bool = false,
     pub at: Vec<f64> = Vec.new(),
@@ -39,9 +45,48 @@ pub struct HyprClient {
     pub floating: bool = false,
     pub pinned: bool = false,
     pub monitor: i64 = 0i64,
+    pub pid: i64 = 0i64,
+    pub class: str = "",
     pub title: str = "",
     @std.Json(rename: "focusHistoryID")
     pub focus: i64 = 0i64,
+}
+
+@derive(Copy, std.Json)
+pub struct HyprCursor {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+/// How the active monitor was chosen.
+@derive(Copy, Eq, Show)
+pub enum MonitorPick { Pointer, Focused, Fallback }
+
+@derive(Copy, Eq, Show)
+pub struct MonitorChoice {
+    pub index: u64 = 0u64,
+    pub source: MonitorPick = .Fallback,
+}
+
+/// A mapped window entry from the compositor, in logical desktop coordinates.
+pub struct WindowEntry {
+    pub title: str = "",
+    pub class: str = "",
+    pub address: str = "",
+    pub pid: i64 = 0i64,
+    pub on_screen: bool = false,
+    pub desk_rect: Rect = Rect {},
+}
+
+/// Geometry and floating state of our own Capture window, to restore after hiding on Wayland.
+@derive(Eq, Show)
+pub struct OwnWindowGeom {
+    pub address: str = "",
+    pub floating: bool = false,
+    pub x: i64 = 0i64,
+    pub y: i64 = 0i64,
+    pub w: i64 = 0i64,
+    pub h: i64 = 0i64,
 }
 
 priv fn same_space(a: HyprSpace, b: HyprSpace) -> bool {
@@ -99,17 +144,256 @@ pub fn target_at(targets: [Target], home: u64, p: Point) -> Option<u64> {
     .None
 }
 
+/// Parses Hyprland's `j/cursorpos` reply (`{"x": 2341, "y": 1118}`).
+pub fn parse_cursorpos(reply: str) -> Option<Point> {
+    if !reply.contains("\"x\"") || !reply.contains("\"y\"") { return .None }
+    let c = try { std.json.decode<HyprCursor>(reply)? } catch { std.json.Bad { .. } => return .None }
+    if !is_finite_f64(c.x) || !is_finite_f64(c.y) { return .None }
+    .Some(pt(c.x, c.y))
+}
+
+/// Chooses the active monitor: pointer position first, else focused monitor, else display 0.
+pub fn active_monitor_from(desk: Desktop, monitors_json: str, cursorpos_json: str) -> MonitorChoice {
+    if desk.shots.len() == 0u64 { return MonitorChoice { index: 0u64, source: .Fallback } }
+    if parse_cursorpos(cursorpos_json) is .Some(p) {
+        if desk.at(p) is .Some(i) { return MonitorChoice { index: i, source: .Pointer } }
+        return MonitorChoice { index: desk.nearest(p).0, source: .Pointer }
+    }
+    if (try std.json.decode<Vec<HyprMonitor>>(monitors_json)) is .Ok(monitors) {
+        for m in monitors {
+            if !m.focused { continue }
+            if shot_of(desk, m) is .Some(i) { return MonitorChoice { index: i, source: .Focused } }
+        }
+    }
+    MonitorChoice { index: 0u64, source: .Fallback }
+}
+
+/// Parses `j/activewindow` (and `j/monitors`) into a whole desktop logical rectangle.
+/// Never falls back to another window or display.
+pub fn active_window_from(desk: Desktop, monitors_json: str, active_json: str) -> Result<WindowEntry, (str, str)> {
+    let trimmed = active_json.trim()
+    if trimmed.is_empty() { return .Err(("no-target", "The desktop did not report the active window.")) }
+    if trimmed == "{}" { return .Err(("no-target", "No active window found.")) }
+    let c = try { std.json.decode<HyprClient>(active_json)? } catch {
+        std.json.Bad { .. } => return .Err(("no-target", "The desktop did not report the active window."))
+    }
+    if !c.mapped || c.at.len() < 2u64 || c.size.len() < 2u64 || !(c.size[0u64] > 0.0) || !(c.size[1u64] > 0.0) {
+        return .Err(("no-target", "No active window found."))
+    }
+    let _ = monitors_json
+    let r = rect(c.at[0u64], c.at[1u64], c.size[0u64], c.size[1u64])
+    if regions_for_desk_rect(desk, r).len() == 0u64 {
+        return .Err(("no-target", "Active window is outside the captured screen."))
+    }
+    .Ok(WindowEntry {
+        title: c.title.clone(),
+        class: c.class.clone(),
+        address: c.address.clone(),
+        pid: c.pid,
+        on_screen: true,
+        desk_rect: r,
+    })
+}
+
+/// Every mapped window with positive size, most recently focused first (matching Canary).
+pub fn all_windows_from(monitors_json: str, clients_json: str) -> Vec<WindowEntry> {
+    let none: Vec<WindowEntry> = Vec.new()
+    let monitors = try { std.json.decode<Vec<HyprMonitor>>(monitors_json)? } catch { std.json.Bad { .. } => return none }
+    let clients = try { std.json.decode<Vec<HyprClient>>(clients_json)? } catch { std.json.Bad { .. } => return none }
+    let found: Vec<(i64, WindowEntry)> = Vec.new()
+    for c in clients {
+        if !c.mapped || c.at.len() < 2u64 || c.size.len() < 2u64 || !(c.size[0u64] > 0.0) || !(c.size[1u64] > 0.0) { continue }
+        let visible = for m in monitors {
+            if m.id == c.monitor && (c.pinned || same_space(c.workspace, m.active) || same_space(c.workspace, m.special)) {
+                break true
+            }
+        } else { false }
+        let order = if c.focus < 0i64 { 999_999i64 } else { std.num.min<i64>(999_999i64, c.focus) }
+        found.push((order, WindowEntry {
+            title: c.title.clone(),
+            class: c.class.clone(),
+            address: c.address.clone(),
+            pid: c.pid,
+            on_screen: visible && !c.hidden,
+            desk_rect: rect(c.at[0u64], c.at[1u64], c.size[0u64], c.size[1u64]),
+        }))
+    }
+    found.sort_by_key(|f| f.0)
+    let out: Vec<WindowEntry> = Vec.with_capacity(found.len())
+    for (_, w) in move found { out.push(w) }
+    out
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Finds a window by title: exact match first, then ASCII case-insensitive substring (matching Canary).
+pub fn find_window_by_title(windows: [WindowEntry], title: str) -> Option<WindowEntry> {
+    if title.is_empty() { return .None }
+    for w in windows {
+        if w.title == title { return .Some(w.clone()) }
+    }
+    let needle = ascii_lower_str(title)
+    for w in windows {
+        if !w.title.is_empty() && ascii_lower_str(w.title).contains(needle) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+/// Finds a custom window to capture without switching workspaces or changing focus.
+pub fn find_custom_window_from(desk: Desktop, monitors_json: str, clients_json: str, title: str) -> Result<WindowEntry, (str, str)> {
+    if title.trim().is_empty() { return .Err(("no-target", "Unable to find a window with the specified title.")) }
+    let all = all_windows_from(monitors_json, clients_json)
+    let shown: Vec<WindowEntry> = Vec.new()
+    for w in all { if w.on_screen { shown.push(w.clone()) } }
+    if find_window_by_title(shown.view_of(), title) is .Some(w) {
+        if regions_for_desk_rect(desk, w.desk_rect).len() == 0u64 {
+            return .Err(("no-target", "Window '${w.title}' is outside the captured screen."))
+        }
+        return .Ok(w)
+    }
+    if find_window_by_title(all.view_of(), title) is .Some(w) {
+        return .Err(("no-target", "Window '${w.title}' is on another workspace or hidden."))
+    }
+    .Err(("no-target", "Unable to find a window with the title '$title'."))
+}
+
+/// Finds our own Capture window in `j/clients`.
+pub fn find_own_window(clients_json: str, pid: i64, title: str) -> Option<OwnWindowGeom> {
+    let clients = try { std.json.decode<Vec<HyprClient>>(clients_json)? } catch { std.json.Bad { .. } => return .None }
+    for c in clients {
+        if c.pid == pid && c.title == title && c.at.len() >= 2u64 && c.size.len() >= 2u64 && c.size[0u64] > 0.0 && c.size[1u64] > 0.0 {
+            return .Some(OwnWindowGeom {
+                address: c.address.clone(),
+                floating: c.floating,
+                x: std.f64.round(c.at[0u64]).to_i64(),
+                y: std.f64.round(c.at[1u64]).to_i64(),
+                w: std.f64.round(c.size[0u64]).to_i64(),
+                h: std.f64.round(c.size[1u64]).to_i64(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn is_hex_address(addr: str) -> bool {
+    if !addr.starts_with("0x") || addr.len() <= 2u64 { return false }
+    for i in 2..addr.len() {
+        let b = addr.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Builds `(lua_eval, classic_dispatch)` Hyprland IPC command pairs to restore a floating window's
+/// state and geometry (Lua first for Hyprland 0.57+/Omarchy, classic fallback for older Hyprland).
+pub fn restore_own_window_commands(saved: OwnWindowGeom, current: OwnWindowGeom) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if !saved.floating || !is_hex_address(current.address) { return out }
+    let addr = current.address
+    if !current.floating {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:$addr\", action = \"toggle\" }))",
+            "/dispatch setfloating address:$addr",
+        ))
+    }
+    if !current.floating || current.w != saved.w || current.h != saved.h {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.resize({ window = \"address:$addr\", x = ${saved.w}, y = ${saved.h} }))",
+            "/dispatch resizewindowpixel exact ${saved.w} ${saved.h},address:$addr",
+        ))
+    }
+    if !current.floating || current.x != saved.x || current.y != saved.y {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.move({ window = \"address:$addr\", x = ${saved.x}, y = ${saved.y} }))",
+            "/dispatch movewindowpixel exact ${saved.x} ${saved.y},address:$addr",
+        ))
+    }
+    out
+}
+
+priv fn hypr_socket_path() -> Option<str> needs { std.sys.Env } {
+    if !std.os.linux() { return .None }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if !dir.starts_with("/") || signature.len() == 0u64 || signature == ".." || signature.contains("/") { return .None }
+    .Some("$dir/hypr/$signature/.socket.sock")
+}
+
 /// Asks the desktop for its windows. Empty when it cannot tell.
 pub fn read_targets(desk: Desktop) -> Vec<Target> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
     let none: Vec<Target> = Vec.new()
-    if !std.os.linux() { return none }
-    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-    let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
-    if !dir.starts_with("/") || signature.len() == 0u64 || signature == ".." || signature.contains("/") { return none }
-    let path = "$dir/hypr/$signature/.socket.sock"
+    let .Some(path) = hypr_socket_path() else { return none }
     let monitors = ask(path, "j/monitors") ?? ""
     let clients = ask(path, "j/clients") ?? ""
     targets_from(desk, monitors, clients)
+}
+
+/// Picks the active monitor using the compositor's pointer or focused monitor.
+pub fn read_active_monitor(desk: Desktop) -> MonitorChoice needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(path) = hypr_socket_path() else { return MonitorChoice { index: 0u64, source: .Fallback } }
+    let cursor = ask(path, "j/cursorpos") ?? ""
+    let monitors = ask(path, "j/monitors") ?? ""
+    active_monitor_from(desk, monitors, cursor)
+}
+
+/// Asks the compositor for the currently focused window. Fails with `no-target` when unavailable.
+pub fn read_active_window(desk: Desktop) -> Result<WindowEntry, (str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(path) = hypr_socket_path() else {
+        return .Err(("no-target", "This desktop cannot report the active window (supported on Hyprland)."))
+    }
+    let monitors = ask(path, "j/monitors") ?? ""
+    let active = ask(path, "j/activewindow") ?? ""
+    active_window_from(desk, monitors, active)
+}
+
+/// Lists all mapped windows from the compositor for the window picker.
+pub fn read_all_windows() -> Vec<WindowEntry> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let none: Vec<WindowEntry> = Vec.new()
+    let .Some(path) = hypr_socket_path() else { return none }
+    let monitors = ask(path, "j/monitors") ?? ""
+    let clients = ask(path, "j/clients") ?? ""
+    all_windows_from(monitors, clients)
+}
+
+/// Finds a visible window by title without focusing it or switching workspaces.
+pub fn read_custom_window(desk: Desktop, title: str) -> Result<WindowEntry, (str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if title.trim().is_empty() { return .Err(("no-target", "Unable to find a window with the specified title.")) }
+    let .Some(path) = hypr_socket_path() else {
+        return .Err(("no-target", "This desktop cannot search open windows (supported on Hyprland)."))
+    }
+    let monitors = ask(path, "j/monitors") ?? ""
+    let clients = ask(path, "j/clients") ?? ""
+    find_custom_window_from(desk, monitors, clients, title)
+}
+
+/// Saves our own Capture window's floating state and geometry before hiding.
+pub fn read_own_window(title: str) -> Option<OwnWindowGeom> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(path) = hypr_socket_path() else { return .None }
+    let clients = ask(path, "j/clients") ?? ""
+    find_own_window(clients, std.os.current_pid().to_i64(), title)
+}
+
+/// Restores our own Capture window's floating state and geometry after re-showing on Hyprland.
+/// Returns `true` when restored (or nothing to do), `false` if the window is not mapped yet.
+pub fn restore_own_window(saved: OwnWindowGeom, title: str) -> bool needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !saved.floating { return true }
+    let .Some(path) = hypr_socket_path() else { return true }
+    let clients = ask(path, "j/clients") ?? ""
+    let .Some(current) = find_own_window(clients, std.os.current_pid().to_i64(), title) else { return false }
+    let cmds = restore_own_window_commands(saved, current)
+    for (lua_cmd, classic_cmd) in cmds {
+        let reply = (ask(path, lua_cmd) ?? "").trim()
+        if reply != "ok" { let _ = ask(path, classic_cmd) }
+    }
+    true
 }
 
 priv const ASK_NS: u64 = 100_000_000u64

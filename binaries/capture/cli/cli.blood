@@ -1,15 +1,18 @@
-/// Command line of `capture`: no arguments opens the window.
+/// Command line and `--job` interface for `capture`: no arguments opens the window.
 /// Contract: `contracts/capture.md`.
 namespace capture.cli
 
 pub enum Next {
     Exit { code: u8 }
     Window,
-    /// Pick a region, then answer through `finish_region`.
-    Region { request: RegionRequest }
+    /// Run a single capture (interactive only for `Region` or `LastRegion` when none is saved yet).
+    Run { request: CaptureRequest }
+    /// Repeat full-screen or region capture until interrupted.
+    Auto { request: CaptureRequest }
 }
 
-pub struct RegionRequest {
+pub struct CaptureRequest {
+    pub action: capture.core.CaptureAction = .Region,
     /// Answer with one JSON response instead of plain text.
     pub job: bool = false,
     /// `-` is stdout.
@@ -19,8 +22,14 @@ pub struct RegionRequest {
     pub saved: capture.core.Saved = capture.core.Saved {},
     /// The saved shape, when the request asks for another one for this run.
     pub own_shape: Option<str> = .None,
-    /// Changes made while picking may be written back.
+    /// Changes made while picking (and last region) may be written back.
     pub keep: bool = true,
+    /// Delay before reading the screen, in seconds.
+    pub delay: f64 = 0.0,
+    /// Title override for `CustomWindow`.
+    pub title: Option<str> = .None,
+    /// Region override for `CustomRegion`.
+    pub custom_rect: Option<capture.core.CustomRect> = .None,
 }
 
 pub const EXIT_FAILED: u8 = 1u8
@@ -29,7 +38,7 @@ priv const MAX_REQUEST: u64 = 65536u64
 /// `wl-copy` normally answers at once; a stuck one must not hold the capture.
 priv const COPY_LIMIT_NS: u64 = 5_000_000_000u64
 
-priv const HELP: str = "capture: ShareX Blood region capture\n\nUsage:\n  capture                Open the window\n  capture --region       Freeze the screen, pick a region and keep the picture\n  capture --job          Read one JSON request on stdin, answer on stdout\n  capture --version      Print 'capture 0.1.0 contract 1'\n\nOptions of --region (without them it copies and saves as the window is set to):\n  --out FILE             Save the PNG as FILE only, - writes it to stdout\n  --copy, --no-copy      Copy the picture or not (needs wl-copy)\n  --shape NAME           Start with rectangle, ellipse or freehand\n  -h, --help             Show this help\n  -V, --version          Print the version line\n\nPrints the path of the saved file.\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+priv const HELP: str = "capture: ShareX Blood screenshot capture\n\nUsage:\n  capture                       Open the window\n  capture --region              Freeze the screen, pick a region and keep the picture\n  capture --full-screen         Capture every display into one picture\n  capture --active-monitor      Capture the display with the pointer (or focused one)\n  capture --active-window       Capture the active window (Hyprland)\n  capture --custom-window TITLE Capture a visible window matching TITLE (Hyprland)\n  capture --custom-region X,Y,W,H Capture a rectangle in logical desktop points\n  capture --last-region         Repeat the last region (picks one if none is saved)\n  capture --auto                Repeat full screen or region at the saved interval\n  capture --job                 Read one JSON request on stdin, answer on stdout\n  capture --version             Print 'capture 0.1.0 contract 1'\n\nOptions (without --out, captures copy and save as the window is set to):\n  --out FILE                    Save the PNG as FILE only, - writes it to stdout\n  --copy, --no-copy             Copy the picture or not (needs wl-copy)\n  --shape NAME                  Start region picking with rectangle, ellipse or freehand\n  --delay SECONDS               Wait SECONDS before reading the screen\n  -h, --help                    Show this help\n  -V, --version                 Print the version line\n\nPrints the path of each saved file.\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
 
 pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if raw.len() == 0u64 { return .Window }
@@ -37,26 +46,123 @@ pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.
         // Repairing the text would save to another file than the one that was asked for.
         if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("argument ${i + 1u64} is not valid UTF-8 text") } }
     }
-    match arg_str(raw, 0u64) {
-        "--version" | "-V" => {
-            if raw.len() > 1u64 { return .Exit { code: refuse("--version takes no extra arguments") } }
-            .Exit { code: write_out("capture ${capture.VERSION} contract ${capture.CONTRACT}\n") }
-        }
-        "--help" | "-h" => .Exit { code: write_out(HELP) }
-        "--job" => {
-            if raw.len() > 1u64 { return .Exit { code: refuse("--job takes its arguments from stdin JSON") } }
-            run_job()
-        }
-        "--region" => parse_region(raw)
-        first => .Exit { code: refuse("unknown option '$first' (try --help)") }
+    let first = arg_str(raw, 0u64)
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--version takes no extra arguments") } }
+        return .Exit { code: write_out("capture ${capture.VERSION} contract ${capture.CONTRACT}\n") }
     }
+    if first == "--help" || first == "-h" { return .Exit { code: write_out(HELP) } }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--job takes its arguments from stdin JSON") } }
+        return run_job()
+    }
+    parse_cli(raw)
 }
 
 priv fn arg_str(raw: [std.bytes.Bytes], i: u64) -> str { std.text.from_utf8_lossy(raw[i].view_of()) }
 
+/// Pure argument parser for unit tests; callers load `saved` and apply `keep`.
+pub fn parse_cli_args(args: [str], base: capture.core.Saved, keep: bool) -> Result<Next, str> {
+    let r = CaptureRequest { saved: base.clone(), copy: base.copy, save: base.save, keep, delay: capture.core.validate_delay(base.delay) ?? 0.0 }
+    let action: Option<capture.core.CaptureAction> = .None
+    let auto_mode = false
+    let asked_copy: Option<bool> = .None
+    let i = 0u64
+    while i < args.len() {
+        let f = args[i]
+        i += 1u64
+        match f {
+            "--region" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                action = .Some(.Region)
+            }
+            "--full-screen" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                action = .Some(.FullScreen)
+            }
+            "--active-monitor" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                action = .Some(.ActiveMonitor)
+            }
+            "--active-window" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                action = .Some(.ActiveWindow)
+            }
+            "--last-region" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                action = .Some(.LastRegion)
+            }
+            "--auto" => auto_mode = true
+            "--copy" => asked_copy = .Some(true)
+            "--no-copy" => asked_copy = .Some(false)
+            "--custom-window" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                if i >= args.len() || args[i].is_empty() { return .Err("--custom-window requires a title") }
+                r.title = .Some(args[i].clone())
+                action = .Some(.CustomWindow)
+                i += 1u64
+            }
+            "--custom-region" => {
+                if action is .Some(_) { return .Err("only one capture mode may be given") }
+                if i >= args.len() || args[i].is_empty() { return .Err("--custom-region requires X,Y,W,H") }
+                let .Some(rect) = capture.core.parse_custom_region(args[i]) else { return .Err("--custom-region must be X,Y,W,H with W > 0 and H > 0") }
+                r.custom_rect = .Some(rect)
+                action = .Some(.CustomRegion)
+                i += 1u64
+            }
+            "--out" => {
+                if i >= args.len() || args[i].is_empty() { return .Err("--out requires a value") }
+                r.out = .Some(args[i].clone())
+                i += 1u64
+            }
+            "--shape" => {
+                if i >= args.len() || args[i].is_empty() { return .Err("--shape requires a value") }
+                let .Some(shape) = capture.core.shape_from_name(args[i]) else { return .Err("--shape must be rectangle, ellipse or freehand") }
+                start_with(mut r, shape)
+                i += 1u64
+            }
+            "--delay" => {
+                if i >= args.len() || args[i].is_empty() { return .Err("--delay requires seconds") }
+                let .Some(secs) = capture.core.parse_nonneg_f64(args[i]) else { return .Err("--delay must be a non-negative number of seconds") }
+                r.delay = secs
+                i += 1u64
+            }
+            _ => return .Err("unknown option '$f' (try --help)")
+        }
+    }
+    if auto_mode {
+        if r.out is .Some(_) { return .Err("--auto cannot be combined with --out") }
+        let chosen: capture.core.CaptureAction = match action {
+            .None => if base.auto_fullscreen { .FullScreen } else { .CustomRegion }
+            .Some(.FullScreen) => .FullScreen
+            .Some(.CustomRegion) => .CustomRegion
+            .Some(.LastRegion) => .LastRegion
+            .Some(_) => return .Err("--auto supports --full-screen, --custom-region or --last-region")
+        }
+        r.action = chosen
+        r.copy = asked_copy ?? r.copy
+        return .Ok(.Auto { request: r })
+    }
+    let .Some(chosen) = action else { return .Err("missing capture mode (try --help)") }
+    r.action = chosen
+    // A named file is the whole answer unless copying is asked for too.
+    r.copy = asked_copy ?? (r.copy && r.out is .None)
+    .Ok(.Run { request: r })
+}
+
+priv fn parse_cli(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { args.push(arg_str(raw, i)) }
+    let base = saved_request()
+    match move parse_cli_args(args.view_of(), base.saved, base.keep) {
+        .Ok(next) => next
+        .Err(msg) => .Exit { code: refuse(msg) }
+    }
+}
+
 /// A request with the window's saved options.
-priv fn saved_request() -> RegionRequest needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let r = RegionRequest {}
+priv fn saved_request() -> CaptureRequest needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let r = CaptureRequest {}
     match move capture.core.load_saved(capture.core.state_path()) {
         .Ok(found) => r.saved = move found
         .Err(reason) => {
@@ -66,51 +172,90 @@ priv fn saved_request() -> RegionRequest needs { std.sys.Fs, std.sys.Env, std.sy
     }
     r.copy = r.saved.copy
     r.save = r.saved.save
+    r.delay = capture.core.validate_delay(r.saved.delay) ?? 0.0
     r
 }
 
-priv fn start_with(mut r: RegionRequest, shape: capture.core.Shape) {
+priv fn start_with(mut r: CaptureRequest, shape: capture.core.Shape) {
     if r.own_shape is .None { r.own_shape = .Some(r.saved.shape.clone()) }
     r.saved.shape = capture.core.shape_name(shape)
 }
 
-priv fn parse_region(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let r = saved_request()
-    let asked_copy: Option<bool> = .None
-    let i = 1u64
-    while i < raw.len() {
-        let f = arg_str(raw, i)
-        i += 1u64
-        if f == "--copy" || f == "--no-copy" {
-            asked_copy = .Some(f == "--copy")
-            continue
-        }
-        if f != "--out" && f != "--shape" { return .Exit { code: refuse("unknown option '$f'") } }
-        if i >= raw.len() { return .Exit { code: refuse("$f requires a value") } }
-        let value = arg_str(raw, i)
-        i += 1u64
-        if value == "" { return .Exit { code: refuse("$f requires a value") } }
-        if f == "--out" {
-            r.out = .Some(value)
-        } else {
-            let .Some(shape) = capture.core.shape_from_name(value) else { return .Exit { code: refuse("--shape must be rectangle, ellipse or freehand") } }
-            start_with(mut r, shape)
-        }
+/// Sleeps for `delay` seconds before a headless capture when positive.
+pub fn wait_delay(secs: f64) needs { std.sys.Clock } {
+    let ns = capture.core.delay_ns_of(secs)
+    if ns == 0u64 { return }
+    let max_chunk = 1_000_000_000u64
+    let left = ns
+    while left > 0u64 {
+        let step = std.num.min<u64>(left, max_chunk)
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+        left -= step
     }
-    // A named file is the whole answer unless copying is asked for too.
-    r.copy = asked_copy ?? (r.copy && r.out is .None)
-    .Region { request: r }
+}
+
+/// Whether `r` needs interactive region picking.
+pub fn needs_picker(r: CaptureRequest) -> bool {
+    match r.action {
+        .Region => true
+        .LastRegion => r.saved.last_region is .None
+        _ => false
+    }
+}
+
+/// Resolves and cuts a non-interactive capture without opening any window or changing focus.
+pub fn capture_noninteractive(r: CaptureRequest) -> capture.core.Captured needs { std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost } {
+    let desktop = match move capture.core.read_desktop() {
+        .Ok { desktop } => desktop
+        .Failed { code, message } => return .Failed { code, message }
+    }
+    let result: Result<capture.core.Cut, (str, str)> = match r.action {
+        .FullScreen => capture.core.cut_full_screen(desktop)
+        .ActiveMonitor => {
+            let pick = capture.core.read_active_monitor(desktop)
+            capture.core.cut_monitor(desktop, pick.index)
+        }
+        .ActiveWindow => match capture.core.read_active_window(desktop) {
+            .Ok(w) => capture.core.cut_desk_rect(desktop, w.desk_rect, "Active window is outside the captured screen.")
+            .Err(err) => .Err(err)
+        }
+        .CustomWindow => {
+            let title = r.title ?? r.saved.custom_window.clone()
+            match capture.core.read_custom_window(desktop, title) {
+                .Ok(w) => capture.core.cut_desk_rect(desktop, w.desk_rect, "Window is outside the captured screen.")
+                .Err(err) => .Err(err)
+            }
+        }
+        .CustomRegion => {
+            let rect = r.custom_rect ?? r.saved.custom_region
+            if !rect.is_valid() {
+                .Err(("no-target", "Custom region has zero size."))
+            } else {
+                capture.core.cut_desk_rect(desktop, rect.to_rect(), "Custom region is outside the captured screen.")
+            }
+        }
+        .LastRegion => match r.saved.last_region {
+            .Some(last) if last.is_valid() => capture.core.cut_desk_rect(desktop, last.to_rect(), "Last region is outside the captured screen.")
+            _ => .Err(("no-target", "No last region is saved yet."))
+        }
+        .Region => .Err(("bad-request", "Region capture requires the picker."))
+    }
+    match move result {
+        .Ok(cut) => .Ok { cut }
+        .Err((code, message)) => .Failed { code, message }
+    }
 }
 
 /// Delivers a capture: the file, the clipboard, and the path or the JSON answer on stdout.
-pub fn finish_region(r: RegionRequest, outcome: capture.core.Captured) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn finish_capture(r: CaptureRequest, outcome: capture.core.Captured, picked_region: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let c = match outcome {
         .Failed { code, message } => return failed(r.job, EXIT_FAILED, code, message)
         .Ok { cut } => cut
     }
-    if r.keep {
+    if r.keep && picked_region {
         let saved = r.saved.clone()
         if r.own_shape is .Some(own) { saved.shape = own.clone() }
+        saved.last_region = .Some(capture.core.saved_desk_rect(c.desk))
         if (try capture.core.store_saved(capture.core.state_path(), saved)) is .Err(e) {
             std.sys.Stdio.eprintln("capture: the options could not be saved: ${e.kind}")
         }
@@ -134,8 +279,9 @@ pub fn finish_region(r: RegionRequest, outcome: capture.core.Captured) -> u8 nee
         if problem != "" { return failed(r.job, EXIT_FAILED, "copy-failed", if path == "" { problem.clone() } else { "$problem. The picture is saved as $path" }) }
     }
     if r.job {
-        let json = std.json.encode<RegionResp>(RegionResp {
-            contract: capture.CONTRACT, ok: true, action: "Region", width: c.w, height: c.h, x: std.f64.round(c.desk.x).to_i64(), y: std.f64.round(c.desk.y).to_i64(),
+        let json = std.json.encode<CaptureResp>(CaptureResp {
+            contract: capture.CONTRACT, ok: true, action: capture.core.action_name(r.action),
+            width: c.w, height: c.h, x: std.f64.round(c.desk.x).to_i64(), y: std.f64.round(c.desk.y).to_i64(),
             file: if path == "" { .None } else { .Some(path.clone()) }, copied: r.copy,
         })
         return write_out("$json\n")
@@ -181,10 +327,22 @@ priv struct JobRequest {
     copy: Option<bool> = .None
     @std.Json(rename: "Shape")
     shape: Option<str> = .None
+    @std.Json(rename: "Delay")
+    delay: Option<f64> = .None
+    @std.Json(rename: "Title")
+    title: Option<str> = .None
+    @std.Json(rename: "X")
+    x: Option<i64> = .None
+    @std.Json(rename: "Y")
+    y: Option<i64> = .None
+    @std.Json(rename: "Width")
+    width: Option<i64> = .None
+    @std.Json(rename: "Height")
+    height: Option<i64> = .None
 }
 
 @derive(std.Json)
-priv struct RegionResp {
+priv struct CaptureResp {
     @std.Json(rename: "Contract")
     contract: u32
     @std.Json(rename: "Ok")
@@ -232,35 +390,59 @@ priv fn run_job() -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 
 priv fn bad_request(message: str) -> Next needs { std.sys.Stdio } { .Exit { code: failed(true, EXIT_USAGE, "bad-request", message) } }
 
-pub fn answer_job(raw: [u8]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Pure `--job` JSON parser for unit tests.
+pub fn parse_job_bytes(raw: [u8], base: capture.core.Saved, keep: bool) -> Result<CaptureRequest, (str, str)> {
     try {
         let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
         let asked = value.get("Contract")?
-        if !(asked is .Number { .. }) { return bad_request("Contract must be a number") }
+        if !(asked is .Number { .. }) { return .Err(("bad-request", "Contract must be a number")) }
         let number = std.json.encode<std.json.Value>(asked.clone())
         if number != "${capture.CONTRACT}" {
-            return .Exit { code: failed(true, EXIT_USAGE, "unsupported-contract", "This program speaks contract ${capture.CONTRACT}") }
+            return .Err(("unsupported-contract", "This program speaks contract ${capture.CONTRACT}"))
         }
     } catch {
-        std.json.Bad { .. } => return bad_request("The request is not a JSON object")
-        std.NotFound { .. } => return bad_request("The request has no Contract")
+        std.json.Bad { .. } => return .Err(("bad-request", "The request is not a JSON object"))
+        std.NotFound { .. } => return .Err(("bad-request", "The request has no Contract"))
     }
     let req = try { std.json.decode_bytes<JobRequest>(raw)? } catch {
-        std.json.Bad { .. } => return bad_request("The request has a missing, unknown or mistyped field")
+        std.json.Bad { .. } => return .Err(("bad-request", "The request has a missing, unknown or mistyped field"))
     }
-    if req.action != "Region" { return bad_request("Action must be Region") }
-    let r = saved_request()
-    r.job = true
+    let .Some(action) = capture.core.action_from_name(req.action) else {
+        return .Err(("bad-request", "Action must be Region, FullScreen, ActiveMonitor, ActiveWindow, CustomWindow, CustomRegion or LastRegion"))
+    }
+    let r = CaptureRequest { action, job: true, saved: base.clone(), copy: base.copy, save: base.save, keep, delay: capture.core.validate_delay(base.delay) ?? 0.0 }
     if req.file is .Some(f) {
-        if !f.starts_with("/") { return bad_request("File must be a full path") }
+        if !f.starts_with("/") { return .Err(("bad-request", "File must be a full path")) }
         r.out = .Some(f.clone())
     }
     r.copy = req.copy ?? (r.copy && r.out is .None)
     if req.shape is .Some(name) {
-        let .Some(shape) = capture.core.shape_from_name(name) else { return bad_request("Shape must be Rectangle, Ellipse or Freehand") }
+        let .Some(shape) = capture.core.shape_from_name(name) else { return .Err(("bad-request", "Shape must be Rectangle, Ellipse or Freehand")) }
         start_with(mut r, shape)
     }
-    .Region { request: r }
+    if req.delay is .Some(d) {
+        let .Some(clean) = capture.core.validate_delay(d) else { return .Err(("bad-request", "Delay must be a non-negative number of seconds")) }
+        r.delay = clean
+    }
+    if req.title is .Some(t) { r.title = .Some(t.clone()) }
+    let has_any = req.x is .Some(_) || req.y is .Some(_) || req.width is .Some(_) || req.height is .Some(_)
+    if has_any {
+        let (x, y, w, h) = match (req.x, req.y, req.width, req.height) {
+            (.Some(x), .Some(y), .Some(w), .Some(h)) => (x, y, w, h)
+            _ => return .Err(("bad-request", "Custom region requires X, Y, Width and Height together"))
+        }
+        if w <= 0i64 || h <= 0i64 { return .Err(("bad-request", "Width and Height must be positive")) }
+        r.custom_rect = .Some(capture.core.CustomRect { x, y, w, h })
+    }
+    .Ok(r)
+}
+
+pub fn answer_job(raw: [u8]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let base = saved_request()
+    match move parse_job_bytes(raw, base.saved, base.keep) {
+        .Ok(r) => .Run { request: r }
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
 }
 
 priv fn failed(job: bool, code: u8, error_code: str, message: str) -> u8 needs { std.sys.Stdio } {

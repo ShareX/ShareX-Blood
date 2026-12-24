@@ -1,0 +1,302 @@
+/// Pure capture modes, region/desktop cutting helpers, delay countdown, and auto-capture timing.
+/// Everything here is deterministic and tested without a display or compositor.
+namespace capture.core
+
+pub const DEFAULT_DELAY_SECS: f64 = 0.0
+pub const DEFAULT_AUTO_INTERVAL_SECS: f64 = 60.0
+pub const MIN_AUTO_INTERVAL_SECS: f64 = 1.0
+priv const NS_PER_SEC: f64 = 1_000_000_000.0
+priv const MAX_SLEEP_NS: u64 = 86_400_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum CaptureAction {
+    Region,
+    FullScreen,
+    ActiveMonitor,
+    ActiveWindow,
+    CustomWindow,
+    CustomRegion,
+    LastRegion,
+}
+
+pub fn action_name(a: CaptureAction) -> str {
+    match a {
+        .Region => "Region"
+        .FullScreen => "FullScreen"
+        .ActiveMonitor => "ActiveMonitor"
+        .ActiveWindow => "ActiveWindow"
+        .CustomWindow => "CustomWindow"
+        .CustomRegion => "CustomRegion"
+        .LastRegion => "LastRegion"
+    }
+}
+
+pub fn action_from_name(name: str) -> Option<CaptureAction> {
+    match name {
+        "Region" => .Some(.Region)
+        "FullScreen" => .Some(.FullScreen)
+        "ActiveMonitor" => .Some(.ActiveMonitor)
+        "ActiveWindow" => .Some(.ActiveWindow)
+        "CustomWindow" => .Some(.CustomWindow)
+        "CustomRegion" => .Some(.CustomRegion)
+        "LastRegion" => .Some(.LastRegion)
+        _ => .None
+    }
+}
+
+/// Saved integer rectangle in logical desktop points (matches Canary's `DRect`).
+@derive(Copy, std.Json, Eq, Show)
+pub struct CustomRect {
+    @std.Json(rename: "X")
+    pub x: i64 = 0i64,
+    @std.Json(rename: "Y")
+    pub y: i64 = 0i64,
+    @std.Json(rename: "Width")
+    pub w: i64 = 0i64,
+    @std.Json(rename: "Height")
+    pub h: i64 = 0i64,
+}
+
+pub fn CustomRect.is_valid(r: CustomRect) -> bool { r.w > 0i64 && r.h > 0i64 }
+
+pub fn CustomRect.to_rect(r: CustomRect) -> Rect {
+    rect(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+}
+
+/// Exact last-captured desktop area in logical points, so fractional scales round-trip cleanly.
+@derive(Copy, std.Json, Eq, Show)
+pub struct SavedDeskRect {
+    @std.Json(rename: "X")
+    pub x: f64 = 0.0,
+    @std.Json(rename: "Y")
+    pub y: f64 = 0.0,
+    @std.Json(rename: "Width")
+    pub w: f64 = 0.0,
+    @std.Json(rename: "Height")
+    pub h: f64 = 0.0,
+}
+
+pub fn SavedDeskRect.is_valid(r: SavedDeskRect) -> bool {
+    is_finite_f64(r.x) && is_finite_f64(r.y) && is_finite_f64(r.w) && is_finite_f64(r.h) && r.w > 0.0 && r.h > 0.0
+}
+
+pub fn SavedDeskRect.to_rect(r: SavedDeskRect) -> Rect { rect(r.x, r.y, r.w, r.h) }
+
+pub fn saved_desk_rect(r: Rect) -> SavedDeskRect { SavedDeskRect { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+pub fn custom_rect_from_desk(r: Rect) -> CustomRect {
+    CustomRect {
+        x: std.f64.round(r.x).to_i64(),
+        y: std.f64.round(r.y).to_i64(),
+        w: std.num.max<i64>(1i64, std.f64.round(r.w).to_i64()),
+        h: std.num.max<i64>(1i64, std.f64.round(r.h).to_i64()),
+    }
+}
+
+pub fn is_finite_f64(v: f64) -> bool { v == v && v > (0.0 - std.f64.MAX) && v < std.f64.MAX }
+
+/// Parses `X,Y,W,H` with integer components and positive `W` and `H`.
+pub fn parse_custom_region(text: str) -> Option<CustomRect> {
+    let parts: Vec<str> = text.split(",")
+    if parts.len() != 4u64 { return .None }
+    let x = parse_i64_trimmed(parts[0u64])?
+    let y = parse_i64_trimmed(parts[1u64])?
+    let w = parse_i64_trimmed(parts[2u64])?
+    let h = parse_i64_trimmed(parts[3u64])?
+    if w <= 0i64 || h <= 0i64 { return .None }
+    .Some(CustomRect { x, y, w, h })
+}
+
+pub fn parse_i64_trimmed(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(trimmed)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn parse_nonneg_f64(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let v = try { std.num.parse_f64(trimmed)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    validate_delay(v)
+}
+
+/// Finite and non-negative delay in seconds (capped at 24 hours).
+pub fn validate_delay(secs: f64) -> Option<f64> {
+    if !is_finite_f64(secs) || secs < 0.0 || secs > 86400.0 { return .None }
+    .Some(secs)
+}
+
+pub fn delay_ns_of(secs: f64) -> u64 {
+    let clean = validate_delay(secs) ?? 0.0
+    let ns = std.f64.round(clean * NS_PER_SEC)
+    if !(ns > 0.0) { return 0u64 }
+    let max_f = MAX_SLEEP_NS.to_f64()
+    if ns >= max_f { MAX_SLEEP_NS } else { ns.to_u64() }
+}
+
+/// Formats a non-negative duration like `0`, `1.5`, `60`.
+pub fn format_secs(secs: f64) -> str {
+    let tenths = std.f64.round(std.num.max<f64>(0.0, secs) * 10.0).to_i64()
+    let whole = tenths / 10i64
+    let frac = tenths % 10i64
+    if frac == 0i64 { "$whole" } else { "$whole.$frac" }
+}
+
+/// Regions covering every display in `desk`.
+/// Single display uses the exact `.Copy` path of `core/cut.blood`; multiple displays join at the
+/// sharpest scale with transparent gaps where no display sits.
+pub fn regions_for_full_screen(desk: Desktop) -> Vec<Region> {
+    let out: Vec<Region> = Vec.with_capacity(desk.shots.len())
+    for i in 0..desk.shots.len() {
+        out.push(Region { home: i, shape: .Rectangle, bounds: desk.shots[i].area() })
+    }
+    out
+}
+
+/// Region covering one display exactly.
+pub fn regions_for_monitor(desk: Desktop, index: u64) -> Vec<Region> {
+    if index >= desk.shots.len() { return Vec.new() }
+    [Region { home: index, shape: .Rectangle, bounds: desk.shots[index].area() }]
+}
+
+/// Regions matching logical desktop rectangle `area`.
+/// If `area` lies inside one display, emits one pixel-clamped region on that display so `cut`
+/// copies pixels untouched. Across multiple displays, emits one region per overlapping display so
+/// `cut` joins them at the sharpest scale with transparent gaps.
+pub fn regions_for_desk_rect(desk: Desktop, area: Rect) -> Vec<Region> {
+    let out: Vec<Region> = Vec.new()
+    if !area.is_valid() { return out }
+    for i in 0..desk.shots.len() {
+        let shot = desk.shots[i]
+        let part = shot.desk_area().intersect(area)
+        if !part.is_valid() { continue }
+        let px = shot.rect_from_desk(part)
+        let l = std.f64.floor(px.x + ROUND_SLACK)
+        let t = std.f64.floor(px.y + ROUND_SLACK)
+        let r = std.f64.ceil(px.right() - ROUND_SLACK)
+        let b = std.f64.ceil(px.bottom() - ROUND_SLACK)
+        let clamped = rect(l, t, r - l, b - t).intersect(shot.area())
+        if clamped.is_valid() {
+            out.push(Region { home: i, shape: .Rectangle, bounds: clamped })
+        }
+    }
+    out
+}
+
+pub fn cut_full_screen(desk: Desktop) -> Result<Cut, (str, str)> {
+    let regions = regions_for_full_screen(desk)
+    match cut(desk, regions.view_of()) {
+        .Some(c) => .Ok(c)
+        .None => .Err(("screen-unavailable", "Could not read the screen: no display was found."))
+    }
+}
+
+pub fn cut_monitor(desk: Desktop, index: u64) -> Result<Cut, (str, str)> {
+    let regions = regions_for_monitor(desk, index)
+    match cut(desk, regions.view_of()) {
+        .Some(c) => .Ok(c)
+        .None => .Err(("no-target", "Selected monitor is not available."))
+    }
+}
+
+pub fn cut_desk_rect(desk: Desktop, area: Rect, empty_message: str) -> Result<Cut, (str, str)> {
+    let regions = regions_for_desk_rect(desk, area)
+    if regions.len() == 0u64 { return .Err(("no-target", empty_message.clone())) }
+    match cut(desk, regions.view_of()) {
+        .Some(c) => .Ok(c)
+        .None => .Err(("no-target", empty_message.clone()))
+    }
+}
+
+/// Active countdown before a capture starts.
+@derive(Copy, Eq, Show)
+pub struct DelayState {
+    pub active: bool = false,
+    pub action: CaptureAction = .Region,
+    pub target_ns: u64 = 0u64,
+    pub total_ns: u64 = 0u64,
+}
+
+pub fn delay_start(now_ns: u64, secs: f64, action: CaptureAction) -> DelayState {
+    let dur = delay_ns_of(secs)
+    let target = if std.u64.MAX - now_ns < dur { std.u64.MAX } else { now_ns + dur }
+    DelayState { active: dur > 0u64, action, target_ns: target, total_ns: dur }
+}
+
+pub fn delay_due(state: DelayState, now_ns: u64) -> bool {
+    state.active && now_ns >= state.target_ns
+}
+
+pub fn delay_remaining_secs(state: DelayState, now_ns: u64) -> f64 {
+    if !state.active || now_ns >= state.target_ns { return 0.0 }
+    (state.target_ns - now_ns).to_f64() / NS_PER_SEC
+}
+
+pub fn delay_label(state: DelayState, now_ns: u64) -> str {
+    let rem = format_secs(delay_remaining_secs(state, now_ns))
+    "Capturing in $rem s..."
+}
+
+/// Repeating auto-capture state (matches Canary's Auto Capture options and status text).
+@derive(Copy, Eq, Show)
+pub struct AutoState {
+    pub running: bool = false,
+    pub fullscreen: bool = true,
+    pub interval_secs: f64 = DEFAULT_AUTO_INTERVAL_SECS,
+    pub next_due_ns: u64 = 0u64,
+    pub count: u64 = 0u64,
+}
+
+pub fn normalize_auto_interval(secs: f64) -> f64 {
+    let v = validate_delay(secs) ?? DEFAULT_AUTO_INTERVAL_SECS
+    std.num.max<f64>(MIN_AUTO_INTERVAL_SECS, v)
+}
+
+pub fn auto_start(now_ns: u64, interval_secs: f64, fullscreen: bool) -> AutoState {
+    let interval = normalize_auto_interval(interval_secs)
+    let dur = delay_ns_of(interval)
+    let next = if std.u64.MAX - now_ns < dur { std.u64.MAX } else { now_ns + dur }
+    AutoState { running: true, fullscreen, interval_secs: interval, next_due_ns: next, count: 0u64 }
+}
+
+pub fn auto_due(state: AutoState, now_ns: u64) -> bool {
+    state.running && now_ns >= state.next_due_ns
+}
+
+pub fn auto_advance(mut state: AutoState, now_ns: u64) {
+    state.count += 1u64
+    let dur = delay_ns_of(state.interval_secs)
+    state.next_due_ns = if std.u64.MAX - now_ns < dur { std.u64.MAX } else { now_ns + dur }
+}
+
+/// After a capture ended: leaves the window at least the minimum interval before the next one, so
+/// a capture that takes longer than the interval cannot keep `Stop` out of reach.
+pub fn auto_settle(mut state: AutoState, now_ns: u64) {
+    let rest = delay_ns_of(MIN_AUTO_INTERVAL_SECS)
+    let earliest = if std.u64.MAX - now_ns < rest { std.u64.MAX } else { now_ns + rest }
+    if state.running && state.next_due_ns < earliest { state.next_due_ns = earliest }
+}
+
+pub fn auto_remaining_secs(state: AutoState, now_ns: u64) -> f64 {
+    if !state.running || now_ns >= state.next_due_ns { return 0.0 }
+    (state.next_due_ns - now_ns).to_f64() / NS_PER_SEC
+}
+
+pub fn auto_progress_pct(state: AutoState, now_ns: u64) -> u64 {
+    if !state.running || !(state.interval_secs > 0.0) { return 0u64 }
+    let rem = auto_remaining_secs(state, now_ns)
+    let pct = clamp((state.interval_secs - rem) / state.interval_secs * 100.0, 0.0, 100.0)
+    std.f64.round(pct).to_u64()
+}
+
+pub fn auto_status_text(state: AutoState, now_ns: u64) -> str {
+    if !state.running { return "Ready." }
+    let rem = format_secs(auto_remaining_secs(state, now_ns))
+    let pct = auto_progress_pct(state, now_ns)
+    "Time left: $rem s ($pct%) - Total: ${state.count}"
+}

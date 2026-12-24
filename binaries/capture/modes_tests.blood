@@ -1,0 +1,215 @@
+/// Unit tests for capture milestone 2: full screen, active monitor/window, custom window,
+/// custom/last region, floating-window restore, delay/auto timing, CLI and `--job` parsing.
+namespace capture.modes_tests
+
+priv fn solid_shot(move name: str, ox: i32, oy: i32, wpt: f64, hpt: f64, w: u64, h: u64, r: u8, g: u8, b: u8) -> capture.core.Shot {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for _ in 0..(w * h) {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+    }
+    capture.core.Shot { name, origin_x: ox, origin_y: oy, width_pt: wpt, height_pt: hpt, w, h, rgba: px }
+}
+
+priv fn two_mixed_desk() -> capture.core.Desktop {
+    // Display 0: 100x50 px at 1x (0..100, 0..50 pt), red.
+    // Gap: x in 100..120 pt (transparent).
+    // Display 1: 200x100 px at 2x (120..220, 0..50 pt), blue.
+    capture.core.Desktop {
+        shots: [
+            solid_shot("DP-1", 0i32, 0i32, 100.0, 50.0, 100u64, 50u64, 255u8, 0u8, 0u8),
+            solid_shot("DP-2", 120i32, 0i32, 100.0, 50.0, 200u64, 100u64, 0u8, 0u8, 255u8),
+        ],
+    }
+}
+
+test "full screen cuts single display exact and joins mixed scales with transparent gap" {
+    let single = capture.core.Desktop { shots: [solid_shot("eDP-1", 0i32, 0i32, 40.0, 20.0, 80u64, 40u64, 12u8, 34u8, 56u8)] }
+    let Ok(c1) = capture.core.cut_full_screen(single) else { assert false; return }
+    assert c1.w == 80u64 && c1.h == 40u64
+    assert c1.rgba[0u64] == 12u8 && c1.rgba[1u64] == 34u8 && c1.rgba[2u64] == 56u8 && c1.rgba[3u64] == 255u8
+
+    let mixed = two_mixed_desk()
+    let Ok(c2) = capture.core.cut_full_screen(mixed) else { assert false; return }
+    // Union width is 220 pt at max scale 2x = 440 px; height is 50 pt at 2x = 100 px.
+    assert c2.w == 440u64 && c2.h == 100u64
+    // Left display pixel (red, opaque)
+    let left_at = (10u64 * c2.w + 10u64) * 4u64
+    assert c2.rgba[left_at] == 255u8 && c2.rgba[left_at + 2u64] == 0u8 && c2.rgba[left_at + 3u64] == 255u8
+    // Gap pixel at x=110 pt -> x=220 px (transparent)
+    let gap_at = (10u64 * c2.w + 220u64) * 4u64
+    assert c2.rgba[gap_at + 3u64] == 0u8
+    // Right display pixel at x=150 pt -> x=300 px (blue, opaque)
+    let right_at = (10u64 * c2.w + 300u64) * 4u64
+    assert c2.rgba[right_at] == 0u8 && c2.rgba[right_at + 2u64] == 255u8 && c2.rgba[right_at + 3u64] == 255u8
+}
+
+test "active monitor picks pointer first, then focused monitor, then fallback" {
+    let desk = two_mixed_desk()
+    let mons = "[{\"id\":0,\"name\":\"DP-1\",\"x\":0,\"y\":0,\"focused\":false,\"activeWorkspace\":{\"id\":1,\"name\":\"1\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}},{\"id\":1,\"name\":\"DP-2\",\"x\":120,\"y\":0,\"focused\":true,\"activeWorkspace\":{\"id\":2,\"name\":\"2\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}}]"
+    let p0 = capture.core.active_monitor_from(desk, mons, "{\"x\":10,\"y\":10}")
+    assert p0.index == 0u64 && p0.source == .Pointer
+    let p1 = capture.core.active_monitor_from(desk, mons, "{\"x\":150,\"y\":25}")
+    assert p1.index == 1u64 && p1.source == .Pointer
+    let foc = capture.core.active_monitor_from(desk, mons, "unknown request")
+    assert foc.index == 1u64 && foc.source == .Focused
+    let fb = capture.core.active_monitor_from(desk, "[]", "")
+    assert fb.index == 0u64 && fb.source == .Fallback
+    assert capture.core.parse_cursorpos("{\"x\": nan, \"y\": 1}") is .None
+}
+
+test "active window and custom window from recorded Hyprland replies" {
+    let desk = two_mixed_desk()
+    let mons = "[{\"id\":0,\"name\":\"DP-1\",\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":1,\"name\":\"1\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}},{\"id\":1,\"name\":\"DP-2\",\"x\":120,\"y\":0,\"activeWorkspace\":{\"id\":2,\"name\":\"2\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}}]"
+    let active_ok = "{\"address\":\"0xabc\",\"mapped\":true,\"hidden\":false,\"at\":[10,5],\"size\":[150,30],\"workspace\":{\"id\":1,\"name\":\"1\"},\"monitor\":0,\"pid\":42,\"class\":\"Term\",\"title\":\"Shell\",\"focusHistoryID\":0}"
+    let Ok(aw) = capture.core.active_window_from(desk, mons, active_ok) else { assert false; return }
+    assert aw.title == "Shell" && aw.desk_rect == capture.core.rect(10.0, 5.0, 150.0, 30.0)
+    // Empty or malformed active window fails with no-target.
+    match capture.core.active_window_from(desk, mons, "{}") {
+        .Err((code, _)) => assert code == "no-target"
+        .Ok(_) => assert false
+    }
+    match capture.core.active_window_from(desk, mons, "unknown request") {
+        .Err((code, _)) => assert code == "no-target"
+        .Ok(_) => assert false
+    }
+    // Off-screen active window fails with no-target.
+    let off = "{\"mapped\":true,\"at\":[900,900],\"size\":[100,100],\"monitor\":0,\"title\":\"Off\"}"
+    match capture.core.active_window_from(desk, mons, off) {
+        .Err((code, _)) => assert code == "no-target"
+        .Ok(_) => assert false
+    }
+
+    // Custom window matching: exact wins over substring; hidden/other workspace reports no-target.
+    let clients = "[{\"address\":\"0x1\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[50,40],\"workspace\":{\"id\":1,\"name\":\"1\"},\"monitor\":0,\"title\":\"Notes - Draft\",\"focusHistoryID\":1},{\"address\":\"0x2\",\"mapped\":true,\"hidden\":false,\"at\":[5,5],\"size\":[40,30],\"workspace\":{\"id\":1,\"name\":\"1\"},\"monitor\":0,\"title\":\"Notes\",\"focusHistoryID\":2},{\"address\":\"0x3\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[50,40],\"workspace\":{\"id\":9,\"name\":\"9\"},\"monitor\":0,\"title\":\"HiddenApp\",\"focusHistoryID\":0}]"
+    let listed = capture.core.all_windows_from(mons, clients)
+    assert listed.len() == 3u64 && listed[0u64].title == "HiddenApp"
+    let Ok(exact) = capture.core.find_custom_window_from(desk, mons, clients, "Notes") else { assert false; return }
+    assert exact.title == "Notes" && exact.address == "0x2"
+    let Ok(sub) = capture.core.find_custom_window_from(desk, mons, clients, "draft") else { assert false; return }
+    assert sub.title == "Notes - Draft"
+    match capture.core.find_custom_window_from(desk, mons, clients, "HiddenApp") {
+        .Err((code, msg)) => assert code == "no-target" && msg.contains("another workspace")
+        .Ok(_) => assert false
+    }
+    match capture.core.find_custom_window_from(desk, mons, clients, "") {
+        .Err((code, _)) => assert code == "no-target"
+        .Ok(_) => assert false
+    }
+    match capture.core.find_custom_window_from(desk, mons, clients, "DoesNotExist") {
+        .Err((code, _)) => assert code == "no-target"
+        .Ok(_) => assert false
+    }
+}
+
+test "own floating window save and restore commands" {
+    let clients = "[{\"address\":\"0x55aa\",\"mapped\":true,\"at\":[100,80],\"size\":[720,570],\"floating\":true,\"pid\":1234,\"title\":\"ShareX - Capture\"}]"
+    let .Some(saved) = capture.core.find_own_window(clients, 1234i64, "ShareX - Capture") else { assert false; return }
+    // Hyprland gives -1 for a window without a known process; the rest of the list still counts.
+    let unknown = clients.replace("[{", "[{\"address\":\"0x1\",\"pid\":-1,\"title\":\"x\"},{")
+    assert capture.core.find_own_window(unknown, 1234i64, "ShareX - Capture") is .Some(_)
+    assert saved.floating && saved.x == 100i64 && saved.y == 80i64 && saved.w == 720i64 && saved.h == 570i64
+    let tiled = capture.core.OwnWindowGeom { address: "0x66bb", floating: false, x: 10i64, y: 20i64, w: 1400i64, h: 900i64 }
+    let cmds = capture.core.restore_own_window_commands(saved, tiled)
+    assert cmds.len() == 3u64
+    assert cmds[0u64].0 == "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:0x66bb\", action = \"toggle\" }))"
+    assert cmds[0u64].1 == "/dispatch setfloating address:0x66bb"
+    assert cmds[1u64].0 == "/eval hl.dispatch(hl.dsp.window.resize({ window = \"address:0x66bb\", x = 720, y = 570 }))"
+    assert cmds[1u64].1 == "/dispatch resizewindowpixel exact 720 570,address:0x66bb"
+    assert cmds[2u64].0 == "/eval hl.dispatch(hl.dsp.window.move({ window = \"address:0x66bb\", x = 100, y = 80 }))"
+    assert cmds[2u64].1 == "/dispatch movewindowpixel exact 100 80,address:0x66bb"
+    let same = capture.core.OwnWindowGeom { address: "0x66bb", floating: true, x: 100i64, y: 80i64, w: 720i64, h: 570i64 }
+    assert capture.core.restore_own_window_commands(saved, same).len() == 0u64
+    assert capture.core.is_hex_address("0x55aa")
+    assert !capture.core.is_hex_address("0x55;bad")
+}
+
+test "custom region, last region, and milestone 1 state compatibility" {
+    assert capture.core.parse_custom_region("10, 20, 300, 200") == .Some(capture.core.CustomRect { x: 10i64, y: 20i64, w: 300i64, h: 200i64 })
+    assert capture.core.parse_custom_region("-50,0,100,40") == .Some(capture.core.CustomRect { x: -50i64, y: 0i64, w: 100i64, h: 40i64 })
+    assert capture.core.parse_custom_region("10,20,0,200") is .None
+    assert capture.core.parse_custom_region("10,20,300,-1") is .None
+    assert capture.core.parse_custom_region("10,20,300") is .None
+    assert capture.core.parse_custom_region("a,b,c,d") is .None
+
+    let desk = two_mixed_desk()
+    let Ok(c) = capture.core.cut_desk_rect(desk, capture.core.rect(10.0, 10.0, 20.0, 15.0), "outside") else { assert false; return }
+    assert c.w == 20u64 && c.h == 15u64
+    match capture.core.cut_desk_rect(desk, capture.core.rect(500.0, 500.0, 20.0, 20.0), "outside") {
+        .Err((code, msg)) => assert code == "no-target" && msg == "outside"
+        .Ok(_) => assert false
+    }
+
+    // Old milestone 1 state.json decodes cleanly with milestone 2 defaults.
+    let old_json = "{\"Version\":1,\"QuickCapture\":true,\"Shape\":\"Ellipse\",\"CopyImage\":true,\"SaveFile\":false}"
+    let Ok(decoded) = capture.core.decode_saved(old_json) else { assert false; return }
+    assert decoded.shape == "Ellipse" && !decoded.save && decoded.delay == 0.0
+    assert decoded.auto_interval == 60.0 && decoded.auto_fullscreen && decoded.last_region is .None
+}
+
+test "delay and auto capture timing" {
+    assert capture.core.validate_delay(0.0) == .Some(0.0)
+    assert capture.core.validate_delay(2.5) == .Some(2.5)
+    assert capture.core.validate_delay(-1.0) is .None
+    assert capture.core.validate_delay(99999.0) is .None
+    assert capture.core.parse_nonneg_f64(" 1.5 ") == .Some(1.5)
+    assert capture.core.parse_nonneg_f64("-2") is .None
+
+    let d = capture.core.delay_start(1_000_000_000u64, 2.5, .FullScreen)
+    assert d.active && !capture.core.delay_due(d, 2_000_000_000u64)
+    assert capture.core.delay_label(d, 2_000_000_000u64) == "Capturing in 1.5 s..."
+    assert capture.core.delay_due(d, 3_500_000_000u64)
+
+    let a = capture.core.auto_start(0u64, 0.2, true)
+    assert a.interval_secs == 1.0 && a.running && a.count == 0u64
+    let a10 = capture.core.auto_start(0u64, 10.0, false)
+    assert !capture.core.auto_due(a10, 5_000_000_000u64)
+    assert capture.core.auto_progress_pct(a10, 5_000_000_000u64) == 50u64
+    assert capture.core.auto_status_text(a10, 5_000_000_000u64) == "Time left: 5 s (50%) - Total: 0"
+    assert capture.core.auto_due(a10, 10_000_000_000u64)
+    capture.core.auto_advance(mut a10, 10_000_000_000u64)
+    assert a10.count == 1u64 && a10.next_due_ns == 20_000_000_000u64
+    // A capture that ended early leaves the interval alone; a slow one leaves a second of rest.
+    capture.core.auto_settle(mut a10, 11_000_000_000u64)
+    assert a10.next_due_ns == 20_000_000_000u64
+    capture.core.auto_settle(mut a10, 25_000_000_000u64)
+    assert a10.next_due_ns == 26_000_000_000u64
+}
+
+test "cli and job parsing cover all milestone 2 actions and errors" {
+    let base = capture.core.Saved {}
+    let Ok(.Run { request: r1 }) = capture.cli.parse_cli_args(["--full-screen", "--delay", "1.5", "--no-copy", "--out", "/tmp/x.png"], base, true) else { assert false; return }
+    assert r1.action == .FullScreen && r1.delay == 1.5 && !r1.copy && r1.out == .Some("/tmp/x.png")
+    let Ok(.Run { request: r2 }) = capture.cli.parse_cli_args(["--custom-window", "Editor", "--copy"], base, true) else { assert false; return }
+    assert r2.action == .CustomWindow && r2.title == .Some("Editor") && r2.copy
+    let Ok(.Run { request: r3 }) = capture.cli.parse_cli_args(["--custom-region", "10,20,300,200"], base, true) else { assert false; return }
+    assert r3.action == .CustomRegion && r3.custom_rect == .Some(capture.core.CustomRect { x: 10i64, y: 20i64, w: 300i64, h: 200i64 })
+    let Ok(.Auto { request: ra }) = capture.cli.parse_cli_args(["--auto", "--last-region"], base, true) else { assert false; return }
+    assert ra.action == .LastRegion
+    assert capture.cli.parse_cli_args(["--region", "--full-screen"], base, true).is_err()
+    assert capture.cli.parse_cli_args(["--auto", "--out", "/tmp/a.png"], base, true).is_err()
+    assert capture.cli.parse_cli_args(["--auto", "--active-window"], base, true).is_err()
+    assert capture.cli.parse_cli_args(["--delay", "-1", "--full-screen"], base, true).is_err()
+    assert capture.cli.parse_cli_args(["--custom-region", "1,2,0,4"], base, true).is_err()
+
+    let job_ok = "{\"Contract\":1,\"Action\":\"CustomRegion\",\"X\":10,\"Y\":20,\"Width\":100,\"Height\":50,\"Delay\":0.5,\"File\":\"/tmp/c.png\"}"
+    let Ok(jr) = capture.cli.parse_job_bytes(std.bytes.of_str(job_ok).view_of(), base, true) else { assert false; return }
+    assert jr.action == .CustomRegion && jr.delay == 0.5 && jr.custom_rect == .Some(capture.core.CustomRect { x: 10i64, y: 20i64, w: 100i64, h: 50i64 })
+    let job_win = "{\"Contract\":1,\"Action\":\"CustomWindow\",\"Title\":\"Term\"}"
+    let Ok(jw) = capture.cli.parse_job_bytes(std.bytes.of_str(job_win).view_of(), base, true) else { assert false; return }
+    assert jw.action == .CustomWindow && jw.title == .Some("Term")
+    let job_part = "{\"Contract\":1,\"Action\":\"CustomRegion\",\"X\":10,\"Y\":20}"
+    assert capture.cli.parse_job_bytes(std.bytes.of_str(job_part).view_of(), base, true).is_err()
+    let job_neg = "{\"Contract\":1,\"Action\":\"FullScreen\",\"Delay\":-2}"
+    assert capture.cli.parse_job_bytes(std.bytes.of_str(job_neg).view_of(), base, true).is_err()
+    let job_bad = "{\"Contract\":2,\"Action\":\"FullScreen\"}"
+    match capture.cli.parse_job_bytes(std.bytes.of_str(job_bad).view_of(), base, true) {
+        .Err((code, _)) => assert code == "unsupported-contract"
+        .Ok(_) => assert false
+    }
+    assert capture.cli.needs_picker(capture.cli.CaptureRequest { action: .LastRegion, saved: base })
+    let with_last = capture.core.Saved { last_region: .Some(capture.core.SavedDeskRect { x: 1.0, y: 2.0, w: 10.0, h: 10.0 }) }
+    assert !capture.cli.needs_picker(capture.cli.CaptureRequest { action: .LastRegion, saved: with_last })
+}
