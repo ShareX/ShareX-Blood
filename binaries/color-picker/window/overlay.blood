@@ -1,0 +1,305 @@
+/// The picking surface over each display: the frozen picture, the magnifier beside the crosshair
+/// and the keys. Pure state and drawing, so tests drive it with a made-up snapshot.
+namespace color_picker.window
+
+priv const CELL_PT: f32 = 10.0
+priv const PANEL_PAD: f32 = 10.0
+priv const PANEL_GAP: f32 = 6.0
+priv const INFO_LINE_H: f32 = 18.0
+priv const NOTE_LINE_H: f32 = 16.0
+priv const SWATCH_PT: f32 = 16.0
+priv const MAX_INFO_LINES: u64 = 6u64
+priv const MAX_STRIP: u64 = 12u64
+priv const SHIFT_NUDGE: i64 = 10i64
+
+@derive(Copy)
+pub enum PickMsg {
+    /// The pointer is on pixel `(px, py)` of display `index`.
+    Move { index: u64, px: i64, py: i64 },
+    Click { index: u64, px: i64, py: i64, ctrl: bool },
+    /// Space: takes the pixel under the crosshair.
+    Take { ctrl: bool },
+    /// Enter: finishes a multi-pick, or takes the pixel when nothing is picked yet.
+    Confirm { ctrl: bool },
+    Nudge { dx: i64, dy: i64 },
+    /// Backspace: drops the last color of a multi-pick.
+    Undo,
+    Sample { size: color_picker.core.SampleSize },
+    Cancel,
+}
+
+/// One running screen pick. Without displays there is none.
+pub struct PickSession {
+    pub snapshot: color_picker.core.ScreenSnapshot = color_picker.core.ScreenSnapshot { displays: Vec.new() },
+    pub overlay: color_picker.core.OverlayState = color_picker.core.OverlayState {},
+    pub opts: color_picker.core.ScreenOptions = color_picker.core.ScreenOptions {},
+    /// The color the live contrast is measured against until something is picked.
+    pub compare: Option<color_picker.core.Rgba> = .None,
+    pub theme: blood_sheet.ThemeMode = .Dark,
+    pub images: Vec<ui.ImageId> = Vec.new(),
+    /// Where the pointer was last seen. A click there keeps a crosshair moved by the arrow keys.
+    pub pointer: Option<(u64, i64, i64)> = .None,
+}
+
+pub fn begin_pick(
+    move snapshot: color_picker.core.ScreenSnapshot,
+    move opts: color_picker.core.ScreenOptions,
+    compare: Option<color_picker.core.Rgba>,
+    theme: blood_sheet.ThemeMode,
+) -> PickSession {
+    let images: Vec<ui.ImageId> = Vec.new()
+    for _ in 0..snapshot.displays.len() { images.push(ui.ImageId.none()) }
+    let overlay = color_picker.core.OverlayState {}
+    if snapshot.displays.len() > 0u64 {
+        // Until the pointer moves, the crosshair waits in the middle of the first display.
+        let d = snapshot.displays[0u64]
+        color_picker.core.overlay_move_pixel(mut overlay, snapshot, 0u64, d.pixel_w.to_i64() / 2i64, d.pixel_h.to_i64() / 2i64)
+    }
+    PickSession { snapshot, overlay, opts, compare, theme, images }
+}
+
+pub fn apply_pick(mut p: PickSession, msg: PickMsg) {
+    if !p.overlay.active { return }
+    match msg {
+        .Move { index, px, py } => {
+            if p.pointer is .Some((i, x, y)) {
+                if i == index && x == px && y == py { return }
+            }
+            p.pointer = .Some((index, px, py))
+            color_picker.core.overlay_move_pixel(mut p.overlay, p.snapshot, index, px, py)
+        }
+        .Click { index, px, py, ctrl } => {
+            apply_pick(mut p, .Move { index, px, py })
+            let _ = color_picker.core.overlay_pick(mut p.overlay, p.snapshot, p.opts, ctrl)
+        }
+        .Take { ctrl } => {
+            let _ = color_picker.core.overlay_pick(mut p.overlay, p.snapshot, p.opts, ctrl)
+        }
+        .Confirm { ctrl } => {
+            if p.overlay.picks.len() == 0u64 {
+                let _ = color_picker.core.overlay_pick(mut p.overlay, p.snapshot, p.opts, ctrl)
+            }
+            if p.overlay.picks.len() > 0u64 { color_picker.core.overlay_confirm(mut p.overlay) }
+        }
+        .Nudge { dx, dy } => color_picker.core.overlay_nudge(mut p.overlay, p.snapshot, dx, dy)
+        .Undo => {
+            let _ = try { p.overlay.picks.pop()? } catch { std.NotFound { .. } => return }
+        }
+        .Sample { size } => p.opts.sample_size = size
+        .Cancel => color_picker.core.overlay_cancel(mut p.overlay)
+    }
+}
+
+/// What the live contrast is measured against: the last pick of a multi-pick, else `compare`.
+pub fn contrast_partner(p: PickSession) -> Option<color_picker.core.Rgba> {
+    let n = p.overlay.picks.len()
+    if n == 0u64 { return p.compare }
+    let last = p.overlay.picks[n - 1u64]
+    .Some(color_picker.core.Rgba { r: last.r, g: last.g, b: last.b, a: 255u8 })
+}
+
+pub fn contrast_note(c: color_picker.core.Rgba, partner: color_picker.core.Rgba) -> str {
+    let rep = color_picker.core.check_contrast(c, partner)
+    let verdict = if rep.aaa_normal { "AAA" } else if rep.aa_normal { "AA" } else if rep.aa_large { "AA large text" } else { "fails AA" }
+    "${color_picker.core.format_ratio(rep.ratio)} $verdict on #${color_picker.core.to_hex(partner, .Rgb)}"
+}
+
+/// Lines and size of the preview beside the crosshair.
+priv struct Preview {
+    color: color_picker.core.Rgba,
+    info: Vec<str>,
+    notes: Vec<str>,
+    w: f32,
+    h: f32,
+}
+
+priv fn preview_of(p: PickSession) -> Option<Preview> {
+    let (r, g, b) = color_picker.core.overlay_current_color(p.overlay, p.snapshot, p.opts.sample_size)?
+    let (x, y) = color_picker.core.overlay_desktop_coord(p.overlay, p.snapshot)
+    let color = color_picker.core.Rgba { r, g, b, a: 255u8 }
+    let info: Vec<str> = Vec.new()
+    let longest = 0u64
+    let text = color_picker.core.screen_info_text(p.opts.info_text, r, g, b, x, y)
+    if text.len() > 0u64 {
+        for line in text.split("\n") {
+            if info.len() == MAX_INFO_LINES { break }
+            let own = line.trim_end().clone()
+            longest = std.num.max<u64>(longest, own.len())
+            info.push(own)
+        }
+    }
+    let notes: Vec<str> = Vec.new()
+    notes.push(color_picker.core.color_name(r, g, b))
+    if contrast_partner(p) is .Some(partner) { notes.push(contrast_note(color, partner)) }
+    if p.opts.multi_pick {
+        notes.push("Click or Space adds, Enter finishes")
+        notes.push("Backspace removes the last, Esc cancels")
+    } else {
+        notes.push("Click or Space picks, Esc cancels")
+    }
+    notes.push("Arrows move 1 px, Shift 10 px")
+    let w = std.num.max<f32>(260.0, std.num.min<f32>(460.0, longest.to_f32() * 8.4 + PANEL_PAD * 2.0))
+    let h = PANEL_PAD * 2.0 + info.len().to_f32() * INFO_LINE_H + notes.len().to_f32() * NOTE_LINE_H + PANEL_GAP
+    h += if p.opts.show_magnifier { magnifier_side() } else { SWATCH_PT }
+    if p.opts.multi_pick { h += SWATCH_PT + PANEL_GAP }
+    .Some(Preview { color, info, notes, w, h })
+}
+
+priv fn magnifier_side() -> f32 { color_picker.core.MAGNIFIER_PIXEL_COUNT.to_f32() * CELL_PT }
+
+/// Black or white, whichever shows on `c`.
+priv fn ink_on(c: color_picker.core.Rgba) -> ui.Color {
+    if color_picker.core.relative_luminance(c) > 0.18 { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+}
+
+priv fn sample_radius(size: color_picker.core.SampleSize) -> i64 {
+    match size {
+        .Px1 => 0i64
+        .Px3 => 1i64
+        .Px5 => 2i64
+    }
+}
+
+/// 15x15 pixels around the crosshair; the pixels that make the color have a border.
+priv fn draw_magnifier(p: PickSession, mut v: ui.View<Msg>) {
+    let grid = color_picker.core.magnifier_grid(p.snapshot, p.overlay.display_idx, p.overlay.pixel_x, p.overlay.pixel_y)
+    let n = color_picker.core.MAGNIFIER_PIXEL_COUNT.to_u64()
+    let mid = (n / 2u64).to_i64()
+    let reach = sample_radius(p.opts.sample_size)
+    v.col("magnifier", ui.Box { w: .Fixed { pt: magnifier_side() }, h: .Fixed { pt: magnifier_side() } }, |mut v| {
+        for row in 0..n {
+            v.row("r$row", ui.Box { w: .Hug, h: .Fixed { pt: CELL_PT } }, |mut v| {
+                for col in 0..n {
+                    let (r, g, b) = grid[row * n + col]
+                    let c = color_picker.core.Rgba { r, g, b, a: 255u8 }
+                    let dx = col.to_i64() - mid
+                    let dy = row.to_i64() - mid
+                    let sampled = dx >= 0i64 - reach && dx <= reach && dy >= 0i64 - reach && dy <= reach
+                    let st = if sampled {
+                        v.style(ui.Style { bg: .Some(to_ui_color(c)), border_w: 1.0, border: .Some(ink_on(c)) })
+                    } else {
+                        v.style(ui.Style { bg: .Some(to_ui_color(c)) })
+                    }
+                    v.rect("c$col", ui.Box { w: .Fixed { pt: CELL_PT }, h: .Fixed { pt: CELL_PT }, style: st })
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_preview(p: PickSession, shown: Preview, pal: blood_sheet.Palette, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style { bg: .Some(pal.ground), border_w: 1.0, border: .Some(pal.rule_strong), pad: ui.Insets.all(PANEL_PAD), corners: .Sharp })
+    let swatch_st = v.style(ui.Style { bg: .Some(to_ui_color(shown.color)), border_w: 1.0, border: .Some(pal.rule_strong) })
+    let info_st = v.style(ui.Style { font: blood_sheet.mono_font(13.0), color: .Some(pal.ink) })
+    let note_st = v.style(ui.Style { font: blood_sheet.ui_font(11.5, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    v.col("preview", ui.Box { w: .Fixed { pt: shown.w }, h: .Fixed { pt: shown.h }, style: panel_st }, |mut v| {
+        if p.opts.show_magnifier {
+            v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: magnifier_side() }, gap: PANEL_GAP }, |mut v| {
+                draw_magnifier(p, mut v)
+                v.rect("swatch", ui.Box { w: .Fill, h: .Fill, style: swatch_st })
+            })
+        } else {
+            v.rect("swatch", ui.Box { w: .Fill, h: .Fixed { pt: SWATCH_PT }, style: swatch_st })
+        }
+        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: PANEL_GAP })
+        for i in 0..shown.info.len() {
+            v.text_box("info_$i", shown.info[i], .Fill, .Fixed { pt: INFO_LINE_H }, info_st)
+        }
+        for i in 0..shown.notes.len() {
+            v.text_box("note_$i", shown.notes[i], .Fill, .Fixed { pt: NOTE_LINE_H }, note_st)
+        }
+        if p.opts.multi_pick {
+            v.spacer("strip_gap", .Fixed { pt: 1.0 }, .Fixed { pt: PANEL_GAP })
+            draw_strip(p, pal, mut v)
+        }
+    })
+}
+
+/// The colors of a multi-pick so far, newest last.
+priv fn draw_strip(p: PickSession, pal: blood_sheet.Palette, mut v: ui.View<Msg>) {
+    let count = p.overlay.picks.len()
+    let first = if count > MAX_STRIP { count - MAX_STRIP } else { 0u64 }
+    let note_st = v.style(ui.Style { font: blood_sheet.ui_font(11.5, ui.FACE_SEMIBOLD), color: .Some(pal.sand) })
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: SWATCH_PT }, gap: 3.0, align: .Center }, |mut v| {
+        for i in first..count {
+            let c = p.overlay.picks[i]
+            let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(c.r, c.g, c.b, 1.0)), border_w: 1.0, border: .Some(pal.rule_strong) })
+            v.rect("p$i", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, style: st })
+        }
+        v.text("count", "$count picked", note_st)
+    })
+}
+
+priv fn bind_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Left, plain, .Pick { msg: .Nudge { dx: -1i64, dy: 0i64 } })
+    v.key(.Right, plain, .Pick { msg: .Nudge { dx: 1i64, dy: 0i64 } })
+    v.key(.Up, plain, .Pick { msg: .Nudge { dx: 0i64, dy: -1i64 } })
+    v.key(.Down, plain, .Pick { msg: .Nudge { dx: 0i64, dy: 1i64 } })
+    v.key(.Left, shift, .Pick { msg: .Nudge { dx: 0i64 - SHIFT_NUDGE, dy: 0i64 } })
+    v.key(.Right, shift, .Pick { msg: .Nudge { dx: SHIFT_NUDGE, dy: 0i64 } })
+    v.key(.Up, shift, .Pick { msg: .Nudge { dx: 0i64, dy: 0i64 - SHIFT_NUDGE } })
+    v.key(.Down, shift, .Pick { msg: .Nudge { dx: 0i64, dy: SHIFT_NUDGE } })
+    v.key(.Space, plain, .Pick { msg: .Take { ctrl: false } })
+    v.key(.Space, ctrl, .Pick { msg: .Take { ctrl: true } })
+    v.key(.Enter, plain, .Pick { msg: .Confirm { ctrl: false } })
+    v.key(.Enter, ctrl, .Pick { msg: .Confirm { ctrl: true } })
+    v.key(.Backspace, plain, .Pick { msg: .Undo })
+    v.key(.Escape, plain, .Pick { msg: .Cancel })
+    v.key(.Char { ch: '1' }, plain, .Pick { msg: .Sample { size: .Px1 } })
+    v.key(.Char { ch: '3' }, plain, .Pick { msg: .Sample { size: .Px3 } })
+    v.key(.Char { ch: '5' }, plain, .Pick { msg: .Sample { size: .Px5 } })
+}
+
+/// The whole of display `index`, frozen. The preview shows on the display with the crosshair.
+pub fn draw_cover(p: PickSession, index: u64, mut v: ui.View<Msg>) {
+    if index >= p.snapshot.displays.len() { return }
+    let shot = p.snapshot.displays[index]
+    let w = shot.width_pt.to_f32()
+    let h = shot.height_pt.to_f32()
+    let pal = blood_sheet.palette(p.theme)
+    v.stack("cover", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        bind_keys(mut v)
+        if index < p.images.len() && !p.images[index].is_none() {
+            v.image("picture", ui.Size { w, h }, p.images[index])
+            v.describe(0u8, "Frozen screen")
+        }
+        if p.overlay.active && p.overlay.display_idx == index && shot.pixel_w > 0u32 && shot.pixel_h > 0u32 {
+            let at_x = (p.overlay.pixel_x.to_f64() + 0.5) * shot.width_pt / shot.pixel_w.to_f64()
+            let at_y = (p.overlay.pixel_y.to_f64() + 0.5) * shot.height_pt / shot.pixel_h.to_f64()
+            draw_ring(mut v, "ring", at_x.to_f32(), at_y.to_f32())
+            if preview_of(p) is .Some(shown) {
+                let (left, top) = color_picker.core.preview_position(at_x, at_y, shown.w.to_f64(), shown.h.to_f64(), shot.width_pt, shot.height_pt)
+                v.col("preview_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }, |mut v| {
+                    draw_preview(p, shown, pal, mut v)
+                })
+            }
+        }
+    })
+    let pw = shot.pixel_w.to_f32()
+    let ph = shot.pixel_h.to_f32()
+    v.on_input(|move e| {
+        let px = std.f32.floor(e.x * pw / std.num.max<f32>(1.0, e.rect.w)).to_i64()
+        let py = std.f32.floor(e.y * ph / std.num.max<f32>(1.0, e.rect.h)).to_i64()
+        match e.kind {
+            .Move => .Send(.Pick { msg: .Move { index, px, py } })
+            .Down { button: .Left, .. } => .Send(.Pick { msg: .Click { index, px, py, ctrl: e.mods.cmd || e.mods.ctrl } })
+            _ => .Pass
+        }
+    })
+}
+
+/// A small black and white square around the crosshair, for when the arrow keys moved it away
+/// from the pointer.
+priv fn draw_ring(mut v: ui.View<Msg>, key: str, x: f32, y: f32) {
+    let outer = v.style(ui.Style { border_w: 1.0, border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)), corners: .Sharp })
+    let inner = v.style(ui.Style { border_w: 1.0, border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), corners: .Sharp })
+    v.col("${key}_outer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(0.0, x - 8.0), top: std.num.max<f32>(0.0, y - 8.0) } }, |mut v| {
+        v.rect("box", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: outer })
+    })
+    v.col("${key}_inner", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(0.0, x - 7.0), top: std.num.max<f32>(0.0, y - 7.0) } }, |mut v| {
+        v.rect("box", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: inner })
+    })
+}

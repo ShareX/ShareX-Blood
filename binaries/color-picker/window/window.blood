@@ -1,0 +1,442 @@
+/// `ui.app.Runner` event loop for Color Picker, handling persistent palette/state files,
+/// clipboard read/write, image texture caching, and the screen pick over every display.
+namespace color_picker.window
+
+priv const TITLE: str = "ShareX - Color Picker"
+
+/// The compositor needs a moment to take the hidden window off the picture.
+priv const HIDE_WAIT_NS: i64 = 250_000_000i64
+/// A copy is sent again when the window regains focus within this time after a pick: on Wayland
+/// only the focused window can own the clipboard.
+priv const RECOPY_NS: u64 = 3_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum Win { Main, Cover { index: u32 } }
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Idle,
+    /// The main window is being hidden so that it is not in the picture.
+    Hiding,
+    Picking,
+}
+
+priv struct Runtime {
+    state: State,
+    palette_file: str,
+    state_file: str,
+    /// `--pick`: only the covers, no main window.
+    pick_only: bool = false,
+    stage: Stage = .Idle,
+    pick: PickSession = PickSession {},
+    recopy: Option<(str, u64)> = .None,
+    /// The main window was without the keyboard since the pick started, so its focus is current.
+    lost_focus: bool = false,
+    outcome: color_picker.core.PickOutcome = .Failed { code: "cancelled", message: "Screen pick cancelled." },
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.ScreenHost } {
+    let s = State {}
+    init_state(mut s)
+    let pal_file = color_picker.core.palette_path()
+    let st_file = color_picker.core.state_path()
+    match move color_picker.core.load_state(st_file) {
+        .Ok(saved) => apply_saved_state(mut s, move saved)
+        .Err(reason) => {
+            let kept = if color_picker.core.set_state_aside(st_file) { " Kept as state.json.bad." } else { "" }
+            set_status(mut s, "Saved options cannot be read: $reason.$kept", true)
+        }
+    }
+    let _ = reload_palette(mut s, pal_file)
+    let rt = Runtime { state: s, palette_file: pal_file, state_file: st_file }
+    let code = event_loop(mut rt)
+    persist_state(rt)
+    code
+}
+
+/// Takes the palette from the file, which another window or the command line may have changed.
+/// False when it cannot be used: the status says why, and nothing may be saved over it.
+priv fn reload_palette(mut s: State, path: str) -> bool needs { std.sys.Fs } {
+    match move color_picker.core.load_palette(path) {
+        .Ok(found) => {
+            s.palette = move found
+            s.palette_broken = .None
+            true
+        }
+        .Err(reason) => {
+            s.palette_broken = .Some(reason)
+            set_status(mut s, "Saved palette cannot be read. See the Palette tab.", true)
+            false
+        }
+    }
+}
+
+/// One screen pick without the main window, for `--pick` and the `ScreenPick` job.
+pub fn run_pick(move opts: color_picker.core.ScreenOptions) -> color_picker.core.PickOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.ScreenHost } {
+    let status = color_picker.core.read_displays()
+    if color_picker.core.screen_failure(status) is .Some((code, message)) { return .Failed { code, message } }
+    let .Ok { snapshot } = move status else { return .Failed { code: "screen-unavailable", message: "Could not read the screen." } }
+    let rt = Runtime { state: State {}, palette_file: "", state_file: "", pick_only: true, stage: .Picking }
+    rt.pick = begin_pick(move snapshot, move opts, .None, .Dark)
+    let _ = event_loop(mut rt)
+    rt.outcome
+}
+
+priv fn persist_state(rt: Runtime) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        color_picker.core.save_state(rt.state_file, to_saved_state(rt.state))?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("color-picker: could not save state: $kind")
+    }
+}
+
+/// Reads the screen with the main window hidden and starts the pick, or says why it cannot.
+priv fn start_pick(mut rt: Runtime) needs { std.sys.Clock, ui.ScreenHost } {
+    std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
+    let status = color_picker.core.read_displays()
+    rt.stage = .Idle
+    if color_picker.core.screen_failure(status) is .Some((code, message)) {
+        set_status(mut rt.state, message, code != "cancelled")
+        return
+    }
+    if move status is .Ok { snapshot } {
+        rt.pick = begin_pick(move snapshot, rt.state.screen_opts.clone(), .Some(rt.state.contrast_bg), rt.state.theme)
+        rt.stage = .Picking
+    }
+}
+
+/// Ends the running pick: drops the pictures, takes the covers down and delivers the colors.
+priv fn finish_pick(mut rt: Runtime, handle: u64) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let ended = std.mem.replace<PickSession>(mut rt.pick, PickSession {})
+    rt.stage = .Idle
+    if ended.overlay.cancelled {
+        rt.outcome = .Failed { code: "cancelled", message: "Screen pick cancelled." }
+        set_status(mut rt.state, "Screen pick cancelled.", false)
+        return
+    }
+    if rt.pick_only {
+        rt.outcome = .Picked { picks: ended.overlay.picks }
+        return
+    }
+    let picks = ended.overlay.picks.view_of()
+    take_picks(mut rt.state, picks)
+    let label = if picks.len() == 1u64 { "Picked #${color_picker.core.to_hex(rt.state.color, .Rgb)}" } else { "Picked ${picks.len()} colors" }
+    if color_picker.core.picks_copy_text(ended.opts, picks) is .Some(text) {
+        let _ = ui.engine.host_clipboard_write(handle, text)
+        rt.recopy = .Some((text, std.sys.Clock.now() + RECOPY_NS))
+        set_status(mut rt.state, "$label and copied.", false)
+    } else {
+        set_status(mut rt.state, "$label.", false)
+    }
+    save_now(mut rt)
+}
+
+priv fn save_now(mut rt: Runtime) needs { std.sys.Fs } {
+    try {
+        color_picker.core.save_state(rt.state_file, to_saved_state(rt.state))?
+    } catch {
+        std.sys.IoError { kind, .. } => set_status(mut rt.state, "Could not save state: $kind", true)
+    }
+}
+
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.ScreenHost } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+
+    let opened = false
+    let clean = true
+    defer {
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 {
+            if !rt.state.box_tex.is_none() {
+                let _ = ui.WindowHost.release_image(handle, rt.state.box_tex.raw.to_u64())
+                rt.state.box_tex = ui.ImageId.none()
+            }
+            if !rt.state.slider_tex.is_none() {
+                let _ = ui.WindowHost.release_image(handle, rt.state.slider_tex.raw.to_u64())
+                rt.state.slider_tex = ui.ImageId.none()
+            }
+        }
+        if !clean { r.abort_turn() }
+    }
+
+    while !r.should_exit() {
+        if rt.pick_only && !(rt.stage is .Picking) { return 0u8 }
+        clean = false
+        r.sh.clear()
+        declare_windows(rt, mut r.sh)
+        r.reconcile_windows()
+        if !opened && !rt.pick_only {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("color-picker: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if rt.stage is .Hiding {
+            start_pick(mut rt)
+            clean = true
+            continue
+        }
+        if rt.stage is .Picking && !covers_open(r, rt.pick.snapshot.displays.len()) {
+            // One display left uncovered would look like a frozen screen: give all of them back.
+            rt.pick = PickSession {}
+            rt.stage = .Idle
+            rt.outcome = .Failed { code: "screen-unavailable", message: COVER_FAILED }
+            set_status(mut rt.state, COVER_FAILED.clone(), true)
+            clean = true
+            continue
+        }
+        if r.window(.Main) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            if info.w != rt.state.viewport_w || info.h != rt.state.viewport_h || info.scale != rt.state.scale {
+                apply_pure(mut rt.state, .Resize { w: info.w, h: info.h, scale: info.scale })
+            }
+            if !info.focused { rt.lost_focus = true }
+            if rt.recopy is .Some((text, until)) {
+                let late = std.sys.Clock.now() > until
+                let back = info.focused && rt.stage is .Idle && (rt.lost_focus || late)
+                if back { let _ = ui.engine.host_clipboard_write(r.window_handle(.Main), text) }
+                if back || late { rt.recopy = .None }
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    sync_textures(mut rt.state, r.window_handle(.Main))
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        match lw.id {
+                            .Main => draw_window(rt.state, mut lw.session.scene.draft)
+                            .Cover { index } => {
+                                load_picture(mut rt.pick, index.to_u64(), lw.sh.host_handle())
+                                draw_cover(rt.pick, index.to_u64(), mut lw.session.scene.draft)
+                            }
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(.Main)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg, handle)
+                    sync_textures(mut rt.state, handle)
+                    if !(rt.stage is .Idle) || rt.recopy is .Some(_) || rt.pick_only { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(rt, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv const COVER_FAILED: str = "Could not cover every display for picking."
+
+priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
+    for i in 0..count {
+        if !r.is_open(.Cover { index: i.to_u32() }) { return false }
+    }
+    true
+}
+
+/// Uploads the frozen picture of display `index` to its cover once.
+priv fn load_picture(mut p: PickSession, index: u64, handle: u64) needs { ui.WindowHost } {
+    if index >= p.images.len() || index >= p.snapshot.displays.len() || handle == 0u64 { return }
+    if !p.images[index].is_none() { return }
+    let raw = ui.WindowHost.image(
+        handle, 0u64, p.snapshot.displays[index].rgba.view_of(),
+        p.snapshot.displays[index].pixel_w.to_u64(), p.snapshot.displays[index].pixel_h.to_u64()
+    )
+    p.images[index] = ui.ImageId { raw: raw.to_u32() }
+}
+
+priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
+    if !rt.pick_only {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H },
+                min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }),
+                visible: rt.stage is .Idle,
+            },
+            theme: blood_sheet.host_theme(rt.state.theme),
+            capacity: 4096u64,
+        }
+        sh.window_with(.Main, TITLE, spec)
+        sh.on_change(|info| .Resize { w: info.w, h: info.h, scale: info.scale })
+    }
+    if !(rt.stage is .Picking) { return }
+    for i in 0..rt.pick.snapshot.displays.len() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "Pick a color", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } },
+            theme: blood_sheet.host_theme(rt.pick.theme),
+            capacity: 1024u64,
+            cover: .Some(index),
+        })
+        sh.on_close(.Pick { msg: .Cancel })
+    }
+}
+
+priv fn sync_textures(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let side_pt = box_side_pt(s.viewport_w, s.viewport_h)
+    let dev_side = std.num.max<u32>(32u32, std.f32.round(side_pt * s.scale).to_u32())
+    let dev_sw = std.num.max<u32>(8u32, std.f32.round(slider_w_pt() * s.scale).to_u32())
+
+    let bk = box_cache_key(s, dev_side)
+    if bk != s.box_key || s.box_tex.is_none() {
+        let img = color_picker.core.render_picker_image(s.style, false, dev_side, dev_side, s.color, .Some(s.oklch))
+        let raw = ui.WindowHost.image(handle, s.box_tex.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        s.box_tex = ui.ImageId { raw: raw.to_u32() }
+        s.box_key = bk
+    }
+
+    let sk = slider_cache_key(s, dev_sw, dev_side)
+    if sk != s.slider_key || s.slider_tex.is_none() {
+        let img = color_picker.core.render_picker_image(s.style, true, dev_sw, dev_side, s.color, .Some(s.oklch))
+        let raw = ui.WindowHost.image(handle, s.slider_tex.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        s.slider_tex = ui.ImageId { raw: raw.to_u32() }
+        s.slider_key = sk
+    }
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, handle: u64) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    match move msg {
+        .CopyFormat { index } => {
+            rt.recopy = .None
+            let txt = color_picker.core.copy_format_text(index, rt.state.color, .Some(rt.state.oklch))
+            if ui.engine.host_clipboard_write(handle, txt) {
+                set_status(mut rt.state, "Copied: $txt", false)
+            } else {
+                set_status(mut rt.state, "Could not copy to clipboard.", true)
+            }
+            rt.state.copy_menu_open = false
+        }
+        .CopyAllDetails => {
+            rt.recopy = .None
+            let txt = color_picker.core.all_details(rt.state.color)
+            if ui.engine.host_clipboard_write(handle, txt) {
+                set_status(mut rt.state, "Copied all details.", false)
+            } else {
+                set_status(mut rt.state, "Could not copy to clipboard.", true)
+            }
+        }
+        .PickFromClipboard => {
+            match ui.engine.host_clipboard_read(handle) {
+                .Some(txt) => {
+                    match color_picker.core.parse_color_extended(txt) {
+                        .Some((c, ok_opt, in_gamut)) => {
+                            if ok_opt is .Some(ok) && !in_gamut {
+                                set_oklch(mut rt.state, ok, true, 255u8)
+                                color_picker.core.add_recent_color(mut rt.state.recent, rt.state.color)
+                                set_status(mut rt.state, "Picked out-of-sRGB color (mapped to #${color_picker.core.to_hex(rt.state.color, .Rgb)}).", false)
+                            } else {
+                                set_color(mut rt.state, c, true, true, 255u8)
+                                set_status(mut rt.state, "Picked #${color_picker.core.to_hex(c, .Rgb)} from clipboard.", false)
+                            }
+                        }
+                        .None => set_status(mut rt.state, "No color found on clipboard.", true)
+                    }
+                }
+                .None => set_status(mut rt.state, "Clipboard is empty or unreadable.", true)
+            }
+        }
+        .PickFromScreen => {
+            if rt.stage is .Idle {
+                rt.stage = .Hiding
+                rt.recopy = .None
+                rt.lost_focus = false
+            }
+        }
+        .Pick { msg: input } => {
+            if !(rt.stage is .Picking) { return }
+            apply_pick(mut rt.pick, input)
+            if !rt.pick.overlay.active { finish_pick(mut rt, handle) }
+        }
+        .AddToPalette => {
+            if !reload_palette(mut rt.state, rt.palette_file) { return }
+            let entry = color_picker.core.entry_from_rgba(rt.state.color, "")
+            rt.state.palette.push(entry.clone())
+            try {
+                color_picker.core.save_palette(rt.palette_file, rt.state.palette.view_of())?
+                set_status(mut rt.state, "Saved ${entry.hex} (${entry.name}) to palette.", false)
+            } catch {
+                std.sys.IoError { kind, .. } => set_status(mut rt.state, "Could not save palette: $kind", true)
+            }
+        }
+        .RemovePalette { index } => {
+            if index >= rt.state.palette.len() { return }
+            let (removed, name) = (rt.state.palette[index].hex.clone(), rt.state.palette[index].name.clone())
+            if !reload_palette(mut rt.state, rt.palette_file) { return }
+            if index >= rt.state.palette.len() || rt.state.palette[index].hex != removed || rt.state.palette[index].name != name {
+                set_status(mut rt.state, "The palette was changed elsewhere and is up to date now. Try again.", true)
+                return
+            }
+            let kept: Vec<color_picker.core.PaletteEntry> = Vec.new()
+            for i in 0..rt.state.palette.len() {
+                if i != index { kept.push(rt.state.palette[i].clone()) }
+            }
+            rt.state.palette = move kept
+            try {
+                color_picker.core.save_palette(rt.palette_file, rt.state.palette.view_of())?
+                set_status(mut rt.state, "Removed $removed from palette.", false)
+            } catch {
+                std.sys.IoError { kind, .. } => set_status(mut rt.state, "Could not save palette: $kind", true)
+            }
+        }
+        .ClearPalette => {
+            let none: Vec<color_picker.core.PaletteEntry> = Vec.new()
+            try {
+                color_picker.core.save_palette(rt.palette_file, none.view_of())?
+                rt.state.palette = move none
+                rt.state.palette_broken = .None
+                set_status(mut rt.state, "Cleared palette.", false)
+            } catch {
+                std.sys.IoError { kind, .. } => set_status(mut rt.state, "Could not save palette: $kind", true)
+            }
+        }
+        .ExportPalette { fmt } => {
+            rt.recopy = .None
+            let body = match fmt {
+                0u8 => color_picker.core.export_css(rt.state.palette.view_of())
+                1u8 => color_picker.core.export_json(rt.state.palette.view_of())
+                _ => color_picker.core.export_gpl(rt.state.palette.view_of(), "ShareX Blood")
+            }
+            let lbl = match fmt { 0u8 => "CSS", 1u8 => "JSON", _ => "GIMP .gpl" }
+            if ui.engine.host_clipboard_write(handle, body) {
+                set_status(mut rt.state, "Copied palette as $lbl.", false)
+            } else {
+                set_status(mut rt.state, "Could not copy exported palette.", true)
+            }
+        }
+        other => {
+            apply_pure(mut rt.state, move other)
+            save_now(mut rt)
+        }
+    }
+}

@@ -1,0 +1,154 @@
+/// CLI and `--job` contract tests using `std.sys.MemFs`, `std.sys.Env.Test`, and `std.sys.Stdio.Capture`.
+namespace color_picker.cli
+
+priv fn args_of(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    for i in 0..words.len() {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(words[i])))
+    }
+    out
+}
+
+priv fn code_of(next: Next) -> u8 {
+    match next { .Exit { code } => code, .Window => 99u8, .Pick { .. } => 98u8 }
+}
+
+priv fn invoke(words: [str]) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = code_of(run(args_of(words).view_of()))
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn invoke_job(request: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = code_of(answer_job(std.bytes.of_str(request).view_of()))
+        (code, std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+test "no args opens window and --version prints contract line" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        try {
+            let empty: [str; 0] = []
+            assert invoke(empty)?.0 == 99u8
+            let (c1, out1, err1) = invoke(["--version"])?
+            assert c1 == 0u8 && out1 == "color-picker 0.1.0 contract 1\n" && err1 == ""
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "--convert, --details, --format, --contrast, and --harmonies" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        try {
+            let (c1, out1, _) = invoke(["--convert", "#FF8000", "--copy", "hex"])?
+            assert c1 == 0u8 && out1 == "#FF8000\n"
+            let (c2, out2, _) = invoke(["--convert", "#FF8000", "--copy", "oklch"])?
+            assert c2 == 0u8 && out2.starts_with("oklch(")
+            let (c3, out3, _) = invoke(["--details", "#FF8000"])?
+            assert c3 == 0u8 && out3.contains("\r\n") && out3.contains("Decimal (RGB, RGBA, ARGB) = 16744448, -8388353, -32768")
+            let (c4, out4, _) = invoke(["--format", r"#$HEX ($x,$y)", "#0102FF", "--x", "10", "--y", "-3"])?
+            assert c4 == 0u8 && out4 == "#0102FF (10,-3)\n"
+            let (c5, out5, _) = invoke(["--contrast", "#000000", "#FFFFFF"])?
+            assert c5 == 0u8 && out5.contains("Ratio: 21.00:1") && out5.contains("AAA Normal (>= 7.0): PASS")
+            let (c6, out6, _) = invoke(["--harmonies", "#DC1F3A"])?
+            assert c6 == 0u8 && out6.contains("Ramp:") && out6.contains("Complementary:")
+            let (c7, _, err7) = invoke(["--convert", "not-a-color"])?
+            assert c7 == 2u8 && err7.contains("could not parse")
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "--job handles Convert, Contrast, Harmonies, Palette CRUD, ScreenPick, and errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        try {
+            let (c1, o1) = invoke_job("{\"Contract\":1,\"Action\":\"Convert\",\"Color\":\"#FF8000\"}")?
+            assert c1 == 0u8 && o1.contains("\"Hex\":\"#FF8000\"") && o1.contains("\"Decimal\":16744448")
+
+            let (c2, o2) = invoke_job("{\"Contract\":9,\"Action\":\"Convert\",\"Color\":\"#FF8000\"}")?
+            assert c2 == 2u8 && o2.contains("unsupported-contract")
+
+            let (c3, o3) = invoke_job("{\"Contract\":1,\"Action\":\"PaletteAdd\",\"Color\":\"#DC1F3A\",\"Name\":\"Crimson\"}")?
+            assert c3 == 0u8 && o3.contains("Crimson")
+
+            let (c4, o4) = invoke_job("{\"Contract\":1,\"Action\":\"PaletteExport\",\"ExportFormat\":\"gpl\"}")?
+            assert c4 == 0u8 && o4.contains("GIMP Palette") && o4.contains("Crimson")
+
+            // The pick itself needs a screen, so it goes back to the caller unanswered.
+            let (c5, o5) = invoke_job("{\"Contract\":1,\"Action\":\"ScreenPick\"}")?
+            assert c5 == 98u8 && o5 == ""
+            let (c6, o6) = invoke_job("{\"Contract\":1,\"Action\":\"ScreenPick\",\"SampleSize\":4}")?
+            assert c6 == 2u8 && o6.contains("SampleSize must be")
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "a broken palette fails and is kept until it is cleared" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let path = color_picker.core.palette_path()
+        let dir = color_picker.core.data_dir()
+        try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, "{broken")? } catch { _ => assert false }
+        assert code_of(run(args_of(["--palette", "list"]).view_of())) == EXIT_FAILED
+        assert code_of(run(args_of(["--palette", "add", "#FF0000"]).view_of())) == EXIT_FAILED
+        let raw = "{\"Contract\":1,\"Action\":\"PaletteAdd\",\"Color\":\"#FF0000\"}"
+        assert code_of(answer_job(std.bytes.of_str(raw).view_of())) == EXIT_FAILED
+        assert (try std.sys.Stdio.Capture.stdout_text()) is .Ok(out) && out.contains("io-error")
+        let after: Option<str> = try std.sys.Fs.read_text(path)
+        assert after is .Some(kept) && kept == "{broken"
+        assert code_of(run(args_of(["--palette", "clear"]).view_of())) == 0u8
+        assert code_of(run(args_of(["--palette", "add", "#FF0000"]).view_of())) == 0u8
+        assert color_picker.core.load_palette(path) is .Ok(now) && now.len() == 1u64
+    }
+}
+
+priv fn pick_request(move next: Next) -> Option<PickRequest> {
+    match move next {
+        .Pick { request } => .Some(request)
+        _ => .None
+    }
+}
+
+test "--pick starts from the saved options and takes its own" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let saved = color_picker.core.SavedState { screen_format: r"$name", sample_size: 3u8, multi_pick: true }
+        try { color_picker.core.save_state(color_picker.core.state_path(), saved)? } catch { _ => assert false }
+        let .Some(kept) = pick_request(run(args_of(["--pick"]).view_of())) else { assert false; return }
+        assert !kept.job && kept.opts.format == r"$name" && kept.opts.sample_size is .Px3 && kept.opts.multi_pick
+        let words = ["--pick", "--single", "--sample", "5", "--pattern", r"$hex", "--ctrl-pattern", r"$x"]
+        let .Some(own) = pick_request(run(args_of(words).view_of())) else { assert false; return }
+        assert own.opts.format == r"$hex" && own.opts.format_ctrl == r"$x" && own.opts.sample_size is .Px5 && !own.opts.multi_pick
+        assert code_of(run(args_of(["--pick", "--sample", "4"]).view_of())) == EXIT_USAGE
+        assert code_of(run(args_of(["--pick", "--pattern"]).view_of())) == EXIT_USAGE
+        let raw = "{\"Contract\":1,\"Action\":\"ScreenPick\",\"Pattern\":\"$$hex\",\"MultiPick\":false,\"SampleSize\":1}"
+        let .Some(job) = pick_request(answer_job(std.bytes.of_str(raw).view_of())) else { assert false; return }
+        assert job.job && job.opts.format == r"$hex" && !job.opts.multi_pick && job.opts.sample_size is .Px1
+    }
+}
+
+priv fn reported(job: bool, outcome: color_picker.core.PickOutcome) -> (u8, str, str) fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = report_pick(PickRequest { job, opts: color_picker.core.ScreenOptions {} }, outcome)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "a finished pick prints its text or its JSON, a cancelled one its reason" {
+    let picks: Vec<color_picker.core.PickResult> = Vec.new()
+    picks.push(color_picker.core.PickResult { r: 220u8, g: 20u8, b: 60u8, x: -4i32, y: 5i32, control: false })
+    picks.push(color_picker.core.PickResult { r: 0u8, g: 0u8, b: 255u8, x: 6i32, y: 7i32, control: true })
+    let (c1, o1, e1) = reported(false, .Picked { picks: picks.clone() })?
+    assert c1 == 0u8 && o1 == "DC143C\n0, 0, 255\n" && e1 == ""
+    let (c2, o2, _) = reported(true, .Picked { picks })?
+    assert c2 == 0u8 && o2.contains("\"Action\":\"ScreenPick\"") && o2.contains("\"Hex\":\"#DC143C\",\"Rgb\":[220,20,60],\"X\":-4,\"Y\":5,\"Name\":\"Crimson\",\"Ctrl\":false")
+    assert o2.contains("\"Text\":\"DC143C\\n0, 0, 255\"")
+    let (c3, o3, e3) = reported(false, .Failed { code: "cancelled", message: "Screen pick cancelled." })?
+    assert c3 == 1u8 && o3 == "" && e3.contains("cancelled")
+    let (c4, o4, _) = reported(true, .Failed { code: "denied", message: "No." })?
+    assert c4 == 1u8 && o4.contains("\"Code\":\"denied\"")
+}

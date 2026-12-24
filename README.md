@@ -30,6 +30,7 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | [Monitor Test](#monitor-test) | [`binaries/monitor-test`](binaries/monitor-test) | [`contracts/monitor-test.md`](contracts/monitor-test.md) | Five display calibration patterns plus multi-monitor Display Diagnostics |
 | [Network Monitor](#network-monitor) | [`binaries/network-monitor`](binaries/network-monitor) | [`contracts/network-monitor.md`](contracts/network-monitor.md) | Live ICMP latency chart, availability stats and disconnect log |
 | [History](#history) | [`binaries/history`](binaries/history) | [`contracts/history.md`](contracts/history.md) | SQLite capture history browser, image grid and activity stats |
+| [Color Picker](#color-picker) | [`binaries/color-picker`](binaries/color-picker) | [`contracts/color-picker.md`](contracts/color-picker.md) | Screen color picking with a magnifier, OKLCH, contrast fixes and palettes |
 
 ### Folder Indexer
 
@@ -90,6 +91,15 @@ a list or a thumbnail grid, and a Stats view adds activity heatmaps and PNG expo
 
 ![History Stats in Dark theme showing 26-week activity heatmap, time-of-day chart and top destinations](docs/assets/screenshots/history-stats.png)
 
+### Color Picker
+
+Picks a color from the screen with a magnifier and keyboard nudging, or from
+ShareX's six color modes plus a new OKLCH mode. Checks WCAG contrast and finds
+the nearest shade that passes, builds harmonies, and saves palettes that export
+to CSS, JSON or GIMP. Screen picking works on Linux for now.
+
+![Color Picker in Dark theme showing OKLCH harmonies for a royal blue](docs/assets/screenshots/color-picker.png)
+
 ## The goal
 
 Rewrite ShareX in individual binaries, easiest and most self-contained first,
@@ -99,7 +109,7 @@ until the whole application is Blood:
    or JSON index out, golden-tested byte for byte against ShareX Canary, plus
    its own Blood Sheet window.
 2. Then the other tools, one binary each: hash checker, QR, metadata, monitor
-   test, network monitor, history, image tools, OCR, and onward.
+   test, network monitor, history, color picker, image tools, OCR, and onward.
 3. Each binary gets its own visible-action user interface in Blood's `ui`
    library. No hidden right-click menus: overflow buttons, selection
    toolbars, command palette, keyboard first.

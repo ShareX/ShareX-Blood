@@ -1,0 +1,293 @@
+/// Color box & slider model for the 6 Canary `DrawStyle` modes plus the new 7th `Oklch` mode,
+/// rendering RGBA buffers, marker coordinates, clamped hit testing, and 32 recent colors.
+namespace color_picker.core
+
+pub const SLIDER_WIDTH: f64 = 30.0
+pub const GAP: f64 = 12.0
+pub const RECENT_COLORS_MAX: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum DrawStyle {
+    Hue,
+    Saturation,
+    Brightness,
+    Red,
+    Green,
+    Blue,
+    /// New in Blood: OKLCH perceptual box (chroma across, lightness down) and hue slider.
+    Oklch,
+}
+
+pub const MODE_COUNT: u64 = 7u64
+
+pub fn style_at(index: u64) -> DrawStyle {
+    match index {
+        0u64 => .Hue
+        1u64 => .Saturation
+        2u64 => .Brightness
+        3u64 => .Red
+        4u64 => .Green
+        5u64 => .Blue
+        _ => .Oklch
+    }
+}
+
+pub fn style_label(style: DrawStyle) -> str {
+    match style {
+        .Hue => "Hue"
+        .Saturation => "Sat"
+        .Brightness => "Bri"
+        .Red => "Red"
+        .Green => "Green"
+        .Blue => "Blue"
+        .Oklch => "OKLCH"
+    }
+}
+
+pub fn style_full_label(style: DrawStyle) -> str {
+    match style {
+        .Hue => "Hue"
+        .Saturation => "Saturation"
+        .Brightness => "Brightness"
+        .Red => "Red"
+        .Green => "Green"
+        .Blue => "Blue"
+        .Oklch => "OKLCH"
+    }
+}
+
+/// `FromHsv`: the Canary control's own HSV conversion (not `HSBToColor`).
+/// Mirrors `((hue % 1.0) + 1.0) % 1.0` bit-for-bit, including IEEE 754 rounding near 0.5.
+pub fn from_hsv(hue: f64, saturation: f64, value: f64, alpha: u8) -> Rgba {
+    let rem1 = hue - std.f64.trunc(hue)
+    let shifted = rem1 + 1.0
+    let h_mod = shifted - std.f64.trunc(shifted)
+    let s = clamp01(saturation)
+    let v = clamp01(value)
+    let scaled = h_mod * 6.0
+    let sector_f = std.f64.floor(scaled)
+    let sector_raw = sector_f.to_i64()
+    let sector = ((sector_raw % 6i64) + 6i64) % 6i64
+    let f = scaled - sector_f
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - f * s)
+    let t = v * (1.0 - (1.0 - f) * s)
+    let (r, g, b) = match sector {
+        0i64 => (v, t, p)
+        1i64 => (q, v, p)
+        2i64 => (p, v, t)
+        3i64 => (p, q, v)
+        4i64 => (t, p, v)
+        _ => (v, p, q)
+    }
+    Rgba { r: to_byte(r), g: to_byte(g), b: to_byte(b), a: alpha }
+}
+
+/// `GetRegions`: returns `(box_x, box_w, slider_x, slider_w)`.
+priv fn regions(width: f64) -> (f64, f64, f64, f64) {
+    let bw = std.num.max<f64>(1.0, width - SLIDER_WIDTH - GAP)
+    (0.0, bw, bw + GAP, SLIDER_WIDTH)
+}
+
+priv fn pixel_color_inner(style: DrawStyle, slider: bool, x: f64, y: f64, selected: Rgba, hsb: Hsb, ok: Oklch) -> (u8, u8, u8) {
+    let c: Rgba = match style {
+        .Hue => if slider { from_hsv(1.0 - y, 1.0, 1.0, 255u8) } else { from_hsv(hsb.hue, x, 1.0 - y, 255u8) }
+        .Saturation => if slider { from_hsv(hsb.hue, 1.0 - y, hsb.brightness, 255u8) } else { from_hsv(x, hsb.saturation, 1.0 - y, 255u8) }
+        .Brightness => if slider { from_hsv(hsb.hue, hsb.saturation, 1.0 - y, 255u8) } else { from_hsv(x, 1.0 - y, hsb.brightness, 255u8) }
+        .Red => if slider { Rgba { r: to_byte(1.0 - y), g: selected.g, b: selected.b } } else { Rgba { r: selected.r, g: to_byte(1.0 - y), b: to_byte(x) } }
+        .Green => if slider { Rgba { r: selected.r, g: to_byte(1.0 - y), b: selected.b } } else { Rgba { r: to_byte(1.0 - y), g: selected.g, b: to_byte(x) } }
+        .Blue => if slider { Rgba { r: selected.r, g: selected.g, b: to_byte(1.0 - y) } } else { Rgba { r: to_byte(x), g: to_byte(1.0 - y), b: selected.b } }
+        .Oklch => {
+            if slider {
+                oklch_to_rgba_gamut_mapped(Oklch { l: 0.7, c: 0.2, h: (1.0 - y) * 360.0, alpha: 255u8 })
+            } else {
+                let target = Oklch { l: 1.0 - y, c: x * OKLCH_MAX_CHROMA, h: ok.h, alpha: 255u8 }
+                let mapped = oklch_to_rgba_gamut_mapped(target)
+                if oklch_in_srgb_gamut(target) {
+                    mapped
+                } else {
+                    // Subtle desaturation/checker dimming marks out-of-sRGB coordinates in the OKLCH box.
+                    Rgba {
+                        r: ((mapped.r.to_u16() * 3u16 + 128u16) / 4u16).to_u8()
+                        g: ((mapped.g.to_u16() * 3u16 + 128u16) / 4u16).to_u8()
+                        b: ((mapped.b.to_u16() * 3u16 + 128u16) / 4u16).to_u8()
+                        a: 255u8
+                    }
+                }
+            }
+        }
+    }
+    (c.r, c.g, c.b)
+}
+
+/// `GetPixelColor`: color at normalized `(x, y)` in `0..1`.
+priv fn pixel_color(style: DrawStyle, slider: bool, x: f64, y: f64, selected: Rgba) -> (u8, u8, u8) {
+    pixel_color_inner(style, slider, x, y, selected, hsb_from_rgba(selected), rgba_to_oklch(selected))
+}
+
+/// Renders the color box or slider into an opaque RGBA `image.Image`.
+pub fn render_picker_image(style: DrawStyle, slider: bool, width: u32, height: u32, selected: Rgba, ok_override: Option<Oklch>) -> image.Image {
+    let w = if width < 1u32 { 1u32 } else { width }
+    let h = if height < 1u32 { 1u32 } else { height }
+    let hsb = hsb_from_rgba(selected)
+    let ok = ok_override ?? rgba_to_oklch(selected)
+    let denom_x = if w > 1u32 { (w - 1u32).to_f64() } else { 1.0 }
+    let denom_y = if h > 1u32 { (h - 1u32).to_f64() } else { 1.0 }
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for py in 0..h {
+        let ny = py.to_f64() / denom_y
+        for px in 0..w {
+            let nx = px.to_f64() / denom_x
+            let (r, g, b) = pixel_color_inner(style, slider, nx, ny, selected, hsb, ok)
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+/// `UpdateFromPointer`: returns the picked RGBA color (and raw OKLCH when in OKLCH mode).
+/// `point` may be outside the box/slider during drag and is clamped.
+priv fn color_at_full(
+    style: DrawStyle,
+    slider: bool,
+    px: f64,
+    py: f64,
+    ctrl_w: f64,
+    ctrl_h: f64,
+    selected: Rgba,
+    ok_cur: Oklch,
+) -> (Rgba, Oklch) {
+    let (bx, bw, _, _) = regions(ctrl_w)
+    let denom_x = std.num.max<f64>(1.0, bw - 1.0)
+    let denom_y = std.num.max<f64>(1.0, ctrl_h - 1.0)
+    let x = clamp01((px - bx) / denom_x)
+    let y = clamp01(py / denom_y)
+    let a = selected.a
+    let hsb = hsb_from_rgba(selected)
+    let out_c: Rgba = match style {
+        .Hue => if slider { from_hsv(1.0 - y, hsb.saturation, hsb.brightness, a) } else { from_hsv(hsb.hue, x, 1.0 - y, a) }
+        .Saturation => if slider { from_hsv(hsb.hue, 1.0 - y, hsb.brightness, a) } else { from_hsv(x, hsb.saturation, 1.0 - y, a) }
+        .Brightness => if slider { from_hsv(hsb.hue, hsb.saturation, 1.0 - y, a) } else { from_hsv(x, 1.0 - y, hsb.brightness, a) }
+        .Red => if slider { Rgba { r: to_byte(1.0 - y), g: selected.g, b: selected.b, a } } else { Rgba { r: selected.r, g: to_byte(1.0 - y), b: to_byte(x), a } }
+        .Green => if slider { Rgba { r: selected.r, g: to_byte(1.0 - y), b: selected.b, a } } else { Rgba { r: to_byte(1.0 - y), g: selected.g, b: to_byte(x), a } }
+        .Blue => if slider { Rgba { r: selected.r, g: selected.g, b: to_byte(1.0 - y), a } } else { Rgba { r: to_byte(x), g: to_byte(1.0 - y), b: selected.b, a } }
+        .Oklch => {
+            let next_ok = if slider {
+                Oklch { l: ok_cur.l, c: ok_cur.c, h: (1.0 - y) * 360.0, alpha: a }
+            } else {
+                Oklch { l: 1.0 - y, c: x * OKLCH_MAX_CHROMA, h: ok_cur.h, alpha: a }
+            }
+            return (oklch_to_rgba_gamut_mapped(next_ok), next_ok)
+        }
+    }
+    (out_c, rgba_to_oklch(out_c))
+}
+
+/// Direct Canary `color_at` wrapper matching `sharex-tools::color_picker::color_at`.
+priv fn color_at(style: DrawStyle, slider: bool, px: f64, py: f64, ctrl_w: f64, ctrl_h: f64, selected: Rgba) -> Rgba {
+    let (c, _) = color_at_full(style, slider, px, py, ctrl_w, ctrl_h, selected, rgba_to_oklch(selected))
+    c
+}
+
+/// Picks directly from normalized box `(nx, ny)` in `0..1` without subtracting `SLIDER_WIDTH + GAP`.
+pub fn color_at_box(style: DrawStyle, nx: f64, ny: f64, selected: Rgba, ok_cur: Oklch) -> (Rgba, Oklch) {
+    let x = clamp01(nx)
+    let y = clamp01(ny)
+    let a = selected.a
+    let hsb = hsb_from_rgba(selected)
+    match style {
+        .Hue => { let c = from_hsv(hsb.hue, x, 1.0 - y, a); (c, rgba_to_oklch(c)) }
+        .Saturation => { let c = from_hsv(x, hsb.saturation, 1.0 - y, a); (c, rgba_to_oklch(c)) }
+        .Brightness => { let c = from_hsv(x, 1.0 - y, hsb.brightness, a); (c, rgba_to_oklch(c)) }
+        .Red => { let c = Rgba { r: selected.r, g: to_byte(1.0 - y), b: to_byte(x), a }; (c, rgba_to_oklch(c)) }
+        .Green => { let c = Rgba { r: to_byte(1.0 - y), g: selected.g, b: to_byte(x), a }; (c, rgba_to_oklch(c)) }
+        .Blue => { let c = Rgba { r: to_byte(x), g: to_byte(1.0 - y), b: selected.b, a }; (c, rgba_to_oklch(c)) }
+        .Oklch => {
+            let next_ok = Oklch { l: 1.0 - y, c: x * OKLCH_MAX_CHROMA, h: ok_cur.h, alpha: a }
+            (oklch_to_rgba_gamut_mapped(next_ok), next_ok)
+        }
+    }
+}
+
+/// Picks directly from normalized slider `ny` in `0..1`.
+pub fn color_at_slider(style: DrawStyle, ny: f64, selected: Rgba, ok_cur: Oklch) -> (Rgba, Oklch) {
+    let y = clamp01(ny)
+    let a = selected.a
+    let hsb = hsb_from_rgba(selected)
+    match style {
+        .Hue => { let c = from_hsv(1.0 - y, hsb.saturation, hsb.brightness, a); (c, rgba_to_oklch(c)) }
+        .Saturation => { let c = from_hsv(hsb.hue, 1.0 - y, hsb.brightness, a); (c, rgba_to_oklch(c)) }
+        .Brightness => { let c = from_hsv(hsb.hue, hsb.saturation, 1.0 - y, a); (c, rgba_to_oklch(c)) }
+        .Red => { let c = Rgba { r: to_byte(1.0 - y), g: selected.g, b: selected.b, a }; (c, rgba_to_oklch(c)) }
+        .Green => { let c = Rgba { r: selected.r, g: to_byte(1.0 - y), b: selected.b, a }; (c, rgba_to_oklch(c)) }
+        .Blue => { let c = Rgba { r: selected.r, g: selected.g, b: to_byte(1.0 - y), a }; (c, rgba_to_oklch(c)) }
+        .Oklch => {
+            let next_ok = Oklch { l: ok_cur.l, c: ok_cur.c, h: (1.0 - y) * 360.0, alpha: a }
+            (oklch_to_rgba_gamut_mapped(next_ok), next_ok)
+        }
+    }
+}
+
+/// `GetBoxPoint`: marker center inside a control of `(ctrl_w, ctrl_h)`.
+priv fn box_point(style: DrawStyle, ctrl_w: f64, ctrl_h: f64, selected: Rgba, ok_opt: Option<Oklch>) -> (f64, f64) {
+    let (bx, bw, _, _) = regions(ctrl_w)
+    let hsb = hsb_from_rgba(selected)
+    let ok = ok_opt ?? rgba_to_oklch(selected)
+    let (x, y) = match style {
+        .Hue => (hsb.saturation, 1.0 - hsb.brightness)
+        .Saturation => (hsb.hue, 1.0 - hsb.brightness)
+        .Brightness => (hsb.hue, 1.0 - hsb.saturation)
+        .Red => (selected.b.to_f64() / 255.0, 1.0 - selected.g.to_f64() / 255.0)
+        .Green => (selected.b.to_f64() / 255.0, 1.0 - selected.r.to_f64() / 255.0)
+        .Blue => (selected.r.to_f64() / 255.0, 1.0 - selected.g.to_f64() / 255.0)
+        .Oklch => (clamp01(ok.c / OKLCH_MAX_CHROMA), 1.0 - clamp01(ok.l))
+    }
+    (bx + x * bw, y * ctrl_h)
+}
+
+/// Normalized `(nx, ny)` box marker position inside a standalone box widget.
+pub fn box_marker_norm(style: DrawStyle, selected: Rgba, ok_opt: Option<Oklch>) -> (f64, f64) {
+    let hsb = hsb_from_rgba(selected)
+    let ok = ok_opt ?? rgba_to_oklch(selected)
+    match style {
+        .Hue => (hsb.saturation, 1.0 - hsb.brightness)
+        .Saturation => (hsb.hue, 1.0 - hsb.brightness)
+        .Brightness => (hsb.hue, 1.0 - hsb.saturation)
+        .Red => (selected.b.to_f64() / 255.0, 1.0 - selected.g.to_f64() / 255.0)
+        .Green => (selected.b.to_f64() / 255.0, 1.0 - selected.r.to_f64() / 255.0)
+        .Blue => (selected.r.to_f64() / 255.0, 1.0 - selected.g.to_f64() / 255.0)
+        .Oklch => (clamp01(ok.c / OKLCH_MAX_CHROMA), 1.0 - clamp01(ok.l))
+    }
+}
+
+/// `GetSliderY`: marker center Y in height `h`.
+pub fn slider_y(style: DrawStyle, h: f64, selected: Rgba, ok_opt: Option<Oklch>) -> f64 {
+    let hsb = hsb_from_rgba(selected)
+    let ok = ok_opt ?? rgba_to_oklch(selected)
+    let v = match style {
+        .Hue => hsb.hue
+        .Saturation => hsb.saturation
+        .Brightness => hsb.brightness
+        .Red => selected.r.to_f64() / 255.0
+        .Green => selected.g.to_f64() / 255.0
+        .Blue => selected.b.to_f64() / 255.0
+        .Oklch => normalize_hue_deg(ok.h) / 360.0
+    }
+    (1.0 - v) * h
+}
+
+/// `AddRecentColor`: move to front, deduplicate, cap at 32.
+pub fn add_recent_color(mut recent: Vec<Rgba>, color: Rgba) {
+    let kept: Vec<Rgba> = Vec.with_capacity(RECENT_COLORS_MAX)
+    kept.push(color)
+    for i in 0..recent.len() {
+        if kept.len() >= RECENT_COLORS_MAX { break }
+        if recent[i] != color {
+            kept.push(recent[i])
+        }
+    }
+    recent = move kept
+}

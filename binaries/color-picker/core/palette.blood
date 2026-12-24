@@ -1,0 +1,245 @@
+/// New in Blood: persistent palette & app state (recent colors, screen picker options) stored
+/// under `$XDG_DATA_HOME/sharex-blood/color-picker/`, plus CSS/JSON/GIMP `.gpl` exporters.
+namespace color_picker.core
+
+@derive(std.Json)
+pub struct PaletteEntry {
+    @std.Json(rename: "Name")
+    pub name: str = ""
+    @std.Json(rename: "Hex")
+    pub hex: str = "#000000"
+    @std.Json(rename: "R")
+    pub r: u8 = 0u8
+    @std.Json(rename: "G")
+    pub g: u8 = 0u8
+    @std.Json(rename: "B")
+    pub b: u8 = 0u8
+    @std.Json(rename: "A")
+    pub a: u8 = 255u8
+}
+
+@derive(std.Json)
+priv struct PaletteDoc {
+    @std.Json(rename: "Version")
+    version: u32
+    @std.Json(rename: "Colors")
+    colors: Vec<PaletteEntry>
+}
+
+priv const FILE_VERSION: u32 = 1u32
+/// No palette comes near this; a larger file is not one of ours.
+pub const MAX_FILE: u64 = 4_194_304u64
+
+priv enum SavedText {
+    Missing,
+    Found { text: str },
+    /// The file is there but cannot be used. Saving over it would lose what it holds.
+    Broken { reason: str },
+}
+
+@derive(std.Json)
+pub struct SavedState {
+    @std.Json(rename: "Version")
+    pub version: u32 = 1u32
+    @std.Json(rename: "Recent")
+    pub recent: Vec<PaletteEntry> = Vec.new()
+    @std.Json(rename: "ScreenFormat")
+    pub screen_format: str = r"$HEX"
+    @std.Json(rename: "ScreenFormatCtrl")
+    pub screen_format_ctrl: str = r"$r255, $g255, $b255"
+    @std.Json(rename: "ScreenInfoText")
+    pub screen_info_text: str = r"#$HEX"
+    @std.Json(rename: "ShowMagnifier")
+    pub show_magnifier: bool = true
+    @std.Json(rename: "SampleSize")
+    pub sample_size: u8 = 1u8
+    @std.Json(rename: "MultiPick")
+    pub multi_pick: bool = false
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(dir) if dir.len() > 0u64 => "$dir/sharex-blood/color-picker"
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "."
+            "$home/.local/share/sharex-blood/color-picker"
+        }
+    }
+}
+
+pub fn palette_path() -> str needs { std.sys.Env } {
+    "${data_dir()}/palette.json"
+}
+
+pub fn state_path() -> str needs { std.sys.Env } {
+    "${data_dir()}/state.json"
+}
+
+pub fn entry_from_rgba(c: Rgba, label: str) -> PaletteEntry {
+    let name = if label.trim().len() > 0u64 { label.trim() } else { color_name(c.r, c.g, c.b) }
+    PaletteEntry {
+        name
+        hex: "#${to_hex(c, .Rgb)}"
+        r: c.r
+        g: c.g
+        b: c.b
+        a: c.a
+    }
+}
+
+pub fn rgba_from_entry(e: PaletteEntry) -> Rgba {
+    Rgba { r: e.r, g: e.g, b: e.b, a: e.a }
+}
+
+priv fn read_saved(path: str) -> SavedText needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Missing
+        std.sys.IoError { kind, .. } => return .Broken { reason: "$kind" }
+    }
+    if !(info.kind is .File) { return .Broken { reason: "not a regular file" } }
+    if info.len > MAX_FILE { return .Broken { reason: "larger than ${MAX_FILE / 1_048_576u64} MiB" } }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Broken { reason: "$kind" }
+        std.Malformed { .. } => return .Broken { reason: "not UTF-8 text" }
+    }
+    .Found { text }
+}
+
+/// The saved palette: empty when there is no file yet, or why the file that is there cannot be used.
+pub fn load_palette(path: str) -> Result<Vec<PaletteEntry>, str> needs { std.sys.Fs } {
+    match read_saved(path) {
+        .Missing => .Ok(Vec.new())
+        .Broken { reason } => .Err(reason)
+        .Found { text } => {
+            let doc = try { std.json.decode<PaletteDoc>(text)? } catch {
+                std.json.Bad { .. } => return .Err("not a Color Picker palette")
+            }
+            if doc.version != FILE_VERSION { return .Err("made by another version") }
+            .Ok(doc.colors)
+        }
+    }
+}
+
+/// The sentence for a palette that [[load_palette]] refused.
+pub fn palette_broken_text(path: str, reason: str) -> str {
+    "Saved palette cannot be read ($reason). It was left as it is: $path"
+}
+
+/// Writes only over a regular file or nothing: a pipe there would hang the program.
+priv fn write_saved(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) && !(info.kind is .File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    if (try std.path.parent(path)) is .Ok(parent) && parent.len() > 0u64 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+pub fn save_palette(path: str, colors: [PaletteEntry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copied: Vec<PaletteEntry> = Vec.with_capacity(colors.len())
+    for i in 0..colors.len() {
+        copied.push(colors[i].clone())
+    }
+    let text = std.json.encode_pretty<PaletteDoc>(PaletteDoc { version: FILE_VERSION, colors: copied })
+    write_saved(path, "$text\n")?
+}
+
+/// The saved options and recent colors: defaults when there is no file yet, or why it cannot be used.
+pub fn load_state(path: str) -> Result<SavedState, str> needs { std.sys.Fs } {
+    match read_saved(path) {
+        .Missing => .Ok(SavedState {})
+        .Broken { reason } => .Err(reason)
+        .Found { text } => {
+            let saved = try { std.json.decode<SavedState>(text)? } catch {
+                std.json.Bad { .. } => return .Err("not a Color Picker settings file")
+            }
+            .Ok(saved)
+        }
+    }
+}
+
+/// Moves settings that cannot be used to `state.json.bad`, so that new ones can be saved without
+/// losing them. False when that failed.
+pub fn set_state_aside(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.rename(path, "$path.bad")).is_ok()
+}
+
+pub fn save_state(path: str, state: SavedState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty<SavedState>(state)
+    write_saved(path, "$text\n")?
+}
+
+priv fn css_slug(name: str, index: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let prev_dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+            prev_dash = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && buf.len() > 0u64 {
+            buf.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let end = buf.len()
+    while end > 0u64 && buf.view_of()[end - 1u64] == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "color-${index + 1u64}"
+    }
+    let s = std.text.from_utf8_lossy(buf.view_of()[0..end])
+    "color-${index + 1u64}-$s"
+}
+
+/// Export palette as CSS custom properties (`:root { --color-1-name: #RRGGBB; }`).
+pub fn export_css(colors: [PaletteEntry]) -> str {
+    let out = ":root {\n"
+    for i in 0..colors.len() {
+        let e = colors[i]
+        let slug = css_slug(e.name, i)
+        let c = rgba_from_entry(e)
+        if c.a < 255u8 {
+            out.push("  --$slug: #${to_hex(c, .Rgba)};\n")
+        } else {
+            out.push("  --$slug: #${to_hex(c, .Rgb)};\n")
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+/// Export palette as JSON document.
+pub fn export_json(colors: [PaletteEntry]) -> str {
+    let copied: Vec<PaletteEntry> = Vec.with_capacity(colors.len())
+    for i in 0..colors.len() {
+        copied.push(colors[i].clone())
+    }
+    let text = std.json.encode_pretty<PaletteDoc>(PaletteDoc { version: 1u32, colors: copied })
+    "$text\n"
+}
+
+priv fn pad3_u8(v: u8) -> str {
+    let s = "$v"
+    if s.len() == 1u64 { "  $s" } else if s.len() == 2u64 { " $s" } else { s }
+}
+
+/// A GIMP palette holds one color per line, so a line break in a name would break the file.
+priv fn one_line(name: str) -> str {
+    name.replace("\r", " ").replace("\n", " ")
+}
+
+/// Export palette in GIMP `.gpl` format.
+pub fn export_gpl(colors: [PaletteEntry], palette_name: str) -> str {
+    let out = "GIMP Palette\nName: $palette_name\nColumns: 8\n#\n"
+    for i in 0..colors.len() {
+        let e = colors[i]
+        out.push("${pad3_u8(e.r)} ${pad3_u8(e.g)} ${pad3_u8(e.b)}\t${one_line(e.name)}\n")
+    }
+    out
+}

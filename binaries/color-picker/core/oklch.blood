@@ -1,0 +1,240 @@
+/// New in Blood: Ottosson 2021 Oklab/OKLCH perceptual color space in `f64`, sRGB gamut check,
+/// gamut mapping (binary search on chroma), CSS `oklch(...)` formatting/parsing, and unified copy
+/// formatter for all 6 Canary formats plus OKLCH.
+/// Uses the same constants as `ShareX/blood` `pkg/color/correction.blood` (`pkg/color` is not in
+/// `package.lock` and keeps `oklab` private).
+namespace color_picker.core
+
+priv const PI: f64 = 3.14159265358979323846
+priv const DEG_TO_RAD: f64 = 0.01745329251994329529
+priv const RAD_TO_DEG: f64 = 57.29577951308232087680
+priv const SRGB_KNEE: f64 = 0.00313066844250063
+pub const OKLCH_MAX_CHROMA: f64 = 0.4
+
+@derive(Copy, Eq)
+pub struct Oklch {
+    pub l: f64,
+    pub c: f64,
+    pub h: f64,
+    pub alpha: u8 = 255u8,
+}
+
+@derive(Copy, Eq)
+pub struct LinearRgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+pub fn srgb_byte_to_linear(v: u8) -> f64 {
+    let s = v.to_f64() / 255.0
+    if s <= 12.92 * SRGB_KNEE { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn linear_to_srgb_unit(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x <= SRGB_KNEE { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+pub fn linear_to_srgb_u8(x: f64) -> u8 {
+    let e = linear_to_srgb_unit(x)
+    clamp_byte_i32(round_even_i32(e * 255.0))
+}
+
+pub fn normalize_hue_deg(h: f64) -> f64 {
+    if !std.f64.is_finite(h) { return 0.0 }
+    let turns = std.f64.floor(h / 360.0)
+    let out = h - turns * 360.0
+    if out < 0.0 { out + 360.0 } else if out >= 360.0 { 0.0 } else { out }
+}
+
+pub fn rgba_to_oklch(col: Rgba) -> Oklch {
+    let r = srgb_byte_to_linear(col.r)
+    let g = srgb_byte_to_linear(col.g)
+    let b = srgb_byte_to_linear(col.b)
+    let l_ = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m_ = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s_ = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    let a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    let bb = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    let c = std.f64.sqrt(a * a + bb * bb)
+    let h = if c < 1e-6 { 0.0 } else { normalize_hue_deg(std.f64.atan2(bb, a) * RAD_TO_DEG) }
+    Oklch { l: clamp01(l), c, h, alpha: col.a }
+}
+
+pub fn oklch_to_linear(o: Oklch) -> LinearRgb {
+    let ch = if o.c < 0.0 { 0.0 } else { o.c }
+    let rad = normalize_hue_deg(o.h) * DEG_TO_RAD
+    let a = ch * std.f64.cos(rad)
+    let bb = ch * std.f64.sin(rad)
+    let l_ = o.l + 0.3963377774 * a + 0.2158037573 * bb
+    let m_ = o.l - 0.1055613458 * a - 0.0638541728 * bb
+    let s_ = o.l - 0.0894841775 * a - 1.2914855480 * bb
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+    LinearRgb {
+        r: 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        g: -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        b: -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    }
+}
+
+/// True when `o` lies inside the sRGB `[0, 1]^3` cube (small epsilon avoids rounding false alarms).
+pub fn oklch_in_srgb_gamut(o: Oklch) -> bool {
+    let lin = oklch_to_linear(o)
+    let eps = 1e-4
+    lin.r >= -eps && lin.r <= 1.0 + eps
+        && lin.g >= -eps && lin.g <= 1.0 + eps
+        && lin.b >= -eps && lin.b <= 1.0 + eps
+}
+
+/// Direct clip conversion to sRGB bytes.
+pub fn oklch_to_rgba_clip(o: Oklch) -> Rgba {
+    let lin = oklch_to_linear(o)
+    Rgba {
+        r: linear_to_srgb_u8(lin.r)
+        g: linear_to_srgb_u8(lin.g)
+        b: linear_to_srgb_u8(lin.b)
+        a: o.alpha
+    }
+}
+
+/// Gamut-maps an OKLCH color into sRGB by binary-searching chroma at fixed lightness and hue.
+pub fn oklch_to_rgba_gamut_mapped(o: Oklch) -> Rgba {
+    let l = clamp01(o.l)
+    let h = normalize_hue_deg(o.h)
+    let c = if o.c < 0.0 { 0.0 } else { o.c }
+    let target = Oklch { l, c, h, alpha: o.alpha }
+    if oklch_in_srgb_gamut(target) {
+        return oklch_to_rgba_clip(target)
+    }
+    let lo = 0.0
+    let hi = c
+    for _ in 0..18u64 {
+        let mid = (lo + hi) * 0.5
+        if oklch_in_srgb_gamut(Oklch { l, c: mid, h, alpha: o.alpha }) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    oklch_to_rgba_clip(Oklch { l, c: lo, h, alpha: o.alpha })
+}
+
+/// CSS Color 4 formatting: `oklch(62.8% 0.258 29.23)` (with `/ alpha` when alpha < 255).
+pub fn format_oklch_css(o: Oklch) -> str {
+    let l_pct = format_fixed_away(clamp01(o.l) * 100.0, 2u32, true)
+    let c_val = format_fixed_away(if o.c < 0.0 { 0.0 } else { o.c }, 4u32, true)
+    let h_deg = format_fixed_away(normalize_hue_deg(o.h), 2u32, true)
+    if o.alpha < 255u8 {
+        let a_val = format_fixed_away(o.alpha.to_f64() / 255.0, 3u32, true)
+        "oklch($l_pct% $c_val $h_deg / $a_val)"
+    } else {
+        "oklch($l_pct% $c_val $h_deg)"
+    }
+}
+
+priv fn parse_oklch_token_num(tok: str, pct_scale: f64) -> Option<f64> {
+    let t = tok.trim()
+    if t.len() == 0u64 { return .None }
+    if t.ends_with("%") {
+        let inner: view str = t[0u64..(t.len() - 1u64)]
+        let v = try { std.num.parse_f64(inner)? } catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(v) { return .None }
+        return .Some(v * pct_scale / 100.0)
+    }
+    let v = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn parse_oklch_hue(tok: str) -> Option<f64> {
+    let t = tok.trim()
+    if t.len() == 0u64 { return .None }
+    let body = if t.ends_with("deg") || t.ends_with("DEG") {
+        let inner: view str = t[0u64..(t.len() - 3u64)]
+        inner.to_owned()
+    } else {
+        t.clone()
+    }
+    let v = try { std.num.parse_f64(body)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(normalize_hue_deg(v)) } else { .None }
+}
+
+/// Parses CSS `oklch(L C H [/ A])` (case-insensitive prefix).
+pub fn parse_oklch_css(input: str) -> Option<(Oklch, bool)> {
+    let t = input.trim()
+    if t.len() < 8u64 || !t.ends_with(")") || !t.is_char_boundary(6u64) { return .None }
+    let head_v: view str = t[0u64..6u64]
+    let head_lo = ascii_lower(head_v.to_owned())
+    if head_lo != "oklch(" { return .None }
+    let inner_v: view str = t[6u64..(t.len() - 1u64)]
+    let inner = inner_v.trim()
+    let slash_parts = inner.split("/")
+    if slash_parts.len() > 2u64 { return .None }
+    let alpha = 255u8
+    if slash_parts.len() == 2u64 {
+        let a_f = parse_oklch_token_num(slash_parts[1u64], 1.0)?
+        alpha = to_byte(a_f)
+    }
+    let main_s = slash_parts[0u64].replace(",", " ")
+    let toks: Vec<str> = Vec.new()
+    let raw_toks = main_s.split(" ")
+    for i in 0..raw_toks.len() {
+        let piece = raw_toks[i].trim()
+        if piece.len() > 0u64 { toks.push(piece.clone()) }
+    }
+    if toks.len() != 3u64 { return .None }
+    let l = parse_oklch_token_num(toks[0u64], 1.0)?
+    let c_raw = parse_oklch_token_num(toks[1u64], OKLCH_MAX_CHROMA)?
+    let h = parse_oklch_hue(toks[2u64])?
+    // No display shows a chroma near 1; a larger number would only print as a very long one.
+    let o = Oklch { l: clamp01(l), c: clamp01(c_raw), h, alpha }
+    let in_gamut = oklch_in_srgb_gamut(o)
+    .Some((o, in_gamut))
+}
+
+/// Parses a user/CLI color string: Canary `parse_color` first, then CSS `oklch(...)` as a fallback.
+pub fn parse_color_extended(input: str) -> Option<(Rgba, Option<Oklch>, bool)> {
+    if parse_color(input) is .Some(c) {
+        return .Some((c, .Some(rgba_to_oklch(c)), true))
+    }
+    if parse_oklch_css(input) is .Some((o, in_gamut)) {
+        return .Some((oklch_to_rgba_gamut_mapped(o), .Some(o), in_gamut))
+    }
+    .None
+}
+
+/// Copy format text for indices 0..6 (Canary) plus index 6 (New: OKLCH CSS).
+pub fn copy_format_text(index: u64, c: Rgba, oklch_opt: Option<Oklch>) -> str {
+    let hsb = hsb_from_rgba(c)
+    let cm = cmyk_from_rgba(c)
+    match index {
+        0u64 => all_details(c)
+        1u64 => "${c.r}, ${c.g}, ${c.b}"
+        2u64 => "#${to_hex(c, .Rgb)}"
+        3u64 => "${one_decimal(hsb.hue * 360.0)}°, ${one_decimal(hsb.saturation * 100.0)}%, ${one_decimal(hsb.brightness * 100.0)}%"
+        4u64 => "${one_decimal(cm.cyan * 100.0)}%, ${one_decimal(cm.magenta * 100.0)}%, ${one_decimal(cm.yellow * 100.0)}%, ${one_decimal(cm.key * 100.0)}%"
+        5u64 => "${to_decimal(c, .Rgb)}"
+        _ => {
+            let o = oklch_opt ?? rgba_to_oklch(c)
+            format_oklch_css(o)
+        }
+    }
+}
+
+pub fn copy_format_from_name(name: str) -> Option<u64> {
+    let lo = ascii_lower(name.trim())
+    match lo {
+        "all" => .Some(0u64)
+        "rgb" => .Some(1u64)
+        "hex" => .Some(2u64)
+        "hsb" => .Some(3u64)
+        "cmyk" => .Some(4u64)
+        "decimal" => .Some(5u64)
+        "oklch" => .Some(6u64)
+        _ => .None
+    }
+}

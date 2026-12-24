@@ -1,0 +1,356 @@
+/// Command line of `color-picker`: no arguments opens the window.
+/// Contract: `contracts/color-picker.md`.
+namespace color_picker.cli
+
+pub enum Next {
+    Exit { code: u8 }
+    Window,
+    /// Pick from the screen with `opts`, then answer through `report_pick`.
+    Pick { request: PickRequest }
+}
+
+pub struct PickRequest {
+    /// Answer with one JSON response instead of plain text.
+    pub job: bool,
+    pub opts: color_picker.core.ScreenOptions,
+}
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+priv const HELP: str = "color-picker: ShareX Blood color picker\n\nUsage:\n  color-picker                           Open the window\n  color-picker --pick                    Pick from the screen and print the color\n  color-picker --convert COLOR           Convert a color to all formats\n  color-picker --details COLOR           Print Canary all-details text (CRLF)\n  color-picker --format PATTERN COLOR    Expand pixel_info format codes\n  color-picker --contrast FG BG          Check WCAG 2.1 contrast and nearest passing shade\n  color-picker --harmonies COLOR         Print OKLCH ramp, complementary, analogous, triadic\n  color-picker --palette ACTION          list | add COLOR | remove INDEX | clear | export css|json|gpl\n  color-picker --job                     Read one JSON request on stdin, answer on stdout\n  color-picker --version                 Print 'color-picker 0.1.0 contract 1'\n\nOptions:\n  --pattern P      With --pick: text for a pick (default: the saved format)\n  --ctrl-pattern P With --pick: text for a pick with Ctrl held\n  --sample N       With --pick: average 1, 3 or 5 pixels square\n  --multi          With --pick: pick several, Enter finishes\n  --single         With --pick: one pick\n  --copy FORMAT    With --convert: all, rgb, hex, hsb, cmyk, decimal or oklch\n  --x N, --y N     Coordinates for --format (default 0)\n  --name TEXT      Optional label for --palette add\n  --out FILE       Write --palette export to FILE instead of stdout\n  -h, --help       Show this help\n  -V, --version    Print version line\n\nExit codes: 0 done, 1 I/O, window or screen failed or the pick was cancelled, 2 bad arguments.\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if raw.len() == 0u64 { return .Window }
+    let first = std.text.from_utf8_lossy(raw[0u64].view_of())
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--version takes no extra arguments") } }
+        return .Exit { code: write_out("color-picker ${color_picker.VERSION} contract ${color_picker.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" {
+        return .Exit { code: write_out(HELP) }
+    }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--job takes its arguments from stdin JSON") } }
+        return run_job()
+    }
+    if first == "--pick" { return cmd_pick(raw) }
+    if first == "--convert" { return .Exit { code: cmd_convert(raw) } }
+    if first == "--details" { return .Exit { code: cmd_details(raw) } }
+    if first == "--format" { return .Exit { code: cmd_format(raw) } }
+    if first == "--contrast" { return .Exit { code: cmd_contrast(raw) } }
+    if first == "--harmonies" { return .Exit { code: cmd_harmonies(raw) } }
+    if first == "--palette" { return .Exit { code: cmd_palette(raw) } }
+    .Exit { code: refuse("unknown option '$first' (try --help)") }
+}
+
+priv fn arg_str(raw: [std.bytes.Bytes], i: u64) -> str {
+    std.text.from_utf8_lossy(raw[i].view_of())
+}
+
+/// The screen picker options of the window, which `--pick` and `ScreenPick` start from.
+priv fn saved_screen_options() -> color_picker.core.ScreenOptions needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let saved = match move color_picker.core.load_state(color_picker.core.state_path()) {
+        .Ok(found) => found
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("color-picker: saved options cannot be read ($reason), using the defaults")
+            color_picker.core.SavedState {}
+        }
+    }
+    color_picker.core.ScreenOptions {
+        format: saved.screen_format
+        format_ctrl: saved.screen_format_ctrl
+        info_text: saved.screen_info_text
+        show_magnifier: saved.show_magnifier
+        sample_size: color_picker.core.sample_size_from_u8(saved.sample_size)
+        multi_pick: saved.multi_pick
+    }
+}
+
+priv fn cmd_pick(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let opts = saved_screen_options()
+    let i = 1u64
+    while i < raw.len() {
+        let f = arg_str(raw, i)
+        if f == "--multi" || f == "--single" {
+            opts.multi_pick = f == "--multi"
+            i += 1u64
+            continue
+        }
+        if f != "--pattern" && f != "--ctrl-pattern" && f != "--sample" { return .Exit { code: refuse("unknown option '$f'") } }
+        if i + 1u64 >= raw.len() { return .Exit { code: refuse("$f requires a value") } }
+        let value = arg_str(raw, i + 1u64)
+        if f == "--pattern" {
+            opts.format = value
+        } else if f == "--ctrl-pattern" {
+            opts.format_ctrl = value
+        } else {
+            match value {
+                "1" => opts.sample_size = .Px1
+                "3" => opts.sample_size = .Px3
+                "5" => opts.sample_size = .Px5
+                _ => return .Exit { code: refuse("--sample must be 1, 3 or 5") }
+            }
+        }
+        i += 2u64
+    }
+    .Pick { request: PickRequest { job: false, opts } }
+}
+
+/// Prints how a pick ended: one line per color, or the `ScreenPick` response.
+pub fn report_pick(request: PickRequest, outcome: color_picker.core.PickOutcome) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Failed { code, message } => {
+            if request.job { return failed(EXIT_FAILED, code, message) }
+            std.sys.Stdio.eprintln("color-picker: $message")
+            EXIT_FAILED
+        }
+        .Picked { picks } => {
+            let text = color_picker.core.picks_copy_text(request.opts, picks.view_of()) ?? ""
+            if request.job { return write_pick_response(picks.view_of(), text) }
+            write_out("$text\n")
+        }
+    }
+}
+
+priv fn cmd_convert(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() < 2u64 { return refuse("--convert requires COLOR") }
+    let color_text = arg_str(raw, 1u64)
+    let copy_opt: Option<u64> = .None
+    let i = 2u64
+    while i < raw.len() {
+        let f = arg_str(raw, i)
+        if f != "--copy" { return refuse("unknown option '$f'") }
+        if i + 1u64 >= raw.len() { return refuse("--copy requires a format name") }
+        match color_picker.core.copy_format_from_name(arg_str(raw, i + 1u64)) {
+            .Some(idx) => copy_opt = .Some(idx)
+            .None => return refuse("unknown --copy format (expected all, rgb, hex, hsb, cmyk, decimal or oklch)")
+        }
+        i += 2u64
+    }
+    let .Some((c, ok_opt, in_gamut)) = color_picker.core.parse_color_extended(color_text) else {
+        return refuse("could not parse color '$color_text'")
+    }
+    let ok = ok_opt ?? color_picker.core.rgba_to_oklch(c)
+    if copy_opt is .Some(idx) {
+        let txt = color_picker.core.copy_format_text(idx, c, .Some(ok))
+        return write_out("$txt\n")
+    }
+    let hsb = color_picker.core.hsb_from_rgba(c)
+    let cm = color_picker.core.cmyk_from_rgba(c)
+    let gamut_note = if in_gamut { "in sRGB" } else { "out of sRGB (mapped)" }
+    let out = ""
+    out.push("Name: ${color_picker.core.color_name(c.r, c.g, c.b)}\n")
+    out.push("Hex: #${color_picker.core.to_hex(c, .Rgb)}\n")
+    out.push("RGBA: ${c.r}, ${c.g}, ${c.b}, ${c.a}\n")
+    out.push("HSB: ${color_picker.core.one_decimal(hsb.hue * 360.0)}°, ${color_picker.core.one_decimal(hsb.saturation * 100.0)}%, ${color_picker.core.one_decimal(hsb.brightness * 100.0)}%\n")
+    out.push("CMYK: ${color_picker.core.one_decimal(cm.cyan * 100.0)}%, ${color_picker.core.one_decimal(cm.magenta * 100.0)}%, ${color_picker.core.one_decimal(cm.yellow * 100.0)}%, ${color_picker.core.one_decimal(cm.key * 100.0)}%\n")
+    out.push("Decimal: ${color_picker.core.to_decimal(c, .Rgb)}\n")
+    out.push("OKLCH: ${color_picker.core.format_oklch_css(ok)} ($gamut_note)\n")
+    write_out(out)
+}
+
+priv fn cmd_details(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() != 2u64 { return refuse("--details requires exactly one COLOR") }
+    let color_text = arg_str(raw, 1u64)
+    let .Some((c, _, _)) = color_picker.core.parse_color_extended(color_text) else {
+        return refuse("could not parse color '$color_text'")
+    }
+    write_out(color_picker.core.all_details(c))
+}
+
+priv fn cmd_format(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() < 3u64 { return refuse("--format requires PATTERN and COLOR") }
+    let pattern = arg_str(raw, 1u64)
+    let color_text = arg_str(raw, 2u64)
+    let px = 0i32
+    let py = 0i32
+    let i = 3u64
+    while i < raw.len() {
+        let f = arg_str(raw, i)
+        if f != "--x" && f != "--y" { return refuse("unknown option '$f'") }
+        if i + 1u64 >= raw.len() { return refuse("$f requires an integer") }
+        let val = try { std.num.parse_i32(arg_str(raw, i + 1u64))? } catch {
+            _ => return refuse("invalid integer for $f"),
+        }
+        if f == "--x" { px = val } else { py = val }
+        i += 2u64
+    }
+    let .Some((c, _, _)) = color_picker.core.parse_color_extended(color_text) else {
+        return refuse("could not parse color '$color_text'")
+    }
+    write_out("${color_picker.core.pixel_info(pattern, c.r, c.g, c.b, px, py)}\n")
+}
+
+priv fn pass_word(ok: bool) -> str {
+    if ok { "PASS" } else { "FAIL" }
+}
+
+priv fn cmd_contrast(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() != 3u64 { return refuse("--contrast requires FG and BG") }
+    let fg_s = arg_str(raw, 1u64)
+    let bg_s = arg_str(raw, 2u64)
+    let .Some((fg, _, _)) = color_picker.core.parse_color_extended(fg_s) else {
+        return refuse("could not parse color '$fg_s'")
+    }
+    let .Some((bg, _, _)) = color_picker.core.parse_color_extended(bg_s) else {
+        return refuse("could not parse color '$bg_s'")
+    }
+    let rep = color_picker.core.check_contrast(fg, bg)
+    let fix_aa = color_picker.core.nearest_passing_shade(fg, bg, color_picker.core.WCAG_AA_NORMAL)
+    let fix_aaa = color_picker.core.nearest_passing_shade(fg, bg, color_picker.core.WCAG_AAA_NORMAL)
+    let out = ""
+    out.push("Ratio: ${color_picker.core.format_ratio(rep.ratio)}\n")
+    out.push("AA Normal (>= 4.5): ${pass_word(rep.aa_normal)}\n")
+    out.push("AA Large (>= 3.0): ${pass_word(rep.aa_large)}\n")
+    out.push("AAA Normal (>= 7.0): ${pass_word(rep.aaa_normal)}\n")
+    out.push("AAA Large (>= 4.5): ${pass_word(rep.aaa_large)}\n")
+    out.push("Nearest AA Normal: #${color_picker.core.to_hex(fix_aa, .Rgb)}\n")
+    out.push("Nearest AAA Normal: #${color_picker.core.to_hex(fix_aaa, .Rgb)}\n")
+    write_out(out)
+}
+
+priv fn hex_list_line(label: str, colors: [color_picker.core.Rgba]) -> str {
+    let out = "$label:"
+    for i in 0..colors.len() {
+        out.push(" #${color_picker.core.to_hex(colors[i], .Rgb)}")
+    }
+    out.push("\n")
+    out
+}
+
+priv fn cmd_harmonies(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio } {
+    if raw.len() != 2u64 { return refuse("--harmonies requires COLOR") }
+    let color_text = arg_str(raw, 1u64)
+    let .Some((c, _, _)) = color_picker.core.parse_color_extended(color_text) else {
+        return refuse("could not parse color '$color_text'")
+    }
+    let h = color_picker.core.compute_harmonies(c)
+    let out = ""
+    out.push(hex_list_line("Ramp", h.ramp.view_of()))
+    out.push(hex_list_line("Complementary", h.complementary.view_of()))
+    out.push(hex_list_line("Analogous", h.analogous.view_of()))
+    out.push(hex_list_line("Triadic", h.triadic.view_of()))
+    write_out(out)
+}
+
+priv fn cmd_palette(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if raw.len() < 2u64 { return refuse("--palette requires list, add, remove, clear or export") }
+    let action = arg_str(raw, 1u64)
+    let path = color_picker.core.palette_path()
+    // Clearing needs no old palette: it is how to start over when the file cannot be read.
+    let colors: Vec<color_picker.core.PaletteEntry> = Vec.new()
+    if action != "clear" {
+        match move color_picker.core.load_palette(path) {
+            .Ok(found) => { colors = move found }
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("color-picker: ${color_picker.core.palette_broken_text(path, reason)}")
+                return EXIT_FAILED
+            }
+        }
+    }
+    if action == "list" {
+        if colors.len() == 0u64 { return write_out("(empty)\n") }
+        let out = ""
+        for i in 0..colors.len() {
+            let e = colors[i]
+            out.push("$i: ${e.hex} ${e.name}\n")
+        }
+        return write_out(out)
+    }
+    if action == "add" {
+        if raw.len() < 3u64 { return refuse("--palette add requires COLOR") }
+        let color_text = arg_str(raw, 2u64)
+        let label = ""
+        if raw.len() == 5u64 && arg_str(raw, 3u64) == "--name" {
+            label = arg_str(raw, 4u64)
+        } else if raw.len() != 3u64 {
+            return refuse("unexpected arguments for --palette add")
+        }
+        let .Some((c, _, _)) = color_picker.core.parse_color_extended(color_text) else {
+            return refuse("could not parse color '$color_text'")
+        }
+        let entry = color_picker.core.entry_from_rgba(c, label)
+        colors.push(entry.clone())
+        try { color_picker.core.save_palette(path, colors.view_of())? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("color-picker: could not save palette: $kind")
+                return EXIT_FAILED
+            }
+        }
+        return write_out("Added ${entry.hex} ${entry.name}\n")
+    }
+    if action == "remove" {
+        if raw.len() != 3u64 { return refuse("--palette remove requires INDEX") }
+        let idx = try { std.num.parse_u64(arg_str(raw, 2u64))? } catch {
+            _ => return refuse("invalid palette index"),
+        }
+        if idx >= colors.len() { return refuse("palette index $idx out of range") }
+        let kept: Vec<color_picker.core.PaletteEntry> = Vec.new()
+        let removed_hex = colors[idx].hex.clone()
+        for i in 0..colors.len() {
+            if i != idx { kept.push(colors[i].clone()) }
+        }
+        try { color_picker.core.save_palette(path, kept.view_of())? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("color-picker: could not save palette: $kind")
+                return EXIT_FAILED
+            }
+        }
+        return write_out("Removed $removed_hex\n")
+    }
+    if action == "clear" {
+        let empty: Vec<color_picker.core.PaletteEntry> = Vec.new()
+        try { color_picker.core.save_palette(path, empty.view_of())? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("color-picker: could not save palette: $kind")
+                return EXIT_FAILED
+            }
+        }
+        return write_out("Cleared palette\n")
+    }
+    if action == "export" {
+        if raw.len() < 3u64 { return refuse("--palette export requires css, json or gpl") }
+        let fmt = arg_str(raw, 2u64)
+        let out_file: Option<str> = .None
+        if raw.len() == 5u64 && arg_str(raw, 3u64) == "--out" {
+            out_file = .Some(arg_str(raw, 4u64))
+        } else if raw.len() != 3u64 {
+            return refuse("unexpected arguments for --palette export")
+        }
+        let body = match fmt {
+            "css" => color_picker.core.export_css(colors.view_of())
+            "json" => color_picker.core.export_json(colors.view_of())
+            "gpl" => color_picker.core.export_gpl(colors.view_of(), "ShareX Blood")
+            _ => return refuse("unknown export format '$fmt' (expected css, json or gpl)")
+        }
+        if out_file is .Some(dest) {
+            try { std.sys.write_text(dest, body)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("color-picker: could not write '$dest': $kind")
+                    return EXIT_FAILED
+                }
+            }
+            return write_out("Exported to $dest\n")
+        }
+        return write_out(body)
+    }
+    refuse("unknown palette action '$action'")
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("color-picker: could not write to stdout: $kind")
+            EXIT_FAILED
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("color-picker: $message")
+    EXIT_USAGE
+}
