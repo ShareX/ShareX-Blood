@@ -31,6 +31,7 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | [Network Monitor](#network-monitor) | [`binaries/network-monitor`](binaries/network-monitor) | [`contracts/network-monitor.md`](contracts/network-monitor.md) | Live ICMP latency chart, availability stats and disconnect log |
 | [History](#history) | [`binaries/history`](binaries/history) | [`contracts/history.md`](contracts/history.md) | SQLite capture history browser, image grid and activity stats |
 | [Color Picker](#color-picker) | [`binaries/color-picker`](binaries/color-picker) | [`contracts/color-picker.md`](contracts/color-picker.md) | Screen color picking with a magnifier, OKLCH, contrast fixes and palettes |
+| [Clipboard Viewer](#clipboard-viewer) | [`binaries/clipboard-viewer`](binaries/clipboard-viewer) | [`contracts/clipboard-viewer.md`](contracts/clipboard-viewer.md) | Every clipboard format as text, image, file list or hex, with save and live refresh |
 | [ShareX Launcher](#sharex-launcher) | [`binaries/sharex-launcher`](binaries/sharex-launcher) | [`contracts/sharex-launcher.md`](contracts/sharex-launcher.md) | Checks, starts, updates and rolls back ShareX (no window) |
 
 ### Folder Indexer
@@ -100,6 +101,14 @@ the nearest shade that passes, builds harmonies, and saves palettes that export
 to CSS, JSON or GIMP. Screen picking works on Linux for now.
 
 ![Color Picker in Dark theme showing OKLCH harmonies for a royal blue](docs/assets/screenshots/color-picker.png)
+
+### Clipboard Viewer
+
+Shows what is on the clipboard, format by format: text, HTML source, images, file
+lists and everything else a program put there. Saves any format to a file, copies
+plain text or selected lines, and refreshes when the clipboard changes.
+
+![Clipboard Viewer in Dark theme showing a text preview with wrapped lines](docs/assets/screenshots/clipboard-viewer.png)
 
 ### ShareX Launcher
 

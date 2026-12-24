@@ -1,0 +1,308 @@
+/// One consistent reading of the clipboard: Canary's four formats first, in Canary's order, then
+/// every other format really present under its own name (new in Blood).
+namespace clipboard_viewer.core
+
+pub const FORMAT_FILES: str = "FileDrop"
+pub const FORMAT_TEXT: str = "UnicodeText"
+pub const FORMAT_HTML: str = "HTML Format"
+pub const FORMAT_IMAGE: str = "Bitmap"
+
+/// Most bytes read from one format.
+pub const MAX_FORMAT_BYTES: u64 = 67108864u64
+/// Most bytes one snapshot keeps over all formats.
+pub const MAX_TOTAL_BYTES: u64 = 134217728u64
+/// Most other formats one snapshot lists.
+pub const MAX_OTHER: u64 = 128u64
+
+@derive(Copy, Eq)
+pub enum Kind { Files, Text, Html, Image, Other }
+
+pub struct Entry {
+    pub kind: Kind,
+    /// The name shown and used on the command line.
+    pub name: str,
+    /// The platform's own name for the data.
+    pub native: str,
+    /// What Save writes.
+    pub data: Vec<u8>,
+    /// What the text preview shows; empty for images and binary data.
+    pub text: str,
+    pub chars: u64,
+    pub width: u32,
+    pub height: u32,
+    pub truncated: bool,
+    /// Why there is no preview, empty when there is one.
+    pub problem: str,
+}
+
+pub struct Snapshot {
+    /// The first `main` entries are Canary's formats.
+    pub entries: Vec<Entry>,
+    pub main: u64,
+    /// Set when the clipboard as a whole could not be read.
+    pub error: str,
+    pub sequence: u64,
+    /// False when the session reports no change numbers, so live refresh cannot work.
+    pub watchable: bool,
+}
+
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot { entries: [], main: 0u64, error: "", sequence: 0u64, watchable: true }
+}
+
+pub fn error_text(e: ui.desktop.Error) -> str {
+    match e {
+        .Unsupported => "This system or desktop session does not support it."
+        .InvalidUrl { message } => message.clone()
+        .InvalidInput { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+/// X11 selection plumbing that is not content.
+priv fn is_meta(name: str) -> bool {
+    name == "TARGETS" || name == "TIMESTAMP" || name == "MULTIPLE" || name == "SAVE_TARGETS" || name == "DELETE"
+        || name == "INSERT_SELECTION" || name == "INSERT_PROPERTY"
+}
+
+priv const TEXT_NAMES: [str; 8] = ["text/plain;charset=utf-8", "UTF8_STRING", "CF_UNICODETEXT", "public.utf8-plain-text", "text/plain", "TEXT", "STRING", "CF_TEXT"]
+priv const HTML_NAMES: [str; 3] = ["text/html", "HTML Format", "public.html"]
+priv const IMAGE_NAMES: [str; 10] = ["image/png", "public.png", "PNG", "image/bmp", "image/jpeg", "image/webp", "image/gif", "CF_DIBV5", "CF_DIB", "public.tiff"]
+priv const FILE_NAMES: [str; 3] = ["text/uri-list", "CF_HDROP", "public.file-url"]
+
+priv fn first_of(names: [str], wanted: [str]) -> Option<str> {
+    for i in 0..wanted.len() {
+        for j in 0..names.len() {
+            if names[j] == wanted[i] { return .Some(names[j].clone()) }
+        }
+    }
+    .None
+}
+
+priv struct Got {
+    bytes: Vec<u8> = [],
+    truncated: bool = false,
+    problem: str = "",
+}
+
+priv fn read(native: str, mut budget: u64) -> Option<Got> needs { ui.desktop.Host } {
+    if budget == 0u64 { return .Some(Got { problem: "Not read: the clipboard holds more than the viewer keeps in memory." }) }
+    let cap = std.num.min<u64>(budget, MAX_FORMAT_BYTES)
+    match move (try ui.desktop.clipboard_read_format(native, cap)) {
+        .Ok(found) => {
+            let data = found?
+            budget -= data.bytes.len()
+            .Some(Got { bytes: data.bytes.clone(), truncated: data.truncated })
+        }
+        .Err(e) => .Some(Got { problem: error_text(e) })
+    }
+}
+
+priv fn entry(kind: Kind, name: str, native: str) -> Entry {
+    Entry { kind, name: name.clone(), native: native.clone(), data: [], text: "", chars: 0u64, width: 0u32, height: 0u32, truncated: false, problem: "" }
+}
+
+priv fn text_entry(kind: Kind, name: str, native: str, move got: Got, move text: str) -> Entry {
+    let e = entry(kind, name, native)
+    e.chars = count_chars(text)
+    e.data = std.bytes.of_str(text)
+    e.text = text
+    e.truncated = got.truncated
+    e.problem = got.problem.clone()
+    e
+}
+
+priv fn files_entry(names: [str], mut budget: u64) -> Option<Entry> needs { ui.desktop.Host } {
+    let native = first_of(names, FILE_NAMES[0u64..FILE_NAMES.len()])?
+    let paths: Vec<str> = Vec.new()
+    let truncated = false
+    if native == "text/uri-list" {
+        let got = read(native, mut budget)?
+        truncated = got.truncated
+        paths = uri_paths(decode_text(native, got.bytes.view_of()))
+    } else {
+        match move (try ui.desktop.clipboard_read_files()) {
+            .Ok(found) => paths = found.clone()
+            .Err(_) => return .None
+        }
+    }
+    if paths.len() == 0u64 { return .None }
+    let joined = std.text.join(paths, "\n")
+    let e = entry(.Files, FORMAT_FILES, native)
+    e.chars = count_chars(joined)
+    e.data = std.bytes.of_str("$joined\n")
+    e.text = joined
+    e.truncated = truncated
+    .Some(e)
+}
+
+priv fn image_entry(names: [str], mut budget: u64) -> Option<Entry> needs { ui.desktop.Host } {
+    let native = first_of(names, IMAGE_NAMES[0u64..IMAGE_NAMES.len()])?
+    let got = read(native, mut budget)?
+    let e = entry(.Image, FORMAT_IMAGE, native)
+    e.truncated = got.truncated
+    e.problem = got.problem.clone()
+    let data = got.bytes.clone()
+    if native == "CF_DIB" || native == "CF_DIBV5" {
+        if dib_to_bmp(data.view_of()) is .Some(bmp) { data = bmp.clone() }
+    }
+    if e.problem.len() == 0u64 {
+        if got.truncated {
+            e.problem = "The image is larger than the viewer reads."
+        } else if image_size(data.view_of()) is .Some(size) {
+            let (w, h) = size
+            e.width = w
+            e.height = h
+        } else {
+            e.problem = "The image is damaged, too large, or of a kind the viewer cannot decode."
+        }
+    }
+    e.data = data
+    .Some(e)
+}
+
+priv fn other_entry(native: str, mut budget: u64) -> Option<Entry> needs { ui.desktop.Host } {
+    let got = read(native, mut budget)?
+    let e = entry(.Other, native, native)
+    e.truncated = got.truncated
+    e.problem = got.problem.clone()
+    if looks_textual(got.bytes.view_of()) {
+        e.text = decode_text(native, got.bytes.view_of())
+        e.chars = count_chars(e.text)
+    }
+    e.data = got.bytes.clone()
+    .Some(e)
+}
+
+/// Reads the clipboard. `others` reads the formats beyond Canary's four as well.
+pub fn take(others: bool) -> Snapshot needs { ui.desktop.Host } {
+    let snap = Snapshot.empty()
+    let names: Vec<str> = Vec.new()
+    // Before the list, so a copy made while reading still shows as a change. A session without
+    // change numbers says `Unsupported`; any other failure means the clipboard cannot be read.
+    match move (try ui.desktop.clipboard_sequence()) {
+        .Ok(n) => snap.sequence = n
+        .Err(e) => {
+            if !(e is .Unsupported) {
+                snap.error = error_text(e)
+                return snap
+            }
+            snap.watchable = false
+        }
+    }
+    match move (try ui.desktop.clipboard_formats()) {
+        .Ok(found) => names = found.clone()
+        .Err(e) => {
+            snap.error = error_text(e)
+            return snap
+        }
+    }
+    let budget = MAX_TOTAL_BYTES
+    let used: Vec<str> = Vec.new()
+
+    if files_entry(names.view_of(), mut budget) is .Some(e) {
+        used.push(e.native.clone())
+        snap.entries.push(e.clone())
+    }
+    if first_of(names.view_of(), TEXT_NAMES[0u64..TEXT_NAMES.len()]) is .Some(native) {
+        if read(native, mut budget) is .Some(got) {
+            let text = decode_text(native, got.bytes.view_of())
+            used.push(native.clone())
+            // Canary leaves out text that is empty.
+            if text.len() > 0u64 || got.problem.len() > 0u64 {
+                snap.entries.push(text_entry(.Text, FORMAT_TEXT, native, got.clone(), text))
+            }
+        }
+    }
+    if first_of(names.view_of(), HTML_NAMES[0u64..HTML_NAMES.len()]) is .Some(native) {
+        if read(native, mut budget) is .Some(got) {
+            let html = decode_html(native, got.bytes.view_of())
+            used.push(native.clone())
+            // Canary leaves out HTML that is empty.
+            if html.len() > 0u64 || got.problem.len() > 0u64 {
+                snap.entries.push(text_entry(.Html, FORMAT_HTML, native, got.clone(), html))
+            }
+        }
+    }
+    if image_entry(names.view_of(), mut budget) is .Some(e) {
+        used.push(e.native.clone())
+        snap.entries.push(e.clone())
+    }
+    snap.main = snap.entries.len()
+
+    if others {
+        for i in 0..names.len() {
+            if snap.entries.len() - snap.main >= MAX_OTHER { break }
+            let name = names[i].clone()
+            if is_meta(name) || used.contains(name.clone()) { continue }
+            if other_entry(name, mut budget) is .Some(e) { snap.entries.push(e.clone()) }
+        }
+    }
+    snap
+}
+
+/// The entry called `name`. Canary's four names match in any case; others match exactly.
+pub fn find(snap: Snapshot, name: str) -> Option<u64> {
+    for i in 0..snap.main {
+        if same_word(snap.entries[i].name, name) { return .Some(i) }
+    }
+    for i in snap.main..snap.entries.len() {
+        if snap.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+priv fn same_word(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Canary's count line.
+pub fn count_text(n: u64) -> str {
+    if n == 1u64 { "1 format" } else { "$n formats" }
+}
+
+/// The line above a preview.
+pub fn detail(e: Entry) -> str {
+    match e.kind {
+        .Image => if e.width > 0u32 { "Image  |  ${e.width} × ${e.height} px" } else { "Image" }
+        .Files | .Text | .Html => "Text  |  ${e.chars} characters"
+        .Other => {
+            let how = if e.text.len() > 0u64 { "text" } else { "hex" }
+            "${e.data.len()} bytes  |  $how"
+        }
+    }
+}
+
+/// A file name to offer when saving `e`.
+pub fn default_file_name(e: Entry) -> str {
+    let ext = match e.kind {
+        .Files | .Text => "txt"
+        .Html => "html"
+        .Image => image_extension(e.data.view_of())
+        .Other => if e.text.len() > 0u64 { "txt" } else { "bin" }
+    }
+    let stem = if e.kind is .Files { "clipboard-files" } else { "clipboard" }
+    "$stem.$ext"
+}
+
+priv fn image_extension(data: [u8]) -> str {
+    if image.probe(data, caps()) is .Some(h) {
+        match h.format {
+            .Png => "png"
+            .Jpeg => "jpg"
+            .Gif => "gif"
+            .Webp => "webp"
+            .Bmp => "bmp"
+            .Qoi => "qoi"
+            .Ppm => "ppm"
+        }
+    } else {
+        "bin"
+    }
+}

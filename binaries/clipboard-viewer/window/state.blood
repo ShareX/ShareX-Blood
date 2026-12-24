@@ -1,0 +1,305 @@
+/// What the window holds, and the rules that change it. Nothing here touches the system.
+namespace clipboard_viewer.window
+
+pub const TITLE: str = "ShareX - Clipboard Viewer"
+pub const DEFAULT_W: f32 = 900.0
+pub const DEFAULT_H: f32 = 640.0
+/// Canary's smallest size.
+pub const MIN_W: f32 = 660.0
+pub const MIN_H: f32 = 420.0
+
+pub const ROW_H: f32 = 18.0
+pub const FORMATS_W: f32 = 230.0
+/// Height of everything around the preview.
+const CHROME_H: f32 = 278.0
+/// Width of one mono character at 12 pt, rounded up so a wrapped line never runs off the pane.
+const CHAR_W: f32 = 7.4
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = blood_sheet.ThemeMode.Dark,
+    pub snap: clipboard_viewer.core.Snapshot = clipboard_viewer.core.Snapshot.empty(),
+    pub selected: Option<u64> = .None,
+    /// Display lines of the selected text.
+    pub lines: Vec<clipboard_viewer.core.Line> = [],
+    pub scroll: u64 = 0u64,
+    pub anchor: Option<u64> = .None,
+    pub caret: u64 = 0u64,
+    pub dragging: bool = false,
+    /// The line under the selection, read only, for copying part of it.
+    pub line_field: ui.TextField = ui.TextField { read_only: true },
+    pub path: ui.TextField = ui.TextField {},
+    /// Set after Save found a file, so the next press replaces it.
+    pub replace: bool = false,
+    pub live: bool = true,
+    pub status: str = "",
+    pub status_bad: bool = false,
+    pub home: str = "",
+    pub viewport_w: f32 = DEFAULT_W,
+    pub viewport_h: f32 = DEFAULT_H,
+    pub tex: ui.ImageId = ui.ImageId { raw: 0u32 },
+    pub tex_w: u32 = 0u32,
+    pub tex_h: u32 = 0u32,
+    /// The selected image still has to be decoded and uploaded.
+    pub tex_wanted: bool = false,
+    pub tex_ready: bool = false,
+}
+
+@derive(Copy)
+pub enum Content { Unreadable, Empty, NoSelection, Problem, Nothing, Picture, Lines, Hex }
+
+pub fn visible_rows(s: State) -> u64 {
+    let h = s.viewport_h - CHROME_H
+    if h < ROW_H * 3.0 { return 3u64 }
+    (h / ROW_H).to_u64()
+}
+
+pub fn content_h(s: State) -> f32 { visible_rows(s).to_f32() * ROW_H }
+
+pub fn content_w(s: State) -> f32 { std.num.max<f32>(100.0, s.viewport_w - FORMATS_W - 48.0) }
+
+fn wrap_cols(s: State) -> u64 { std.num.max<u64>(20u64, (content_w(s) / CHAR_W).to_u64()) }
+
+pub fn content(s: State) -> Content {
+    if s.snap.error.len() > 0u64 { return .Unreadable }
+    if s.snap.entries.len() == 0u64 { return .Empty }
+    let .Some(i) = s.selected else { return .NoSelection }
+    if i >= s.snap.entries.len() { return .NoSelection }
+    let e = s.snap.entries[i]
+    if e.problem.len() > 0u64 && (e.data.len() == 0u64 || e.kind is .Image) { return .Problem }
+    if e.kind is .Image {
+        if s.tex_ready || s.tex_wanted { return .Picture }
+        return .Problem
+    }
+    if e.text.len() > 0u64 { return .Lines }
+    if e.kind is .Other && e.data.len() > 0u64 { return .Hex }
+    .Nothing
+}
+
+pub fn row_count(s: State) -> u64 {
+    match content(s) {
+        .Lines => s.lines.len()
+        .Hex => if s.selected is .Some(i) { clipboard_viewer.core.hex_rows(s.snap.entries[i].data.len()) } else { 0u64 }
+        _ => 0u64
+    }
+}
+
+/// One row as drawn, with control characters made visible.
+pub fn row_text(s: State, row: u64) -> str {
+    let .Some(i) = s.selected else { return "" }
+    match content(s) {
+        .Lines => {
+            if row >= s.lines.len() { return "" }
+            let line = s.lines[row]
+            clipboard_viewer.core.shown(s.snap.entries[i].text[line.start..line.end].clone())
+        }
+        .Hex => clipboard_viewer.core.hex_row(s.snap.entries[i].data.view_of(), row)
+        _ => ""
+    }
+}
+
+pub fn clamp_scroll(s: State, wanted: u64) -> u64 {
+    let total = row_count(s)
+    let seen = visible_rows(s)
+    if total <= seen { return 0u64 }
+    std.num.min<u64>(wanted, total - seen)
+}
+
+pub fn scroll_by(mut s: State, delta: i64) {
+    let at = s.scroll.to_i64() + delta
+    s.scroll = clamp_scroll(s, if at < 0i64 { 0u64 } else { at.to_u64() })
+}
+
+fn clear_line_selection(mut s: State) {
+    s.anchor = .None
+    s.caret = 0u64
+    s.dragging = false
+    s.line_field.set("")
+}
+
+fn relayout(mut s: State) {
+    let lines: Vec<clipboard_viewer.core.Line> = Vec.new()
+    if s.selected is .Some(i) && i < s.snap.entries.len() && s.snap.entries[i].text.len() > 0u64 {
+        lines = clipboard_viewer.core.layout(s.snap.entries[i].text, wrap_cols(s), clipboard_viewer.core.MAX_LINES)
+    }
+    s.lines = lines
+    clear_line_selection(mut s)
+    s.scroll = clamp_scroll(s, s.scroll)
+}
+
+fn default_path(s: State) -> str {
+    let .Some(i) = s.selected else { return "" }
+    let name = clipboard_viewer.core.default_file_name(s.snap.entries[i])
+    if s.home.len() == 0u64 { return name }
+    "~/$name"
+}
+
+/// The path in the save field with `~/` expanded.
+pub fn save_path(s: State) -> str {
+    let typed = s.path.value.clone()
+    if s.home.len() > 0u64 && typed.starts_with("~/") {
+        let rest = typed[2u64..typed.len()].clone()
+        return "${s.home}/$rest"
+    }
+    typed
+}
+
+pub fn select(mut s: State, ix: u64) {
+    if ix >= s.snap.entries.len() { return }
+    s.selected = .Some(ix)
+    s.scroll = 0u64
+    s.replace = false
+    s.tex_ready = false
+    s.tex_wanted = s.snap.entries[ix].kind is .Image && s.snap.entries[ix].problem.len() == 0u64
+    relayout(mut s)
+    let path = default_path(s)
+    s.path.set(path)
+}
+
+/// Takes a new reading. `keep` stays on the format being looked at; Refresh selects the first, as Canary does.
+pub fn set_snapshot(mut s: State, move snap: clipboard_viewer.core.Snapshot, keep: bool) {
+    let was: str = ""
+    if keep && s.selected is .Some(i) && i < s.snap.entries.len() { was = s.snap.entries[i].name.clone() }
+    s.snap = snap
+    s.selected = .None
+    s.lines = []
+    s.tex_ready = false
+    s.tex_wanted = false
+    s.replace = false
+    clear_line_selection(mut s)
+    s.path.set("")
+    if s.snap.entries.len() > 0u64 {
+        let ix: u64 = 0u64
+        if was.len() > 0u64 && clipboard_viewer.core.find(s.snap, was) is .Some(found) { ix = found }
+        select(mut s, ix)
+    }
+}
+
+pub fn resize(mut s: State, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 || (w == s.viewport_w && h == s.viewport_h) { return }
+    let before = wrap_cols(s)
+    s.viewport_w = w
+    s.viewport_h = h
+    if wrap_cols(s) != before { relayout(mut s) } else { s.scroll = clamp_scroll(s, s.scroll) }
+}
+
+/// The first and last row of the whole line that `row` shows a wrapped part of.
+pub fn line_rows(s: State, row: u64) -> (u64, u64) {
+    if !(content(s) is .Lines) || row >= s.lines.len() { return (row, row) }
+    // A wrapped part starts where the row above ends; a line break leaves a gap.
+    let first = row
+    while first > 0u64 && s.lines[first].start == s.lines[first - 1u64].end { first -= 1u64 }
+    let last = row
+    while last + 1u64 < s.lines.len() && s.lines[last + 1u64].start == s.lines[last].end { last += 1u64 }
+    (first, last)
+}
+
+/// The selected rows, first to last: whole lines, with every row they wrap to.
+pub fn selection(s: State) -> Option<(u64, u64)> {
+    let a = s.anchor?
+    let (low, high) = if a <= s.caret { (a, s.caret) } else { (s.caret, a) }
+    .Some((line_rows(s, low).0, line_rows(s, high).1))
+}
+
+/// The source text from the start of row `first` to the end of row `last`'s line.
+priv fn source_lines(s: State, first: u64, last: u64) -> str {
+    let .Some(i) = s.selected else { return "" }
+    if last >= s.lines.len() { return "" }
+    let text = s.snap.entries[i].text.clone()
+    let end = s.lines[last].end
+    // The preview may stop inside its last line.
+    if last + 1u64 == s.lines.len() {
+        while end < text.len() && text.byte(end) != '\n' { end += 1u64 }
+        if end < text.len() && end > s.lines[last].end && text.byte(end - 1u64) == '\r' { end -= 1u64 }
+    }
+    text[s.lines[first].start..end].clone()
+}
+
+/// Puts the line under the caret into the read-only field.
+fn show_line(mut s: State) {
+    if content(s) is .Lines {
+        let (first, last) = line_rows(s, s.caret)
+        let text = clipboard_viewer.core.shown(source_lines(s, first, last))
+        s.line_field.set(text)
+    } else {
+        let text = row_text(s, s.caret)
+        s.line_field.set(text)
+    }
+}
+
+pub fn press(mut s: State, row: u64, extend: bool) {
+    let total = row_count(s)
+    if total == 0u64 { return }
+    let at = std.num.min<u64>(row, total - 1u64)
+    if !extend || s.anchor is .None { s.anchor = .Some(at) }
+    s.caret = at
+    s.dragging = true
+    show_line(mut s)
+}
+
+pub fn drag(mut s: State, row: u64) {
+    let total = row_count(s)
+    if !s.dragging || total == 0u64 { return }
+    s.caret = std.num.min<u64>(row, total - 1u64)
+    show_line(mut s)
+}
+
+pub fn select_all(mut s: State) {
+    let total = row_count(s)
+    if total == 0u64 { return }
+    s.anchor = .Some(0u64)
+    s.caret = total - 1u64
+    show_line(mut s)
+}
+
+/// The selected lines as the source has them: original characters, not the pictures shown for controls.
+pub fn selected_text(s: State) -> str {
+    let .Some(i) = s.selected else { return "" }
+    let .Some(range) = selection(s) else { return "" }
+    let (a, b) = range
+    match content(s) {
+        .Lines => source_lines(s, a, b)
+        .Hex => {
+            let rows: Vec<str> = Vec.new()
+            for row in a..(b + 1u64) { rows.push(row_text(s, row)) }
+            std.text.join(rows, "\n")
+        }
+        _ => ""
+    }
+}
+
+pub fn say(mut s: State, text: str, bad: bool) {
+    s.status = text.clone()
+    s.status_bad = bad
+}
+
+/// The line above the preview.
+pub fn detail_line(s: State) -> str {
+    let .Some(i) = s.selected else { return "" }
+    if i >= s.snap.entries.len() { return "" }
+    let e = s.snap.entries[i]
+    let line = clipboard_viewer.core.detail(e)
+    if e.truncated { return "$line  |  cut short at the size limit" }
+    if content(s) is .Lines && clipboard_viewer.core.cut_short(e.text, s.lines.view_of()) {
+        return "$line  |  preview stops after ${s.lines.len()} lines"
+    }
+    line
+}
+
+/// What the preview pane says when there is nothing to draw, in Canary's words.
+pub fn message(s: State) -> str {
+    match content(s) {
+        .Unreadable => "Unable to read the clipboard\n${s.snap.error}"
+        .Empty => "The clipboard is empty"
+        .NoSelection => "Select a format to inspect its contents"
+        .Nothing => "This format contains no previewable content"
+        .Problem => {
+            let why = if s.selected is .Some(i) && s.snap.entries[i].problem.len() > 0u64 {
+                s.snap.entries[i].problem.clone()
+            } else {
+                "The image could not be decoded."
+            }
+            "Preview unavailable\nThis clipboard format could not be previewed.\n$why"
+        }
+        _ => ""
+    }
+}

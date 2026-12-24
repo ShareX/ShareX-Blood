@@ -1,0 +1,152 @@
+/// Command line front end. Every command answers with text on stdout and a fixed exit code; the
+/// clipboard's content goes only where the user sent it (stdout or a file they named).
+namespace clipboard_viewer.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_ABSENT: u8 = 3u8
+
+@derive(Copy)
+pub enum Next {
+    Exit { code: u8 }
+    Window
+}
+
+priv const HELP: str = "Usage: clipboard-viewer [command]\n\nWith no command, opens the window.\n\n  list                        the formats on the clipboard\n  show FORMAT [--raw]         one format, safe to print; --raw writes its bytes\n  save FORMAT FILE [--force]  write one format to a file\n  clear                       empty the clipboard\n  --job                       one JSON request on stdin, one JSON answer on stdout\n  --version, --help\n\nExit codes: 0 done, 1 failed, 2 wrong usage, 3 the clipboard has no such format.\n"
+
+/// What a command answered: its exit code and what goes to stdout and stderr.
+pub struct Answer {
+    pub code: u8 = 0u8,
+    pub out: Vec<u8> = [],
+    pub err: str = "",
+}
+
+priv fn said(move text: str) -> Answer { Answer { out: std.bytes.of_str(text) } }
+
+priv fn refused(code: u8, move message: str) -> Answer { Answer { code, err: message } }
+
+priv fn info_line(e: clipboard_viewer.core.Entry) -> str {
+    let line = "${clipboard_viewer.core.shown(e.name)}\t${clipboard_viewer.core.detail(e)}"
+    if e.truncated { line.push("  |  cut at the size limit") }
+    if e.problem.len() > 0u64 { line.push("  |  ${e.problem}") }
+    line
+}
+
+/// The `list` report.
+pub fn list_text(snap: clipboard_viewer.core.Snapshot) -> str {
+    let out = "${clipboard_viewer.core.count_text(snap.main)}\n"
+    for i in 0..snap.main { out.push("${info_line(snap.entries[i])}\n") }
+    let others = snap.entries.len() - snap.main
+    if others > 0u64 {
+        out.push("Other formats ($others)\n")
+        for i in snap.main..snap.entries.len() { out.push("${info_line(snap.entries[i])}\n") }
+    }
+    out
+}
+
+priv fn show(snap: clipboard_viewer.core.Snapshot, name: str, raw: bool) -> Answer {
+    let .Some(at) = clipboard_viewer.core.find(snap, name) else {
+        return refused(EXIT_ABSENT, "The clipboard has no such format.")
+    }
+    let e = snap.entries[at].clone()
+    if raw {
+        if e.truncated { return refused(EXIT_FAILED, "This format is larger than the viewer reads.") }
+        if e.problem.len() > 0u64 && e.data.len() == 0u64 { return refused(EXIT_FAILED, e.problem.clone()) }
+        return Answer { out: e.data.clone() }
+    }
+    if e.problem.len() > 0u64 { return refused(EXIT_FAILED, "This clipboard format could not be previewed.\n${e.problem}") }
+    let out = "${clipboard_viewer.core.detail(e)}\n"
+    if e.truncated { out.push("Cut at the size limit.\n") }
+    if e.text.len() > 0u64 {
+        out.push(clipboard_viewer.core.shown_block(e.text))
+    } else if e.kind is .Other {
+        for row in 0..clipboard_viewer.core.hex_rows(e.data.len()) {
+            out.push("${clipboard_viewer.core.hex_row(e.data.view_of(), row)}\n")
+        }
+    } else if e.kind != .Image {
+        out.push("This format contains no previewable content\n")
+    }
+    said(out)
+}
+
+priv fn save(snap: clipboard_viewer.core.Snapshot, name: str, path: str, force: bool) -> Answer needs { std.sys.Fs } {
+    let .Some(at) = clipboard_viewer.core.find(snap, name) else {
+        return refused(EXIT_ABSENT, "The clipboard has no such format.")
+    }
+    let e = snap.entries[at].clone()
+    match clipboard_viewer.core.save(e, path, force) {
+        .Done => said("Saved ${e.data.len()} bytes to ${clipboard_viewer.core.shown(path)}\n")
+        .Exists => refused(EXIT_FAILED, "That file exists. Add --force to replace it.")
+        .Incomplete => refused(EXIT_FAILED, "Nothing was saved: the format could not be read whole.")
+        .Failed => refused(EXIT_FAILED, "The file could not be written.")
+    }
+}
+
+/// Runs one command that needs no window.
+pub fn command(args: [str]) -> Answer needs { ui.desktop.Host, std.sys.Fs } {
+    if args.len() == 0u64 { return refused(EXIT_USAGE, "No command.") }
+    let verb = args[0u64].clone()
+    let flag = if verb == "show" { "--raw" } else { "--force" }
+    let rest: Vec<str> = Vec.new()
+    let flagged = false
+    let options = true
+    for i in 1..args.len() {
+        let a = args[i].clone()
+        if options && a == "--" {
+            options = false
+        } else if options && a == flag && (verb == "show" || verb == "save") {
+            flagged = true
+        } else {
+            rest.push(a)
+        }
+    }
+    let want: u64 = if verb == "show" { 1u64 } else if verb == "save" { 2u64 } else if verb == "list" || verb == "clear" { 0u64 } else {
+        return refused(EXIT_USAGE, "Unknown command. Try --help.")
+    }
+    if rest.len() != want { return refused(EXIT_USAGE, "Wrong number of arguments. Try --help.") }
+    if verb == "clear" {
+        if (try ui.desktop.clipboard_clear()) is .Err(e) {
+            return refused(EXIT_FAILED, "Unable to clear the clipboard.\n${clipboard_viewer.core.error_text(e)}")
+        }
+        return said("The clipboard is empty\n")
+    }
+    let snap = clipboard_viewer.core.take(true)
+    if snap.error.len() > 0u64 { return refused(EXIT_FAILED, "Unable to read the clipboard\n${snap.error}") }
+    if verb == "list" { return said(list_text(snap)) }
+    if verb == "show" { return show(snap, rest[0u64], flagged) }
+    save(snap, rest[0u64], rest[1u64], flagged)
+}
+
+priv fn write_out(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        // A closed pipe (`clipboard-viewer list | head -1`) is not an error.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => EXIT_FAILED,
+    }
+}
+
+priv fn finish(move a: Answer) -> u8 needs { std.sys.Stdio } {
+    if a.err.len() > 0u64 { std.sys.Stdio.eprintln("clipboard-viewer: ${a.err}") }
+    let wrote = write_out(a.out.view_of())
+    if a.code != 0u8 { a.code } else { wrote }
+}
+
+/// Parses the command line and runs everything but the window.
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { ui.desktop.Host, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 0u64 { return .Window }
+    if args[0u64] == "--version" || args[0u64] == "-V" {
+        return .Exit { code: finish(said("clipboard-viewer ${clipboard_viewer.VERSION} contract ${clipboard_viewer.CONTRACT}\n")) }
+    }
+    if args[0u64] == "--help" || args[0u64] == "-h" { return .Exit { code: finish(said(HELP.clone())) } }
+    if args[0u64] == "--job" {
+        if args.len() != 1u64 { return .Exit { code: finish(refused(EXIT_USAGE, "--job takes no other argument.")) } }
+        return .Exit { code: finish(run_job()) }
+    }
+    .Exit { code: finish(command(args.view_of())) }
+}

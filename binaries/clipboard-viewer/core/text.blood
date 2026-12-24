@@ -1,0 +1,305 @@
+/// Pure text rules: decoding what another program offered, showing it safely and laying it out.
+/// Clipboard content is untrusted, so nothing here trusts an offset or a header.
+namespace clipboard_viewer.core
+
+/// A string of one decimal number with no grouping, as Canary writes counts and sizes.
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() { n += 1u64 }
+    n
+}
+
+priv fn scalar_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+/// Characters that would hide or reorder what is on screen.
+priv fn is_hidden(c: u32) -> bool {
+    (c >= 0x80u32 && c <= 0x9fu32) || (c >= 0x200bu32 && c <= 0x200fu32) || (c >= 0x2028u32 && c <= 0x202eu32)
+        || (c >= 0x2060u32 && c <= 0x2069u32) || c == 0xfeffu32 || c == 0xadu32
+}
+
+priv fn hex_digit(v: u32) -> u8 {
+    let d = (v & 15u32).to_u8()
+    if d < 10u8 { '0' + d } else { 'A' + (d - 10u8) }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, v: u64, digits: u64) {
+    for i in 0..digits {
+        let shift = (digits - 1u64 - i) * 4u64
+        out.push_byte(hex_digit((v >> shift.to_u32()).to_u32()))
+    }
+}
+
+/// One display line of `s` with every control or invisible character made visible: C0 controls as
+/// their control pictures, bidi and zero-width characters as `<U+XXXX>`, tabs as four spaces.
+pub fn shown(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c == 9u32 {
+            out.push_str("    ")
+        } else if c < 32u32 {
+            let _ = out.push_scalar(0x2400u32 + c)
+        } else if c == 127u32 {
+            let _ = out.push_scalar(0x2421u32)
+        } else if is_hidden(c) {
+            out.push_str("<U+")
+            push_hex(mut out, c.to_u64(), 4u64)
+            out.push_str(">")
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `shown` over several lines: line breaks stay, everything else is made visible.
+pub fn shown_block(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let lines = layout(s, 0u64, MAX_SHOW_LINES)
+    for i in 0..lines.len() {
+        out.push_str(shown(s[lines[i].start..lines[i].end].clone()))
+        out.push_str("\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Most display lines one preview holds.
+pub const MAX_LINES: u64 = 20000u64
+/// Most lines `show` writes to a terminal.
+pub const MAX_SHOW_LINES: u64 = 1000000u64
+/// Longest run of bytes one display line holds when nothing else wraps it.
+priv const MAX_LINE_BYTES: u64 = 4096u64
+
+/// One display line: a byte range of the source text, without its line break.
+@derive(Copy)
+pub struct Line {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Cuts `s` into display lines at line breaks and, when `cols` is not 0, wraps lines longer than
+/// `cols` characters after a space or tab, or mid-word when a word fills the line. A wrapped line
+/// starts where the one above ends. Stops after `max` lines.
+pub fn layout(s: str, cols: u64, max: u64) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let at: u64 = 0u64
+    let start: u64 = 0u64
+    let used: u64 = 0u64
+    let cr = false
+    // Where the current line can wrap: after its last space or tab, and the columns up to there.
+    let word: u64 = 0u64
+    let word_used: u64 = 0u64
+    for c in s.chars() {
+        if out.len() >= max { return out }
+        let n = scalar_len(c)
+        if c == 10u32 {
+            let end = if cr { at - 1u64 } else { at }
+            out.push(Line { start, end })
+            start = at + n
+            used = 0u64
+        } else {
+            // One space may hang past the edge, so a word that just fits stays on its line.
+            let hangs = c == 32u32 && used == cols
+            let full = (cols > 0u64 && used >= cols && !hangs) || at - start >= MAX_LINE_BYTES
+            if full && c != 13u32 {
+                if word > start {
+                    out.push(Line { start, end: word })
+                    start = word
+                    used -= word_used
+                } else {
+                    out.push(Line { start, end: at })
+                    start = at
+                    used = 0u64
+                }
+            }
+            used += if c == 9u32 { 4u64 } else { 1u64 }
+            if c == 32u32 || c == 9u32 {
+                word = at + n
+                word_used = used
+            }
+        }
+        cr = c == 13u32
+        at += n
+    }
+    if start < at && out.len() < max { out.push(Line { start, end: at }) }
+    out
+}
+
+/// True when `layout` stopped before the end of `s`.
+pub fn cut_short(s: str, lines: [Line]) -> bool {
+    if lines.len() == 0u64 { return s.len() > 0u64 }
+    let end = lines[lines.len() - 1u64].end
+    s.len() > end + 2u64
+}
+
+/// How many 16-byte rows `n` bytes need.
+pub fn hex_rows(n: u64) -> u64 {
+    let rows = (n + 15u64) / 16u64
+    if rows > MAX_LINES { MAX_LINES } else { rows }
+}
+
+/// One row of a hex view: offset, sixteen bytes and their printable ASCII.
+pub fn hex_row(data: [u8], row: u64) -> str {
+    let at = row * 16u64
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    push_hex(mut out, at, 8u64)
+    out.push_str("  ")
+    for i in 0..16u64 {
+        if at + i < data.len() {
+            push_hex(mut out, data[at + i].to_u64(), 2u64)
+            out.push_byte(' ')
+        } else {
+            out.push_str("   ")
+        }
+    }
+    out.push_str(" |")
+    for i in 0..16u64 {
+        if at + i < data.len() {
+            let b = data[at + i]
+            out.push_byte(if b >= 32u8 && b < 127u8 { b } else { '.' })
+        }
+    }
+    out.push_str("|")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn utf16(data: [u8], from: u64, big: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i = from
+    let high: u32 = 0u32
+    while i + 1u64 < data.len() {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let u = if big { a * 256u32 + b } else { b * 256u32 + a }
+        i += 2u64
+        if u == 0u32 { break }
+        if u >= 0xd800u32 && u < 0xdc00u32 {
+            high = u
+            continue
+        }
+        if u >= 0xdc00u32 && u < 0xe000u32 && high != 0u32 {
+            let _ = out.push_scalar(0x10000u32 + (high - 0xd800u32) * 1024u32 + (u - 0xdc00u32))
+        } else {
+            let _ = out.push_scalar(u)
+        }
+        high = 0u32
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn without_nul(data: [u8]) -> u64 {
+    let n = data.len()
+    while n > 0u64 && data[n - 1u64] == 0u8 { n -= 1u64 }
+    n
+}
+
+/// Text as the format named `native` carries it.
+pub fn decode_text(native: str, data: [u8]) -> str {
+    if native == "CF_UNICODETEXT" { return utf16(data, 0u64, false) }
+    if data.len() >= 2u64 && data[0u64] == 0xffu8 && data[1u64] == 0xfeu8 { return utf16(data, 2u64, false) }
+    if data.len() >= 2u64 && data[0u64] == 0xfeu8 && data[1u64] == 0xffu8 { return utf16(data, 2u64, true) }
+    if native == "STRING" || native == "CF_TEXT" {
+        // Latin-1, unless the program put UTF-8 there as many do.
+        let n = without_nul(data)
+        try { return std.text.from_utf8_slice(data[0u64..n])? } catch {
+            std.Malformed { .. } => {
+                let out = std.bytes.Bytes.with_capacity(n * 2u64)
+                for i in 0..n { let _ = out.push_scalar(data[i].to_u32()) }
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+    }
+    std.text.from_utf8_lossy(data[0u64..without_nul(data)])
+}
+
+priv fn header_number(data: [u8], key: str) -> Option<u64> {
+    // The CF_HTML header is ASCII and ends where the markup starts.
+    let limit = if data.len() > 1024u64 { 1024u64 } else { data.len() }
+    let head = std.text.from_utf8_lossy(data[0u64..limit])
+    let at: u64 = 0u64
+    try { at = head.find(key)? } catch { std.NotFound { .. } => return .None }
+    let i = at + key.len()
+    let n: u64 = 0u64
+    let any = false
+    while i < head.len() && head.byte(i) >= '0' && head.byte(i) <= '9' && n < 1000000000u64 {
+        n = n * 10u64 + (head.byte(i) - '0').to_u64()
+        any = true
+        i += 1u64
+    }
+    if any { .Some(n) } else { .None }
+}
+
+/// The HTML source. The Windows clipboard wraps it in a header that names the fragment.
+pub fn decode_html(native: str, data: [u8]) -> str {
+    if native == "HTML Format" {
+        let start = header_number(data, "StartFragment:")
+        let end = header_number(data, "EndFragment:")
+        if start is .Some(a) && end is .Some(b) && a <= b && b <= data.len() {
+            return std.text.from_utf8_lossy(data[a..b])
+        }
+    }
+    decode_text(native, data)
+}
+
+/// Whether unknown bytes are better read than dumped: UTF-8 or marked UTF-16, with no NUL bytes
+/// and no control characters other than line breaks and tabs.
+pub fn looks_textual(data: [u8]) -> bool {
+    if data.len() >= 2u64 && ((data[0u64] == 0xffu8 && data[1u64] == 0xfeu8) || (data[0u64] == 0xfeu8 && data[1u64] == 0xffu8)) {
+        return true
+    }
+    let n = without_nul(data)
+    if n == 0u64 { return false }
+    try {
+        let s = std.text.from_utf8_slice(data[0u64..n])?
+        for c in s.chars() {
+            if c < 32u32 && c != 9u32 && c != 10u32 && c != 13u32 && c != 12u32 { return false }
+        }
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < s.len() {
+            if hex_value(s.byte(i + 1u64)) is .Some(hi) && hex_value(s.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The local paths of a `text/uri-list`. Comments and other kinds of URI are not files.
+pub fn uri_paths(list: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in list.lines() {
+        let l = line.trim().clone()
+        if !l.starts_with("file:") { continue }
+        let rest = l[5u64..l.len()].clone()
+        if rest.starts_with("//") {
+            let after = rest[2u64..rest.len()].clone()
+            // `file://host` with no path names no file.
+            if (try after.find("/")) is .Ok(slash) { out.push(percent_decode(after[slash..after.len()].clone())) }
+        } else if rest.starts_with("/") {
+            out.push(percent_decode(rest))
+        }
+    }
+    out
+}

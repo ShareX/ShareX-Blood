@@ -1,0 +1,104 @@
+/// Commands and `--job` against the in-memory clipboard.
+namespace clipboard_viewer.cli_tests
+
+priv fn put(name: str, text: str) needs { ui.desktop.MemoryDesktopCtrl } {
+    ui.desktop.MemoryDesktopCtrl.set_clipboard_format(name, std.bytes.of_str(text))
+}
+
+priv fn out(a: clipboard_viewer.cli.Answer) -> str { std.text.from_utf8_lossy(a.out.view_of()) }
+
+priv fn has(text: str, part: str) -> bool { try { let _ = text.find(part)?
+    true } catch { std.NotFound { .. } => false } }
+
+test "list, show and clear with their exit codes" {
+    provide { std.sys.SystemFs } {
+        provide { ui.desktop.Host.Memory } {
+            let empty = clipboard_viewer.cli.command(["list"])
+            assert empty.code == 0u8 && out(empty) == "0 formats\n"
+            put("UTF8_STRING", "one\ntwo")
+            put("text/rtf", "{x}")
+            let listed = clipboard_viewer.cli.command(["list"])
+            assert out(listed) == "1 format\nUnicodeText\tText  |  7 characters\nOther formats (1)\ntext/rtf\t3 bytes  |  text\n"
+            assert out(clipboard_viewer.cli.command(["show", "unicodetext"])) == "Text  |  7 characters\none\ntwo\n"
+            assert out(clipboard_viewer.cli.command(["show", "UnicodeText", "--raw"])) == "one\ntwo"
+            assert clipboard_viewer.cli.command(["show", "Bitmap"]).code == 3u8
+            assert clipboard_viewer.cli.command(["show"]).code == 2u8
+            assert clipboard_viewer.cli.command(["nonsense"]).code == 2u8
+            assert clipboard_viewer.cli.command(["list", "extra"]).code == 2u8
+            assert clipboard_viewer.cli.command(["clear"]).code == 0u8
+            assert ui.desktop.clipboard_formats()?.is_empty()
+        }
+    }
+}
+
+test "save writes the bytes, keeps an existing file unless forced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        provide { ui.desktop.Host.Memory } {
+            let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let path = "$dir/clipboard-viewer-test-${std.sys.Process.pid()}"
+            put("UTF8_STRING", "first")
+            assert clipboard_viewer.cli.command(["save", "UnicodeText", path.clone(), "--force"]).code == 0u8
+            assert std.sys.Fs.read_text(path)? == "first"
+            put("UTF8_STRING", "second")
+            assert clipboard_viewer.cli.command(["save", "UnicodeText", path.clone()]).code == 1u8
+            assert std.sys.Fs.read_text(path)? == "first"
+            // A file others could read becomes private when it is replaced.
+            {
+                let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+                defer std.os.close_quiet(move fd)
+                std.os.fchmod(fd.borrow().raw_fd(), 420u32)?
+            }
+            assert std.sys.Fs.stat(path)?.mode & 63u16 != 0u16
+            assert clipboard_viewer.cli.command(["save", "UnicodeText", path.clone(), "--force"]).code == 0u8
+            assert std.sys.Fs.read_text(path)? == "second"
+            assert std.sys.Fs.stat(path)?.mode & 511u16 == 384u16
+            assert clipboard_viewer.cli.command(["save", "Bitmap", path.clone()]).code == 3u8
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+priv fn job(text: str) -> clipboard_viewer.cli.Answer needs { ui.desktop.Host, std.sys.Fs } {
+    clipboard_viewer.cli.answer_job(std.bytes.of_str(text).view_of())
+}
+
+test "job requests answer one JSON line with a fixed exit code" {
+    provide { std.sys.SystemFs } {
+        provide { ui.desktop.Host.Memory } {
+            put("UTF8_STRING", "hé")
+            let listed = job("{\"Contract\":1,\"Action\":\"List\"}")
+            assert listed.code == 0u8
+            assert has(out(listed), "\"CountText\":\"1 format\"") && has(out(listed), "\"Characters\":2")
+            let shown = job("{\"Contract\":1,\"Action\":\"Show\",\"Format\":\"UnicodeText\"}")
+            assert has(out(shown), "\"Text\":\"hé\"")
+            let absent = job("{\"Contract\":1,\"Action\":\"Show\",\"Format\":\"Bitmap\"}")
+            assert absent.code == 3u8 && has(out(absent), "\"Code\":\"not-found\"")
+            assert has(out(job("{\"Contract\":2,\"Action\":\"List\"}")), "unsupported-contract")
+            assert job("{\"Contract\":1,\"Action\":\"List\",\"Extra\":1}").code == 2u8
+            assert job("{\"Contract\":1,\"Action\":\"Save\",\"Format\":\"UnicodeText\"}").code == 2u8
+            assert job("{\"Contract\":1,\"Action\":\"Eat\"}").code == 2u8
+            assert job("nope").code == 2u8
+            assert job("{\"Contract\":1,\"Action\":\"Clear\"}").code == 0u8
+            assert ui.desktop.clipboard_formats()?.is_empty()
+        }
+    }
+}
+
+test "a clipboard that cannot be read is an error, never an empty one" {
+    provide { std.sys.SystemFs } {
+        provide { ui.desktop.Host.Memory } {
+            let gone = ui.desktop.Error.Failed { message: "No access." }
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(gone.clone()))
+            let listed = clipboard_viewer.cli.command(["list"])
+            assert listed.code == 1u8 && !has(out(listed), "0 formats")
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(gone.clone()))
+            let answered = job("{\"Contract\":1,\"Action\":\"List\"}")
+            assert answered.code == 1u8 && has(out(answered), "\"Code\":\"clipboard-unavailable\"")
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(gone.clone()))
+            let s = clipboard_viewer.window.State {}
+            clipboard_viewer.window.set_snapshot(mut s, clipboard_viewer.core.take(true), false)
+            assert clipboard_viewer.window.content(s) is .Unreadable
+            assert clipboard_viewer.window.message(s) == "Unable to read the clipboard\nNo access."
+        }
+    }
+}

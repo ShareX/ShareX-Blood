@@ -1,0 +1,215 @@
+/// `--job`: one Contract 1 JSON request on stdin, one JSON response on stdout.
+namespace clipboard_viewer.cli
+
+priv const MAX_REQUEST: u64 = 65536u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Format")
+    format: Option<str> = .None
+    @std.Json(rename: "Path")
+    path: Option<str> = .None
+    @std.Json(rename: "Overwrite")
+    overwrite: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailedResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Error")
+    error: ErrorBody
+}
+
+@derive(std.Json)
+priv struct Info {
+    @std.Json(rename: "Name")
+    name: str
+    @std.Json(rename: "Main")
+    main: bool
+    @std.Json(rename: "Detail")
+    detail: str
+    @std.Json(rename: "Bytes")
+    bytes: u64
+    @std.Json(rename: "Characters")
+    characters: u64
+    @std.Json(rename: "Width")
+    width: u32
+    @std.Json(rename: "Height")
+    height: u32
+    @std.Json(rename: "Truncated")
+    truncated: bool
+    @std.Json(rename: "Problem")
+    problem: str
+}
+
+@derive(std.Json)
+priv struct ListResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Count")
+    count: u64
+    @std.Json(rename: "CountText")
+    count_text: str
+    @std.Json(rename: "Formats")
+    formats: Vec<Info>
+}
+
+@derive(std.Json)
+priv struct ShowResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Format")
+    format: Info
+    @std.Json(rename: "Text")
+    text: str
+}
+
+@derive(std.Json)
+priv struct SaveResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Path")
+    path: str
+    @std.Json(rename: "Bytes")
+    bytes: u64
+}
+
+@derive(std.Json)
+priv struct DoneResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+}
+
+priv fn info(e: clipboard_viewer.core.Entry, main: bool) -> Info {
+    Info {
+        name: e.name.clone()
+        main
+        detail: clipboard_viewer.core.detail(e)
+        bytes: e.data.len()
+        characters: e.chars
+        width: e.width
+        height: e.height
+        truncated: e.truncated
+        problem: e.problem.clone()
+    }
+}
+
+priv fn line(move json: str) -> Answer { Answer { out: std.bytes.of_str("$json\n") } }
+
+priv fn failed(code: u8, name: str, message: str) -> Answer {
+    let json = std.json.encode<FailedResp>(FailedResp {
+        contract: clipboard_viewer.CONTRACT
+        ok: false
+        error: ErrorBody { code: name.clone(), message: message.clone() }
+    })
+    Answer { code, out: std.bytes.of_str("$json\n") }
+}
+
+priv fn run_job() -> Answer needs { ui.desktop.Host, std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return failed(EXIT_USAGE, "bad-request", "The request could not be read"),
+    }
+    answer_job(raw.view_of())
+}
+
+priv fn read_request(raw: [u8]) -> Result<JobRequest, Answer> {
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let number = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if number != "${clipboard_viewer.CONTRACT}" {
+            return .Err(failed(EXIT_USAGE, "unsupported-contract", "This program speaks contract ${clipboard_viewer.CONTRACT}"))
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(failed(EXIT_USAGE, "bad-request", "The request is not a JSON object")),
+        std.NotFound { .. } => return .Err(failed(EXIT_USAGE, "bad-request", "The request has no Contract")),
+    }
+    try { .Ok(std.json.decode_bytes<JobRequest>(raw)?) } catch {
+        std.json.Bad { .. } => return .Err(failed(EXIT_USAGE, "bad-request", "The request has a missing, unknown or mistyped field")),
+    }
+}
+
+/// Answers one job request.
+pub fn answer_job(raw: [u8]) -> Answer needs { ui.desktop.Host, std.sys.Fs } {
+    let req: JobRequest = match move read_request(raw) {
+        .Ok(good) => good
+        .Err(answer) => return answer
+    }
+    let action = req.action.clone()
+    if action == "Clear" {
+        if (try ui.desktop.clipboard_clear()) is .Err(e) {
+            return failed(EXIT_FAILED, "clipboard-unavailable", clipboard_viewer.core.error_text(e))
+        }
+        return line(std.json.encode<DoneResp>(DoneResp { contract: clipboard_viewer.CONTRACT, ok: true, action: "Clear" }))
+    }
+    if action != "List" && action != "Show" && action != "Save" { return failed(EXIT_USAGE, "bad-request", "Unknown Action") }
+    let name = req.format.clone() ?? ""
+    let path = req.path.clone() ?? ""
+    if action != "List" && name.len() == 0u64 { return failed(EXIT_USAGE, "bad-request", "Format is required") }
+    if action == "Save" && path.len() == 0u64 { return failed(EXIT_USAGE, "bad-request", "Path is required") }
+
+    let snap = clipboard_viewer.core.take(true)
+    if snap.error.len() > 0u64 { return failed(EXIT_FAILED, "clipboard-unavailable", snap.error) }
+    if action == "List" {
+        let formats: Vec<Info> = Vec.new()
+        for i in 0..snap.entries.len() { formats.push(info(snap.entries[i], i < snap.main)) }
+        return line(std.json.encode<ListResp>(ListResp {
+            contract: clipboard_viewer.CONTRACT
+            ok: true
+            action: "List"
+            count: snap.main
+            count_text: clipboard_viewer.core.count_text(snap.main)
+            formats
+        }))
+    }
+    let .Some(at) = clipboard_viewer.core.find(snap, name) else {
+        return failed(EXIT_ABSENT, "not-found", "The clipboard has no such format")
+    }
+    let e = snap.entries[at].clone()
+    if action == "Show" {
+        return line(std.json.encode<ShowResp>(ShowResp {
+            contract: clipboard_viewer.CONTRACT
+            ok: true
+            action: "Show"
+            format: info(e, at < snap.main)
+            text: e.text.clone()
+        }))
+    }
+    match clipboard_viewer.core.save(e, path, req.overwrite ?? false) {
+        .Done => line(std.json.encode<SaveResp>(SaveResp { contract: clipboard_viewer.CONTRACT, ok: true, action: "Save", path, bytes: e.data.len() }))
+        .Exists => failed(EXIT_FAILED, "exists", "That file exists. Set Overwrite to replace it.")
+        .Incomplete => failed(EXIT_FAILED, "incomplete", "The format could not be read whole")
+        .Failed => failed(EXIT_FAILED, "io-error", "The file could not be written")
+    }
+}

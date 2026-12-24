@@ -1,0 +1,257 @@
+/// The window's entry point, its `ui.app.Runner` loop and everything that asks the system for something.
+namespace clipboard_viewer.window
+
+const LIVE_NS: i64 = 500000000i64
+/// Longest side of the uploaded preview texture; larger pictures are scaled down first.
+const MAX_TEXTURE: u32 = 4096u32
+
+pub enum Msg {
+    Tick,
+    Refresh,
+    Clear,
+    Select { index: u64 },
+    Step { delta: i64 },
+    ToggleLive,
+    ToggleTheme { mode: blood_sheet.ThemeMode },
+    Scroll { delta: i64 },
+    Press { row: u64, extend: bool },
+    Drag { row: u64 },
+    Release,
+    SelectAll,
+    CopySelection,
+    CopyAll,
+    PathChanged { change: ui.FieldChange },
+    LineChanged { change: ui.FieldChange },
+    Save,
+    Resize { w: f32, h: f32 },
+}
+
+/// Opens the window and returns the exit code once it is closed.
+pub fn run() -> u8 needs { ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+    let s = State {}
+    if std.sys.Env.var("HOME") is .Some(home) { s.home = home.clone() }
+    set_snapshot(mut s, clipboard_viewer.core.take(true), false)
+    event_loop(mut s)
+}
+
+priv fn event_loop(mut s: State) -> u8 needs { ui.desktop.Host, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let opened = false
+    let ticking = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_window(s, mut r.sh)
+        if !ticking { r.sh.at("first-tick", 0u64, .Tick) }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                std.sys.Stdio.eprintln("clipboard-viewer: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) { resize(mut s, info.w, info.h) }
+        sync_texture(mut s, r.window_handle(ui.app.MAIN))
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) {
+                            pump = move step
+                            continue
+                        }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(ui.app.MAIN)
+                    let sink = r.begin_on_any(slot)
+                    let tick = msg is .Tick
+                    handle_msg(mut s, move msg, handle)
+                    sync_texture(mut s, handle)
+                    if tick {
+                        ticking = true
+                        sink.after(std.time.Duration { ns: LIVE_NS }, .Tick)
+                    }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    // Must be answered, or the change is queued again for ever.
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn declare_window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    }
+    sh.window_with(ui.app.MAIN, TITLE, spec)
+    sh.on_change(|info| .Resize { w: info.w, h: info.h })
+}
+
+/// Decodes the selected picture and hands it to the window, once per selection.
+priv fn sync_texture(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if !s.tex_wanted || handle == 0u64 { return }
+    s.tex_wanted = false
+    let .Some(i) = s.selected else { return }
+    let caps = clipboard_viewer.core.caps()
+    try {
+        let img = image.decode(s.snap.entries[i].data.view_of(), caps)?
+        let longest = std.num.max<u32>(img.w, img.h)
+        if longest > MAX_TEXTURE {
+            let w = std.num.max<u32>(1u32, (img.w.to_u64() * MAX_TEXTURE.to_u64() / longest.to_u64()).to_u32())
+            let h = std.num.max<u32>(1u32, (img.h.to_u64() * MAX_TEXTURE.to_u64() / longest.to_u64()).to_u32())
+            img = image.resize(img, w, h)?
+        }
+        let raw = ui.WindowHost.image(handle, s.tex.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        if raw != 0u64 {
+            s.tex = ui.ImageId { raw: raw.to_u32() }
+            s.tex_w = s.snap.entries[i].width
+            s.tex_h = s.snap.entries[i].height
+            s.tex_ready = true
+        }
+    } catch {
+        // The pane then says the image could not be decoded.
+        image.Error.Malformed => s.tex_ready = false,
+        image.Error.Unsupported => s.tex_ready = false,
+        image.Error.PixelLimit { .. } => s.tex_ready = false,
+    }
+}
+
+priv fn reload(mut s: State, keep: bool) needs { ui.desktop.Host } {
+    set_snapshot(mut s, clipboard_viewer.core.take(true), keep)
+}
+
+priv fn copy_text(mut s: State, handle: u64, text: str, what: str) needs { ui.WindowHost } {
+    if text.len() == 0u64 {
+        say(mut s, "There is nothing to copy.", true)
+    } else if ui.engine.host_clipboard_write(handle, text) {
+        let n = clipboard_viewer.core.count_chars(text)
+        say(mut s, "Copied $what: $n characters.", false)
+    } else {
+        say(mut s, "Could not copy to the clipboard.", true)
+    }
+}
+
+priv fn save_selected(mut s: State) needs { std.sys.Fs } {
+    let .Some(i) = s.selected else { return }
+    let path = save_path(s)
+    if path.len() == 0u64 {
+        say(mut s, "Type a file name to save to.", true)
+        return
+    }
+    match clipboard_viewer.core.save(s.snap.entries[i], path, s.replace) {
+        .Done => {
+            s.replace = false
+            say(mut s, "Saved ${s.path.value}", false)
+        }
+        .Exists => {
+            s.replace = true
+            say(mut s, "That file exists. Press Replace to overwrite it.", true)
+        }
+        .Failed => say(mut s, "Could not write ${s.path.value}", true)
+        .Incomplete => say(mut s, "This format was not read in full, so it was not saved.", true)
+    }
+}
+
+pub fn handle_msg(mut s: State, move msg: Msg, handle: u64) needs { ui.desktop.Host, std.sys.Fs, ui.WindowHost } {
+    match move msg {
+        .Tick => {
+            if s.live && (try ui.desktop.clipboard_sequence()) is .Ok(n) && n != s.snap.sequence {
+                reload(mut s, true)
+            }
+        }
+        .Refresh => {
+            reload(mut s, false)
+            say(mut s, "", false)
+        }
+        .Clear => {
+            match move (try ui.desktop.clipboard_clear()) {
+                .Ok(_) => {
+                    reload(mut s, false)
+                    say(mut s, "Clipboard cleared.", false)
+                }
+                .Err(e) => {
+                    let why = clipboard_viewer.core.error_text(e)
+                    say(mut s, "Could not clear the clipboard. $why", true)
+                }
+            }
+        }
+        .Select { index } => select(mut s, index)
+        .Step { delta } => {
+            if s.selected is .Some(i) {
+                let at = i.to_i64() + delta
+                if at >= 0i64 && at.to_u64() < s.snap.entries.len() { select(mut s, at.to_u64()) }
+            }
+        }
+        .ToggleLive => {
+            s.live = !s.live
+            if s.live { reload(mut s, true) }
+        }
+        .ToggleTheme { mode } => s.theme = mode
+        .Scroll { delta } => scroll_by(mut s, delta)
+        .Press { row, extend } => press(mut s, row, extend)
+        .Drag { row } => drag(mut s, row)
+        .Release => s.dragging = false
+        .SelectAll => select_all(mut s)
+        .CopySelection => {
+            let text = selected_text(s)
+            copy_text(mut s, handle, text, "the selected lines")
+        }
+        .CopyAll => {
+            if s.selected is .Some(i) {
+                let text = s.snap.entries[i].text.clone()
+                copy_text(mut s, handle, text, "as plain text")
+            }
+        }
+        .PathChanged { change } => {
+            let _ = s.path.apply_change(change)
+            s.replace = false
+        }
+        .LineChanged { change } => { let _ = s.line_field.apply_change(change) }
+        .Save => save_selected(mut s)
+        .Resize { w, h } => resize(mut s, w, h)
+    }
+}

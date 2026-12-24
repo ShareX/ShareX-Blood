@@ -1,0 +1,209 @@
+/// Canary parity from `fixtures/clipboard-viewer/canary.json`, plus the rules for untrusted content.
+namespace clipboard_viewer.core_tests
+
+priv fn load_fixture() -> std.json.Value needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text("fixtures/clipboard-viewer/canary.json")?
+        std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), std.json.MAX_DEPTH)?
+    } catch {
+        _ => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn field(root: std.json.Value, name: str) -> str {
+    try {
+        let value = root.get(name)?
+        std.json.decode_bytes<str>(std.bytes.of_str(std.json.encode<std.json.Value>(value.clone())).view_of())?
+    } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn put(name: str, text: str) needs { ui.desktop.MemoryDesktopCtrl } {
+    ui.desktop.MemoryDesktopCtrl.set_clipboard_format(name, std.bytes.of_str(text))
+}
+
+priv fn png(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.new()
+    for _ in 0..(w * h) {
+        pixels.push(10u8)
+        pixels.push(20u8)
+        pixels.push(30u8)
+        pixels.push(255u8)
+    }
+    try { image.png_encode(image.Image { w, h, pixels })? } catch {
+        _ => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+test "Canary format order, names, count and detail strings" {
+    let root = provide { std.sys.SystemFs } { load_fixture() }
+    assert field(root, "canary_commit") == "eeed78a2729cb8668c70b5257b222263434f28da"
+    provide { ui.desktop.Host.Memory } {
+        // Offered in the reverse of the order shown.
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("image/png", png(3u32, 2u32))
+        put("text/html", field(root, "html"))
+        put("text/plain;charset=utf-8", field(root, "text"))
+        put("text/uri-list", field(root, "files_uri_list"))
+        let snap = clipboard_viewer.core.take(true)
+        assert snap.error == ""
+        assert snap.main == 4u64 && snap.entries.len() == 4u64
+        assert snap.entries[0u64].name == "FileDrop"
+        assert snap.entries[1u64].name == "UnicodeText"
+        assert snap.entries[2u64].name == "HTML Format"
+        assert snap.entries[3u64].name == "Bitmap"
+        assert snap.entries[0u64].text == field(root, "files_joined")
+        assert clipboard_viewer.core.detail(snap.entries[0u64]) == field(root, "files_detail")
+        assert clipboard_viewer.core.detail(snap.entries[1u64]) == field(root, "text_detail")
+        assert clipboard_viewer.core.detail(snap.entries[2u64]) == field(root, "html_detail")
+        assert clipboard_viewer.core.detail(snap.entries[3u64]) == field(root, "image_detail")
+        assert clipboard_viewer.core.count_text(1u64) == field(root, "one_format")
+        assert clipboard_viewer.core.count_text(3u64) == field(root, "three_formats")
+    }
+}
+
+test "an empty clipboard has no formats" {
+    provide { ui.desktop.Host.Memory } {
+        let snap = clipboard_viewer.core.take(true)
+        assert snap.error == "" && snap.main == 0u64 && snap.entries.len() == 0u64
+    }
+}
+
+test "empty HTML is left out, other formats keep their own names and selection targets are hidden" {
+    provide { ui.desktop.Host.Memory } {
+        put("text/html", "")
+        put("UTF8_STRING", "hi")
+        put("TARGETS", "x")
+        put("text/rtf", "{\\rtf1 hi}")
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("application/x-blob", [0u8, 1u8, 2u8])
+        let snap = clipboard_viewer.core.take(true)
+        assert snap.main == 1u64 && snap.entries.len() == 3u64
+        assert snap.entries[1u64].name == "text/rtf"
+        assert clipboard_viewer.core.detail(snap.entries[1u64]) == "10 bytes  |  text"
+        assert clipboard_viewer.core.detail(snap.entries[2u64]) == "3 bytes  |  hex"
+        assert clipboard_viewer.core.find(snap, "unicodetext") is .Some(0u64)
+        assert clipboard_viewer.core.find(snap, "TEXT/RTF") is .None
+        let only = clipboard_viewer.core.take(false)
+        assert only.entries.len() == 1u64
+    }
+}
+
+test "empty text is left out, as Canary leaves it" {
+    provide { ui.desktop.Host.Memory } {
+        put("UTF8_STRING", "")
+        let snap = clipboard_viewer.core.take(true)
+        assert snap.error == "" && snap.main == 0u64 && snap.entries.len() == 0u64
+    }
+}
+
+test "a damaged image is listed with the reason and no size" {
+    provide { ui.desktop.Host.Memory } {
+        put("image/png", "not a picture")
+        let snap = clipboard_viewer.core.take(true)
+        assert snap.main == 1u64
+        assert snap.entries[0u64].problem.len() > 0u64 && snap.entries[0u64].width == 0u32
+        assert clipboard_viewer.core.detail(snap.entries[0u64]) == "Image"
+    }
+}
+
+test "control, bidi and zero-width characters are shown, never obeyed" {
+    assert clipboard_viewer.core.shown("a\tb") == "a    b"
+    assert clipboard_viewer.core.shown("\n") == "␊"
+    let esc = std.text.from_utf8_lossy([27u8, 91u8, 0xe2u8, 0x80u8, 0xaeu8])
+    assert clipboard_viewer.core.shown(esc) == "␛[<U+202E>"
+    assert clipboard_viewer.core.shown_block("a\r\nb") == "a\nb\n"
+}
+
+test "lines break at CRLF and LF, wrap at the column, and stop at the limit" {
+    let lines = clipboard_viewer.core.layout("ab\r\ncdef\n", 3u64, 100u64)
+    assert lines.len() == 3u64
+    assert lines[0u64].start == 0u64 && lines[0u64].end == 2u64
+    assert lines[1u64].start == 4u64 && lines[1u64].end == 7u64
+    assert lines[2u64].start == 7u64 && lines[2u64].end == 8u64
+    let few = clipboard_viewer.core.layout("a\nb\nc\nd\ne", 0u64, 2u64)
+    assert few.len() == 2u64
+    assert clipboard_viewer.core.cut_short("a\nb\nc\nd\ne", few.view_of())
+}
+
+test "long lines wrap between words, and a word wider than the line is cut" {
+    let lines = clipboard_viewer.core.layout("one two three\nabcdefgh", 7u64, 100u64)
+    assert lines.len() == 4u64
+    assert lines[0u64].start == 0u64 && lines[0u64].end == 8u64
+    assert lines[1u64].start == 8u64 && lines[1u64].end == 13u64
+    assert lines[2u64].start == 14u64 && lines[2u64].end == 21u64
+    assert lines[3u64].start == 21u64 && lines[3u64].end == 22u64
+}
+
+test "hex rows carry offset, bytes and printable ASCII" {
+    let row = clipboard_viewer.core.hex_row([72u8, 105u8, 0u8], 0u64)
+    assert row.starts_with("00000000  48 69 00 ")
+    assert row.ends_with("|Hi.|")
+    assert clipboard_viewer.core.hex_rows(17u64) == 2u64
+}
+
+test "UTF-16, Latin-1 and CF_HTML are decoded without trusting offsets" {
+    assert clipboard_viewer.core.decode_text("CF_UNICODETEXT", [72u8, 0u8, 105u8, 0u8, 0u8, 0u8]) == "Hi"
+    assert clipboard_viewer.core.decode_text("STRING", [0xe9u8]) == "é"
+    assert clipboard_viewer.core.decode_text("text/plain", [0xfeu8, 0xffu8, 0u8, 65u8]) == "A"
+    let good = std.bytes.of_str("Version:0.9\r\nStartFragment:0051\r\nEndFragment:0055\r\n<b></b>")
+    assert clipboard_viewer.core.decode_html("HTML Format", good.view_of()) == "<b><"
+    let bad = "StartFragment:999999\r\nEndFragment:5\r\n"
+    assert clipboard_viewer.core.decode_html("HTML Format", std.bytes.of_str(bad).view_of()) == bad
+    assert clipboard_viewer.core.looks_textual(std.bytes.of_str("a\nb").view_of())
+    assert !clipboard_viewer.core.looks_textual([1u8, 2u8])
+}
+
+test "only file URIs become file paths" {
+    let paths = clipboard_viewer.core.uri_paths("file://host/tmp/a%23b\nfile:/x\nmailto:a@b\nfile://nopath\n")
+    assert paths.len() == 2u64 && paths[0u64] == "/tmp/a#b" && paths[1u64] == "/x"
+}
+
+test "a Windows bitmap is wrapped as BMP, and nonsense is refused" {
+    let dib: Vec<u8> = Vec.new()
+    let head: [u8; 40] = [40u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 24u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..40u64 { dib.push(head[i]) }
+    for i in 0..4u64 { dib.push(if i < 3u64 { 200u8 } else { 0u8 }) }
+    let wrapped = clipboard_viewer.core.dib_to_bmp(dib.view_of())
+    assert wrapped is .Some(bmp) && bmp.len() == 58u64
+    if wrapped is .Some(bmp) {
+        assert clipboard_viewer.core.image_size(bmp.view_of()) is .Some(size) && size.0 == 1u32 && size.1 == 1u32
+    }
+    assert clipboard_viewer.core.dib_to_bmp([1u8, 2u8, 3u8]) is .None
+}
+
+test "the preview fits inside its pane and is never enlarged" {
+    let small = clipboard_viewer.core.fit(10.0, 5.0, 100.0, 100.0)
+    assert small.0 == 10.0 && small.1 == 5.0
+    let wide = clipboard_viewer.core.fit(400.0, 100.0, 200.0, 200.0)
+    assert wide.0 == 200.0 && wide.1 == 50.0
+}
+
+priv fn text_of(data: str) -> clipboard_viewer.core.Entry {
+    clipboard_viewer.core.Entry {
+        kind: .Text, name: "UnicodeText", native: "UTF8_STRING", data: std.bytes.of_str(data), text: data.clone(),
+        chars: data.len(), width: 0u32, height: 0u32, truncated: false, problem: "",
+    }
+}
+
+test "a save that runs out of space keeps the old file and leaves no partial one" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/old", std.bytes.of_str("keep me"))?
+        let big = std.text.repeat("x", 4096u64)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 100u64 })
+        assert clipboard_viewer.core.save(text_of(big), "/d/old", true) is .Failed
+        assert std.sys.Fs.read_text("/d/old")? == "keep me"
+        assert clipboard_viewer.core.save(text_of(big), "/d/new", false) is .Failed
+        assert !std.sys.Fs.exists("/d/new")?
+        assert std.sys.Fs.list("/d")?.len() == 1u64
+    }
+}
