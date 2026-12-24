@@ -1,0 +1,338 @@
+/// The event loop: the main window, and one cover over each display while a region is picked.
+namespace capture.window
+
+/// The compositor needs a moment to take the hidden window off the picture.
+priv const HIDE_WAIT_NS: i64 = 250_000_000i64
+/// A copy is sent again when the window regains focus within this time after a capture: on
+/// Wayland only the focused window can own the clipboard.
+priv const RECOPY_NS: u64 = 3_000_000_000u64
+/// The preview is at most this large.
+priv const PREVIEW_SIDE: u64 = 1400u64
+priv const COVER_FAILED: str = "Could not cover every display."
+
+@derive(Copy, Eq)
+priv enum Win { Main, Cover { index: u32 } }
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Idle,
+    /// The main window is being hidden so that it is not in the picture.
+    Hiding,
+    Picking,
+}
+
+priv struct Runtime {
+    state: State = State {},
+    state_file: str = "",
+    /// Options changed while picking may be written back. A file that could not be read is only
+    /// replaced after the person changed an option in the window.
+    keep: bool = true,
+    /// `--region`: only the covers, no main window.
+    region_only: bool = false,
+    stage: Stage = .Idle,
+    session: capture.core.Session = capture.core.Session {},
+    textures: Vec<Textures> = Vec.new(),
+    recopy: Option<u64> = .None,
+    /// The main window was without the keyboard since the capture started, so its focus is current.
+    lost_focus: bool = false,
+    outcome: capture.core.Captured = .Failed { code: "cancelled", message: "Capture cancelled." },
+}
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let rt = Runtime { state_file: capture.core.state_path() }
+    match move capture.core.load_saved(rt.state_file) {
+        .Ok(saved) => rt.state.saved = move saved
+        .Err(reason) => {
+            rt.keep = false
+            set_status(mut rt.state, "Saved options cannot be read ($reason). Changing an option replaces them.", true)
+        }
+    }
+    event_loop(mut rt)
+}
+
+/// One capture without the main window. `saved` comes back with what was changed on the way.
+pub fn run_region(mut saved: capture.core.Saved) -> capture.core.Captured needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let rt = Runtime { region_only: true }
+    rt.state.saved = saved.clone()
+    if begin_capture(mut rt) is .Some((code, message)) { return .Failed { code, message } }
+    let _ = event_loop(mut rt)
+    saved = rt.state.saved.clone()
+    rt.outcome
+}
+
+/// Reads the screen and starts picking, or says why it cannot.
+priv fn begin_capture(mut rt: Runtime) -> Option<(str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost } {
+    match move capture.core.read_desktop() {
+        .Failed { code, message } => .Some((code, message))
+        .Ok { desktop } => {
+            let targets = capture.core.read_targets(desktop)
+            let blank: Vec<Textures> = Vec.new()
+            for _ in 0..desktop.shots.len() { blank.push(Textures {}) }
+            rt.textures = move blank
+            rt.session = capture.core.begin(move desktop, move targets, capture.core.options_of(rt.state.saved))
+            capture.core.set_shape(mut rt.session, capture.core.shape_from_name(rt.state.saved.shape) ?? .Rectangle)
+            rt.stage = .Picking
+            .None
+        }
+    }
+}
+
+/// Takes the covers down and delivers the picture.
+priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    let s = std.mem.replace<capture.core.Session>(mut rt.session, capture.core.Session {})
+    rt.stage = .Idle
+    rt.textures = Vec.new()
+    let kept = rt.state.saved.clone()
+    capture.core.keep_options(mut kept, s.opts, s.shape)
+    rt.state.saved = move kept
+    let done: Option<capture.core.Cut> = if s.outcome is .Done { capture.core.cut(s.desktop, s.regions.view_of()) } else { .None }
+    let .Some(c) = move done else {
+        rt.outcome = .Failed { code: "cancelled", message: "Capture cancelled." }
+        set_status(mut rt.state, "Capture cancelled.", false)
+        return
+    }
+    if rt.region_only {
+        rt.outcome = .Ok { cut: move c }
+        return
+    }
+    let .Some(p) = capture.core.picture_of(c, PREVIEW_SIDE) else {
+        set_status(mut rt.state, "The picture could not be made into a PNG file.", true)
+        return
+    }
+    rt.state.path = ""
+    let said = "Captured ${p.w} x ${p.h}"
+    rt.state.last = .Some(move p)
+    rt.state.preview_old = true
+    let failed = ""
+    if rt.state.saved.copy {
+        let problem = copy_last(rt.state)
+        if problem == "" {
+            said.push(", copied")
+            rt.recopy = .Some(std.sys.Clock.now() + RECOPY_NS)
+        } else { failed = problem }
+    }
+    if rt.state.saved.save {
+        let problem = save_last(mut rt.state)
+        if problem == "" { said.push(", saved as ${rt.state.path}") } else { failed = problem }
+    }
+    if failed == "" { set_status(mut rt.state, "$said.", false) } else { set_status(mut rt.state, "$said. $failed", true) }
+}
+
+/// Empty when it worked, else what went wrong.
+priv fn copy_last(s: State) -> str needs { ui.desktop.Host } {
+    let .Some(p) = s.last else { return "There is no capture to copy." }
+    match (try ui.desktop.clipboard_write_png(p.png.view_of())) {
+        .Ok(_) => ""
+        .Err(_) => "The picture could not be copied."
+    }
+}
+
+priv fn save_last(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = capture.core.default_file()
+    let problem = match s.last {
+        .Some(p) => match (try capture.core.write_file(path, p.png.view_of())) {
+            .Ok(_) => ""
+            .Err(e) => "The file could not be saved: ${e.kind}."
+        }
+        .None => "There is no capture to save."
+    }
+    if problem == "" { s.path = path }
+    problem
+}
+
+priv fn store_options(mut rt: Runtime) needs { std.sys.Fs } {
+    if (try capture.core.store_saved(rt.state_file, rt.state.saved)) is .Err(e) {
+        set_status(mut rt.state, "The options could not be saved: ${e.kind}.", true)
+    }
+}
+
+priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
+    for i in 0..count {
+        if !r.is_open(.Cover { index: i.to_u32() }) { return false }
+    }
+    true
+}
+
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        if rt.stage is .Picking && !(rt.session.outcome is .Running) {
+            let before = rt.state.saved.clone()
+            end_capture(mut rt)
+            if rt.keep && !rt.region_only && rt.state.saved != before { store_options(mut rt) }
+        }
+        if rt.region_only && !(rt.stage is .Picking) { return 0u8 }
+        clean = false
+        r.sh.clear()
+        declare_windows(rt, mut r.sh)
+        r.reconcile_windows()
+        if !opened && !rt.region_only {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("capture: cannot open a window")
+                return 1u8
+            }
+            opened = true
+        }
+        if rt.stage is .Hiding {
+            std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
+            rt.stage = .Idle
+            if begin_capture(mut rt) is .Some((code, message)) { set_status(mut rt.state, message, code != "cancelled") }
+            clean = true
+            continue
+        }
+        if rt.stage is .Picking && !covers_open(r, rt.session.desktop.shots.len()) {
+            // One display left uncovered would look like a frozen screen: give all of them back.
+            rt.session = capture.core.Session {}
+            rt.stage = .Idle
+            rt.outcome = .Failed { code: "screen-unavailable", message: COVER_FAILED }
+            set_status(mut rt.state, COVER_FAILED, true)
+            clean = true
+            continue
+        }
+        if r.window(.Main) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+            rt.state.w = info.w
+            rt.state.h = info.h
+            if !info.focused { rt.lost_focus = true }
+            if rt.recopy is .Some(until) {
+                let late = std.sys.Clock.now() > until
+                let back = info.focused && rt.stage is .Idle && (rt.lost_focus || late)
+                if back { let _ = copy_last(rt.state) }
+                if back || late { rt.recopy = .None }
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        match lw.id {
+                            .Main => {
+                                sync_preview(mut rt.state, lw.sh.host_handle())
+                                draw_window(rt.state, mut lw.session.scene.draft)
+                            }
+                            .Cover { index } => {
+                                let i = index.to_u64()
+                                if i < rt.textures.len() {
+                                    sync_textures(rt.session, mut rt.textures[i], i, lw.sh.host_handle())
+                                    draw_cover(rt.session, rt.textures[i], i, mut lw.session.scene.draft)
+                                }
+                            }
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut rt, move msg)
+                    if !(rt.stage is .Idle) || rt.recopy is .Some(_) || rt.region_only { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(rt, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
+    if !rt.region_only {
+        sh.window_with(.Main, "ShareX - Capture", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H },
+                min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }),
+                visible: rt.stage is .Idle,
+            },
+            theme: blood_sheet.host_theme(.Dark),
+            capacity: 2048u64,
+        })
+        sh.on_change(|info| .Resize { w: info.w, h: info.h })
+    }
+    if !(rt.stage is .Picking) { return }
+    for i in 0..rt.session.desktop.shots.len() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "Capture a region", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } },
+            theme: blood_sheet.host_theme(.Dark),
+            capacity: 1024u64,
+            cover: .Some(index),
+        })
+        sh.on_close(.Cap { msg: .Cancel })
+    }
+}
+
+priv fn sync_preview(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || !s.preview_old { return }
+    if s.last is .Some(p) {
+        s.preview = ui.ImageId { raw: ui.WindowHost.image(handle, s.preview.raw.to_u64(), p.small.view_of(), p.small_w, p.small_h).to_u32() }
+    }
+    s.preview_old = false
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    match move msg {
+        .Resize { w, h } => {
+            rt.state.w = w
+            rt.state.h = h
+        }
+        .Capture => {
+            if rt.stage is .Idle {
+                rt.stage = .Hiding
+                rt.recopy = .None
+                rt.lost_focus = false
+            }
+        }
+        .Cap { msg: input } => {
+            if !(rt.stage is .Picking) || !(rt.session.outcome is .Running) { return }
+            apply_capture(mut rt.session, input)
+        }
+        .Flip { which } => {
+            flip(mut rt.state.saved, which)
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .Shape { shape } => {
+            rt.state.saved.shape = capture.core.shape_name(shape)
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .CopyLast => {
+            let problem = copy_last(rt.state)
+            set_status(mut rt.state, if problem == "" { "Copied." } else { problem.clone() }, problem != "")
+        }
+        .SaveLast => {
+            let problem = save_last(mut rt.state)
+            let said = if problem == "" { "Saved as ${rt.state.path}." } else { problem.clone() }
+            set_status(mut rt.state, said, problem != "")
+        }
+    }
+}

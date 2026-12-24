@@ -1,0 +1,379 @@
+/// The rules of a region: rectangles that include both corner pixels, squares, the eight resize
+/// handles, shapes, what is left to dim and the magnifier's wheel steps. Pure.
+///
+/// Port of ShareX Canary `sharex-nsh-region/src/selection.rs`. One rule is wider here: a selection
+/// may leave its display, so it stays inside `limits`, which can start below zero.
+namespace capture.core
+
+/// `RegionCaptureOptions.MinimumSize`.
+pub const MINIMUM_SIZE: f64 = 5.0
+/// How far the pointer moves from a press on a window before a new region is drawn instead.
+pub const PENDING_HOVER_DISTANCE: f64 = 4.0
+pub const MAGNIFIER_SIZE_MIN: i64 = 50i64
+pub const MAGNIFIER_SIZE_MAX: i64 = 500i64
+pub const MAGNIFIER_COUNT_MIN: i64 = 3i64
+pub const MAGNIFIER_COUNT_MAX: i64 = 35i64
+/// A magnified pixel is never drawn smaller than this many screen pixels.
+priv const MAGNIFIER_CELL_MIN: f64 = 3.0
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+}
+
+/// Whole pixels: the right and bottom edges are outside.
+@derive(Copy, Eq, Show)
+pub struct PixelRect {
+    pub x: i64 = 0i64,
+    pub y: i64 = 0i64,
+    pub w: i64 = 0i64,
+    pub h: i64 = 0i64,
+}
+
+pub fn pt(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+pub fn Rect.right(me: Rect) -> f64 { me.x + me.w }
+
+pub fn Rect.bottom(me: Rect) -> f64 { me.y + me.h }
+
+pub fn Rect.center(me: Rect) -> Point { pt(me.x + me.w / 2.0, me.y + me.h / 2.0) }
+
+pub fn Rect.is_valid(me: Rect) -> bool { me.w > 0.0 && me.h > 0.0 }
+
+/// Right and bottom edges included, as in ShareX.
+pub fn Rect.contains(me: Rect, p: Point) -> bool {
+    p.x >= me.x && p.x <= me.right() && p.y >= me.y && p.y <= me.bottom()
+}
+
+/// Empty when the two do not overlap.
+pub fn Rect.intersect(me: Rect, other: Rect) -> Rect {
+    let l = std.num.max<f64>(me.x, other.x)
+    let t = std.num.max<f64>(me.y, other.y)
+    let r = std.num.min<f64>(me.right(), other.right())
+    let b = std.num.min<f64>(me.bottom(), other.bottom())
+    if r > l && b > t { rect(l, t, r - l, b - t) } else { Rect {} }
+}
+
+pub fn Rect.union(me: Rect, other: Rect) -> Rect {
+    let l = std.num.min<f64>(me.x, other.x)
+    let t = std.num.min<f64>(me.y, other.y)
+    rect(l, t, std.num.max<f64>(me.right(), other.right()) - l, std.num.max<f64>(me.bottom(), other.bottom()) - t)
+}
+
+pub fn Rect.offset(me: Rect, dx: f64, dy: f64) -> Rect { rect(me.x + dx, me.y + dy, me.w, me.h) }
+
+pub fn clamp(v: f64, low: f64, high: f64) -> f64 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+/// The whole pixels the rectangle covers inside `limits`: at least one.
+pub fn Rect.to_pixels(me: Rect, limits: Rect) -> PixelRect {
+    let left = clamp(std.f64.floor(me.x), limits.x, limits.right() - 1.0)
+    let top = clamp(std.f64.floor(me.y), limits.y, limits.bottom() - 1.0)
+    let right = clamp(std.f64.ceil(me.right()), left + 1.0, limits.right())
+    let bottom = clamp(std.f64.ceil(me.bottom()), top + 1.0, limits.bottom())
+    PixelRect { x: left.to_i64(), y: top.to_i64(), w: (right - left).to_i64(), h: (bottom - top).to_i64() }
+}
+
+priv fn pixel(v: f64, low: f64, size: f64) -> f64 {
+    clamp(std.f64.round(v), low, low + std.num.max<f64>(0.0, size - 1.0))
+}
+
+/// Both corner pixels belong to the result: from the first to the last pixel of a 1920x1080
+/// display is 1920x1080.
+pub fn pixel_rect(first: Point, second: Point, limits: Rect) -> Rect {
+    let fx = pixel(first.x, limits.x, limits.w)
+    let fy = pixel(first.y, limits.y, limits.h)
+    let sx = pixel(second.x, limits.x, limits.w)
+    let sy = pixel(second.y, limits.y, limits.h)
+    rect(std.num.min<f64>(fx, sx), std.num.min<f64>(fy, sy), std.f64.abs(sx - fx) + 1.0, std.f64.abs(sy - fy) + 1.0)
+}
+
+/// With `square`, the largest square towards the pointer that stays inside `limits`.
+pub fn selection_rect(first: Point, second: Point, limits: Rect, square: bool) -> Rect {
+    if !square { return pixel_rect(first, second, limits) }
+    let dx = second.x - first.x
+    let dy = second.y - first.y
+    let room_x = if dx < 0.0 { first.x - limits.x } else { limits.right() - 1.0 - first.x }
+    let room_y = if dy < 0.0 { first.y - limits.y } else { limits.bottom() - 1.0 - first.y }
+    let wanted = std.num.max<f64>(std.f64.abs(dx), std.f64.abs(dy))
+    let side = std.num.max<f64>(0.0, std.num.min<f64>(wanted, std.num.min<f64>(room_x, room_y)))
+    let to = pt(first.x + if dx < 0.0 { 0.0 - side } else { side }, first.y + if dy < 0.0 { 0.0 - side } else { side })
+    pixel_rect(first, to, limits)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Rectangle, Ellipse, Freehand }
+
+pub fn next_shape(s: Shape) -> Shape {
+    match s {
+        .Rectangle => .Ellipse
+        .Ellipse => .Freehand
+        .Freehand => .Rectangle
+    }
+}
+
+/// A selected region in the pixels of display `home`, which it may leave. An ellipse is inscribed
+/// in `bounds`; a freehand region is the polygon through `points`.
+pub struct Region {
+    pub home: u64 = 0u64,
+    pub shape: Shape = .Rectangle,
+    pub bounds: Rect = Rect {},
+    pub points: Vec<Point> = Vec.new(),
+}
+
+pub fn freehand(home: u64, points: Vec<Point>) -> Region {
+    Region { home, shape: .Freehand, bounds: bounds_of(points.view_of()), points: points.clone() }
+}
+
+pub fn bounds_of(points: [Point]) -> Rect {
+    if points.len() == 0u64 { return Rect {} }
+    let l = points[0u64].x
+    let t = points[0u64].y
+    let r = l
+    let b = t
+    for p in points {
+        l = std.num.min<f64>(l, p.x)
+        t = std.num.min<f64>(t, p.y)
+        r = std.num.max<f64>(r, p.x)
+        b = std.num.max<f64>(b, p.y)
+    }
+    rect(l, t, r - l, b - t)
+}
+
+/// At least the minimum size, and a freehand region needs three points.
+pub fn Region.is_valid_selection(me: Region) -> bool {
+    me.bounds.w >= MINIMUM_SIZE && me.bounds.h >= MINIMUM_SIZE && (!(me.shape is .Freehand) || me.points.len() >= 3u64)
+}
+
+pub fn Region.contains(me: Region, p: Point) -> bool {
+    if !me.bounds.contains(p) { return false }
+    match me.shape {
+        .Rectangle => true
+        .Ellipse => {
+            let c = me.bounds.center()
+            let dx = (p.x - c.x) / (me.bounds.w / 2.0)
+            let dy = (p.y - c.y) / (me.bounds.h / 2.0)
+            dx * dx + dy * dy <= 1.0
+        }
+        .Freehand => polygon_contains(me.points.view_of(), p)
+    }
+}
+
+/// Moved by the offset, points included.
+pub fn Region.moved(me: Region, dx: f64, dy: f64) -> Region {
+    let points: Vec<Point> = Vec.with_capacity(me.points.len())
+    for p in me.points { points.push(pt(p.x + dx, p.y + dy)) }
+    Region { home: me.home, shape: me.shape, bounds: me.bounds.offset(dx, dy), points }
+}
+
+/// Stretched into `bounds`, points included.
+pub fn Region.fitted(me: Region, bounds: Rect) -> Region {
+    let sx = if me.bounds.w > 0.0 { bounds.w / me.bounds.w } else { 1.0 }
+    let sy = if me.bounds.h > 0.0 { bounds.h / me.bounds.h } else { 1.0 }
+    let points: Vec<Point> = Vec.with_capacity(me.points.len())
+    for p in me.points {
+        points.push(pt(bounds.x + (p.x - me.bounds.x) * sx, bounds.y + (p.y - me.bounds.y) * sy))
+    }
+    Region { home: me.home, shape: me.shape, bounds, points }
+}
+
+/// Even-odd rule, matching the outline's fill and the cut picture.
+priv fn polygon_contains(points: [Point], p: Point) -> bool {
+    if points.len() < 3u64 { return false }
+    let inside = false
+    let j = points.len() - 1u64
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[j]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+@derive(Copy, Eq, Show)
+pub enum Handle { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left }
+
+pub fn handle_at(i: u64) -> Handle {
+    match i {
+        0u64 => .TopLeft
+        1u64 => .Top
+        2u64 => .TopRight
+        3u64 => .Right
+        4u64 => .BottomRight
+        5u64 => .Bottom
+        6u64 => .BottomLeft
+        _ => .Left
+    }
+}
+
+pub const HANDLE_COUNT: u64 = 8u64
+
+/// Which way the handle pulls: -1, 0 or 1 on each axis.
+pub fn Handle.direction(me: Handle) -> (i64, i64) {
+    match me {
+        .TopLeft => (-1i64, -1i64)
+        .Top => (0i64, -1i64)
+        .TopRight => (1i64, -1i64)
+        .Right => (1i64, 0i64)
+        .BottomRight => (1i64, 1i64)
+        .Bottom => (0i64, 1i64)
+        .BottomLeft => (-1i64, 1i64)
+        .Left => (-1i64, 0i64)
+    }
+}
+
+pub fn Handle.position(me: Handle, r: Rect) -> Point {
+    let (dx, dy) = me.direction()
+    let c = r.center()
+    pt(if dx < 0i64 { r.x } else if dx > 0i64 { r.right() } else { c.x }, if dy < 0i64 { r.y } else if dy > 0i64 { r.bottom() } else { c.y })
+}
+
+/// Pulls the handle by `(dx, dy)`. The opposite edge stays put and one pixel is the least.
+pub fn Handle.resize(me: Handle, r: Rect, dx: f64, dy: f64) -> Rect {
+    let (h, v) = me.direction()
+    let out = r
+    if h > 0i64 {
+        out.w = std.num.max<f64>(1.0, r.w + dx)
+    } else if h < 0i64 {
+        let change = std.num.min<f64>(r.w - 1.0, dx)
+        out.x = r.x + change
+        out.w = r.w - change
+    }
+    if v > 0i64 {
+        out.h = std.num.max<f64>(1.0, r.h + dy)
+    } else if v < 0i64 {
+        let change = std.num.min<f64>(r.h - 1.0, dy)
+        out.y = r.y + change
+        out.h = r.h - change
+    }
+    out
+}
+
+/// The part of `surface` that none of `covered` overlap, as rectangles that never overlap, so
+/// nothing is dimmed twice.
+pub fn uncovered_rects(surface: Rect, covered: [Rect]) -> Vec<Rect> {
+    let cuts: Vec<Rect> = Vec.new()
+    for c in covered {
+        let cut = c.intersect(surface)
+        if cut.is_valid() { cuts.push(cut) }
+    }
+    if cuts.len() == 0u64 { return [surface] }
+    let columns: Vec<f64> = [surface.x, surface.right()]
+    for c in cuts {
+        columns.push(c.x)
+        columns.push(c.right())
+    }
+    sort_numbers(mut columns)
+    let out: Vec<Rect> = Vec.new()
+    for i in 1..columns.len() {
+        let left = columns[i - 1u64]
+        let right = columns[i]
+        if right <= left { continue }
+        let spans: Vec<(f64, f64)> = Vec.new()
+        for c in cuts {
+            if c.x <= left && c.right() >= right { spans.push((c.y, c.bottom())) }
+        }
+        sort_spans(mut spans)
+        let y = surface.y
+        for (top, bottom) in spans {
+            if top > y { out.push(rect(left, y, right - left, top - y)) }
+            y = std.num.max<f64>(y, bottom)
+        }
+        if surface.bottom() > y { out.push(rect(left, y, right - left, surface.bottom() - y)) }
+    }
+    out
+}
+
+/// Insertion sort: the lists here are short.
+pub fn sort_numbers(mut xs: Vec<f64>) {
+    for i in 1..xs.len() {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > v {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+    }
+}
+
+priv fn sort_spans(mut xs: Vec<(f64, f64)>) {
+    for i in 1..xs.len() {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].0 > v.0 {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+    }
+}
+
+priv fn clamp_i64(v: i64, low: i64, high: i64) -> i64 {
+    std.num.max<i64>(low, std.num.min<i64>(v, high))
+}
+
+/// Odd, within the limits, and at least three screen pixels for each magnified one.
+pub fn normalize_magnifier_count(requested: i64, size: i64, scale: f64) -> i64 {
+    let side = clamp_i64(size, MAGNIFIER_SIZE_MIN, MAGNIFIER_SIZE_MAX).to_f64()
+    let room = std.f64.floor(side * std.num.max<f64>(1.0, scale) / MAGNIFIER_CELL_MIN).to_i64()
+    let most = clamp_i64(room, MAGNIFIER_COUNT_MIN, MAGNIFIER_COUNT_MAX)
+    if most % 2i64 == 0i64 { most -= 1i64 }
+    let count = clamp_i64(requested, MAGNIFIER_COUNT_MIN, most)
+    if count % 2i64 == 0i64 { count = if count < most { count + 1i64 } else { count - 1i64 } }
+    count
+}
+
+@derive(Copy, Eq, Show)
+pub enum MagnifierChange {
+    Set { size: i64, count: i64 },
+    /// Shrinking past the smallest size hides the magnifier for this capture.
+    Hide,
+    Unchanged,
+}
+
+/// Grows or shrinks the magnifier around more or fewer pixels, each as large as before.
+pub fn resize_magnifier(size: i64, count: i64, grow: bool) -> MagnifierChange {
+    let now = clamp_i64(size, MAGNIFIER_SIZE_MIN, MAGNIFIER_SIZE_MAX)
+    let cells = std.num.max<i64>(1i64, count)
+    let next_cells = cells + if grow { 2i64 } else { -2i64 }
+    let next = std.f64.round(now.to_f64() / cells.to_f64() * next_cells.to_f64()).to_i64()
+    if next < MAGNIFIER_SIZE_MIN && now == MAGNIFIER_SIZE_MIN { return .Hide }
+    next = clamp_i64(next, MAGNIFIER_SIZE_MIN, MAGNIFIER_SIZE_MAX)
+    if next == now { return .Unchanged }
+    .Set { size: next, count: clamp_i64(next_cells, MAGNIFIER_COUNT_MIN, MAGNIFIER_COUNT_MAX) }
+}
+
+/// Keeps the magnifier's size and shows fewer (zoom in) or more pixels.
+pub fn zoom_magnifier(size: i64, count: i64, zoom_in: bool, scale: f64) -> i64 {
+    let now = normalize_magnifier_count(count, size, scale)
+    normalize_magnifier_count(now + if zoom_in { -2i64 } else { 2i64 }, size, scale)
+}
+
+/// The arrow keys on a selection: they move it, and with `resize` they pull its bottom right
+/// corner. It stays inside `limits` and at least one pixel.
+pub fn key_rect(r: Rect, dx: f64, dy: f64, resize: bool, limits: Rect) -> Rect {
+    if resize {
+        let l = clamp(r.x, limits.x, limits.right() - 1.0)
+        let t = clamp(r.y, limits.y, limits.bottom() - 1.0)
+        let right = clamp(r.x + std.num.max<f64>(1.0, r.w + dx), l + 1.0, limits.right())
+        let bottom = clamp(r.y + std.num.max<f64>(1.0, r.h + dy), t + 1.0, limits.bottom())
+        return rect(l, t, right - l, bottom - t)
+    }
+    let w = std.num.min<f64>(r.w, limits.w)
+    let h = std.num.min<f64>(r.h, limits.h)
+    rect(clamp(r.x + dx, limits.x, limits.right() - w), clamp(r.y + dy, limits.y, limits.bottom() - h), w, h)
+}

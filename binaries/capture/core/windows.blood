@@ -1,0 +1,145 @@
+/// The windows a click can take: where they are, front to back.
+///
+/// Hyprland tells which windows are open through its local control socket. On other desktops the
+/// list is empty and a click takes the whole display.
+namespace capture.core
+
+/// One window in the pixels of its display.
+pub struct Target {
+    pub home: u64 = 0u64,
+    pub bounds: Rect = Rect {},
+    pub title: str = "",
+}
+
+@derive(std.Json)
+pub struct HyprSpace {
+    pub id: i64 = 0i64,
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct HyprMonitor {
+    pub id: i64 = 0i64,
+    pub name: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    @std.Json(rename: "activeWorkspace")
+    pub active: HyprSpace = HyprSpace {},
+    @std.Json(rename: "specialWorkspace")
+    pub special: HyprSpace = HyprSpace {},
+}
+
+@derive(std.Json)
+pub struct HyprClient {
+    pub mapped: bool = false,
+    pub hidden: bool = false,
+    pub at: Vec<f64> = Vec.new(),
+    pub size: Vec<f64> = Vec.new(),
+    pub workspace: HyprSpace = HyprSpace {},
+    pub floating: bool = false,
+    pub pinned: bool = false,
+    pub monitor: i64 = 0i64,
+    pub title: str = "",
+    @std.Json(rename: "focusHistoryID")
+    pub focus: i64 = 0i64,
+}
+
+priv fn same_space(a: HyprSpace, b: HyprSpace) -> bool {
+    if a.id != 0i64 && b.id != 0i64 { return a.id == b.id }
+    a.name.len() > 0u64 && a.name == b.name
+}
+
+/// The windows on show, front to back: pinned, then floating, then the last used first. Each is cut
+/// to its display.
+pub fn targets_from(desk: Desktop, monitors_json: str, clients_json: str) -> Vec<Target> {
+    let none: Vec<Target> = Vec.new()
+    let monitors = try { std.json.decode<Vec<HyprMonitor>>(monitors_json)? } catch { std.json.Bad { .. } => return none }
+    let clients = try { std.json.decode<Vec<HyprClient>>(clients_json)? } catch { std.json.Bad { .. } => return none }
+    let found: Vec<(i64, Target)> = Vec.new()
+    for c in clients {
+        if !c.mapped || c.hidden || c.at.len() < 2u64 || c.size.len() < 2u64 || !(c.size[0u64] > 0.0) || !(c.size[1u64] > 0.0) { continue }
+        for m in monitors {
+            if m.id != c.monitor { continue }
+            if !c.pinned && !same_space(c.workspace, m.active) && !same_space(c.workspace, m.special) { break }
+            let .Some(home) = shot_of(desk, m) else { break }
+            let shot = desk.shots[home]
+            // Each edge goes to its nearest pixel, so windows side by side never overlap.
+            let a = shot.from_desk(pt(c.at[0u64], c.at[1u64]))
+            let b = shot.from_desk(pt(c.at[0u64] + c.size[0u64], c.at[1u64] + c.size[1u64]))
+            let l = std.f64.round(a.x)
+            let t = std.f64.round(a.y)
+            let bounds = rect(l, t, std.f64.round(b.x) - l, std.f64.round(b.y) - t).intersect(shot.area())
+            if !bounds.is_valid() { break }
+            let layer = if c.pinned { 0i64 } else if c.floating || same_space(c.workspace, m.special) { 1i64 } else { 2i64 }
+            // A window that never had the focus has a negative number and comes last.
+            let order = if c.focus < 0i64 { 999_999i64 } else { std.num.min<i64>(999_999i64, c.focus) }
+            let rank = layer * 1_000_000i64 + order
+            found.push((rank, Target { home, bounds, title: c.title.clone() }))
+            break
+        }
+    }
+    found.sort_by_key(|f| f.0)
+    let out: Vec<Target> = Vec.with_capacity(found.len())
+    for (_, t) in move found { out.push(t) }
+    out
+}
+
+priv fn shot_of(desk: Desktop, m: HyprMonitor) -> Option<u64> {
+    for i in 0..desk.shots.len() { if desk.shots[i].name.len() > 0u64 && desk.shots[i].name == m.name { return .Some(i) } }
+    for i in 0..desk.shots.len() { if desk.shots[i].origin_x.to_f64() == m.x && desk.shots[i].origin_y.to_f64() == m.y { return .Some(i) } }
+    .None
+}
+
+/// The window in front at pixel `p` of display `home`.
+pub fn target_at(targets: [Target], home: u64, p: Point) -> Option<u64> {
+    for i in 0..targets.len() {
+        let b = targets[i].bounds
+        if targets[i].home == home && p.x >= b.x && p.y >= b.y && p.x < b.right() && p.y < b.bottom() { return .Some(i) }
+    }
+    .None
+}
+
+/// Asks the desktop for its windows. Empty when it cannot tell.
+pub fn read_targets(desk: Desktop) -> Vec<Target> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let none: Vec<Target> = Vec.new()
+    if !std.os.linux() { return none }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if !dir.starts_with("/") || signature.len() == 0u64 || signature == ".." || signature.contains("/") { return none }
+    let path = "$dir/hypr/$signature/.socket.sock"
+    let monitors = ask(path, "j/monitors") ?? ""
+    let clients = ask(path, "j/clients") ?? ""
+    targets_from(desk, monitors, clients)
+}
+
+priv const ASK_NS: u64 = 100_000_000u64
+priv const REPLY_MAX: u64 = 8_388_608u64
+
+/// One question and its answer, within a tenth of a second.
+priv fn ask(path: str, question: str) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let until = std.sys.Clock.now() + ASK_NS
+    try { std.os.send_all(fd, std.bytes.of_str(question).view_of())? } catch { std.os.Errno { .. } => return .None }
+    let reply = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0u8; 4096]
+    loop {
+        match (try std.os.recv(fd, mut part)) {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                reply.push_bytes(part[0..n])
+                if reply.len() > REPLY_MAX { return .None }
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => {}
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let now = std.sys.Clock.now()
+                if now >= until { return .None }
+                let left = ((until - now) / 1_000_000u64 + 1u64).to_i32()
+                let batch: std.os.PollBatch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+                let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), left)
+            }
+            .Err(_) => return .None
+        }
+    }
+    .Some(std.text.from_utf8_lossy(reply.view_of()))
+}

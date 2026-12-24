@@ -1,0 +1,153 @@
+/// The frozen desktop: one picture for each display and the way between the pixels of a display and
+/// the points of the desktop they lie on.
+///
+/// `read_desktop()` is the only place that reads the screen. Everything else works on the pictures.
+namespace capture.core
+
+/// One frozen display (RGBA rows from the top left).
+pub struct Shot {
+    pub name: str = "",
+    pub origin_x: i32 = 0i32,
+    pub origin_y: i32 = 0i32,
+    pub width_pt: f64 = 0.0,
+    pub height_pt: f64 = 0.0,
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub rgba: Vec<u8> = Vec.new(),
+}
+
+pub struct Desktop {
+    pub shots: Vec<Shot> = Vec.new(),
+}
+
+pub enum ReadResult {
+    Ok { desktop: Desktop },
+    Failed { code: str, message: str },
+}
+
+/// Reads every display once. Display `i` is the one `WindowSpec.cover: .Some(i)` covers.
+pub fn read_desktop() -> ReadResult needs { ui.ScreenHost } {
+    match move ui.read_screen() {
+        .Ok { displays } => {
+            let shots: Vec<Shot> = Vec.with_capacity(displays.len())
+            for d in move displays {
+                let w = d.pixel_w.to_u64()
+                let h = d.pixel_h.to_u64()
+                if w == 0u64 || h == 0u64 || !(d.width_pt > 0.0) || !(d.height_pt > 0.0) || d.rgba.len() < w * h * 4u64 {
+                    return .Failed { code: "screen-unavailable", message: "Could not read the screen: the picture of display ${d.name} is not complete" }
+                }
+                shots.push(Shot { name: d.name, origin_x: d.origin_x, origin_y: d.origin_y, width_pt: d.width_pt, height_pt: d.height_pt, w, h, rgba: d.rgba })
+            }
+            if shots.len() == 0u64 { return .Failed { code: "screen-unavailable", message: "Could not read the screen: no display was found" } }
+            .Ok { desktop: Desktop { shots } }
+        }
+        .Cancelled => .Failed { code: "cancelled", message: "Capture cancelled." }
+        .Denied => .Failed { code: "denied", message: "The system refused to share the screen." }
+        .Unsupported => .Failed { code: "unsupported", message: "Capture cannot read the screen on this desktop." }
+        .Unavailable { reason } => .Failed { code: "screen-unavailable", message: "Could not read the screen: $reason" }
+    }
+}
+
+/// Pixels for each point, on each axis.
+pub fn Shot.scale_x(d: Shot) -> f64 { d.w.to_f64() / d.width_pt }
+
+pub fn Shot.scale_y(d: Shot) -> f64 { d.h.to_f64() / d.height_pt }
+
+/// The larger of the two axes, which only differ by rounding.
+pub fn Shot.scale(d: Shot) -> f64 { std.num.max<f64>(d.scale_x(), d.scale_y()) }
+
+/// The display's own pixels.
+pub fn Shot.area(d: Shot) -> Rect { rect(0.0, 0.0, d.w.to_f64(), d.h.to_f64()) }
+
+pub fn Shot.to_desk(d: Shot, p: Point) -> Point {
+    pt(d.origin_x.to_f64() + p.x / d.scale_x(), d.origin_y.to_f64() + p.y / d.scale_y())
+}
+
+pub fn Shot.from_desk(d: Shot, p: Point) -> Point {
+    pt((p.x - d.origin_x.to_f64()) * d.scale_x(), (p.y - d.origin_y.to_f64()) * d.scale_y())
+}
+
+pub fn Shot.rect_to_desk(d: Shot, r: Rect) -> Rect {
+    let a = d.to_desk(pt(r.x, r.y))
+    rect(a.x, a.y, r.w / d.scale_x(), r.h / d.scale_y())
+}
+
+pub fn Shot.rect_from_desk(d: Shot, r: Rect) -> Rect {
+    let a = d.from_desk(pt(r.x, r.y))
+    rect(a.x, a.y, r.w * d.scale_x(), r.h * d.scale_y())
+}
+
+pub fn Shot.desk_area(d: Shot) -> Rect { d.rect_to_desk(d.area()) }
+
+/// The sharpest display that shows desktop point `p`.
+pub fn Desktop.at(desk: Desktop, p: Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let sharpest = 0.0f64
+    for i in 0..desk.shots.len() {
+        let a = desk.shots[i].desk_area()
+        if p.x >= a.x && p.y >= a.y && p.x < a.right() && p.y < a.bottom() && desk.shots[i].scale() > sharpest {
+            best = .Some(i)
+            sharpest = desk.shots[i].scale()
+        }
+    }
+    best
+}
+
+/// `p` moved onto the nearest display when no display shows it.
+pub fn Desktop.nearest(desk: Desktop, p: Point) -> (u64, Point) {
+    if desk.at(p) is .Some(i) { return (i, p) }
+    let best = 0u64
+    let best_p = p
+    let least = std.f64.MAX
+    for i in 0..desk.shots.len() {
+        let d = desk.shots[i]
+        let a = d.desk_area()
+        // The middle of the outermost pixel, so the point is on the display.
+        let q = pt(clamp(p.x, a.x + 0.5 / d.scale_x(), a.right() - 0.5 / d.scale_x()), clamp(p.y, a.y + 0.5 / d.scale_y(), a.bottom() - 0.5 / d.scale_y()))
+        let far = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
+        if far < least {
+            least = far
+            best = i
+            best_p = q
+        }
+    }
+    (best, best_p)
+}
+
+/// Everything a selection that starts on display `home` can reach, in the pixels of `home`.
+pub fn Desktop.limits(desk: Desktop, home: u64) -> Rect {
+    if home >= desk.shots.len() { return Rect {} }
+    let out = desk.shots[home].area()
+    for i in 0..desk.shots.len() {
+        if i != home { out = out.union(desk.shots[home].rect_from_desk(desk.shots[i].desk_area())) }
+    }
+    let l = std.f64.floor(out.x + ROUND_SLACK)
+    let t = std.f64.floor(out.y + ROUND_SLACK)
+    rect(l, t, std.f64.ceil(out.right() - ROUND_SLACK) - l, std.f64.ceil(out.bottom() - ROUND_SLACK) - t)
+}
+
+/// Pointer positions come in fractions of a point, so an exact pixel edge can arrive a hair early.
+pub const ROUND_SLACK: f64 = 0.005
+
+/// The whole pixel of `home` under desktop point `p`.
+pub fn Desktop.pixel_under(desk: Desktop, home: u64, p: Point) -> Point {
+    let q = desk.shots[home].from_desk(p)
+    pt(std.f64.floor(q.x + ROUND_SLACK), std.f64.floor(q.y + ROUND_SLACK))
+}
+
+/// The color of pixel `(x, y)` of display `home`; past its edge, of the display that is there.
+pub fn Desktop.color(desk: Desktop, home: u64, x: i64, y: i64) -> Option<(u8, u8, u8)> {
+    if home >= desk.shots.len() { return .None }
+    if shot_color(desk.shots[home], x, y) is .Some(c) { return .Some(c) }
+    if desk.shots.len() == 1u64 { return .None }
+    let p = desk.shots[home].to_desk(pt(x.to_f64() + 0.5, y.to_f64() + 0.5))
+    let i = desk.at(p)?
+    let q = desk.pixel_under(i, p)
+    shot_color(desk.shots[i], q.x.to_i64(), q.y.to_i64())
+}
+
+pub fn shot_color(d: Shot, x: i64, y: i64) -> Option<(u8, u8, u8)> {
+    if x < 0i64 || y < 0i64 || x >= d.w.to_i64() || y >= d.h.to_i64() { return .None }
+    let at = (y.to_u64() * d.w + x.to_u64()) * 4u64
+    .Some((d.rgba[at], d.rgba[at + 1u64], d.rgba[at + 2u64]))
+}

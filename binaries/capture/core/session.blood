@@ -1,0 +1,397 @@
+/// One running region capture: what the pointer and the keys do to the selection. Pure, so tests
+/// drive it with a made-up desktop.
+///
+/// Positions come in as desktop points. A region is kept in the pixels of the display it started
+/// on, so its edges are always whole pixels there.
+namespace capture.core
+
+pub struct Options {
+    /// Releasing the mouse captures at once.
+    pub quick: bool = true,
+    /// Several regions in one picture. Enter captures.
+    pub multi: bool = false,
+    /// A click takes the window under the pointer.
+    pub snap: bool = true,
+    pub info: bool = true,
+    pub magnifier: bool = true,
+    pub square_magnifier: bool = false,
+    pub magnifier_size: i64 = 150i64,
+    pub magnifier_count: i64 = 15i64,
+    /// Lines across the magnifier through the middle pixel.
+    pub center_cross: bool = true,
+    /// Lines across the whole display through the crosshair.
+    pub screen_cross: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Grab {
+    None,
+    /// Pressed, but not yet moved far enough to draw.
+    Press,
+    Draw,
+    Move { index: u64 },
+    Resize { index: u64, handle: Handle },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Running, Cancelled, Done }
+
+pub struct Session {
+    pub desktop: Desktop = Desktop {},
+    pub targets: Vec<Target> = Vec.new(),
+    pub opts: Options = Options {},
+    pub shape: Shape = .Rectangle,
+    pub regions: Vec<Region> = Vec.new(),
+    /// The region with the handles.
+    pub active: Option<u64> = .None,
+    pub outcome: Outcome = .Running,
+    pub grab: Grab = .None,
+    /// The crosshair in desktop points, in the middle of a pixel.
+    pub at: Point = Point { x: 0.0, y: 0.0 },
+    pub square: bool = false,
+    /// The display the running drag started on, and the pixel there.
+    pub home: u64 = 0u64,
+    pub start: Point = Point { x: 0.0, y: 0.0 },
+    /// Every pixel a freehand drag went through.
+    pub trail: Vec<Point> = Vec.new(),
+    pub toolbar: bool = true,
+    pub magnifier_hidden: bool = false,
+    /// The region as it was before the running move or resize.
+    before: Region = Region {},
+    /// What the press was on, for a click.
+    pressed: Option<Region> = .None,
+    /// Where the pointer was last seen, so that a still pointer does not undo the arrow keys.
+    seen: Option<Point> = .None,
+}
+
+/// A press this close to a handle, in points, takes it.
+pub const HANDLE_REACH: f64 = 7.0
+/// A drag this long on both axes selects.
+priv const DRAG_MIN: f64 = 4.0
+/// A drag no longer than this on both axes is a click with an unsteady hand.
+priv const JITTER_MAX: f64 = 6.0
+
+pub fn begin(move desktop: Desktop, move targets: Vec<Target>, move opts: Options) -> Session {
+    let s = Session { desktop, targets, opts }
+    if s.desktop.shots.len() == 0u64 {
+        s.outcome = .Cancelled
+        return s
+    }
+    // Until the pointer moves, the crosshair waits in the middle of the first display.
+    let a = s.desktop.shots[0u64].area()
+    set_pixel(mut s, 0u64, pt(std.f64.floor(a.w / 2.0), std.f64.floor(a.h / 2.0)))
+    s
+}
+
+/// The display the crosshair is on.
+pub fn Session.display(s: Session) -> u64 { s.desktop.nearest(s.at).0 }
+
+/// The crosshair's pixel on display `home`.
+pub fn Session.pixel(s: Session, home: u64) -> Point { s.desktop.pixel_under(home, s.at) }
+
+pub fn Session.is_dragging(s: Session) -> bool { !(s.grab is .None) }
+
+priv fn is_quick(s: Session) -> bool { s.opts.quick && !s.opts.multi }
+
+priv fn set_pixel(mut s: Session, home: u64, p: Point) {
+    s.at = s.desktop.shots[home].to_desk(pt(p.x + 0.5, p.y + 0.5))
+}
+
+/// The region the running drag has drawn so far.
+pub fn Session.draft(s: Session) -> Option<Region> {
+    if !(s.grab is .Draw) { return .None }
+    if s.shape is .Freehand {
+        if s.trail.len() < 2u64 { return .None }
+        return .Some(freehand(s.home, s.trail))
+    }
+    let limits = s.desktop.limits(s.home)
+    .Some(Region { home: s.home, shape: s.shape, bounds: selection_rect(s.start, s.pixel(s.home), limits, s.square) })
+}
+
+/// What a click would take now: the window under the crosshair, or the whole display.
+pub fn Session.hover(s: Session) -> Option<Region> {
+    if s.grab is .Press { return s.pressed.clone() }
+    if !(s.grab is .None) || !s.opts.snap || handle_under(s) is .Some(_) || region_under(s) is .Some(_) { return .None }
+    let home = s.display()
+    let bounds = match target_at(s.targets.view_of(), home, s.pixel(home)) {
+        .Some(i) => s.targets[i].bounds
+        .None => s.desktop.shots[home].area()
+    }
+    .Some(Region { home, bounds })
+}
+
+/// The handle of the active region under the crosshair.
+pub fn handle_under(s: Session) -> Option<Handle> {
+    let index = s.active?
+    if index >= s.regions.len() || is_quick(s) { return .None }
+    let g = s.regions[index]
+    let box = s.desktop.shots[g.home].rect_to_desk(g.bounds)
+    let best: Option<Handle> = .None
+    let least = HANDLE_REACH
+    for i in 0..HANDLE_COUNT {
+        let handle = handle_at(i)
+        let p = handle.position(box)
+        let far = std.num.max<f64>(std.f64.abs(p.x - s.at.x), std.f64.abs(p.y - s.at.y))
+        if far <= least {
+            least = far
+            best = .Some(handle)
+        }
+    }
+    best
+}
+
+/// The newest region under the crosshair.
+pub fn region_under(s: Session) -> Option<u64> {
+    let i = s.regions.len()
+    while i > 0u64 {
+        i -= 1u64
+        let g = s.regions[i]
+        let p = s.pixel(g.home)
+        if g.contains(pt(p.x + 0.5, p.y + 0.5)) { return .Some(i) }
+    }
+    .None
+}
+
+/// The pointer is at desktop point `p`; `square` while Shift is held.
+pub fn point_to(mut s: Session, p: Point, square: bool) {
+    if !(s.outcome is .Running) { return }
+    if s.seen is .Some(old) && old == p && s.square == square { return }
+    let moved = !(s.seen is .Some(old) && old == p)
+    s.seen = .Some(p)
+    s.square = square
+    if moved { s.at = s.desktop.nearest(p).1 }
+    track(mut s)
+}
+
+/// Lets the running drag follow the crosshair.
+priv fn track(mut s: Session) {
+    match s.grab {
+        .None => {}
+        .Press => {
+            let p = s.pixel(s.home)
+            if std.num.max<f64>(std.f64.abs(p.x - s.start.x), std.f64.abs(p.y - s.start.y)) >= PENDING_HOVER_DISTANCE {
+                s.grab = .Draw
+                add_trail(mut s)
+            }
+        }
+        .Draw => add_trail(mut s)
+        .Move { index } => {
+            let p = s.pixel(s.home)
+            let b = key_rect(s.before.bounds, p.x - s.start.x, p.y - s.start.y, false, s.desktop.limits(s.home))
+            s.regions[index] = s.before.moved(b.x - s.before.bounds.x, b.y - s.before.bounds.y)
+        }
+        .Resize { index, handle } => {
+            let p = s.pixel(s.home)
+            let b = handle.resize(s.before.bounds, p.x - s.start.x, p.y - s.start.y).intersect(s.desktop.limits(s.home))
+            if b.is_valid() { s.regions[index] = s.before.fitted(b) }
+        }
+    }
+}
+
+priv fn add_trail(mut s: Session) {
+    if !(s.shape is .Freehand) { return }
+    let p = s.pixel(s.home)
+    if s.trail.len() > 0u64 && s.trail[s.trail.len() - 1u64] == p { return }
+    s.trail.push(p)
+}
+
+/// The left button goes down at the crosshair.
+pub fn press(mut s: Session) {
+    if !(s.outcome is .Running) || s.is_dragging() { return }
+    if !is_quick(s) {
+        if handle_under(s) is .Some(handle) {
+            hold(mut s, s.active ?? 0u64)
+            s.grab = .Resize { index: s.active ?? 0u64, handle }
+            return
+        }
+        if region_under(s) is .Some(index) {
+            hold(mut s, index)
+            s.active = .Some(index)
+            s.grab = .Move { index }
+            return
+        }
+    }
+    s.pressed = s.hover()
+    s.home = s.display()
+    s.start = s.pixel(s.home)
+    s.trail.clear()
+    s.trail.push(s.start)
+    s.grab = .Press
+}
+
+priv fn hold(mut s: Session, index: u64) {
+    s.before = s.regions[index].clone()
+    s.home = s.before.home
+    s.start = s.pixel(s.home)
+}
+
+/// The left button goes up at the crosshair.
+pub fn release(mut s: Session) {
+    if !(s.outcome is .Running) { return }
+    match s.grab {
+        .None => {}
+        .Move { index } => {
+            settle(mut s, index)
+            s.grab = .None
+        }
+        .Resize { index, .. } => {
+            settle(mut s, index)
+            s.grab = .None
+        }
+        _ => {
+            let p = s.pixel(s.home)
+            let dx = std.f64.abs(p.x - s.start.x)
+            let dy = std.f64.abs(p.y - s.start.y)
+            s.grab = .Draw
+            let drawn = s.draft()
+            s.grab = .None
+            let clicked = s.pressed.clone()
+            s.pressed = .None
+            let long = std.num.max<f64>(dx, dy)
+            // A freehand line can end where it started, so its own size counts. A square is as wide
+            // as its longer side, also when the pointer went straight along one axis.
+            let size = if s.shape is .Freehand { bounds_of(s.trail.view_of()) } else if s.square { rect(0.0, 0.0, long, long) } else { rect(0.0, 0.0, dx, dy) }
+            if size.w >= DRAG_MIN && size.h >= DRAG_MIN {
+                if drawn is .Some(g) && g.is_valid_selection() { take(mut s, g.clone()) }
+            } else if size.w <= JITTER_MAX && size.h <= JITTER_MAX {
+                if clicked is .Some(g) { take(mut s, g.clone()) }
+            }
+        }
+    }
+}
+
+/// A finished region: captured at once, added, or left on the screen to adjust.
+priv fn take(mut s: Session, move g: Region) {
+    if !s.opts.multi { s.regions.clear() }
+    s.regions.push(move g)
+    s.active = .Some(s.regions.len() - 1u64)
+    if is_quick(s) { s.outcome = .Done }
+}
+
+/// A region that ended up on another display altogether takes that display's pixels, so that it is
+/// cut from them as they are.
+priv fn settle(mut s: Session, index: u64) {
+    let g = s.regions[index]
+    let area = s.desktop.shots[g.home].area()
+    if g.bounds.intersect(area).is_valid() { return }
+    let desk = s.desktop.shots[g.home].rect_to_desk(g.bounds)
+    let c = desk.center()
+    let .Some(i) = s.desktop.at(c) else { return }
+    let shot = s.desktop.shots[i]
+    let near = shot.rect_from_desk(desk)
+    let l = std.f64.round(near.x)
+    let t = std.f64.round(near.y)
+    let b = rect(l, t, std.num.max<f64>(1.0, std.f64.round(near.right()) - l), std.num.max<f64>(1.0, std.f64.round(near.bottom()) - t))
+    let next = g.fitted(b)
+    next.home = i
+    s.regions[index] = move next
+}
+
+/// Drops the running drag and puts back what it changed. False when there was none.
+pub fn abort_drag(mut s: Session) -> bool {
+    match s.grab {
+        .None => return false
+        .Move { index } => s.regions[index] = s.before.clone()
+        .Resize { index, .. } => s.regions[index] = s.before.clone()
+        _ => s.pressed = .None
+    }
+    s.grab = .None
+    true
+}
+
+priv fn remove(mut s: Session, index: u64) {
+    let kept: Vec<Region> = Vec.new()
+    for i in 0..s.regions.len() { if i != index { kept.push(s.regions[i].clone()) } }
+    s.regions = move kept
+    s.active = if s.regions.len() > 0u64 { .Some(s.regions.len() - 1u64) } else { .None }
+}
+
+/// The right button: drops the drag, else the region under the crosshair, else the capture.
+pub fn step_back(mut s: Session) {
+    if !(s.outcome is .Running) || abort_drag(mut s) { return }
+    if region_under(s) is .Some(index) { remove(mut s, index) } else { s.outcome = .Cancelled }
+}
+
+/// Delete and Backspace: drops the drag, else the active region.
+pub fn remove_active(mut s: Session) {
+    if abort_drag(mut s) { return }
+    if s.active is .Some(index) && index < s.regions.len() { remove(mut s, index) }
+}
+
+pub fn clear_regions(mut s: Session) {
+    let _ = abort_drag(mut s)
+    s.regions.clear()
+    s.active = .None
+}
+
+/// Enter: captures the selection. Without one it takes what a click would take.
+pub fn confirm(mut s: Session) {
+    if !(s.outcome is .Running) { return }
+    if s.is_dragging() { release(mut s) }
+    if s.regions.len() == 0u64 {
+        if s.hover() is .Some(g) { s.regions.push(g.clone()) }
+    }
+    if s.regions.len() > 0u64 { s.outcome = .Done }
+}
+
+/// Space: starts a region at the crosshair, and finishes it.
+pub fn press_or_release(mut s: Session) {
+    if s.is_dragging() { release(mut s) } else { press(mut s) }
+}
+
+/// The arrow keys, in pixels: they move the active region (`resize` pulls its bottom right
+/// corner), or the crosshair when there is none or a drag is running.
+pub fn nudge(mut s: Session, dx: f64, dy: f64, resize: bool) {
+    if !(s.outcome is .Running) { return }
+    if s.grab is .None && s.active is .Some(index) && index < s.regions.len() {
+        let g = s.regions[index]
+        let limits = s.desktop.limits(g.home)
+        let b = key_rect(g.bounds, dx, dy, resize, limits)
+        s.regions[index] = if resize { g.fitted(b) } else { g.moved(b.x - g.bounds.x, b.y - g.bounds.y) }
+        settle(mut s, index)
+        return
+    }
+    let home = if s.is_dragging() { s.home } else { s.display() }
+    let p = s.pixel(home)
+    set_pixel(mut s, home, pt(p.x + dx, p.y + dy))
+    s.at = s.desktop.nearest(s.at).1
+    track(mut s)
+}
+
+pub fn set_shape(mut s: Session, shape: Shape) {
+    let _ = abort_drag(mut s)
+    s.shape = shape
+}
+
+/// The wheel: grows or shrinks the magnifier, or with `zoom` shows fewer or more pixels in it.
+pub fn turn_wheel(mut s: Session, up: bool, zoom: bool) {
+    if !s.opts.magnifier || s.magnifier_hidden {
+        if up {
+            s.opts.magnifier = true
+            s.magnifier_hidden = false
+        }
+        return
+    }
+    let scale = s.desktop.shots[s.display()].scale()
+    if zoom {
+        s.opts.magnifier_count = zoom_magnifier(s.opts.magnifier_size, s.opts.magnifier_count, up, scale)
+        return
+    }
+    match resize_magnifier(s.opts.magnifier_size, s.opts.magnifier_count, up) {
+        .Set { size, count } => {
+            s.opts.magnifier_size = size
+            s.opts.magnifier_count = count
+        }
+        .Hide => s.magnifier_hidden = true
+        .Unchanged => {}
+    }
+}
+
+/// All regions and the running draft.
+pub fn Session.shown(s: Session) -> Vec<Region> {
+    let out: Vec<Region> = Vec.new()
+    // A new region replaces the old one, so only one of them shows.
+    if !(s.grab is .Draw) || s.opts.multi { for g in s.regions { out.push(g.clone()) } }
+    if s.draft() is .Some(g) { out.push(g.clone()) }
+    out
+}

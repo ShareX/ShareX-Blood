@@ -32,6 +32,7 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | [History](#history) | [`binaries/history`](binaries/history) | [`contracts/history.md`](contracts/history.md) | SQLite capture history browser, image grid and activity stats |
 | [Color Picker](#color-picker) | [`binaries/color-picker`](binaries/color-picker) | [`contracts/color-picker.md`](contracts/color-picker.md) | Screen color picking with a magnifier, OKLCH, contrast fixes and palettes |
 | [Clipboard Viewer](#clipboard-viewer) | [`binaries/clipboard-viewer`](binaries/clipboard-viewer) | [`contracts/clipboard-viewer.md`](contracts/clipboard-viewer.md) | Every clipboard format as text, image, file list or hex, with save and live refresh |
+| Capture (first milestone) | [`binaries/capture`](binaries/capture) | [`contracts/capture.md`](contracts/capture.md) | Region capture on a frozen screen: rectangle, ellipse, freehand, window snapping and magnifier |
 | [ShareX Launcher](#sharex-launcher) | [`binaries/sharex-launcher`](binaries/sharex-launcher) | [`contracts/sharex-launcher.md`](contracts/sharex-launcher.md) | Checks, starts, updates and rolls back ShareX (no window) |
 | [ShareX Trigger](#sharex-trigger) | [`binaries/sharex-trigger`](binaries/sharex-trigger) | [`contracts/sharex-trigger.md`](contracts/sharex-trigger.md) | Sends a capture job, task, workflow or file to a running ShareX (no window) |
 
