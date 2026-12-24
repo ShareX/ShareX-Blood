@@ -1,0 +1,168 @@
+/// ShareX Trigger client: parses CLI arguments, derives the single-instance channel, and
+/// forwards the request to a running ShareX instance without starting one or taking a lock.
+namespace sharex_trigger
+
+pub const VERSION: str = "0.1.0"
+pub const CONTRACT: u32 = 1u32
+pub const VERSION_LINE: str = "sharex-trigger 0.1.0 contract 1"
+
+pub const USAGE: str = "ShareX trigger client: send a capture job, task, or file to a running ShareX instance.\n\nUsage:\n  sharex-trigger [-portable|-p] [-sandbox] <region|-Job|-task NAME|-workflow NAME|FILE...>\n\nOptions:\n  -portable, -p      Target a portable ShareX instance beside the executable\n  -sandbox           Target a sandboxed ShareX instance\n  region, --region   Shorthand for -RectangleRegion\n  -h, --help         Print this help and exit\n  -V, --version      Print the version and exit"
+
+/// Parsed command for `sharex-trigger`.
+@derive(std.Eq, std.Show)
+pub enum TriggerCommand {
+    Help
+    Version
+    MissingAction
+    Run { forwarded: Vec<str> }
+}
+
+/// Validates raw OS argument bytes as UTF-8. Rejects invalid bytes rather than replacing them
+/// because the single-instance JSON channel cannot carry raw non-UTF-8 bytes.
+pub fn decode_args_utf8(raw: [std.bytes.Bytes]) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let s: str = try {
+            std.bytes.to_str(raw[i].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Err("sharex-trigger: argument ${i + 1u64} is not valid UTF-8"),
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+/// Parses trigger arguments against `cwd`, matching Canary's `parse_trigger_args_in`.
+pub fn parse_trigger_args_in(raw: [str], cwd: str) -> TriggerCommand needs { std.sys.Fs } {
+    let stripped: Vec<str> = instance.strip_location_flags(raw)
+    if stripped.is_empty() {
+        return TriggerCommand.MissingAction
+    }
+    let saw_version: bool = false
+    let name_follows: bool = false
+    let normalized: Vec<str> = []
+    for i in 0..stripped.len() {
+        let arg: str = stripped[i]
+        let is_name: bool = name_follows
+        name_follows = false
+        if instance.is_task_or_workflow_flag(arg) {
+            name_follows = true
+        }
+        if !is_name {
+            if is_help_flag(arg) {
+                return TriggerCommand.Help
+            }
+            if is_version_flag(arg) {
+                saw_version = true
+            }
+        }
+        if !is_name && (arg == "region" || arg == "--region") {
+            normalized.push("-RectangleRegion")
+        } else {
+            normalized.push(arg.clone())
+        }
+    }
+    if saw_version {
+        return TriggerCommand.Version
+    }
+    TriggerCommand.Run {
+        forwarded: instance.absolutize_paths(normalized.view_of(), cwd),
+    }
+}
+
+priv fn is_help_flag(arg: str) -> bool {
+    arg == "-h"
+        || arg == "--help"
+        || arg == "-help"
+        || arg == "-?"
+        || arg == "/?"
+        || arg == "/h"
+        || arg == "/help"
+}
+
+priv fn is_version_flag(arg: str) -> bool {
+    arg == "-V"
+        || arg == "--version"
+        || arg == "-version"
+        || arg == "/version"
+}
+
+/// Outcome of executing a trigger command (used by both CLI and `--job` mode).
+@derive(std.Eq, std.Show)
+pub struct TriggerOutcome {
+    pub exit_code: u8
+    pub action: str
+    pub error_code: str
+    pub message: str
+    pub forwarded: Vec<str>
+}
+
+/// Executes parsed trigger arguments, returning the exit code and structured outcome.
+pub fn run_trigger(raw: [str], cwd: str) -> TriggerOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    match parse_trigger_args_in(raw, cwd) {
+        .Help => TriggerOutcome {
+            exit_code: 0u8,
+            action: "help",
+            error_code: "",
+            message: USAGE.clone(),
+            forwarded: [],
+        },
+        .Version => TriggerOutcome {
+            exit_code: 0u8,
+            action: "version",
+            error_code: "",
+            message: VERSION_LINE.clone(),
+            forwarded: [],
+        },
+        .MissingAction => TriggerOutcome {
+            exit_code: 2u8,
+            action: "",
+            error_code: "no-action",
+            message: "sharex-trigger: no job or action specified",
+            forwarded: [],
+        },
+        .Run { forwarded } => {
+            let paths: instance.AppPaths = instance.detect_app_paths(raw)
+            let loc: instance.Location = match instance.location_for(paths.personal_folder, paths.sandbox) {
+                .Ok(l) => l,
+                .Err(e) => return TriggerOutcome {
+                    exit_code: 1u8,
+                    action: "",
+                    error_code: "failed",
+                    message: "sharex-trigger: single instance channel unavailable: $e",
+                    forwarded,
+                },
+            }
+            match instance.send(loc, forwarded.view_of()) {
+                .Ok(()) => TriggerOutcome {
+                    exit_code: 0u8,
+                    action: "forwarded",
+                    error_code: "",
+                    message: "",
+                    forwarded,
+                },
+                .Err(instance.SendError.NotRunning { message }) => TriggerOutcome {
+                    exit_code: 3u8,
+                    action: "",
+                    error_code: "not-running",
+                    message: "sharex-trigger: $message",
+                    forwarded,
+                },
+                .Err(instance.SendError.PermissionDenied { message }) => TriggerOutcome {
+                    exit_code: 1u8,
+                    action: "",
+                    error_code: "permission-denied",
+                    message: "sharex-trigger: $message",
+                    forwarded,
+                },
+                .Err(instance.SendError.Failed { message }) => TriggerOutcome {
+                    exit_code: 1u8,
+                    action: "",
+                    error_code: "failed",
+                    message: "sharex-trigger: $message",
+                    forwarded,
+                },
+            }
+        },
+    }
+}

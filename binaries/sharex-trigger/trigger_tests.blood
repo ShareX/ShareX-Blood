@@ -1,0 +1,116 @@
+/// Unit tests for `sharex-trigger` CLI parsing, `--job` mode, and isolated execution.
+namespace sharex_trigger
+
+test "help, version, and missing action variants match Canary" {
+    provide { std.sys.SystemFs } {
+        let cwd: str = "/tmp"
+        assert parse_trigger_args_in(["--help"], cwd) == .Help
+        assert parse_trigger_args_in(["-h"], cwd) == .Help
+        assert parse_trigger_args_in(["-help"], cwd) == .Help
+        assert parse_trigger_args_in(["-?"], cwd) == .Help
+        assert parse_trigger_args_in(["/?"], cwd) == .Help
+        assert parse_trigger_args_in(["/h"], cwd) == .Help
+        assert parse_trigger_args_in(["/help"], cwd) == .Help
+        assert parse_trigger_args_in(["-portable", "-h"], cwd) == .Help
+        assert parse_trigger_args_in(["-RectangleRegion", "-V", "--help"], cwd) == .Help
+
+        assert parse_trigger_args_in(["--version"], cwd) == .Version
+        assert parse_trigger_args_in(["-V"], cwd) == .Version
+        assert parse_trigger_args_in(["-version"], cwd) == .Version
+        assert parse_trigger_args_in(["/version"], cwd) == .Version
+        assert parse_trigger_args_in(["-sandbox", "-V"], cwd) == .Version
+        assert parse_trigger_args_in(["-RectangleRegion", "--version"], cwd) == .Version
+
+        assert parse_trigger_args_in([], cwd) == .MissingAction
+        assert parse_trigger_args_in(["-portable"], cwd) == .MissingAction
+        assert parse_trigger_args_in(["-p", "-sandbox"], cwd) == .MissingAction
+        assert parse_trigger_args_in(["--PORTABLE", "/SANDBOX"], cwd) == .MissingAction
+    }
+}
+
+test "region aliases, location stripping, task/workflow names, and relative paths" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = std.os.temp_dir("/tmp", "sxt_cli")?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+        let shot: str = instance.path_join(dir, "shot.png")
+        let mytask: str = instance.path_join(dir, "My task")
+        std.sys.write_text(shot, "x")?
+        std.sys.write_text(mytask, "x")?
+
+        assert parse_trigger_args_in(["region"], dir) == .Run { forwarded: ["-RectangleRegion"] }
+        assert parse_trigger_args_in(["--region"], dir) == .Run { forwarded: ["-RectangleRegion"] }
+        assert parse_trigger_args_in(["-portable", "-RectangleRegion"], dir) == .Run { forwarded: ["-RectangleRegion"] }
+        assert parse_trigger_args_in(["-task", "MyTask"], dir) == .Run { forwarded: ["-task", "MyTask"] }
+        assert parse_trigger_args_in(["-task", "region"], dir) == .Run { forwarded: ["-task", "region"] }
+        assert parse_trigger_args_in(["-task", "--help"], dir) == .Run { forwarded: ["-task", "--help"] }
+        assert parse_trigger_args_in(["-workflow", "--version"], dir) == .Run { forwarded: ["-workflow", "--version"] }
+        assert parse_trigger_args_in(["-task", "My task"], dir) == .Run { forwarded: ["-task", "My task"] }
+        assert parse_trigger_args_in(["shot.png"], dir) == .Run { forwarded: [shot] }
+        assert parse_trigger_args_in(["-task", "--job"], dir) == .Run { forwarded: ["-task", "--job"] }
+    }
+}
+
+test "job request parsing and encoding" {
+    match parse_job_request(std.bytes.of_str("{\"Contract\":1,\"Args\":[\"-portable\",\"region\"]}").view_of()) {
+        .Ok(req) => assert req.args == ["-portable", "region"],
+        .Err((_, m)) => assert false,
+    }
+    assert parse_job_request(std.bytes.of_str("{\"Contract\":2,\"Args\":[]}").view_of()).is_err()
+    assert parse_job_request(std.bytes.of_str("{\"Args\":[]}").view_of()).is_err()
+    assert parse_job_request(std.bytes.of_str("{\"Contract\":1}").view_of()).is_err()
+    assert parse_job_request(std.bytes.of_str("{\"Contract\":1,\"Args\":[],\"Extra\":true}").view_of()).is_err()
+    assert parse_job_request(std.bytes.of_str("{\"Contract\":1,\"Args\":[1]}").view_of()).is_err()
+    assert parse_job_request(std.bytes.of_str("not json").view_of()).is_err()
+
+    let ok_line: str = encode_job_ok(TriggerOutcome {
+        exit_code: 0u8,
+        action: "forwarded",
+        error_code: "",
+        message: "",
+        forwarded: ["-RectangleRegion"],
+    })
+    assert ok_line == "{\"Contract\":1,\"Ok\":true,\"Action\":\"forwarded\",\"Forwarded\":[\"-RectangleRegion\"]}\n"
+
+    let err_line: str = encode_job_err("not-running", "sharex-trigger: ShareX is not running")
+    assert err_line == "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":\"not-running\",\"Message\":\"sharex-trigger: ShareX is not running\"}}\n"
+}
+
+test "decode_args_utf8 rejects invalid UTF-8 bytes and bare flags match Canary" {
+    let ok_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_a.push_str("-RectangleRegion")
+    let ok_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_b.push_str("héllo")
+    let ok_list: Vec<std.bytes.Bytes> = [ok_a, ok_b]
+    assert decode_args_utf8(ok_list.view_of()) == .Ok(["-RectangleRegion", "héllo"])
+
+    let good: std.bytes.Bytes = std.bytes.Bytes.new()
+    good.push_str("region")
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_byte(0xffu8)
+    bad.push_byte(0xfeu8)
+    let bad_list: Vec<std.bytes.Bytes> = [good, bad]
+    match decode_args_utf8(bad_list.view_of()) {
+        .Err(msg) => {
+            assert msg.starts_with("sharex-trigger: ")
+            assert msg.contains("UTF-8")
+            assert msg.contains("2")
+        },
+        .Ok(_) => assert false,
+    }
+
+    let trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc.push_byte(0xe2u8)
+    trunc.push_byte(0x82u8)
+    let trunc_list: Vec<std.bytes.Bytes> = [trunc]
+    assert decode_args_utf8(trunc_list.view_of()).is_err()
+
+    // Bare flags without leading '-' or '/' match Canary:
+    // - bare portable/p/sandbox are still forwarded
+    // - bare task/workflow do not protect the next argument
+    provide { std.sys.SystemFs } {
+        let cwd: str = "/tmp"
+        assert parse_trigger_args_in(["portable", "region"], cwd) == .Run { forwarded: ["portable", "-RectangleRegion"] }
+        assert parse_trigger_args_in(["task", "--help"], cwd) == .Help
+        assert parse_trigger_args_in(["workflow", "region"], cwd) == .Run { forwarded: ["workflow", "-RectangleRegion"] }
+    }
+}

@@ -1,0 +1,524 @@
+/// Single-instance channel client transport and Unix ownership/mode checks.
+/// Matches ShareX Canary's `crates/sharex-ipc/src/sys/unix.rs` and `send()` in `src/lib.rs`.
+///
+/// Listener binding (`Listener::bind` / `serve`) is intentionally omitted; `sharex` adds it
+/// in Wave 5. Windows named pipes are not yet reachable in Blood v0.0.22 and fail explicitly.
+namespace instance
+
+priv const MODE_FILE_TYPE_MASK: u16 = 0o170000u16
+priv const MODE_DIR: u16 = 0o040000u16
+priv const MODE_SOCK: u16 = 0o140000u16
+priv const MODE_OTHER_ACCESS_MASK: u16 = 0o077u16
+priv const MODE_PERM_MASK: u16 = 0o7777u16
+priv const PRIVATE_DIR_MODE: u32 = 0o700u32
+priv const READ_CHUNK_SIZE: u64 = 1024u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Effective user id on POSIX (`geteuid(2)`), or empty string on unsupported targets.
+pub fn user_id() -> str {
+    if std.os.windows() {
+        return ""
+    }
+    match std.os.current_euid() {
+        .Some(uid) => std.text.show(uid),
+        .None => "",
+    }
+}
+
+/// Checks that a directory or socket belongs to `expected_owner` and has no group/other bits (`0o077`).
+/// Error messages match Canary's `check_private`.
+pub fn check_private(owner: u32, mode: u16, expected_owner: u32, what: str) -> Result<(), str> {
+    if owner != expected_owner {
+        return .Err("$what belongs to another user (uid $owner)")
+    }
+    if (mode & MODE_OTHER_ACCESS_MASK) != 0u16 {
+        let oct: str = format_octal_u16(mode & MODE_PERM_MASK)
+        return .Err("$what is accessible to other users (mode $oct)")
+    }
+    .Ok(())
+}
+
+priv fn format_octal_u16(value: u16) -> str {
+    if value == 0u16 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let v: u16 = value
+    while v > 0u16 {
+        let d: u8 = (v & 7u16).to_u8()
+        digits.push('0' + d)
+        v = v >> 3u16
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len())
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    std.bytes.to_str(out.view_of()) ?? "0"
+}
+
+/// Derives the single-instance channel location for `personal_folder` and `sandbox`.
+pub fn location_for(personal_folder: str, sandbox: bool) -> Result<Location, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return .Err("Windows named pipe single-instance channel is not yet supported in this Blood version")
+    }
+    let dir: str = default_dir()?
+    let key: str = instance_key(user_id(), personal_folder, sandbox)
+    .Ok(Location { dir, key })
+}
+
+/// Chooses the private directory for the socket and lock, matching Canary's `sys::unix::default_dir`:
+/// 1. `$XDG_RUNTIME_DIR/sharex` if absolute, real directory, owned by us, mode closed to others.
+/// 2. On macOS: `$HOME/Library/Caches/sharex`; on Linux: `$XDG_CACHE_HOME/sharex` or `$HOME/.cache/sharex`
+///    (when the cache folder is ours or does not exist yet, inside an owned `$HOME` for the `~/.cache` fallback).
+/// 3. Fallback: `<temp_dir>/sharex-<uid>`.
+pub fn default_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return .Err("Windows named pipe single-instance channel is not yet supported in this Blood version")
+    }
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Err("cannot determine effective user id"),
+    }
+    match abs_env("XDG_RUNTIME_DIR") {
+        .Some(runtime) => {
+            if is_private_owned_dir(runtime, uid) {
+                return .Ok(path_join(runtime, "sharex"))
+            }
+        },
+        .None => {},
+    }
+    let owned_home: Option<str> = match abs_env("HOME") {
+        .Some(h) => {
+            if is_owned_dir_no_follow(h, uid) {
+                .Some(h)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    if std.os.macos() {
+        match owned_home {
+            .Some(h) => {
+                let cache: str = path_join(path_join(h, "Library"), "Caches")
+                if is_owned_dir_no_follow(cache, uid) || !path_exists_following_links(cache) {
+                    return .Ok(path_join(cache, "sharex"))
+                }
+            },
+            .None => {},
+        }
+    } else {
+        match abs_env("XDG_CACHE_HOME") {
+            .Some(cache) => {
+                if is_owned_dir_no_follow(cache, uid) || !path_exists_following_links(cache) {
+                    return .Ok(path_join(cache, "sharex"))
+                }
+            },
+            .None => {},
+        }
+        match owned_home {
+            .Some(h) => {
+                let cache: str = path_join(h, ".cache")
+                if is_owned_dir_no_follow(cache, uid) || !path_exists_following_links(cache) {
+                    return .Ok(path_join(cache, "sharex"))
+                }
+            },
+            .None => {},
+        }
+    }
+    let tmp: str = match abs_env("TMPDIR") {
+        .Some(t) => t,
+        .None => "/tmp",
+    }
+    .Ok(path_join(tmp, "sharex-${std.text.show(uid)}"))
+}
+
+priv fn abs_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if is_absolute_path(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn is_owned_dir_no_follow(path: str, uid: u32) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    (std.sys.stat_mode(st) & MODE_FILE_TYPE_MASK) == MODE_DIR && std.sys.stat_uid(st) == uid
+}
+
+priv fn is_private_owned_dir(path: str, uid: u32) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    let mode: u16 = std.sys.stat_mode(st)
+    if (mode & MODE_FILE_TYPE_MASK) != MODE_DIR {
+        return false
+    }
+    match check_private(std.sys.stat_uid(st), mode, uid, "") {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Ensures `dir` exists (mode `0700`), is a real directory (not a symlink), belongs to `uid`,
+/// is closed to group/others, and contains no `{key}.lock` or `{key}.sock` owned by another user.
+/// Never alters the permissions of an existing directory.
+pub fn check_dir(dir: str, uid: u32, key: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return .Err("Windows named pipe single-instance channel is not yet supported in this Blood version")
+    }
+    create_dir_all_0700(dir)?
+    let st: std.sys.CStat = try {
+        std.os.lstat(dir)?
+    } catch {
+        std.os.Errno { code } => return .Err((std.os.Errno { code }).message()),
+    }
+    let mode: u16 = std.sys.stat_mode(st)
+    if (mode & MODE_FILE_TYPE_MASK) != MODE_DIR {
+        return .Err("$dir is not a directory")
+    }
+    check_private(std.sys.stat_uid(st), mode, uid, dir)?
+    check_entry_owner(path_join(dir, "$key.lock"), uid)?
+    check_entry_owner(path_join(dir, "$key.sock"), uid)?
+    .Ok(())
+}
+
+priv fn check_entry_owner(path: str, uid: u32) -> Result<(), str> needs { std.os.Libc } {
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { .. } => return .Ok(()),
+    }
+    let owner: u32 = std.sys.stat_uid(st)
+    if owner != uid {
+        return .Err("$path belongs to another user (uid $owner)")
+    }
+    .Ok(())
+}
+
+priv fn create_dir_all_0700(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() || dir == "/" {
+        return .Ok(())
+    }
+    let exists_st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .None,
+            _ => return .Err("reading $dir: ${kind.message()}"),
+        },
+    }
+    match exists_st {
+        .Some(_) => return .Ok(()),
+        .None => {},
+    }
+    match path_parent(dir) {
+        .Some(parent) if !parent.is_empty() && parent != dir => {
+            create_dir_all_0700(parent)?
+        },
+        _ => {},
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => {},
+            _ => return .Err("creating $dir: ${kind.message()}"),
+        },
+    }
+    .Ok(())
+}
+
+/// Picks the directory to use: `loc.dir` if valid, else `<parent>/<name>-<uid>` when `parent`
+/// is a real directory owned by `uid` (matches Canary's `usable_dir`).
+pub fn usable_dir(loc: Location, uid: u32) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let first: Result<(), str> = check_dir(loc.dir, uid, loc.key)
+    let first_err: str = match first {
+        .Ok(()) => return .Ok(loc.dir.clone()),
+        .Err(msg) => msg,
+    }
+    let parent: str = match path_parent(loc.dir) {
+        .Some(p) if !p.is_empty() => p,
+        _ => return .Err(first_err),
+    }
+    let name: str = match path_file_name(loc.dir) {
+        .Some(n) if !n.is_empty() => n,
+        _ => return .Err(first_err),
+    }
+    if !is_owned_dir_no_follow(parent, uid) {
+        return .Err(first_err)
+    }
+    let sibling: str = path_join(parent, "$name-${std.text.show(uid)}")
+    check_dir(sibling, uid, loc.key)?
+    .Ok(sibling)
+}
+
+/// Internal connect result distinguishing transient `WouldBlock` (retryable) from final errors.
+priv enum ConnectOutcome {
+    Connected { fd: std.os.Fd }
+    WouldBlock { message: str }
+    NotRunning { message: str }
+    PermissionDenied { message: str }
+    Failed { message: str }
+}
+
+priv fn connect_raw(loc: Location) -> ConnectOutcome needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return ConnectOutcome.Failed {
+            message: "Windows named pipe single-instance channel is not yet supported in this Blood version",
+        }
+    }
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return ConnectOutcome.PermissionDenied { message: "cannot determine effective user id" },
+    }
+    let dir: str = match usable_dir(loc, uid) {
+        .Ok(d) => d,
+        .Err(msg) => return ConnectOutcome.PermissionDenied { message: "the channel at ${loc.describe()} is not ours: $msg" },
+    }
+    let sock_path: str = path_join(dir, "${loc.key}.sock")
+    let st: std.sys.CStat = try {
+        std.os.lstat(sock_path)?
+    } catch {
+        std.os.Errno { code } => {
+            let desc: str = loc.describe()
+            let err_msg: str = (std.os.Errno { code }).message()
+            if code == std.os.ENOENT || code == std.os.ECONNREFUSED {
+                return ConnectOutcome.NotRunning { message: "ShareX is not running ($desc): $err_msg" }
+            }
+            if code == std.os.EACCES || code == std.os.EPERM {
+                return ConnectOutcome.PermissionDenied { message: "the channel at $desc is not ours: $err_msg" }
+            }
+            return ConnectOutcome.Failed { message: "cannot reach ShareX ($desc): $err_msg" }
+        },
+    }
+    let mode: u16 = std.sys.stat_mode(st)
+    if (mode & MODE_FILE_TYPE_MASK) != MODE_SOCK {
+        let desc: str = loc.describe()
+        return ConnectOutcome.PermissionDenied { message: "the channel at $desc is not ours: $sock_path is not a socket" }
+    }
+    let owner: u32 = std.sys.stat_uid(st)
+    match check_private(owner, mode, uid, sock_path) {
+        .Ok(()) => {},
+        .Err(msg) if owner == uid => return ConnectOutcome.WouldBlock { message: msg },
+        .Err(msg) => {
+            let desc: str = loc.describe()
+            return ConnectOutcome.PermissionDenied { message: "the channel at $desc is not ours: $msg" }
+        },
+    }
+    let fd: std.os.Fd = try {
+        std.os.unix_connect_nonblocking(sock_path)?
+    } catch {
+        std.os.Errno { code } => {
+            let desc: str = loc.describe()
+            let err_msg: str = (std.os.Errno { code }).message()
+            if code == std.os.EAGAIN || code == std.os.EINPROGRESS {
+                return ConnectOutcome.WouldBlock { message: err_msg }
+            }
+            if code == std.os.ENOENT || code == std.os.ECONNREFUSED {
+                return ConnectOutcome.NotRunning { message: "ShareX is not running ($desc): $err_msg" }
+            }
+            if code == std.os.EACCES || code == std.os.EPERM {
+                return ConnectOutcome.PermissionDenied { message: "the channel at $desc is not ours: $err_msg" }
+            }
+            return ConnectOutcome.Failed { message: "cannot reach ShareX ($desc): $err_msg" }
+        },
+    }
+    ConnectOutcome.Connected { fd }
+}
+
+/// Client-only send path used by `sharex-trigger`.
+/// Never takes the instance lock, listens, or starts ShareX.
+pub fn send(loc: Location, args: [str]) -> Result<(), SendError> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    send_with_token(loc, args, .None)
+}
+
+/// Client-only send path supporting an optional `xdg-activation` token.
+/// If the line exceeds 64 KiB with the token but fits without it, the token is dropped.
+pub fn send_with_token(
+    loc: Location,
+    args: [str],
+    activation_token: Option<str>,
+) -> Result<(), SendError> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return .Err(failed_err("Windows named pipe single-instance channel is not yet supported in this Blood version"))
+    }
+    let line: str = encode_request(args, activation_token)
+    if line.len() > MAX_MESSAGE {
+        if activation_token is .Some(_) {
+            line = encode_request(args, .None)
+        }
+    }
+    if line.len() > MAX_MESSAGE {
+        return .Err(failed_err("the command line is too long to forward"))
+    }
+    let retry_deadline: u64 = add_sat(std.sys.Clock.now(), TRIGGER_WOULDBLOCK_RETRY_NS)
+    let desc: str = loc.describe()
+    let fd: std.os.Fd = loop {
+        match connect_raw(loc) {
+            ConnectOutcome.Connected { fd } => break fd,
+            ConnectOutcome.WouldBlock { message } => {
+                if std.sys.Clock.now() < retry_deadline {
+                    std.sys.Clock.sleep(std.time.Duration { ns: TRIGGER_WOULDBLOCK_STEP_NS.to_i64() })
+                    continue
+                }
+                return .Err(not_running_err("ShareX is not running ($desc): $message"))
+            },
+            ConnectOutcome.NotRunning { message } => return .Err(not_running_err(message)),
+            ConnectOutcome.PermissionDenied { message } => return .Err(denied_err(message)),
+            ConnectOutcome.Failed { message } => return .Err(failed_err(message)),
+        }
+    }
+    let deadline: u64 = add_sat(std.sys.Clock.now(), TIMEOUT_NS)
+    let outcome: Result<(), SendError> = exchange(fd, line, deadline)
+    std.os.close_quiet(move fd)
+    outcome
+}
+
+priv fn exchange(fd: std.os.Fd, line: str, deadline: u64) -> Result<(), SendError> needs { std.sys.Clock, std.os.Libc } {
+    let line_bytes: Vec<u8> = std.bytes.of_str(line)
+    match write_all_deadline(fd, line_bytes.view_of(), deadline) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(failed_err("cannot send to the running ShareX: $msg")),
+    }
+    let reply_line: str = match read_line_deadline(fd, deadline) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(failed_err("the running ShareX did not answer: $msg")),
+    }
+    match parse_reply(reply_line) {
+        .Ok(()) => .Ok(()),
+        .Err(msg) => .Err(failed_err(msg)),
+    }
+}
+
+priv fn write_all_deadline(fd: std.os.Fd, data: [u8], deadline: u64) -> Result<(), str> needs { std.sys.Clock, std.os.Libc } {
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let total: u64 = data.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err("timed out")
+        }
+        let chunk: [u8] = data[sent..total]
+        let wrote: Result<u64, std.os.Errno> = try std.os.send(fd, chunk)
+        match wrote {
+            .Ok(0u64) => return .Err("connection closed"),
+            .Ok(n) => {
+                sent += n
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let left_ms: i32 = remaining_ms(deadline, std.sys.Clock.now())
+                if left_ms <= 0i32 {
+                    return .Err("timed out")
+                }
+                let batch: std.os.PollBatch = std.os.poll_batch(raw_fd, std.os.POLLOUT)
+                let ready: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), left_ms)
+                match ready {
+                    .Ok(0i32) => return .Err("timed out"),
+                    .Ok(_) => continue,
+                    .Err(std.os.Errno { code: pc }) if pc == std.os.EINTR => continue,
+                    .Err(std.os.Errno { code: pc }) => return .Err((std.os.Errno { code: pc }).message()),
+                }
+            },
+            .Err(std.os.Errno { code }) => return .Err((std.os.Errno { code }).message()),
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_line_deadline(fd: std.os.Fd, deadline: u64) -> Result<str, str> needs { std.sys.Clock, std.os.Libc } {
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CHUNK_SIZE)
+    let buf: [u8; 1024] = [0u8; 1024]
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err("timed out")
+        }
+        let got: Result<u64, std.os.Errno> = try std.os.recv(fd, mut buf)
+        match got {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                data.push_bytes(buf[0..n])
+                let view: [u8] = data.view_of()
+                let nl: Option<u64> = find_byte(view, '\n')
+                match nl {
+                    .Some(pos) => {
+                        return try {
+                            .Ok(std.bytes.to_str(view[0..pos])?)
+                        } catch {
+                            std.Malformed { .. } => .Err("not UTF-8"),
+                        }
+                    },
+                    .None => {},
+                }
+                if data.len() > MAX_MESSAGE {
+                    return .Err("message too large")
+                }
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let left_ms: i32 = remaining_ms(deadline, std.sys.Clock.now())
+                if left_ms <= 0i32 {
+                    return .Err("timed out")
+                }
+                let batch: std.os.PollBatch = std.os.poll_batch(raw_fd, std.os.POLLIN)
+                let ready: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), left_ms)
+                match ready {
+                    .Ok(0i32) => return .Err("timed out"),
+                    .Ok(_) => continue,
+                    .Err(std.os.Errno { code: pc }) if pc == std.os.EINTR => continue,
+                    .Err(std.os.Errno { code: pc }) => return .Err((std.os.Errno { code: pc }).message()),
+                }
+            },
+            .Err(std.os.Errno { code }) => return .Err((std.os.Errno { code }).message()),
+        }
+    }
+    if data.is_empty() {
+        return .Err("closed without a message")
+    }
+    try {
+        .Ok(std.bytes.to_str(data.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("not UTF-8"),
+    }
+}
+
+priv fn find_byte(bytes: [u8], needle: u8) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_sat(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn remaining_ms(deadline: u64, now: u64) -> i32 {
+    if now >= deadline {
+        return 0i32
+    }
+    let diff: u64 = deadline - now
+    let ms: u64 = (diff + NS_PER_MS - 1u64) / NS_PER_MS
+    if ms > 2_147_483_647u64 {
+        2_147_483_647i32
+    } else {
+        ms.to_i32()
+    }
+}

@@ -1,0 +1,820 @@
+/// Personal folder detection matching ShareX Canary's `AppPaths::detect` (`crates/sharex-core/src/paths.rs`)
+/// and Linux XDG `documents_dir` (`crates/sharex-core/src/sys/xdg.rs`).
+namespace instance
+
+pub const PERSONAL_PATH_CONFIG_FILE_NAME: str = "PersonalPath.cfg"
+pub const LAUNCHER_PATH_ENV: str = "SHAREX_LAUNCHER_PATH"
+pub const LAUNCHER_FILE_NAME: str = "sharex-launcher"
+
+/// Resolved ShareX data folders and run mode (matches Canary's `AppPaths`).
+@derive(std.Eq, std.Show)
+pub struct AppPaths {
+    pub personal_folder: str
+    pub portable: bool
+    pub sandbox: bool
+}
+
+/// Pure testable inputs for `detect_app_paths_in`.
+pub struct DetectEnv {
+    pub application_folder: str
+    pub default_personal_folder: str
+}
+
+/// `AppPaths::detect`: determines personal folder, portable flag, and sandbox flag.
+/// Order matches Canary:
+/// 1. `-sandbox` (stops immediately, creates no folders)
+/// 2. `-portable` / `-p` CLI flag
+/// 3. `Portable` file beside the executable (or launcher)
+/// 4. `PersonalPath.cfg` (beside executable if present, else in default personal folder)
+/// 5. Default personal folder (`Documents/ShareX`)
+/// Note: Windows `PersonalPath` registry policy is not reachable in Blood v0.0.22 and is skipped.
+pub fn detect_app_paths(args: [str]) -> AppPaths needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let app_dir: str = portable_base_folder()
+    let default_dir: str = default_personal_folder()
+    detect_app_paths_in(args, DetectEnv {
+        application_folder: app_dir,
+        default_personal_folder: default_dir,
+    })
+}
+
+/// `detect_app_paths` with explicit `DetectEnv` for deterministic unit tests.
+pub fn detect_app_paths_in(args: [str], env: DetectEnv) -> AppPaths needs { std.sys.Env, std.sys.Fs } {
+    let has_sandbox: bool = has_flag(args, ["sandbox"])
+    if has_sandbox {
+        return AppPaths {
+            personal_folder: env.default_personal_folder.clone(),
+            portable: false,
+            sandbox: true,
+        }
+    }
+    let portable_folder: str = absolute_path_from(env.application_folder, "ShareX")
+    let portable_file: str = absolute_path_from(env.application_folder, "Portable")
+    let folder: str = ""
+    let portable: bool = false
+    if has_flag(args, ["portable", "p"]) {
+        folder = portable_folder
+        portable = true
+    } else if is_regular_file_following_links(portable_file) {
+        folder = portable_folder
+        portable = true
+    } else {
+        let cfg_file: str = personal_path_config_file_in(env.application_folder, env.default_personal_folder)
+        let custom: str = read_personal_path_config(cfg_file)
+        if custom.is_empty() {
+            folder = env.default_personal_folder.clone()
+        } else {
+            folder = absolute_path_from(env.application_folder, custom)
+        }
+    }
+    // Match Canary's EnsurePersonalFolder: create if missing, falling back to default on failure.
+    if !is_dir_following_links(folder) {
+        if folder.is_empty() {
+            folder = env.default_personal_folder.clone()
+        } else {
+            let made: bool = try {
+                std.sys.Fs.make_dir_all(folder)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !made {
+                folder = env.default_personal_folder.clone()
+            }
+        }
+    }
+    AppPaths {
+        personal_folder: folder,
+        portable,
+        sandbox: false,
+    }
+}
+
+priv fn has_flag(args: [str], names: [str]) -> bool {
+    for i in 0..args.len() {
+        let trimmed: str = trim_flag_prefix(args[i])
+        for j in 0..names.len() {
+            if eq_ascii_ignore_case(trimmed, names[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `SHAREX_LAUNCHER_PATH` when it points to an absolute, non-symlink regular file named
+/// `sharex-launcher` (or `ShareX.exe` / `sharex-launcher.exe` on Windows).
+pub fn launcher_path() -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    let raw: str = match std.sys.Env.var(LAUNCHER_PATH_ENV) {
+        .Some(v) if !v.is_empty() => v,
+        _ => return .None,
+    }
+    if !is_absolute_path(raw) {
+        return .None
+    }
+    if !is_regular_file_no_follow(raw) {
+        return .None
+    }
+    let name: str = match path_file_name(raw) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if std.os.windows() {
+        if !eq_ascii_ignore_case(name, "sharex-launcher.exe") && !eq_ascii_ignore_case(name, "ShareX.exe") {
+            return .None
+        }
+    } else if name != LAUNCHER_FILE_NAME {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn portable_base_folder() -> str needs { std.sys.Env, std.sys.Process, std.os.Libc } {
+    let exe: Option<str> = match launcher_path() {
+        .Some(l) => .Some(l),
+        .None => try {
+            .Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        },
+    }
+    let folder: str = match exe {
+        .Some(p) => match path_parent(p) {
+            .Some(par) if !par.is_empty() => par,
+            _ => ".",
+        },
+        .None => ".",
+    }
+    if std.os.macos() {
+        match macos_app_bundle_parent(folder) {
+            .Some(bundle_parent) => bundle_parent,
+            .None => folder,
+        }
+    } else {
+        folder
+    }
+}
+
+/// On macOS, maps `<dir>/ShareX.app/Contents/MacOS` to `<dir>`.
+priv fn macos_app_bundle_parent(folder: str) -> Option<str> {
+    let macos_name: str = path_file_name(folder) ?? return .None
+    if macos_name != "MacOS" {
+        return .None
+    }
+    let contents: str = path_parent(folder) ?? return .None
+    let contents_name: str = path_file_name(contents) ?? return .None
+    if contents_name != "Contents" {
+        return .None
+    }
+    let bundle: str = path_parent(contents) ?? return .None
+    let bundle_name: str = path_file_name(bundle) ?? return .None
+    if !bundle_name.ends_with(".app") {
+        return .None
+    }
+    path_parent(bundle)
+}
+
+/// `Documents/ShareX`, matching Canary's `default_personal_folder`.
+/// Never returns a relative `"ShareX"` folder when both `documents_dir` and `HOME` are missing.
+pub fn default_personal_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    default_personal_folder_from(documents_dir(), non_empty_env("HOME"))
+}
+
+/// Pure helper for `default_personal_folder`.
+pub fn default_personal_folder_from(docs: Option<str>, home: Option<str>) -> str {
+    let base: str = match docs {
+        .Some(d) if !d.is_empty() => d,
+        _ => match home {
+            .Some(h) if !h.is_empty() => h,
+            _ => return "",
+        },
+    }
+    path_join(base, "ShareX")
+}
+
+/// Linux: `XDG_DOCUMENTS_DIR` (if absolute, even when `HOME` is unset), else
+/// `$XDG_CONFIG_HOME/user-dirs.dirs`, else `$HOME/Documents`.
+/// macOS: `$HOME/Documents`.
+/// Windows: `%USERPROFILE%\Documents` (approximate; `SHGetKnownFolderPath` is unavailable in Blood v0.0.22).
+pub fn documents_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        let up: str = non_empty_env("USERPROFILE") ?? return .None
+        return .Some(path_join(up, "Documents"))
+    }
+    if std.os.macos() {
+        let home: str = non_empty_env("HOME") ?? return .None
+        return .Some(path_join(home, "Documents"))
+    }
+    let env_docs: Option<str> = std.sys.Env.var("XDG_DOCUMENTS_DIR")
+    match env_docs {
+        .Some(p) if p.starts_with("/") => return .Some(p.clone()),
+        _ => {},
+    }
+    let home: str = non_empty_env("HOME") ?? return .None
+    let config_home: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
+    let cfg_dir: str = xdg_config_folder(home, config_home)
+    let user_dirs_text: Option<str> = read_user_dirs_text(cfg_dir)
+    .Some(read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", env_docs, user_dirs_text))
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn abs_env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if is_absolute_path(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn read_user_dirs_text(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let user_dirs_path: str = path_join(config_dir, "user-dirs.dirs")
+    try {
+        .Some(std.sys.Fs.read_text(user_dirs_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Pure XDG user-dir lookup matching `dirs-sys::user_dir` (no env var override, no fallback).
+pub fn xdg_user_dir_from_text(home: str, key: str, user_dirs: Option<str>) -> Option<str> {
+    let text: str = user_dirs ?? return .None
+    let lines: Vec<str> = text.lines()
+    for i in 0..lines.len() {
+        match parse_user_dirs_line(lines[i], key) {
+            .Some(p) => {
+                if p.starts_with("$$HOME/") {
+                    let rel: str = p[6..p.len()].clone()
+                    return .Some(path_join(home, rel))
+                }
+                return .Some(p)
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// Pure XDG config folder helper matching Canary's `config_folder`.
+pub fn xdg_config_folder(home: str, xdg_config_home: Option<str>) -> str {
+    match xdg_config_home {
+        .Some(cfg) if cfg.starts_with("/") => cfg.clone(),
+        _ => path_join(home, ".config"),
+    }
+}
+
+/// Pure XDG directory reader matching Canary's `read_xdg_directory` (and .NET's `ReadXdgDirectory`).
+pub fn read_xdg_directory(
+    home: str,
+    key: str,
+    fallback: str,
+    env_override: Option<str>,
+    user_dirs: Option<str>,
+) -> str {
+    match env_override {
+        .Some(p) if p.starts_with("/") => return p.clone(),
+        _ => {},
+    }
+    match user_dirs {
+        .Some(text) => {
+            let lines: Vec<str> = text.lines()
+            for i in 0..lines.len() {
+                match parse_user_dirs_line(lines[i], key) {
+                    .Some(p) => {
+                        if p.starts_with("$$HOME/") {
+                            let rel: str = p[6..p.len()].clone()
+                            return join_like_dotnet(home, rel)
+                        }
+                        return p
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    path_join(home, fallback)
+}
+
+priv fn join_like_dotnet(home: str, relative: str) -> str {
+    if relative.is_empty() {
+        return home.clone()
+    }
+    if home.ends_with("/") || relative.starts_with("/") {
+        let out: str = home.clone()
+        out.push(relative)
+        out
+    } else {
+        let out: str = home.clone()
+        out.push("/")
+        out.push(relative)
+        out
+    }
+}
+
+/// Parses one `user-dirs.dirs` line exactly like Canary's `parse_user_dirs_line`.
+priv fn parse_user_dirs_line(line: str, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1u64
+    }
+    let rest: str = line[i..line.len()].clone()
+    if !rest.starts_with(key) {
+        return .None
+    }
+    let j: u64 = key.len()
+    while j < rest.len() && (rest.byte(j) == ' ' || rest.byte(j) == '\t') {
+        j += 1u64
+    }
+    let after_key: str = rest[j..rest.len()].clone()
+    if after_key.len() <= 4u64 || !after_key.starts_with("=") {
+        return .None
+    }
+    let k: u64 = 1u64
+    while k < after_key.len() && (after_key.byte(k) == ' ' || after_key.byte(k) == '\t') {
+        k += 1u64
+    }
+    let after_eq: str = after_key[k..after_key.len()].clone()
+    if after_eq.len() <= 3u64 || !after_eq.starts_with("\"") {
+        return .None
+    }
+    let value: str = after_eq[1..after_eq.len()].clone()
+    let start: u64 = 0u64
+    if value.starts_with("$$HOME/") {
+        start = 6u64
+    } else if value.starts_with("/") {
+        start = 0u64
+    } else {
+        return .None
+    }
+    let end_rel: u64 = try {
+        value[start..value.len()].find("\"")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if end_rel == 0u64 {
+        return .None
+    }
+    .Some(value[0..(start + end_rel)].clone())
+}
+
+priv fn personal_path_config_file_in(application_folder: str, default_folder: str) -> str needs { std.sys.Fs } {
+    let beside_exe: str = path_join(application_folder, PERSONAL_PATH_CONFIG_FILE_NAME)
+    if is_regular_file_following_links(beside_exe) {
+        beside_exe
+    } else {
+        path_join(default_folder, PERSONAL_PATH_CONFIG_FILE_NAME)
+    }
+}
+
+priv fn read_personal_path_config(file: str) -> str needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    let stripped: str = if text.starts_with("\u{feff}") {
+        text[3..text.len()].clone()
+    } else {
+        text
+    }
+    trim_unicode_whitespace(stripped)
+}
+
+/// Trims leading and trailing Unicode White_Space characters (including U+00A0 NBSP),
+/// matching Rust's `str::trim()`.
+pub fn trim_unicode_whitespace(s: str) -> str {
+    let total: u64 = s.len()
+    let start: u64 = 0u64
+    while start < total {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, start, total)
+        if d.len == 0u64 || !std.text.is_whitespace(d.c) {
+            break
+        }
+        start += d.len
+    }
+    if start >= total {
+        return ""
+    }
+    let end: u64 = start
+    let pos: u64 = start
+    while pos < total {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, pos, total)
+        if d.len == 0u64 {
+            end = total
+            break
+        }
+        let next_pos: u64 = pos + d.len
+        if !std.text.is_whitespace(d.c) {
+            end = next_pos
+        }
+        pos = next_pos
+    }
+    s[start..end].clone()
+}
+
+priv fn absolute_path_from(base: str, path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let expanded: str = expand_folder_variables(path)
+    let joined: str = if is_absolute_path(expanded) {
+        expanded
+    } else {
+        path_join(base, expanded)
+    }
+    normalize_path(joined)
+}
+
+/// Linux XDG directory inputs for `linux_special_folder` (matches Canary's `LinuxDirs`).
+pub struct LinuxDirs {
+    pub home: Option<str>
+    pub data: Option<str>
+    pub config: Option<str>
+    pub cache: Option<str>
+    pub templates: Option<str>
+}
+
+/// Cross-platform folder inputs shared by `common_special_folder` (matches `dirs` in Canary).
+pub struct CommonDirs {
+    pub documents: Option<str>
+    pub pictures: Option<str>
+    pub videos: Option<str>
+    pub music: Option<str>
+    pub desktop: Option<str>
+    pub home: Option<str>
+    pub config: Option<str>
+    pub data_local: Option<str>
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+/// True when `name` matches any of the 47 .NET `Environment.SpecialFolder` names
+/// (ASCII case-insensitive), matching Canary's `SPECIAL_FOLDER_NAMES`.
+pub fn is_special_folder_name(name: str) -> bool {
+    match ascii_lower_str(name) {
+        "desktop" | "programs" | "mydocuments" | "personal" | "favorites" | "startup"
+        | "recent" | "sendto" | "startmenu" | "mymusic" | "myvideos" | "desktopdirectory"
+        | "mycomputer" | "networkshortcuts" | "fonts" | "templates" | "commonstartmenu"
+        | "commonprograms" | "commonstartup" | "commondesktopdirectory" | "applicationdata"
+        | "printhood" | "localapplicationdata" | "internetcache" | "cookies" | "history"
+        | "commonapplicationdata" | "windows" | "system" | "programfiles" | "mypictures"
+        | "userprofile" | "systemx86" | "programfilesx86" | "commonprogramfiles"
+        | "commonprogramfilesx86" | "commontemplates" | "commondocuments"
+        | "commonadmintools" | "admintools" | "commonmusic" | "commonpictures"
+        | "commonvideos" | "resources" | "localizedresources" | "commonoemlinks"
+        | "cdburning" => true,
+        _ => false,
+    }
+}
+
+/// The 9 cross-platform special folder names (`name` is ASCII lowercase), matching Canary.
+pub fn common_special_folder(name: str, dirs: CommonDirs) -> Option<str> {
+    match name {
+        "mydocuments" | "personal" => dirs.documents.clone(),
+        "mypictures" => dirs.pictures.clone(),
+        "myvideos" => dirs.videos.clone(),
+        "mymusic" => dirs.music.clone(),
+        "desktop" | "desktopdirectory" => dirs.desktop.clone(),
+        "userprofile" => dirs.home.clone(),
+        "applicationdata" => dirs.config.clone(),
+        "localapplicationdata" => dirs.data_local.clone(),
+        _ => .None,
+    }
+}
+
+/// Linux (and other non-Windows, non-macOS Unix) special folders (`name` is ASCII lowercase),
+/// matching Canary's `linux_special_folder`.
+pub fn linux_special_folder(name: str, dirs: LinuxDirs) -> Option<str> {
+    match name {
+        "internetcache" => dirs.cache.clone(),
+        "fonts" => match dirs.data {
+            .Some(d) => .Some(path_join(d, "fonts")),
+            .None => .None,
+        },
+        "templates" => match dirs.templates {
+            .Some(t) => .Some(t.clone()),
+            .None => match dirs.home {
+                .Some(h) => .Some(path_join(h, "Templates")),
+                .None => .None,
+            },
+        },
+        "programs" | "startmenu" => match dirs.data {
+            .Some(d) => .Some(path_join(d, "applications")),
+            .None => .None,
+        },
+        "startup" => match dirs.config {
+            .Some(c) => .Some(path_join(c, "autostart")),
+            .None => .None,
+        },
+        "commonstartmenu" | "commonprograms" => .Some("/usr/share/applications"),
+        "commonstartup" => .Some("/etc/xdg/autostart"),
+        "commonapplicationdata" => .Some("/usr/share"),
+        "programfiles" => .Some("/opt"),
+        _ => .None,
+    }
+}
+
+/// macOS special folders (`name` is ASCII lowercase), matching Canary's `macos_special_folder`.
+pub fn macos_special_folder(name: str, home: Option<str>, cache: Option<str>) -> Option<str> {
+    match name {
+        "internetcache" => cache.clone(),
+        "fonts" => match home {
+            .Some(h) => .Some(path_join(path_join(h, "Library"), "Fonts")),
+            .None => .None,
+        },
+        "programs" | "startmenu" | "commonstartmenu" | "commonprograms" => .Some("/Applications"),
+        "programfiles" => .Some("/opt"),
+        "commonapplicationdata" => .Some("/Library/Application Support"),
+        _ => .None,
+    }
+}
+
+priv fn non_empty_getter(getter: (str) -> Option<str>, key: str) -> Option<str> {
+    match getter(key) {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Windows-only special folders (`name` is ASCII lowercase), matching Canary's `windows_special_folder`.
+/// Empty env values are treated as unset.
+pub fn windows_special_folder(name: str, getter: (str) -> Option<str>) -> Option<str> {
+    let system_root: Option<str> = match non_empty_getter(getter, "SystemRoot") {
+        .Some(r) => .Some(r),
+        .None => non_empty_getter(getter, "WINDIR"),
+    }
+    match name {
+        "windows" => system_root,
+        "system" => match system_root {
+            .Some(r) => .Some(path_join(r, "System32")),
+            .None => .None,
+        },
+        "systemx86" => match system_root {
+            .Some(r) => .Some(path_join(r, "SysWOW64")),
+            .None => .None,
+        },
+        "programfiles" => non_empty_getter(getter, "ProgramFiles"),
+        "programfilesx86" => non_empty_getter(getter, "ProgramFiles(x86)"),
+        "commonprogramfiles" => non_empty_getter(getter, "CommonProgramFiles"),
+        "commonprogramfilesx86" => non_empty_getter(getter, "CommonProgramFiles(x86)"),
+        "commonapplicationdata" => non_empty_getter(getter, "ProgramData"),
+        "commonstartmenu" => windows_start_menu(non_empty_getter(getter, "ProgramData"), ["Start Menu"]),
+        "commonprograms" => windows_start_menu(non_empty_getter(getter, "ProgramData"), ["Start Menu", "Programs"]),
+        "commonstartup" => windows_start_menu(non_empty_getter(getter, "ProgramData"), ["Start Menu", "Programs", "StartUp"]),
+        "commontemplates" => windows_start_menu(non_empty_getter(getter, "ProgramData"), ["Templates"]),
+        "commonadmintools" => windows_start_menu(non_empty_getter(getter, "ProgramData"), ["Start Menu", "Programs", "Administrative Tools"]),
+        "commondocuments" => match non_empty_getter(getter, "PUBLIC") {
+            .Some(p) => .Some(path_join(p, "Documents")),
+            .None => .None,
+        },
+        "commondesktopdirectory" => match non_empty_getter(getter, "PUBLIC") {
+            .Some(p) => .Some(path_join(p, "Desktop")),
+            .None => .None,
+        },
+        "commonmusic" => match non_empty_getter(getter, "PUBLIC") {
+            .Some(p) => .Some(path_join(p, "Music")),
+            .None => .None,
+        },
+        "commonpictures" => match non_empty_getter(getter, "PUBLIC") {
+            .Some(p) => .Some(path_join(p, "Pictures")),
+            .None => .None,
+        },
+        "commonvideos" => match non_empty_getter(getter, "PUBLIC") {
+            .Some(p) => .Some(path_join(p, "Videos")),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn windows_start_menu(program_data: Option<str>, tail: [str]) -> Option<str> {
+    let data: str = program_data ?? return .None
+    let p: str = path_join(path_join(data, "Microsoft"), "Windows")
+    for i in 0..tail.len() {
+        p = path_join(p, tail[i])
+    }
+    .Some(p)
+}
+
+/// Expands `%Name%` special folder tokens and `%ENV%` variables in a `PersonalPath.cfg` value,
+/// matching Canary's `expand_folder_variables`: known special folder names are looked up first
+/// and NEVER fall through to environment variables when unresolved (they remain literal).
+pub fn expand_folder_variables(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !path.contains("%") {
+        return path.clone()
+    }
+    let home: Option<str> = if std.os.windows() {
+        non_empty_env("USERPROFILE")
+    } else {
+        non_empty_env("HOME")
+    }
+    let docs: Option<str> = documents_dir()
+    let config: Option<str> = if std.os.windows() {
+        non_empty_env("APPDATA")
+    } else if std.os.macos() {
+        match home {
+            .Some(h) => .Some(path_join(path_join(h, "Library"), "Application Support")),
+            .None => .None,
+        }
+    } else {
+        match abs_env_var("XDG_CONFIG_HOME") {
+            .Some(c) => .Some(c),
+            .None => match home {
+                .Some(h) => .Some(path_join(h, ".config")),
+                .None => .None,
+            },
+        }
+    }
+    let data_local: Option<str> = if std.os.windows() {
+        non_empty_env("LOCALAPPDATA")
+    } else if std.os.macos() {
+        config.clone()
+    } else {
+        match abs_env_var("XDG_DATA_HOME") {
+            .Some(d) => .Some(d),
+            .None => match home {
+                .Some(h) => .Some(path_join(h, ".local/share")),
+                .None => .None,
+            },
+        }
+    }
+    let cache: Option<str> = if std.os.windows() {
+        .None
+    } else if std.os.macos() {
+        match home {
+            .Some(h) => .Some(path_join(path_join(h, "Library"), "Caches")),
+            .None => .None,
+        }
+    } else {
+        match abs_env_var("XDG_CACHE_HOME") {
+            .Some(c) => .Some(c),
+            .None => match home {
+                .Some(h) => .Some(path_join(h, ".cache")),
+                .None => .None,
+            },
+        }
+    }
+    let user_dirs_text: Option<str> = if !std.os.windows() && !std.os.macos() {
+        match config {
+            .Some(c) => read_user_dirs_text(c),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let common: CommonDirs = CommonDirs {
+        documents: docs,
+        pictures: platform_user_dir(home, "XDG_PICTURES_DIR", "Pictures", user_dirs_text),
+        videos: platform_user_dir(home, "XDG_VIDEOS_DIR", if std.os.macos() { "Movies" } else { "Videos" }, user_dirs_text),
+        music: platform_user_dir(home, "XDG_MUSIC_DIR", "Music", user_dirs_text),
+        desktop: platform_user_dir(home, "XDG_DESKTOP_DIR", "Desktop", user_dirs_text),
+        home: home.clone(),
+        config: config.clone(),
+        data_local: data_local.clone(),
+    }
+    let linux: LinuxDirs = LinuxDirs {
+        home: home.clone(),
+        data: data_local.clone(),
+        config,
+        cache: cache.clone(),
+        templates: match home {
+            .Some(h) if !std.os.windows() && !std.os.macos() => xdg_user_dir_from_text(h, "XDG_TEMPLATES_DIR", user_dirs_text),
+            _ => .None,
+        },
+    }
+    expand_with_resolvers(
+        path,
+        { lower =>
+            match common_special_folder(lower, common) {
+                .Some(v) => .Some(v),
+                .None => {
+                    if std.os.windows() {
+                        windows_special_folder(lower, { k => std.sys.Env.var(k) })
+                    } else if std.os.macos() {
+                        macos_special_folder(lower, home, cache)
+                    } else {
+                        linux_special_folder(lower, linux)
+                    }
+                },
+            }
+        },
+        { key => std.sys.Env.var(key) },
+    )
+}
+
+priv fn platform_user_dir(
+    home: Option<str>,
+    xdg_key: str,
+    subdir: str,
+    user_dirs_text: Option<str>,
+) -> Option<str> {
+    let h: str = home ?? return .None
+    if std.os.windows() || std.os.macos() {
+        .Some(path_join(h, subdir))
+    } else {
+        xdg_user_dir_from_text(h, xdg_key, user_dirs_text)
+    }
+}
+
+/// Pure left-to-right token expander matching Canary's `expand_with` + `env_variable_with`:
+/// known special folder names are passed to `resolve_special` (lowercased) and NEVER
+/// fall through to `resolve_env`. Replaced values are never rescanned.
+pub fn expand_with_resolvers(
+    path: str,
+    resolve_special: (str) -> Option<str>,
+    resolve_env: (str) -> Option<str>,
+) -> str {
+    if !path.contains("%") {
+        return path.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len())
+    let i: u64 = 0u64
+    let len: u64 = path.len()
+    while i < len {
+        if path.byte(i) != '%' {
+            out.push_byte(path.byte(i))
+            i += 1u64
+            continue
+        }
+        let close_opt: Option<u64> = loop (j: u64 = i + 1u64) {
+            if j >= len {
+                break .None
+            }
+            if path.byte(j) == '%' {
+                break .Some(j)
+            }
+            continue(j + 1u64)
+        }
+        match close_opt {
+            .None => {
+                out.push_str(path[i..len])
+                break
+            },
+            .Some(close) => {
+                let name: str = path[(i + 1u64)..close].clone()
+                if !name.is_empty() {
+                    let replacement: Option<str> = if is_special_folder_name(name) {
+                        resolve_special(ascii_lower_str(name))
+                    } else {
+                        resolve_env(name)
+                    }
+                    match replacement {
+                        .Some(val) => {
+                            out.push_str(val)
+                            i = close + 1u64
+                            continue
+                        },
+                        .None => {},
+                    }
+                }
+                out.push_byte('%')
+                i += 1u64
+            },
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? path.clone()
+}
+
+priv fn is_regular_file_following_links(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_dir_following_links(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_regular_file_no_follow(path: str) -> bool needs { std.os.Libc } {
+    if std.os.windows() {
+        return false
+    }
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o100000u16
+}

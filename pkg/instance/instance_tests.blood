@@ -1,0 +1,632 @@
+/// Tests for `pkg/instance`: pure protocol/key/argument helpers, XDG/personal folder rules,
+/// Unix permission checks, and end-to-end exchanges against a mock Unix socket listener in
+/// a private temporary folder. Never touches any running ShareX on the host.
+namespace instance
+
+priv fn make_test_dir(prefix: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.temp_dir("/tmp", prefix)?
+}
+
+priv fn remove_test_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)? }
+}
+
+priv fn set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let res: Result<(), std.sys.IoError> = try { std.sys.set_file_mode(fd, mode)? }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn make_mock_listener(loc: Location) -> (str, std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let _ = check_dir(loc.dir, std.os.current_euid() ?? 0u32, loc.key)
+    let sock_path: str = path_join(loc.dir, "${loc.key}.sock")
+    let fd: std.os.Fd = std.os.unix_listen_with_mode(sock_path, 4i32, 0o600u32)?
+    (sock_path, move fd)
+}
+
+priv fn read_one_line(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let buf: [u8; 512] = [0u8; 512]
+    loop {
+        let got: Result<u64, std.os.Errno> = try std.os.recv(fd, mut buf)
+        match got {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                data.push_bytes(buf[0..n])
+                let v: [u8] = data.view_of()
+                let has_nl: bool = false
+                for i in 0..v.len() {
+                    if v[i] == '\n' {
+                        has_nl = true
+                        break
+                    }
+                }
+                if has_nl || data.len() > MAX_MESSAGE {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    std.bytes.to_str(data.view_of()) ?? ""
+}
+
+priv fn serve_once_reply(listener_raw: i32, reply: str, delay_ns: i64) -> str needs { std.sys.Clock, std.os.Libc } {
+    let listener: std.os.Fd = std.os.from_raw(listener_raw)
+    let req: str = ""
+    let conn_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_accept(listener)
+    match conn_res {
+        .Ok(conn) => {
+            req = read_one_line(conn)
+            if delay_ns > 0i64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: delay_ns })
+            }
+            if !reply.is_empty() {
+                let rbytes: Vec<u8> = std.bytes.of_str(reply)
+                let _ = try std.os.send_all(conn, rbytes.view_of())
+            }
+            std.os.close_quiet(move conn)
+        },
+        .Err(_) => {},
+    }
+    std.os.close_quiet(move listener)
+    req
+}
+
+priv fn serve_once_oversized(listener_raw: i32) -> str needs { std.os.Libc } {
+    let listener: std.os.Fd = std.os.from_raw(listener_raw)
+    let req: str = ""
+    let conn_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_accept(listener)
+    match conn_res {
+        .Ok(conn) => {
+            req = read_one_line(conn)
+            let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70_001u64)
+            for _ in 0..70_000u64 {
+                big.push_byte('a')
+            }
+            big.push_byte('\n')
+            let _ = try std.os.send_all(conn, big.view_of())
+            std.os.close_quiet(move conn)
+        },
+        .Err(_) => {},
+    }
+    std.os.close_quiet(move listener)
+    req
+}
+
+test "instance_key matches Canary golden vectors" {
+    assert instance_key("", "", false) == "d94d12186c0f2fb7"
+    assert instance_key("1000", "/home/user/.config/ShareX", false) == "c6bc52f6b4ee49d9"
+    assert instance_key("1000", "/home/user/.config/ShareX", true) == "c6bc51f6b4ee4826"
+    assert instance_key("1001", "/home/user/.config/ShareX", false) == "95deb734ac6e4d4e"
+    assert instance_key("1000", "/opt/ShareX/ShareX", false) == "963b3f15079036a6"
+}
+
+test "request and reply round-trip and validation" {
+    let args: Vec<str> = ["-RectangleRegion", "-task", "My \"quoted\" task", "C:\\a b\\c.png", ""]
+    let line: str = encode_request(args.view_of(), .None)
+    assert line == "{\"args\":[\"-RectangleRegion\",\"-task\",\"My \\\"quoted\\\" task\",\"C:\\\\a b\\\\c.png\",\"\"]}\n"
+    match parse_request(line) {
+        .Ok(req) => {
+            assert req.args == args
+            assert req.activation_token == .None
+        },
+        .Err(_) => assert false,
+    }
+
+    assert encode_reply(.Ok(())) == "{\"ok\":true}\n"
+    assert encode_reply(.Err("busy")) == "{\"error\":\"busy\"}\n"
+    assert parse_reply("{\"ok\":true}\n") is .Ok(_)
+    match parse_reply("{\"error\":\"busy\"}") {
+        .Err(m) => assert m == "busy",
+        .Ok(()) => assert false,
+    }
+    assert parse_reply("{\"ok\":false}").is_err()
+    assert parse_reply("{}").is_err()
+    assert parse_reply("garbage").is_err()
+
+    // Invalid requests rejected.
+    let bad_reqs: [str] = ["", "not json", "{}", "{\"args\":\"-x\"}", "{\"args\":[1]}", "[\"-x\"]"]
+    for i in 0..bad_reqs.len() {
+        assert parse_request(bad_reqs[i]).is_err()
+    }
+}
+
+test "activation token validation and redaction" {
+    assert is_valid_activation_token("a1B2-c3_d4.e5")
+    let max_tok: str = ""
+    for _ in 0..MAX_ACTIVATION_TOKEN {
+        max_tok.push("t")
+    }
+    assert is_valid_activation_token(max_tok)
+    let too_long: str = max_tok.clone()
+    too_long.push("t")
+    assert !is_valid_activation_token(too_long)
+    assert !is_valid_activation_token("")
+    assert !is_valid_activation_token(" ")
+    assert !is_valid_activation_token("a b")
+    assert !is_valid_activation_token("a\nb")
+
+    let line: str = encode_request(["-silent"], .Some("super-secret-token"))
+    assert line.contains("\"activation_token\":\"super-secret-token\"")
+    match parse_request(line) {
+        .Ok(req) => {
+            assert req.activation_token == .Some("super-secret-token")
+            let shown: str = req.redacted_summary()
+            assert !shown.contains("super-secret-token")
+            assert shown.contains("Some(<redacted>)")
+            assert shown.contains("-silent")
+            let shown2: str = std.text.show(req)
+            assert !shown2.contains("super-secret-token")
+            assert shown2.contains("Some(<redacted>)")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Invalid token dropped silently; arguments remain.
+    match parse_request("{\"args\":[\"-x\"],\"activation_token\":\"has space\"}") {
+        .Ok(req) => {
+            assert req.args == ["-x"]
+            assert req.activation_token == .None
+        },
+        .Err(_) => assert false,
+    }
+    match parse_request("{\"args\":[\"-x\"],\"activation_token\":42}") {
+        .Ok(req) => {
+            assert req.args == ["-x"]
+            assert req.activation_token == .None
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "strip_location_flags and absolutize_paths match Canary" {
+    let stripped: Vec<str> = strip_location_flags(["--sandbox", "/p", "-P", "/portable", "-RectangleRegion", "p", "portable.png"])
+    assert stripped == ["-RectangleRegion", "p", "portable.png"]
+    assert strip_location_flags(["-portable"]).is_empty()
+
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = make_test_dir("sxt_abs")?
+        defer remove_test_dir(dir)
+        let shot: str = path_join(dir, "shot.png")
+        let mytask: str = path_join(dir, "My task")
+        std.sys.write_text(shot, "x")?
+        std.sys.write_text(mytask, "x")?
+        let typed: Vec<str> = ["-RectangleRegion", "shot.png", "missing.png", "https://example.com/shot.png", "-silent", "/abs/shot.png", "%USERPROFILE%/shot.png", "/task", "My task", "/WORKFLOW", "My task"]
+        let got: Vec<str> = absolutize_paths(typed.view_of(), dir)
+        assert got == ["-RectangleRegion", shot, "missing.png", "https://example.com/shot.png", "-silent", "/abs/shot.png", "%USERPROFILE%/shot.png", "/task", "My task", "/WORKFLOW", "My task"]
+    }
+}
+
+test "read_xdg_directory and detect_app_paths_in match Canary" {
+    let home: str = "/home/u"
+    assert read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", .None, .None) == "/home/u/Documents"
+    assert read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", .Some("/data/docs"), .Some("XDG_DOCUMENTS_DIR=\"$$HOME/Docs\"\n")) == "/data/docs"
+    assert read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", .Some("rel"), .Some("XDG_DOCUMENTS_DIR=\"$$HOME/Docs\"\n")) == "/home/u/Docs"
+    assert read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", .None, .Some("# comment\nXDG_DOCUMENTS_DIR=\"$$HOME/Dokumenter\"\n")) == "/home/u/Dokumenter"
+    assert read_xdg_directory(home, "XDG_DOCUMENTS_DIR", "Documents", .None, .Some("XDG_DOCUMENTS_DIR=\"$$HOME//Docs\"\n")) == "/home/u/Docs"
+    assert xdg_config_folder(home, .None) == "/home/u/.config"
+    assert xdg_config_folder(home, .Some("rel")) == "/home/u/.config"
+    assert xdg_config_folder(home, .Some("/etc/u")) == "/etc/u"
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let dir: str = make_test_dir("sxt_paths")?
+        defer remove_test_dir(dir)
+        let app_dir: str = path_join(dir, "app")
+        let def_dir: str = path_join(dir, "docs/ShareX")
+        std.sys.Fs.make_dir_all(app_dir)?
+        // Sandbox returns default without creating it.
+        let sb: AppPaths = detect_app_paths_in(["-sandbox", "-portable"], DetectEnv {
+            application_folder: app_dir.clone(),
+            default_personal_folder: def_dir.clone(),
+        })
+        assert sb.sandbox
+        assert !sb.portable
+        assert sb.personal_folder == def_dir
+        assert !path_exists_following_links(def_dir)
+
+        // Portable flag picks <app_dir>/ShareX.
+        let port: AppPaths = detect_app_paths_in(["-portable", "region"], DetectEnv {
+            application_folder: app_dir.clone(),
+            default_personal_folder: def_dir.clone(),
+        })
+        assert port.portable
+        assert !port.sandbox
+        assert port.personal_folder == path_join(app_dir, "ShareX")
+        assert path_exists_following_links(port.personal_folder)
+    }
+}
+
+test "check_private rejects foreign owner and loose permissions" {
+    assert check_private(1000u32, 0o140600u16, 1000u32, "s").is_ok()
+    assert check_private(1000u32, 0o140700u16, 1000u32, "s").is_ok()
+    match check_private(0u32, 0o140600u16, 1000u32, "s") {
+        .Err(m) => assert m.contains("another user"),
+        .Ok(()) => assert false,
+    }
+    let loose: [u16] = [0o140660u16, 0o140606u16, 0o140666u16, 0o140644u16]
+    for i in 0..loose.len() {
+        match check_private(1000u32, loose[i], 1000u32, "s") {
+            .Err(m) => assert m.contains("accessible to other users"),
+            .Ok(()) => assert false,
+        }
+    }
+}
+
+test "mock listener: success, error reply, garbage reply, closed reply" {
+    if !std.os.linux() && !std.os.macos() {
+        return
+    }
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let base: str = make_test_dir("sxt_ok")?
+        defer remove_test_dir(base)
+        let loc: Location = Location { dir: path_join(base, "sharex"), key: "k1" }
+
+        // 1. Success
+        let (s1, l1): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw1: i32 = std.os.into_raw(move l1)
+        let req1: str = ""
+        let res1: Result<(), SendError> = .Ok(())
+        scope {
+            let h = fork { serve_once_reply(raw1, "{\"ok\":true}\n", 0i64) }
+            res1 = send(loc, ["-RectangleRegion"])
+            req1 = h.join_ok()
+        }
+        std.sys.Fs.remove(s1)?
+        assert res1 is .Ok(_)
+        assert req1 == "{\"args\":[\"-RectangleRegion\"]}\n"
+
+        // 2. Error reply
+        let (s2, l2): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw2: i32 = std.os.into_raw(move l2)
+        let res2: Result<(), SendError> = .Ok(())
+        scope {
+            let h = fork { serve_once_reply(raw2, "{\"error\":\"ShareX is busy\"}\n", 0i64) }
+            res2 = send(loc, ["-RectangleRegion"])
+            let _ = h.join_ok()
+        }
+        std.sys.Fs.remove(s2)?
+        match res2 {
+            .Err(SendError.Failed { message }) => assert message == "ShareX is busy",
+            _ => assert false,
+        }
+
+        // 3. Garbage reply
+        let (s3, l3): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw3: i32 = std.os.into_raw(move l3)
+        let res3: Result<(), SendError> = .Ok(())
+        scope {
+            let h = fork { serve_once_reply(raw3, "garbage\n", 0i64) }
+            res3 = send(loc, ["-RectangleRegion"])
+            let _ = h.join_ok()
+        }
+        std.sys.Fs.remove(s3)?
+        match res3 {
+            .Err(SendError.Failed { message }) => assert message.contains("unrecognized reply from the running ShareX"),
+            _ => assert false,
+        }
+
+        // 4. Closed without reply
+        let (s4, l4): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw4: i32 = std.os.into_raw(move l4)
+        let res4: Result<(), SendError> = .Ok(())
+        scope {
+            let h = fork { serve_once_reply(raw4, "", 0i64) }
+            res4 = send(loc, ["-RectangleRegion"])
+            let _ = h.join_ok()
+        }
+        std.sys.Fs.remove(s4)?
+        match res4 {
+            .Err(SendError.Failed { message }) => assert message.contains("closed without a message"),
+            _ => assert false,
+        }
+    }
+}
+
+test "mock listener: oversized reply and silent timeout" {
+    if !std.os.linux() && !std.os.macos() {
+        return
+    }
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let base: str = make_test_dir("sxt_lim")?
+        defer remove_test_dir(base)
+        let loc: Location = Location { dir: path_join(base, "sharex"), key: "k2" }
+
+        // 1. Oversized reply (> 64 KiB)
+        let (s1, l1): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw1: i32 = std.os.into_raw(move l1)
+        let res1: Result<(), SendError> = .Ok(())
+        scope {
+            let h = fork { serve_once_oversized(raw1) }
+            res1 = send(loc, ["-RectangleRegion"])
+            let _ = h.join_ok()
+        }
+        std.sys.Fs.remove(s1)?
+        match res1 {
+            .Err(SendError.Failed { message }) => assert message.contains("message too large"),
+            _ => assert false,
+        }
+
+        // 2. Silent listener times out at ~2s
+        let (s2, l2): (str, std.os.Fd) = make_mock_listener(loc)?
+        let raw2: i32 = std.os.into_raw(move l2)
+        let start: u64 = std.sys.Clock.now()
+        let res2: Result<(), SendError> = .Ok(())
+        let elapsed_ms: u64 = 0u64
+        scope {
+            let h = fork { serve_once_reply(raw2, "", 2_500_000_000i64) }
+            res2 = send(loc, ["-RectangleRegion"])
+            elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+            let _ = h.join_ok()
+        }
+        std.sys.Fs.remove(s2)?
+        match res2 {
+            .Err(SendError.Failed { message }) => assert message.contains("timed out"),
+            _ => assert false,
+        }
+        assert elapsed_ms >= 1900u64 && elapsed_ms < 3200u64
+    }
+}
+
+test "nobody listening, stale socket, non-socket, loose folder, and symlink dir" {
+    if !std.os.linux() && !std.os.macos() {
+        return
+    }
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let base: str = make_test_dir("sxt_err")?
+        defer remove_test_dir(base)
+        let loc: Location = Location { dir: path_join(base, "sharex"), key: "k3" }
+
+        // 1. Nobody listening (missing socket)
+        match send(loc, ["-RectangleRegion"]) {
+            .Err(SendError.NotRunning { message }) => assert message.contains("ShareX is not running"),
+            _ => assert false,
+        }
+
+        // 2. Stale socket (bound then closed)
+        let (sock_path, stale): (str, std.os.Fd) = make_mock_listener(loc)?
+        std.os.close_quiet(move stale)
+        match send(loc, ["-RectangleRegion"]) {
+            .Err(SendError.NotRunning { message }) => assert message.contains("ShareX is not running"),
+            _ => assert false,
+        }
+        std.sys.Fs.remove(sock_path)?
+
+        // 3. Non-socket regular file at socket path
+        std.sys.write_text(sock_path, "not a socket")?
+        match send(loc, ["-RectangleRegion"]) {
+            .Err(SendError.PermissionDenied { message }) => assert message.contains("is not a socket"),
+            _ => assert false,
+        }
+        std.sys.Fs.remove(sock_path)?
+
+        // 4. Folder open to others (0755): untouched, falls back to sibling sharex-<uid>
+        let loose_dir: str = path_join(base, "loose")
+        std.sys.Fs.create_dir_mode(loose_dir, 0o755u32)?
+        set_path_mode(loose_dir, 0o755u32)?
+        let loose_loc: Location = Location { dir: loose_dir.clone(), key: "k4" }
+        let uid: u32 = std.os.current_euid() ?? 0u32
+        let used: Result<str, str> = usable_dir(loose_loc, uid)
+        assert used == .Ok(path_join(base, "loose-${std.text.show(uid)}"))
+        let st_loose: std.sys.CStat = std.os.lstat(loose_dir)?
+        assert (std.sys.stat_mode(st_loose) & 0o777u16) == 0o755u16
+        match send(loose_loc, ["-RectangleRegion"]) {
+            .Err(SendError.NotRunning { .. }) => {},
+            _ => assert false,
+        }
+        // If the sibling itself is also loose, PermissionDenied.
+        let sib_dir: str = path_join(base, "loose2")
+        let sib_fb: str = path_join(base, "loose2-${std.text.show(uid)}")
+        std.sys.Fs.create_dir_mode(sib_dir, 0o755u32)?
+        std.sys.Fs.create_dir_mode(sib_fb, 0o755u32)?
+        set_path_mode(sib_dir, 0o755u32)?
+        set_path_mode(sib_fb, 0o755u32)?
+        match send(Location { dir: sib_dir, key: "k5" }, ["-RectangleRegion"]) {
+            .Err(SendError.PermissionDenied { message }) => assert message.contains("accessible to other users"),
+            _ => assert false,
+        }
+
+        // 5. Symlink directory refused
+        let link_dir: str = path_join(base, "link_dir")
+        std.sys.Fs.symlink(loc.dir, link_dir)?
+        match check_dir(link_dir, uid, "k6") {
+            .Err(msg) => assert msg.contains("is not a directory"),
+            .Ok(()) => assert false,
+        }
+
+        // 6. Oversized request (> 64 KiB)
+        let huge: str = ""
+        for _ in 0..65536u64 {
+            huge.push("a")
+        }
+        match send(loc, [huge]) {
+            .Err(SendError.Failed { message }) => assert message.contains("too long"),
+            _ => assert false,
+        }
+    }
+}
+
+test "special folder tables (Linux, macOS, Windows, common) and env precedence" {
+    let linux: LinuxDirs = LinuxDirs {
+        home: .Some("/h"),
+        data: .Some("/h/.d"),
+        config: .Some("/h/.c"),
+        cache: .Some("/h/.k"),
+        templates: .Some("/x/T"),
+    }
+    assert linux_special_folder("internetcache", linux) == .Some("/h/.k")
+    assert linux_special_folder("fonts", linux) == .Some("/h/.d/fonts")
+    assert linux_special_folder("templates", linux) == .Some("/x/T")
+    assert linux_special_folder("programs", linux) == .Some("/h/.d/applications")
+    assert linux_special_folder("startmenu", linux) == .Some("/h/.d/applications")
+    assert linux_special_folder("startup", linux) == .Some("/h/.c/autostart")
+    assert linux_special_folder("commonstartmenu", linux) == .Some("/usr/share/applications")
+    assert linux_special_folder("commonprograms", linux) == .Some("/usr/share/applications")
+    assert linux_special_folder("commonstartup", linux) == .Some("/etc/xdg/autostart")
+    assert linux_special_folder("commonapplicationdata", linux) == .Some("/usr/share")
+    assert linux_special_folder("programfiles", linux) == .Some("/opt")
+    let linux_unmapped: [str] = ["windows", "system", "favorites", "commonmusic", "cdburning"]
+    for i in 0..linux_unmapped.len() {
+        assert linux_special_folder(linux_unmapped[i], linux) == .None
+    }
+    // Templates falls back to ~/Templates, and to None without home.
+    let linux_no_tpl: LinuxDirs = LinuxDirs {
+        home: .Some("/h"),
+        data: .Some("/h/.d"),
+        config: .Some("/h/.c"),
+        cache: .Some("/h/.k"),
+        templates: .None,
+    }
+    assert linux_special_folder("templates", linux_no_tpl) == .Some("/h/Templates")
+    let linux_none: LinuxDirs = LinuxDirs {
+        home: .None,
+        data: .None,
+        config: .None,
+        cache: .None,
+        templates: .None,
+    }
+    assert linux_special_folder("templates", linux_none) == .None
+    assert linux_special_folder("fonts", linux_none) == .None
+
+    // macOS table
+    let mac_home: Option<str> = .Some("/Users/m")
+    let mac_cache: Option<str> = .Some("/Users/m/Library/Caches")
+    assert macos_special_folder("internetcache", mac_home, mac_cache) == .Some("/Users/m/Library/Caches")
+    assert macos_special_folder("fonts", mac_home, mac_cache) == .Some("/Users/m/Library/Fonts")
+    assert macos_special_folder("programs", mac_home, mac_cache) == .Some("/Applications")
+    assert macos_special_folder("startmenu", mac_home, mac_cache) == .Some("/Applications")
+    assert macos_special_folder("commonstartmenu", mac_home, mac_cache) == .Some("/Applications")
+    assert macos_special_folder("commonprograms", mac_home, mac_cache) == .Some("/Applications")
+    assert macos_special_folder("programfiles", mac_home, mac_cache) == .Some("/opt")
+    assert macos_special_folder("commonapplicationdata", mac_home, mac_cache) == .Some("/Library/Application Support")
+    let mac_unmapped: [str] = ["templates", "startup", "commonstartup", "windows"]
+    for i in 0..mac_unmapped.len() {
+        assert macos_special_folder(mac_unmapped[i], mac_home, mac_cache) == .None
+    }
+
+    // Common table
+    let common: CommonDirs = CommonDirs {
+        documents: .Some("/h/Docs"),
+        pictures: .Some("/h/Pics"),
+        videos: .Some("/h/Vids"),
+        music: .Some("/h/Music"),
+        desktop: .Some("/h/Desk"),
+        home: .Some("/h"),
+        config: .Some("/h/.cfg"),
+        data_local: .Some("/h/.local"),
+    }
+    assert common_special_folder("mydocuments", common) == .Some("/h/Docs")
+    assert common_special_folder("personal", common) == .Some("/h/Docs")
+    assert common_special_folder("mypictures", common) == .Some("/h/Pics")
+    assert common_special_folder("myvideos", common) == .Some("/h/Vids")
+    assert common_special_folder("mymusic", common) == .Some("/h/Music")
+    assert common_special_folder("desktop", common) == .Some("/h/Desk")
+    assert common_special_folder("desktopdirectory", common) == .Some("/h/Desk")
+    assert common_special_folder("userprofile", common) == .Some("/h")
+    assert common_special_folder("applicationdata", common) == .Some("/h/.cfg")
+    assert common_special_folder("localapplicationdata", common) == .Some("/h/.local")
+
+    // Windows table: empty treated as unset, WINDIR fallback
+    assert windows_special_folder("windows", { k => fake_win_env(k) }) == .Some("C:\\WinAlt")
+    assert windows_special_folder("system", { k => fake_win_env(k) }) == .Some("C:\\WinAlt/System32")
+    assert windows_special_folder("programfiles", { k => fake_win_env(k) }) == .None
+    assert windows_special_folder("commonstartmenu", { k => fake_win_env(k) }) == .Some("C:\\ProgramData/Microsoft/Windows/Start Menu")
+    assert windows_special_folder("commondocuments", { k => fake_win_env(k) }) == .Some("C:\\Users\\Public/Documents")
+
+    // Precedence: known special folders resolved first; unresolved known names NEVER hit env.
+    // Resolved special folder wins over env var of same name.
+    assert fake_expand("%UserProfile%/ShareX") == "/special/home/ShareX"
+    assert fake_expand("%USERPROFILE%/ShareX") == "/special/home/ShareX"
+    assert fake_expand("%FONTS%/a") == "/special/fonts/a"
+    // Unmatched known special folder stays literal and never falls through to env.
+    assert fake_expand("%Favorites%/x") == "%Favorites%/x"
+    assert fake_expand("%FAVORITES%/x") == "%FAVORITES%/x"
+    assert fake_expand("%favorites%/x") == "%favorites%/x"
+    assert fake_expand("%ProgramFilesX86%/x") == "%ProgramFilesX86%/x"
+    assert fake_expand("%Cookies%/x") == "%Cookies%/x"
+    assert fake_expand("%Windows%/x") == "%Windows%/x"
+    // Non-special env var expands normally.
+    assert fake_expand("%MY_VAR%/sub") == "envval/sub"
+    // Replaced value is never rescanned.
+    assert fake_expand("%MyDocuments%/sub") == "/special/%MY_VAR%/sub"
+    // Edge cases: empty %%, unclosed %, overlapping failed token followed by real token.
+    assert fake_expand("%%/%MY_VAR%/%open") == "%%/envval/%open"
+    assert fake_expand("%bad%MY_VAR%") == "%badenvval"
+    assert is_special_folder_name("Favorites")
+    assert is_special_folder_name("CDBURNING")
+    assert !is_special_folder_name("MY_VAR")
+}
+
+priv fn fake_win_env(k: str) -> Option<str> {
+    match k {
+        "SystemRoot" => .Some(""),
+        "WINDIR" => .Some("C:\\WinAlt"),
+        "ProgramFiles" => .Some(""),
+        "ProgramData" => .Some("C:\\ProgramData"),
+        "PUBLIC" => .Some("C:\\Users\\Public"),
+        _ => .None,
+    }
+}
+
+priv fn fake_expand(path: str) -> str {
+    expand_with_resolvers(
+        path,
+        { lower =>
+            match lower {
+                "userprofile" => .Some("/special/home"),
+                "mydocuments" => .Some("/special/%MY_VAR%"),
+                "fonts" => .Some("/special/fonts"),
+                _ => .None,
+            }
+        },
+        { key =>
+            match key {
+                "UserProfile" | "USERPROFILE" | "Favorites" | "FAVORITES" | "favorites" | "ProgramFilesX86" | "Cookies" | "Windows" => .Some("FROM_ENV"),
+                "MY_VAR" => .Some("envval"),
+                _ => .None,
+            }
+        },
+    )
+}
+
+test "unicode trim, default_personal_folder_from, and xdg_user_dir_from_text" {
+    assert trim_unicode_whitespace("") == ""
+    assert trim_unicode_whitespace(" \t\u{00a0}\u{2003}\u{3000} ") == ""
+    assert trim_unicode_whitespace("\u{00a0} /tmp/a\u{00a0}b \u{3000}\n") == "/tmp/a\u{00a0}b"
+    assert trim_unicode_whitespace("plain") == "plain"
+
+    // Never returns relative "ShareX" when both docs and home are missing.
+    assert default_personal_folder_from(.None, .None) == ""
+    assert default_personal_folder_from(.Some(""), .Some("")) == ""
+    assert default_personal_folder_from(.Some("/data/docs"), .None) == "/data/docs/ShareX"
+    assert default_personal_folder_from(.None, .Some("/home/u")) == "/home/u/ShareX"
+
+    let user_dirs: str = "XDG_PICTURES_DIR=\"$$HOME/Pics\"\nXDG_TEMPLATES_DIR=\"/srv/tpl\"\nXDG_MUSIC_DIR=\"$$HOME/\"\n"
+    assert xdg_user_dir_from_text("/home/u", "XDG_PICTURES_DIR", .Some(user_dirs.clone())) == .Some("/home/u/Pics")
+    assert xdg_user_dir_from_text("/home/u", "XDG_TEMPLATES_DIR", .Some(user_dirs.clone())) == .Some("/srv/tpl")
+    assert xdg_user_dir_from_text("/home/u", "XDG_MUSIC_DIR", .Some(user_dirs.clone())) == .None
+    assert xdg_user_dir_from_text("/home/u", "XDG_VIDEOS_DIR", .Some(user_dirs)) == .None
+    assert xdg_user_dir_from_text("/home/u", "XDG_PICTURES_DIR", .None) == .None
+
+    // End-to-end PersonalPath.cfg with BOM, NBSP, and %UserProfile%
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let dir: str = make_test_dir("sxt_cfg")?
+        defer remove_test_dir(dir)
+        let app_dir: str = path_join(dir, "app")
+        let def_dir: str = path_join(dir, "def/ShareX")
+        std.sys.Fs.make_dir_all(app_dir)?
+        let sub: str = path_join(dir, "custom")
+        std.sys.write_text(path_join(app_dir, PERSONAL_PATH_CONFIG_FILE_NAME), "\u{feff}\u{00a0}$sub\u{00a0}\n")?
+        let resolved: AppPaths = detect_app_paths_in(["region"], DetectEnv {
+            application_folder: app_dir.clone(),
+            default_personal_folder: def_dir.clone(),
+        })
+        assert resolved.personal_folder == sub
+        assert path_exists_following_links(sub)
+        assert trim_unicode_whitespace("\u{00a0}%UserProfile%/ShareX\u{00a0}") == "%UserProfile%/ShareX"
+    }
+}

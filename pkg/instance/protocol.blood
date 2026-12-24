@@ -1,0 +1,235 @@
+/// Pure protocol helpers for the ShareX single-instance IPC channel.
+/// Matches ShareX Canary's `crates/sharex-ipc/src/lib.rs`:
+/// - FNV-1a 64-bit `instance_key`
+/// - JSON-line request and reply encoding/parsing
+/// - `xdg-activation` token validation (never logged)
+namespace instance
+
+/// FNV-1a 64-bit instance key over `user`, NUL, `personal_folder` (ASCII-lowercased on Windows),
+/// NUL, and `sandbox` byte (`0` or `1`). Matches Canary's `instance_key`.
+@overflow(wrap)
+pub fn instance_key(user: str, personal_folder: str, sandbox: bool) -> str {
+    let folder: str = if std.os.windows() {
+        ascii_to_lower(personal_folder)
+    } else {
+        personal_folder.clone()
+    }
+    let hash: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    for i in 0..user.len() {
+        hash ^= user.byte(i).to_u64()
+        hash *= prime
+    }
+    hash ^= 0u64
+    hash *= prime
+    for i in 0..folder.len() {
+        hash ^= folder.byte(i).to_u64()
+        hash *= prime
+    }
+    hash ^= 0u64
+    hash *= prime
+    let sb: u64 = if sandbox { 1u64 } else { 0u64 }
+    hash ^= sb
+    hash *= prime
+    format_hex_u64_16(hash)
+}
+
+priv fn format_hex_u64_16(value: u64) -> str {
+    let hex: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nibble: u64 = (value >> shift) & 0xfu64
+        out.push_byte(hex.byte(nibble))
+    }
+    std.bytes.to_str(out.view_of()) ?? "0000000000000000"
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+/// Whether `token` can be an `xdg-activation` token: 1..=512 bytes of printable ASCII
+/// (`0x21..=0x7e`, no whitespace or control characters).
+pub fn is_valid_activation_token(token: str) -> bool {
+    if token.is_empty() || token.len() > MAX_ACTIVATION_TOKEN {
+        return false
+    }
+    for i in 0..token.len() {
+        let b: u8 = token.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads an `xdg-activation` token from raw environment bytes when valid UTF-8 and valid ASCII token.
+pub fn activation_token_from_env(value: Option<std.bytes.Bytes>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(raw) => {
+            let text: str = try {
+                std.bytes.to_str(raw.view_of())?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            if is_valid_activation_token(text) {
+                .Some(text)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Encodes one request line with its trailing `\n`. An invalid `activation_token` is omitted.
+/// Format: `{"args":[...]}\n` or `{"args":[...],"activation_token":"..."}\n`.
+pub fn encode_request(args: [str], activation_token: Option<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"args\":[")
+    for i in 0..args.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, args[i])
+    }
+    out.push_byte(']')
+    match activation_token {
+        .Some(tok) if is_valid_activation_token(tok) => {
+            out.push_str(",\"activation_token\":")
+            std.json.push_str(mut out, tok)
+        },
+        _ => {},
+    }
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? "{\"args\":[]}\n"
+}
+
+/// Parses one request line. Missing or null `activation_token` is valid; an invalid token value
+/// (wrong type or failing `is_valid_activation_token`) is dropped silently without failing or logging.
+pub fn parse_request(line: str) -> Result<Request, str> {
+    let trimmed: str = trim_json_ws(line)
+    let value: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("bad request: invalid JSON"),
+    }
+    match value {
+        .Object { keys, values } => {
+            let args_idx: Option<u64> = .None
+            let tok_idx: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == "args" {
+                    args_idx = .Some(i)
+                } else if keys[i] == "activation_token" {
+                    tok_idx = .Some(i)
+                }
+            }
+            let args: Vec<str> = match args_idx {
+                .None => return .Err("bad request: no \"args\" list"),
+                .Some(idx) => match values[idx] {
+                    .List { items } => {
+                        let out: Vec<str> = []
+                        for j in 0..items.len() {
+                            match items[j] {
+                                .Str { value: s } => out.push(s.clone()),
+                                _ => return .Err("bad request: an argument is not a string"),
+                            }
+                        }
+                        out
+                    },
+                    _ => return .Err("bad request: no \"args\" list"),
+                },
+            }
+            let activation_token: Option<str> = match tok_idx {
+                .None => .None,
+                .Some(idx) => match values[idx] {
+                    .Str { value: s } if is_valid_activation_token(s) => .Some(s.clone()),
+                    _ => .None,
+                },
+            }
+            .Ok(Request { args, activation_token })
+        },
+        _ => .Err("bad request: no \"args\" list"),
+    }
+}
+
+/// Encodes one reply line with its trailing `\n`.
+/// Format: `{"ok":true}\n` or `{"error":"..."}\n`.
+pub fn encode_reply(result: Result<(), str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    match result {
+        .Ok(()) => out.push_str("{\"ok\":true}\n"),
+        .Err(message) => {
+            out.push_str("{\"error\":")
+            std.json.push_str(mut out, message)
+            out.push_str("}\n")
+        },
+    }
+    std.bytes.to_str(out.view_of()) ?? "{\"error\":\"encode failed\"}\n"
+}
+
+/// Parses one reply line (matches Canary's `parse_reply`).
+pub fn parse_reply(line: str) -> Result<(), str> {
+    let trimmed: str = trim_json_ws(line)
+    let value: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("unrecognized reply from the running ShareX: invalid JSON"),
+    }
+    match value {
+        .Object { keys, values } => {
+            let err_idx: Option<u64> = .None
+            let ok_idx: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == "error" {
+                    err_idx = .Some(i)
+                } else if keys[i] == "ok" {
+                    ok_idx = .Some(i)
+                }
+            }
+            match err_idx {
+                .Some(idx) => match values[idx] {
+                    .Str { value: msg } => return .Err(msg.clone()),
+                    _ => {},
+                },
+                .None => {},
+            }
+            match ok_idx {
+                .Some(idx) => match values[idx] {
+                    .Bool { value: true } => return .Ok(()),
+                    _ => {},
+                },
+                .None => {},
+            }
+            .Err("unrecognized reply from the running ShareX")
+        },
+        _ => .Err("unrecognized reply from the running ShareX"),
+    }
+}
+
+priv fn trim_json_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}

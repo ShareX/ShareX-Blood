@@ -1,0 +1,93 @@
+/// ShareX Trigger: sends a hotkey capture job, task, workflow, or file to a running ShareX
+/// instance over the single-instance IPC channel. Contract: `contracts/sharex-trigger.md`.
+namespace sharex_trigger
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    let raw_bytes: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    let raw_args: Vec<str> = match decode_args_utf8(raw_bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+    }
+    let cwd: str = try {
+        provide { std.sys.FsSys } { std.sys.cwd()? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("sharex-trigger: warning: cannot read working directory: ${kind.message()}")
+            ""
+        },
+    }
+    if raw_args.len() == 1u64 && raw_args[0] == "--job" {
+        return run_job_mode(cwd)
+    }
+    let outcome: TriggerOutcome = run_trigger(raw_args.view_of(), cwd)
+    if outcome.exit_code == 0u8 {
+        if !outcome.message.is_empty() {
+            let line_bytes: Vec<u8> = std.bytes.of_str("${outcome.message}\n")
+            return write_stdout_or_fail(line_bytes.view_of(), 0u8)
+        }
+        return 0u8
+    }
+    if outcome.error_code == "no-action" {
+        std.sys.Stdio.eprintln("${outcome.message}\n\n$USAGE")
+    } else {
+        std.sys.Stdio.eprintln(outcome.message)
+    }
+    outcome.exit_code
+}
+
+priv fn write_stdout_or_fail(bytes: [u8], code: u8) -> u8 needs { std.sys.Stdio } {
+    let wrote: bool = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("sharex-trigger: cannot write stdout: ${kind.message()}")
+            false
+        },
+    }
+    if wrote {
+        code
+    } else {
+        1u8
+    }
+}
+
+priv fn run_job_mode(cwd: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let read_ok: bool = try {
+        loop {
+            let n: u64 = std.sys.Stdio.read_in(mut input)?
+            if n == 0u64 {
+                break
+            }
+            if input.len() > MAX_JOB_BYTES {
+                break
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !read_ok {
+        let err_bytes: Vec<u8> = std.bytes.of_str(encode_job_err("bad-request", "could not read job request from stdin"))
+        return write_stdout_or_fail(err_bytes.view_of(), 2u8)
+    }
+    let req: JobRequest = match parse_job_request(input.view_of()) {
+        .Ok(r) => r,
+        .Err((code, msg)) => {
+            let err_bytes: Vec<u8> = std.bytes.of_str(encode_job_err(code, msg))
+            return write_stdout_or_fail(err_bytes.view_of(), 2u8)
+        },
+    }
+    let outcome: TriggerOutcome = run_trigger(req.args.view_of(), cwd)
+    let reply_bytes: Vec<u8> = std.bytes.of_str(if outcome.exit_code == 0u8 {
+        encode_job_ok(outcome)
+    } else {
+        encode_job_err(outcome.error_code, outcome.message)
+    })
+    write_stdout_or_fail(reply_bytes.view_of(), outcome.exit_code)
+}
