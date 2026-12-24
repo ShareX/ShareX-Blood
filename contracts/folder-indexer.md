@@ -86,6 +86,8 @@ Diagnostics go to stderr and are for people. A closed stdout ends the program qu
 The window and the command line share `FolderIndexer.json` in ShareX's personal folder, with the
 setting names above. `--personal-folder DIR` names that folder; ShareX passes its own. Without it the
 folder is the path in `Documents/ShareX/PersonalPath.cfg`, or `Documents/ShareX`.
+On Windows `Documents` is `%USERPROFILE%\Documents`; a Documents folder moved elsewhere, such as to
+OneDrive, is not followed.
 
 One window is open per personal folder, held by a lock on `FolderIndexer.window.lock`. Starting a second
 one prints a line to stderr and exits with 0. Jobs and command lines are not limited.
@@ -106,3 +108,6 @@ Four results differ from Canary on purpose:
   `CustomCSSFilePath` (whose behaviour is unchanged).
 - A folder name that is not UTF-8 is indexed. In Canary it ends the whole index with an error.
 - Names the collation calls equal are ordered by their bytes. In Canary the order is the disk's.
+
+On Windows a folder whose name is not valid Unicode is counted as unreadable, and the window's folder
+browser stays on one drive: type a path to reach another.
