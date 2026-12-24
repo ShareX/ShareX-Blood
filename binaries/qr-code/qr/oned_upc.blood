@@ -1,0 +1,237 @@
+/// EAN-13, EAN-8, UPC-A and UPC-E. Ported from rxing 0.9.4 `oned/upc_ean_reader.rs` and the four
+/// symbol readers (Apache-2.0, see `../NOTICE`). The add-on after a symbol never changes the text.
+namespace qr_code.qr
+
+const UPC_GUARD: [u32; 3] = [1, 1, 1]
+const UPC_MIDDLE: [u32; 5] = [1, 1, 1, 1, 1]
+const UPC_E_END: [u32; 6] = [1, 1, 1, 1, 1, 1]
+/// Ten odd-parity digit patterns, then the same ten reversed (even parity).
+const UPC_DIGITS: [u32; 80] = [
+    3, 2, 1, 1, 2, 2, 2, 1, 2, 1, 2, 2, 1, 4, 1, 1, 1, 1, 3, 2,
+    1, 2, 3, 1, 1, 1, 1, 4, 1, 3, 1, 2, 1, 2, 1, 3, 3, 1, 1, 2,
+    1, 1, 2, 3, 1, 2, 2, 2, 2, 2, 1, 2, 1, 1, 4, 1, 2, 3, 1, 1,
+    1, 3, 2, 1, 4, 1, 1, 1, 2, 1, 3, 1, 3, 1, 2, 1, 2, 1, 1, 3,
+]
+const EAN_FIRST_DIGIT: [u32; 10] = [0, 11, 13, 14, 19, 25, 28, 21, 22, 26]
+const UPC_E_CHECK: [u32; 20] = [
+    56, 52, 50, 49, 44, 38, 35, 42, 41, 37,
+    7, 11, 13, 14, 19, 25, 28, 21, 22, 26,
+]
+
+@derive(Copy)
+priv struct Range {
+    ok: bool
+    from: u64
+    to: u64
+}
+
+priv fn guard_at(row: [u8], offset: u64, white_first: bool, pattern: [u32]) -> Range {
+    let width = row.len()
+    let n = pattern.len()
+    let counters = counters_new(n)
+    let at = if white_first { next_unset(row, offset) } else { next_set(row, offset) }
+    let pos = 0u64
+    let start = at
+    let white = white_first
+    let x = at
+    while x < width {
+        if (row[x] != 0u8) != white {
+            counters[pos] = counters[pos] + 1u32
+        } else {
+            if pos == n - 1u64 {
+                if pattern_variance(counters.view_of(), pattern, 0.7) < 0.48 {
+                    return Range { ok: true, from: start, to: x }
+                }
+                start = start + (counters[0u64] + counters[1u64]).to_u64()
+                counters_shift(mut counters, pos)
+                pos = pos - 1u64
+            } else {
+                pos = pos + 1u64
+            }
+            counters[pos] = 1u32
+            white = !white
+        }
+        x = x + 1u64
+    }
+    Range { ok: false, from: 0u64, to: 0u64 }
+}
+
+priv fn start_guard(row: [u8]) -> Range {
+    let next = 0u64
+    while true {
+        let found = guard_at(row, next, false, UPC_GUARD)
+        if !found.ok { return found }
+        next = found.to
+        let width = found.to - found.from
+        if found.from >= width && is_range(row, found.from - width, found.from, false) {
+            return found
+        }
+    }
+    Range { ok: false, from: 0u64, to: 0u64 }
+}
+
+/// Best of the first `count` digit patterns for the four runs at `offset`, or 99.
+priv fn upc_digit(row: [u8], mut counters: Vec<u32>, offset: u64, count: u32) -> u32 {
+    if !record_pattern(row, offset, mut counters) { return 99u32 }
+    let best: f32 = 0.48
+    let found = 99u32
+    for i in 0..count {
+        let base = i.to_u64() * 4u64
+        let variance = pattern_variance(counters.view_of(), UPC_DIGITS[base..base + 4u64], 0.7)
+        if variance < best {
+            best = variance
+            found = i
+        }
+    }
+    found
+}
+
+/// Standard UPC/EAN check: `digits` includes the check digit.
+priv fn upc_checksum(digits: [u8]) -> bool {
+    if digits.len() == 0u64 { return false }
+    let sum = 0u32
+    let i = digits.len() - 1u64
+    let odd = true
+    while i > 0u64 {
+        i = i - 1u64
+        let d = digits[i].to_u32()
+        sum = sum + (if odd { d * 3u32 } else { d })
+        odd = !odd
+    }
+    (1000u32 - sum) % 10u32 == digits[digits.len() - 1u64].to_u32()
+}
+
+priv fn push_range(mut out: Vec<u8>, src: [u8], from: u64, to: u64) {
+    for i in from..to { out.push(src[i]) }
+}
+
+priv fn push_zeros(mut out: Vec<u8>, count: u32) {
+    for _ in 0..count { out.push(0u8) }
+}
+
+/// Expands the 8 digits of a UPC-E symbol to the 12 of UPC-A.
+priv fn upce_to_upca(e: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(e[0u64])
+    let last = e[6u64]
+    if last <= 2u8 {
+        push_range(mut out, e, 1u64, 3u64)
+        out.push(last)
+        push_zeros(mut out, 4u32)
+        push_range(mut out, e, 3u64, 6u64)
+    } else if last == 3u8 {
+        push_range(mut out, e, 1u64, 4u64)
+        push_zeros(mut out, 5u32)
+        push_range(mut out, e, 4u64, 6u64)
+    } else if last == 4u8 {
+        push_range(mut out, e, 1u64, 5u64)
+        push_zeros(mut out, 5u32)
+        out.push(e[5u64])
+    } else {
+        push_range(mut out, e, 1u64, 6u64)
+        push_zeros(mut out, 4u32)
+        out.push(last)
+    }
+    out.push(e[7u64])
+    out
+}
+
+priv fn digits_text(digits: [u8], from: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in from..digits.len() { out.push(digits[i] + 48u8) }
+    text_of(out.view_of())
+}
+
+/// One symbol kind after the start guard: 0 = EAN-13 / UPC-A, 1 = EAN-8, 2 = UPC-E.
+priv fn upc_symbol(row: [u8], row_number: u64, start: Range, kind: u32) -> Option<Hit> {
+    let size = row.len()
+    let counters = counters_new(4u64)
+    let digits: Vec<u8> = Vec.new()
+    let offset = start.to
+    let per_half = if kind == 1u32 { 4u32 } else { 6u32 }
+    let parity = 0u32
+    let x = 0u32
+    while x < per_half && offset < size {
+        let found = upc_digit(row, mut counters, offset, if kind == 1u32 { 10u32 } else { 20u32 })
+        if found == 99u32 { return .None }
+        digits.push((found % 10u32).to_u8())
+        offset = offset + counters_sum(counters.view_of()).to_u64()
+        if found >= 10u32 { parity = parity | (1u32 << (5u32 - x)) }
+        x = x + 1u32
+    }
+    if kind == 0u32 {
+        let first = 99u32
+        for d in 0..10u32 {
+            if EAN_FIRST_DIGIT[d] == parity { first = d; break }
+        }
+        if first == 99u32 { return .None }
+        let whole: Vec<u8> = Vec.new()
+        whole.push(first.to_u8())
+        push_range(mut whole, digits.view_of(), 0u64, digits.len())
+        digits = move whole
+    }
+    if kind == 2u32 {
+        let system = 99u32
+        let check = 99u32
+        for s in 0..2u32 {
+            for d in 0..10u32 {
+                if system == 99u32 && UPC_E_CHECK[(s * 10u32 + d)] == parity {
+                    system = s
+                    check = d
+                }
+            }
+        }
+        if system == 99u32 { return .None }
+        let whole: Vec<u8> = Vec.new()
+        whole.push(system.to_u8())
+        push_range(mut whole, digits.view_of(), 0u64, digits.len())
+        whole.push(check.to_u8())
+        digits = move whole
+    } else {
+        let middle = guard_at(row, offset, true, UPC_MIDDLE)
+        if !middle.ok { return .None }
+        offset = middle.to
+        let y = 0u32
+        while y < per_half && offset < size {
+            let found = upc_digit(row, mut counters, offset, 10u32)
+            if found == 99u32 { return .None }
+            digits.push(found.to_u8())
+            offset = offset + counters_sum(counters.view_of()).to_u64()
+            y = y + 1u32
+        }
+    }
+    let tail = if kind == 2u32 {
+        guard_at(row, offset, true, UPC_E_END)
+    } else {
+        guard_at(row, offset, false, UPC_GUARD)
+    }
+    if !tail.ok { return .None }
+    let quiet = tail.to + (tail.to - tail.from)
+    if quiet >= size || !is_range(row, tail.to, quiet, false) { return .None }
+    if digits.len() < 8u64 { return .None }
+    let good = if kind == 2u32 {
+        let full = upce_to_upca(digits.view_of())
+        upc_checksum(full.view_of())
+    } else {
+        upc_checksum(digits.view_of())
+    }
+    if !good { return .None }
+    let left = (start.to + start.from).to_f32() / 2.0
+    let right = (tail.to + tail.from).to_f32() / 2.0
+    let format = if kind == 1u32 { FMT_EAN8 } else if kind == 2u32 { FMT_UPCE } else { FMT_EAN13 }
+    let skip = 0u64
+    if kind == 0u32 && digits[0u64] == 0u8 {
+        format = FMT_UPCA
+        skip = 1u64
+    }
+    .Some(line_hit(digits_text(digits.view_of(), skip), format, left, right, row_number))
+}
+
+pub fn upc_row(row: [u8], row_number: u64) -> Option<Hit> {
+    let start = start_guard(row)
+    if !start.ok { return .None }
+    for kind in 0..3u32 {
+        if upc_symbol(row, row_number, start, kind) is .Some(hit) { return .Some(move hit) }
+    }
+    .None
+}

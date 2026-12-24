@@ -2,12 +2,17 @@
 /// Enforces single-instance lock (`QRCode.window.lock`) per personal folder and persists `QRCode.json`.
 namespace qr_code.window
 
+@derive(Copy, Eq)
+priv enum Win { Main, Cover { index: u32 } }
+
+priv const COVER_FAILED: str = "Could not cover every display for picking."
+
 priv struct Runtime {
     state: State
     pending_quit: bool = false
 }
 
-pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let claimed: Option<std.os.Fd> = try {
         claim_window(personal)?
     } catch {
@@ -41,18 +46,18 @@ priv fn claim_window(personal: std.path.OsPath) -> Option<std.os.Fd> needs { std
     .Some(move fd)
 }
 
-priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let settings = qr_code.qr.load_settings(personal)
     let home = home_dir()
     let rt = Runtime { state: initial_state(personal, settings, home) }
 
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
 
     let opened = false
     let clean = true
     defer {
-        let handle = r.window_handle(ui.app.MAIN)
+        let handle = r.window_handle(.Main)
         if handle != 0u64 && !rt.state.preview_image.is_none() {
             let _ = ui.WindowHost.release_image(handle, rt.state.preview_image.raw.to_u64())
             rt.state.preview_image = ui.ImageId.none()
@@ -66,13 +71,30 @@ priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.s
         declare_window(rt.state, mut r.sh)
         r.reconcile_windows()
         if !opened {
-            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            if !r.is_open(.Main) { clean = true; return 2u8 }
             opened = true
         }
-        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
+        if rt.state.capture is .WantScreen || rt.state.capture is .WantRegion {
+            read_screen_now(mut rt.state)
+            // No message carries this result, so nothing else would repaint it.
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        if rt.state.capture is .Picking && !covers_open(r, rt.state.shots.len()) {
+            // One display left uncovered would look like a frozen screen: give all of them back.
+            end_region(mut rt.state)
+            rt.state.status_is_error = true
+            rt.state.status = COVER_FAILED.clone()
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        if r.window(.Main) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
             rt.state.viewport_w = info.w
             rt.state.viewport_h = info.h
         }
+        rt.state.content_editor.set_cols(editor_cols(rt.state.viewport_w))
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -91,20 +113,27 @@ priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.s
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
-                    let handle = r.window_handle(ui.app.MAIN)
+                    let handle = r.window_handle(.Main)
                     sync_preview_image(mut rt.state, handle)
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
-                        draw_window(rt.state, mut lw.session.scene.draft)
+                        match lw.id {
+                            .Main => draw_window(rt.state, mut lw.session.scene.draft)
+                            .Cover { index } => {
+                                load_picture(mut rt.state, index.to_u64(), lw.sh.host_handle())
+                                draw_cover(rt.state, index.to_u64(), mut lw.session.scene.draft)
+                            }
+                        }
                     }
                     pump = r.after_draw()
                 }
                 .On { slot, msg } => {
-                    let handle = r.window_handle(ui.app.MAIN)
+                    let handle = r.window_handle(.Main)
                     let sink = r.begin_on_any(slot)
                     handle_msg(mut rt, move msg, handle, mut sink)
                     sync_preview_image(mut rt.state, handle)
+                    if !(rt.state.capture is .Idle) { r.wake_now() }
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { slot, info } => {
@@ -143,7 +172,130 @@ priv fn sync_preview_image(mut s: State, host_handle: u64) needs { ui.WindowHost
     s.preview_dirty = false
 }
 
-priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
+    for i in 0..count {
+        if !r.is_open(.Cover { index: i.to_u32() }) { return false }
+    }
+    true
+}
+
+/// Uploads the frozen picture of display `index` to its cover once.
+priv fn load_picture(mut s: State, index: u64, handle: u64) needs { ui.WindowHost } {
+    if index >= s.shot_images.len() || index >= s.shots.len() || handle == 0u64 { return }
+    if !s.shot_images[index].is_none() { return }
+    let raw = ui.WindowHost.image(
+        handle, 0u64, s.shots[index].rgba.view_of(),
+        s.shots[index].pixel_w.to_u64(), s.shots[index].pixel_h.to_u64(),
+    )
+    s.shot_images[index] = ui.ImageId { raw: raw.to_u32() }
+}
+
+/// Drops the frozen pictures and takes the covers down.
+priv fn end_region(mut s: State) {
+    s.capture = .Idle
+    s.shots = Vec.new()
+    s.shot_images = Vec.new()
+    s.selection = .None
+    s.selecting = false
+}
+
+/// Reads every display once: Scan screen decodes the result, Scan region starts the pick.
+priv fn read_screen_now(mut s: State) needs { ui.ScreenHost } {
+    let pick_region = s.capture is .WantRegion
+    s.capture = .Idle
+    match move ui.read_screen() {
+        .Ok { displays } => {
+            if displays.len() == 0u64 {
+                screen_error(mut s, move "Could not read the screen: no display was found.")
+            } else if pick_region {
+                let ids: Vec<ui.ImageId> = Vec.new()
+                for _ in 0..displays.len() { ids.push(ui.ImageId.none()) }
+                s.shots = displays
+                s.shot_images = ids
+                s.selection = .None
+                s.selecting = false
+                s.capture = .Picking
+            } else {
+                if compose_desktop(displays.view_of()) is .Some(img) {
+                    finish_screen_scan(mut s, img, "on screen")
+                } else {
+                    screen_error(mut s, move "Could not scan the screen: the picture is empty or too large.")
+                }
+            }
+        }
+        .Cancelled => screen_error(mut s, move "Screen capture cancelled.")
+        .Denied => screen_error(mut s, move "The system refused to share the screen.")
+        .Unsupported => screen_error(mut s, move "QR Code cannot capture the screen on this desktop.")
+        .Unavailable { reason } => screen_error(mut s, move "Could not read the screen: $reason")
+    }
+}
+
+priv fn screen_error(mut s: State, move message: str) {
+    s.status_is_error = true
+    s.status = message
+}
+
+priv fn scan_count_status(count: u64, where_text: str) -> str {
+    if count == 0u64 {
+        "No code found $where_text."
+    } else if count == 1u64 {
+        "Found 1 code $where_text."
+    } else {
+        "Found $count codes $where_text."
+    }
+}
+
+priv fn finish_screen_scan(mut s: State, img: image.Image, where_text: str) {
+    let count = set_scanned(mut s, qr_code.qr.scan(img))
+    if !s.status_is_error { s.status = scan_count_status(count, where_text) }
+}
+
+priv fn finish_region(mut s: State, x: i64, y: i64) {
+    if !s.selecting { return }
+    s.selecting = false
+    if !(s.selection is .Some(_)) { return }
+    let r = match s.selection {
+        .Some(r) => Region { display: r.display, ax: r.ax, ay: r.ay, bx: x, by: y }
+        .None => return
+    }
+    if r.display >= s.shots.len() { return }
+    if crop_region(s.shots[r.display], r) is .Some(img) {
+        end_region(mut s)
+        finish_screen_scan(mut s, img, "in the region")
+    } else {
+        // Too small to be meant: keep picking.
+        s.selection = .None
+    }
+}
+
+/// Puts the generated QR picture on the clipboard as PNG.
+priv fn copy_image(mut s: State) needs { ui.desktop.Host } {
+    if !(s.matrix is .Some(_)) { return }
+    let png: Option<Vec<u8>> = try {
+        let (_, img) = qr_code.qr.generate(s.content_editor.value, effective_preview_size(s))?
+        .Some(qr_code.qr.encode_image_bytes(img, .Png)?)
+    } catch {
+        f => {
+            s.status_is_error = true
+            s.status = qr_code.qr.fault_message(f)
+            .None
+        }
+    }
+    if move png is .Some(bytes) {
+        match (try ui.desktop.clipboard_write_png(bytes.view_of())) {
+            .Ok(_) => {
+                s.status_is_error = false
+                s.status = "Copied image to clipboard."
+            }
+            .Err(e) => {
+                s.status_is_error = true
+                s.status = if e is .Unsupported { "This desktop cannot put a picture on the clipboard." } else { "Could not copy image: $e" }
+            }
+        }
+    }
+}
+
+priv fn declare_window(state: State, mut sh: ui.app.Shell<Win, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
@@ -152,11 +304,22 @@ priv fn declare_window(state: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         theme: blood_sheet.host_theme(state.theme)
         capacity: 4096u64
     }
-    sh.window_with(ui.app.MAIN, "ShareX - QR Code", spec)
+    sh.window_with(.Main, "ShareX - QR Code", spec)
     sh.on_change(|info| .Resize { w: info.w, h: info.h })
+    if !(state.capture is .Picking) { return }
+    for i in 0..state.shots.len() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "Scan region", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } }
+            theme: blood_sheet.host_theme(state.theme)
+            capacity: 1024u64
+            cover: .Some(index)
+        })
+        sh.on_close(.RegionCancel)
+    }
 }
 
-priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
     match move msg {
         .Noop => ()
         .ToggleTheme { mode } => rt.state.theme = mode
@@ -165,9 +328,43 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: 
             if w > 0.0 { rt.state.viewport_w = w }
             if h > 0.0 { rt.state.viewport_h = h }
         }
-        .EditorClick { x, y } => {
-            rt.state.content_editor.click_at(x, y, 7.0)
+        .EditorClick { x, y, narrow, wide, extend } => {
+            rt.state.content_editor.point_at(x, y, narrow, wide, extend)
+            rt.state.content_editor.dragging = true
         }
+        .EditorDrag { x, y, narrow, wide } => {
+            if rt.state.content_editor.dragging {
+                rt.state.content_editor.point_at(x, y, narrow, wide, true)
+                rt.state.content_editor.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+            }
+        }
+        .EditorRelease => rt.state.content_editor.dragging = false
+        .ScanScreen => {
+            if rt.state.capture is .Idle { rt.state.capture = .WantScreen }
+        }
+        .ScanRegion => {
+            if rt.state.capture is .Idle { rt.state.capture = .WantRegion }
+        }
+        .RegionDown { display, x, y } => {
+            if rt.state.capture is .Picking {
+                rt.state.selection = .Some(Region { display, ax: x, ay: y, bx: x, by: y })
+                rt.state.selecting = true
+            }
+        }
+        .RegionMove { x, y } => {
+            if rt.state.selecting && rt.state.selection is .Some(r) {
+                rt.state.selection = .Some(Region { display: r.display, ax: r.ax, ay: r.ay, bx: x, by: y })
+            }
+        }
+        .RegionUp { x, y } => finish_region(mut rt.state, x, y),
+        .RegionCancel => {
+            if rt.state.capture is .Picking {
+                end_region(mut rt.state)
+                rt.state.status_is_error = false
+                rt.state.status = "Screen capture cancelled."
+            }
+        }
+        .CopyImage => copy_image(mut rt.state),
         .EditorFocus { on } => {
             rt.state.content_editor.focused = on
         }
@@ -313,6 +510,8 @@ priv fn handle_editor_key(mut rt: Runtime, key: ui.KeyIn, mods: ui.Mods, host_ha
     let changed = false
     if mods.cmd {
         match key {
+            .Char { ch } if ch == 'z' && !mods.shift => changed = rt.state.content_editor.undo()
+            .Char { ch } if ch == 'y' || ch == 'Z' || ch == 'z' => changed = rt.state.content_editor.redo()
             .Char { ch } if ch == 'a' => rt.state.content_editor.select_all()
             .Char { ch } if ch == 'c' => {
                 let txt = if rt.state.content_editor.has_selection() {
@@ -320,16 +519,19 @@ priv fn handle_editor_key(mut rt: Runtime, key: ui.KeyIn, mods: ui.Mods, host_ha
                 } else {
                     rt.state.content_editor.value
                 }
-                if txt.len > 0u64 {
-                    let _ = ui.engine.host_clipboard_write(host_handle, txt)
+                if txt.len > 0u64 && !ui.engine.host_clipboard_write(host_handle, txt) {
+                    clipboard_failed(mut rt.state, "copy")
                 }
             }
             .Char { ch } if ch == 'x' => {
                 if rt.state.content_editor.has_selection() {
                     let txt = rt.state.content_editor.selected_text()
-                    let _ = ui.engine.host_clipboard_write(host_handle, txt)
-                    rt.state.content_editor.backspace()
-                    changed = true
+                    if ui.engine.host_clipboard_write(host_handle, txt) {
+                        rt.state.content_editor.backspace()
+                        changed = true
+                    } else {
+                        clipboard_failed(mut rt.state, "cut")
+                    }
                 }
             }
             .Char { ch } if ch == 'v' => {
@@ -338,6 +540,8 @@ priv fn handle_editor_key(mut rt: Runtime, key: ui.KeyIn, mods: ui.Mods, host_ha
                     changed = true
                 }
             }
+            .Home => rt.state.content_editor.move_doc_home(mods.shift)
+            .End => rt.state.content_editor.move_doc_end(mods.shift)
             _ => ()
         }
     } else {
@@ -362,6 +566,11 @@ priv fn handle_editor_key(mut rt: Runtime, key: ui.KeyIn, mods: ui.Mods, host_ha
     }
 }
 
+priv fn clipboard_failed(mut s: State, action: str) {
+    s.status_is_error = true
+    s.status = "Could not $action text to clipboard."
+}
+
 priv fn activate_browser_row(mut rt: Runtime) needs { std.sys.Fs } {
     let row = rt.state.browser_selected
     if row >= rt.state.browser_entries.len() { return }
@@ -384,18 +593,13 @@ priv fn confirm_save(mut rt: Runtime) needs { std.sys.Fs } {
     let name: str = match qr_code.qr.check_save_name(rt.state.save_name_field.value, rt.state.save_format) {
         .Valid { name } => name
         .Invalid { message } => {
-            rt.state.browser_error = message.clone()
-            rt.state.status_is_error = true
-            rt.state.status = message
+            rt.state.browser_error = message
             return
         }
     }
     let target = rt.state.browser_dir.join(name)
     if qr_code.qr.path_is_dir(target) {
-        let msg = "'$name' is a folder, not a file."
-        rt.state.browser_error = msg.clone()
-        rt.state.status_is_error = true
-        rt.state.status = msg
+        rt.state.browser_error = "'$name' is a folder, not a file."
         return
     }
     if qr_code.qr.path_exists(target) {
@@ -425,9 +629,7 @@ priv fn write_qr_to(mut rt: Runtime, target: std.path.OsPath) needs { std.sys.Fs
             rt.state.status = "Saved ${target.display_safe()}"
         }
         .Some(msg) => {
-            rt.state.browser_error = msg.clone()
-            rt.state.status_is_error = true
-            rt.state.status = msg
+            rt.state.browser_error = msg
         }
     }
 }
@@ -458,26 +660,8 @@ priv fn scan_file_into_state(mut s: State, path: std.path.OsPath) needs { std.sy
             return
         }
     }
-    let found = qr_code.qr.scan(img)
-    let count = found.len()
-    let joined = std.bytes.Bytes.new()
-    for i in 0..count {
-        if i > 0u64 { joined.push_str("\n\n") }
-        joined.push_str(found[i])
-    }
-    let full = std.text.from_utf8_lossy(joined.view_of())
-    s.scanned_results = move found
-    s.content_editor.set(full)
-    if count == 0u64 {
-        s.matrix = .None
-        s.preview_dirty = true
-        s.status_is_error = false
-        s.status = "No QR code found in ${path.display_safe()}."
-    } else {
-        regenerate_state(mut s)
-        s.status_is_error = false
-        s.status = "Found $count QR code(s) in ${path.display_safe()}."
-    }
+    let count = set_scanned(mut s, qr_code.qr.scan(img))
+    if !s.status_is_error { s.status = scan_count_status(count, "in ${path.display_safe()}") }
 }
 
 priv fn save_size_setting(s: State) needs { std.sys.Fs } {

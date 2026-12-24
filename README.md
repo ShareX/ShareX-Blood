@@ -25,7 +25,7 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | --- | --- | --- | --- |
 | [Folder Indexer](#folder-indexer) | [`binaries/folder-indexer`](binaries/folder-indexer) | [`contracts/folder-indexer.md`](contracts/folder-indexer.md) | Folder walk to HTML, text, XML or JSON with live HTML preview |
 | [Hash Checker](#hash-checker) | [`binaries/hash-checker`](binaries/hash-checker) | [`contracts/hash-checker.md`](contracts/hash-checker.md) | CRC-32, MD5, SHA-1, SHA-256, SHA-384 and SHA-512 for files and text |
-| [QR Code](#qr-code) | [`binaries/qr-code`](binaries/qr-code) | [`contracts/qr-code.md`](contracts/qr-code.md) | Pure-Blood QR encoder and image decoder with live preview |
+| [QR Code](#qr-code) | [`binaries/qr-code`](binaries/qr-code) | [`contracts/qr-code.md`](contracts/qr-code.md) | QR code maker with live preview, plus a scanner for 19 barcode formats |
 | [Metadata](#metadata) | [`binaries/metadata`](binaries/metadata) | [`contracts/metadata.md`](contracts/metadata.md) | Inspect, search and safely strip EXIF, XMP, IPTC and ICC tags |
 | [Monitor Test](#monitor-test) | [`binaries/monitor-test`](binaries/monitor-test) | [`contracts/monitor-test.md`](contracts/monitor-test.md) | Five display calibration patterns plus multi-monitor Display Diagnostics |
 | [Network Monitor](#network-monitor) | [`binaries/network-monitor`](binaries/network-monitor) | [`contracts/network-monitor.md`](contracts/network-monitor.md) | Live ICMP latency chart, availability stats and disconnect log |
@@ -54,8 +54,10 @@ target-hash verification.
 
 ### QR Code
 
-Encodes URLs and UTF-8 text into crisp PNG QR codes and decodes QR codes from
-image files, with live version/mask readout and configurable output size.
+Turns links and UTF-8 text into crisp QR codes with a live preview, saved as
+PNG, JPEG, BMP or SVG or copied as an image. Scans image files, the whole screen
+or a region of it for QR codes and barcodes: 19 formats, including Data Matrix,
+Aztec, PDF417, MaxiCode, EAN, UPC and Code 128.
 
 ![QR Code in Light theme previewing an encoded ShareX URL](docs/assets/screenshots/qr-code.png)
 

@@ -1,8 +1,6 @@
 /// Pure Blood QR Code Model 2 decoder (versions 1..=40, normal & inverted, rotated & perspective,
-/// multiple codes per image). Uses `HybridBinarizer` with `GlobalHistogramBinarizer` fallback.
-///
-/// NOTE: Only `QR_CODE` Model 2 is decoded in 0.1.0; the 20 other barcode formats accepted by
-/// ShareX Canary's `rxing` build are explicitly listed as missing in `contracts/qr-code.md`.
+/// multiple codes per image, including Kanji mode and Shift-JIS). Uses `HybridBinarizer` with
+/// `GlobalHistogramBinarizer` fallback. Falls back to Micro QR and rMQR via `qr_micro.blood`.
 namespace qr_code.qr
 
 /// Max finder pattern clusters kept per binarization pass so adversarial noise stays bounded.
@@ -758,166 +756,10 @@ priv fn deinterleave_and_correct(gf: Gf256, raw: [u8], version: u32, ec: EcLevel
     .Some(move out)
 }
 
-// --- Bitstream reader & payload decoder ---
+/// Finder triples one search may sample from the picture, so noise finishes.
+priv const QR_MAX_GRID_TRIPLES: u32 = 400u32
 
-@derive(Copy)
-priv struct BitReader {
-    data: [u8]
-    byte_off: u64
-    bit_off: u32
-}
-
-priv fn BitReader.available(r: BitReader) -> u64 {
-    if r.byte_off >= r.data.len() { 0u64 }
-    else { (r.data.len() - r.byte_off) * 8u64 - r.bit_off.to_u64() }
-}
-
-priv fn BitReader.read(mut r: BitReader, num_bits: u32) -> Option<u32> {
-    if num_bits > 32u32 || r.available() < num_bits.to_u64() {
-        return .None
-    }
-    let val: u32 = 0u32
-    let left = num_bits
-    while left > 0u32 {
-        let bits_in_byte = 8u32 - r.bit_off
-        let take = if left < bits_in_byte { left } else { bits_in_byte }
-        let shift = bits_in_byte - take
-        let mask = ((1u32 << take) - 1u32) << shift
-        let chunk = (r.data[r.byte_off].to_u32() & mask) >> shift
-        val = (val << take) | chunk
-        left = left - take
-        r.bit_off = r.bit_off + take
-        if r.bit_off == 8u32 {
-            r.bit_off = 0u32
-            r.byte_off = r.byte_off + 1u64
-        }
-    }
-    .Some(val)
-}
-
-priv fn alpha_char(code: u32) -> u8 {
-    let table = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
-    if code.to_u64() < 45u64 { table.byte(code.to_u64()) } else { '?' }
-}
-
-priv fn decode_payload(data: [u8], version: u32) -> Option<str> {
-    let r = BitReader { data, byte_off: 0u64, bit_off: 0u32 }
-    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + 16u64)
-    let eci_utf8 = false
-    let eci_set = false
-    let eci_val: u32 = 0u32
-
-    while r.available() >= 4u64 {
-        let mode = r.read(4u32)?
-        if mode == 0u32 { break } // Terminator
-        if mode == 1u32 {
-            // Numeric
-            let count = r.read(char_count_bits(version, .Numeric))?
-            let rem = count
-            while rem >= 3u32 {
-                let v = r.read(10u32)?
-                if v >= 1000u32 { return .None }
-                out.push('0' + (v / 100u32).to_u8())
-                out.push('0' + ((v / 10u32) % 10u32).to_u8())
-                out.push('0' + (v % 10u32).to_u8())
-                rem = rem - 3u32
-            }
-            if rem == 2u32 {
-                let v = r.read(7u32)?
-                if v >= 100u32 { return .None }
-                out.push('0' + (v / 10u32).to_u8())
-                out.push('0' + (v % 10u32).to_u8())
-            } else if rem == 1u32 {
-                let v = r.read(4u32)?
-                if v >= 10u32 { return .None }
-                out.push('0' + v.to_u8())
-            }
-        } else if mode == 2u32 {
-            // Alphanumeric
-            let count = r.read(char_count_bits(version, .Alphanumeric))?
-            let rem = count
-            while rem >= 2u32 {
-                let v = r.read(11u32)?
-                out.push(alpha_char(v / 45u32))
-                out.push(alpha_char(v % 45u32))
-                rem = rem - 2u32
-            }
-            if rem == 1u32 {
-                let v = r.read(6u32)?
-                out.push(alpha_char(v))
-            }
-        } else if mode == 4u32 {
-            // Byte
-            let count = r.read(char_count_bits(version, .Byte))?
-            let raw_bytes: Vec<u8> = Vec.with_capacity_u8(count.to_u64())
-            for _ in 0..count {
-                raw_bytes.push(r.read(8u32)?.to_u8())
-            }
-            if eci_val == 20u32 {
-                // Shift-JIS table not yet implemented; refuse rather than emit garbled text.
-                return .None
-            }
-            if eci_utf8 || !eci_set {
-                // Default to UTF-8 when valid, otherwise fall back to ISO-8859-1 widening.
-                if std.bytes.is_valid_utf8(raw_bytes.view_of()) {
-                    out.push_bytes(raw_bytes.view_of())
-                } else {
-                    for i in 0..raw_bytes.len() {
-                        let b = raw_bytes[i]
-                        if b < 0x80u8 {
-                            out.push(b)
-                        } else {
-                            out.push(0xc0u8 | (b >> 6u8))
-                            out.push(0x80u8 | (b & 0x3fu8))
-                        }
-                    }
-                }
-            } else if eci_val == 1u32 || eci_val == 3u32 {
-                // Explicit ISO-8859-1: widen each byte directly to UTF-8.
-                for i in 0..raw_bytes.len() {
-                    let b = raw_bytes[i]
-                    if b < 0x80u8 {
-                        out.push(b)
-                    } else {
-                        out.push(0xc0u8 | (b >> 6u8))
-                        out.push(0x80u8 | (b & 0x3fu8))
-                    }
-                }
-            } else {
-                // Other non-UTF-8 ECI encodings are not yet supported.
-                return .None
-            }
-        } else if mode == 7u32 {
-            // ECI assignment value
-            let first = r.read(8u32)?
-            let parsed_eci: u32 = if (first & 0x80u32) == 0u32 {
-                first & 0x7fu32
-            } else if (first & 0xc0u32) == 0x80u32 {
-                let second = r.read(8u32)?
-                ((first & 0x3fu32) << 8u32) | second
-            } else if (first & 0xe0u32) == 0xc0u32 {
-                let second = r.read(8u32)?
-                let third = r.read(8u32)?
-                ((first & 0x1fu32) << 16u32) | (second << 8u32) | third
-            } else {
-                return .None
-            }
-            eci_set = true
-            eci_val = parsed_eci
-            eci_utf8 = parsed_eci == 26u32
-        } else if mode == 5u32 || mode == 9u32 {
-            // FNC1 in first/second position: skip marker like ZXing.
-        } else if mode == 3u32 {
-            // Structured append header: skip 16 bits.
-            let _ = r.read(16u32)?
-        } else {
-            return .None
-        }
-    }
-    .Some(std.text.from_utf8_lossy(out.view_of()))
-}
-
-priv fn try_decode_triple(gf: Gf256, bm: BitMatrix, f0: Finder, f1: Finder, f2: Finder) -> Option<(str, Pt)> {
+priv fn try_decode_triple(gf: Gf256, bm: BitMatrix, f0: Finder, f1: Finder, f2: Finder, mut budget: u32) -> Option<(str, Vec<Spot>)> {
     // Module sizes must be reasonably compatible.
     let s0 = f0.mod_size
     let s1 = f1.mod_size
@@ -937,6 +779,8 @@ priv fn try_decode_triple(gf: Gf256, bm: BitMatrix, f0: Finder, f1: Finder, f2: 
     if abs_f64(cos_ang) > 0.45 { return .None }
 
     let (dim, avg_mod) = estimate_dimension(bm, bl, tl, tr)?
+    if budget == 0u32 { return .None }
+    budget = budget - 1u32
 
     // Try with alignment pattern first for version >= 2, then parallelogram fallback.
     let est_br_x = tr.x - tl.x + bl.x
@@ -951,15 +795,32 @@ priv fn try_decode_triple(gf: Gf256, bm: BitMatrix, f0: Finder, f1: Finder, f2: 
         .None
     }
 
-    let center = Pt { x: (bl.x + tr.x) * 0.5, y: (bl.y + tr.y) * 0.5 }
     if try_decode_oriented(gf, bm, bl, tl, tr, dim, align_opt) is .Some(txt) {
-        return .Some((move txt, center))
+        return .Some((move txt, symbol_corners(bl, tl, tr, dim)))
     }
     // Mirrored QR codes swap bottom-left and top-right relative to the diagonal through top-left.
     if try_decode_oriented(gf, bm, tr, tl, bl, dim, align_opt) is .Some(txt) {
-        return .Some((move txt, center))
+        return .Some((move txt, symbol_corners(tr, tl, bl, dim)))
     }
     .None
+}
+
+/// The symbol's outer corners (top left, top right, bottom right, bottom left): finder centres sit
+/// 3.5 modules inside them.
+priv fn symbol_corners(bl: Finder, tl: Finder, tr: Finder, dim: u32) -> Vec<Spot> {
+    let span = dim.to_f64() - 7.0
+    let ux = (tr.x - tl.x) / span * 3.5; let uy = (tr.y - tl.y) / span * 3.5
+    let vx = (bl.x - tl.x) / span * 3.5; let vy = (bl.y - tl.y) / span * 3.5
+    let points: Vec<Spot> = Vec.new()
+    points.push(spot(tl.x - ux - vx, tl.y - uy - vy))
+    points.push(spot(tr.x + ux - vx, tr.y + uy - vy))
+    points.push(spot(tr.x + bl.x - tl.x + ux + vx, tr.y + bl.y - tl.y + uy + vy))
+    points.push(spot(bl.x - ux + vx, bl.y - uy + vy))
+    points
+}
+
+priv fn spot(x: f64, y: f64) -> Spot {
+    Spot { x: x.to_f32(), y: y.to_f32() }
 }
 
 priv fn try_decode_oriented(gf: Gf256, bm: BitMatrix, bl: Finder, tl: Finder, tr: Finder, dim: u32, align_opt: Option<Pt>) -> Option<str> {
@@ -992,61 +853,31 @@ priv fn decode_from_grid(gf: Gf256, bm: BitMatrix, bl: Finder, tl: Finder, tr: F
     if version < 1u32 || version > 40u32 { return .None }
     let cw = read_codewords(grid, version, mask)
     let data = deinterleave_and_correct(gf, cw.view_of(), version, ec)?
-    decode_payload(data.view_of(), version)
+    decode_bit_stream(data.view_of(), SYMBOL_QR, version)
 }
 
-priv fn contains_text(list: [str], text: str) -> bool {
-    for i in 0..list.len() {
-        if list[i] == text { return true }
-    }
-    false
-}
-
-priv fn scan_bitmap(gf: Gf256, bm: BitMatrix, mut results: Vec<str>) {
+/// The first QR Code Model 2, Micro QR, or rMQR symbol in the matrix. Its text is empty when the
+/// error correction passes but the content cannot be read.
+pub fn first_qr(gf: Gf256, bm: BitMatrix) -> Option<Hit> {
     let finders = detect_finders(bm)
     let n = finders.len()
-    if n < 3u64 { return }
-
-    let i: u64 = 0u64
-    while i + 2u64 < n {
-        let j = i + 1u64
-        while j + 1u64 < n {
-            let k = j + 1u64
-            while k < n {
-                if try_decode_triple(gf, bm, finders[i], finders[j], finders[k]) is .Some((txt, _)) {
-                    if txt.len > 0u64 && !contains_text(results.view_of(), txt) {
-                        results.push(move txt)
+    let budget: u32 = QR_MAX_GRID_TRIPLES
+    if n >= 3u64 {
+        let i: u64 = 0u64
+        while i + 2u64 < n {
+            let j = i + 1u64
+            while j + 1u64 < n {
+                let k = j + 1u64
+                while k < n {
+                    if try_decode_triple(gf, bm, finders[i], finders[j], finders[k], mut budget) is .Some((txt, points)) {
+                        return .Some(Hit { text: move txt, format: FMT_QR, points: move points })
                     }
+                    k = k + 1u64
                 }
-                k = k + 1u64
+                j = j + 1u64
             }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
-}
-
-/// Canary `scan(image)`: returns all unique non-empty QR Code Model 2 texts found in `img`
-/// (normal + inverted, HybridBinarizer + GlobalHistogramBinarizer fallback), in first-seen order.
-pub fn scan(img: image.Image) -> Vec<str> {
-    let results: Vec<str> = Vec.new()
-    if img.w == 0u32 || img.h == 0u32 {
-        return results
-    }
-    let luma = image_to_luma(img)
-    let gf = gf_new()
-
-    let hybrid = binarize_hybrid(luma.view_of(), img.w, img.h)
-    scan_bitmap(gf, hybrid, mut results)
-    let inv_h = bit_matrix_invert(hybrid)
-    scan_bitmap(gf, inv_h, mut results)
-    if results.len() == 0u64 {
-        let global = binarize_global(luma.view_of(), img.w, img.h)
-        scan_bitmap(gf, global, mut results)
-        if results.len() == 0u64 {
-            let inv_g = bit_matrix_invert(global)
-            scan_bitmap(gf, inv_g, mut results)
+            i = i + 1u64
         }
     }
-    results
+    first_micro_or_rmqr(gf, bm, finders.view_of())
 }

@@ -1,0 +1,276 @@
+/// `scan()`: finds every symbol in a picture the way Canary's call does. Ported control flow from
+/// rxing 0.9.4 `multi/generic_multiple_barcode_reader.rs`, `multi_use_multi_format_reader.rs` and the
+/// 1D readers (Apache-2.0, see `../NOTICE`): one symbol per region, then the parts left, above,
+/// right and below it; inside a region QR first, then the linear formats (upright, then turned),
+/// then the same again inverted.
+namespace qr_code.qr
+
+/// Regions narrower than this beside a found symbol are not searched again.
+const MIN_REMAINDER: f32 = 100.0
+const MAX_DEPTH: u32 = 4
+
+priv struct Plane {
+    w: u32
+    h: u32
+    luma: Vec<u8>
+}
+
+priv fn crop(p: Plane, x: u32, y: u32, w: u32, h: u32) -> Plane {
+    let luma: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64())
+    for row in y..y + h {
+        let base = row.to_u64() * p.w.to_u64()
+        for col in x..x + w { luma.push(p.luma[base + col.to_u64()]) }
+    }
+    Plane { w, h, luma }
+}
+
+/// The picture turned a quarter turn counter-clockwise.
+priv fn turned(p: Plane) -> Plane {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let luma: Vec<u8> = Vec.with_capacity_u8(w * h)
+    let x = w
+    while x > 0u64 {
+        x = x - 1u64
+        for y in 0..h { luma.push(p.luma[y * w + x]) }
+    }
+    Plane { w: p.h, h: p.w, luma }
+}
+
+/// One row thresholded from its own histogram, with light sharpening. False when the row is flat.
+priv fn black_row(p: Plane, y: u32, mut row: Vec<u8>) -> bool {
+    let w = p.w.to_u64()
+    let base = y.to_u64() * w
+    let buckets: [u32; 32] = [0u32; 32]
+    for x in 0..w {
+        let at = (p.luma[base + x] >> 3u8).to_u64()
+        buckets[at] = buckets[at] + 1u32
+    }
+    let black_point = match estimate_black_point(buckets) {
+        .Some(value) => value.to_i64()
+        .None => return false
+    }
+    for x in 0..w { row[x] = 0u8 }
+    if w < 3u64 {
+        for x in 0..w {
+            if p.luma[base + x].to_i64() < black_point { row[x] = 1u8 }
+        }
+    } else {
+        let left = p.luma[base].to_i64()
+        let center = p.luma[base + 1u64].to_i64()
+        for x in 1..w - 1u64 {
+            let right = p.luma[base + x + 1u64].to_i64()
+            if (center * 4i64 - left - right) / 2i64 < black_point { row[x] = 1u8 }
+            left = center
+            center = right
+        }
+    }
+    true
+}
+
+/// The linear readers in Canary's order on one row. `flipped` is `row` reversed.
+priv fn read_row(mut rss: Rss14State, mut expanded: RssExpandedState, row: [u8], flipped: [u8], y: u64) -> Option<Hit> {
+    if upc_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if code39_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if codabar_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if code93_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if code128_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if itf_row(row, y) is .Some(hit) { return .Some(move hit) }
+    if rss14_row(mut rss, row, flipped, y) is .Some(hit) { return .Some(move hit) }
+    if rss_expanded_row(mut expanded, row, y) is .Some(hit) { return .Some(move hit) }
+    if telepen_row(row, y) is .Some(hit) { return .Some(move hit) }
+    .None
+}
+
+/// Middle row first, then alternately below and above, each read in both directions. `inverted`
+/// reads the flipped block-threshold matrix instead of the row histogram.
+priv fn read_lines(mut rss: Rss14State, mut expanded: RssExpandedState, p: Plane, inverted: bool) -> Option<Hit> {
+    let w = p.w.to_u64()
+    let height = p.h.to_i64()
+    let step = height >> 8i64
+    if step < 1i64 { step = 1i64 }
+    let middle = height / 2i64
+    let matrix: Option<BitMatrix> = if inverted {
+        .Some(bit_matrix_invert(binarize_hybrid(p.luma.view_of(), p.w, p.h)))
+    } else {
+        .None
+    }
+    let row: Vec<u8> = Vec.with_capacity_u8(w)
+    let flipped: Vec<u8> = Vec.with_capacity_u8(w)
+    for _ in 0..w { row.push(0u8); flipped.push(0u8) }
+    for n in 0..height {
+        let steps = (n + 1i64) / 2i64
+        let y = if (n & 1i64) == 0i64 { middle + step * steps } else { middle - step * steps }
+        if y < 0i64 || y >= height { break }
+        let yu = y.to_u32()
+        if matrix is .Some(bm) {
+            for x in 0..p.w { row[x.to_u64()] = if bm.get(x, yu) { 1u8 } else { 0u8 } }
+        } else if !black_row(p, yu, mut row) {
+            continue
+        }
+        for x in 0..w { flipped[x] = row[w - 1u64 - x] }
+        if read_row(mut rss, mut expanded, row.view_of(), flipped.view_of(), y.to_u64()) is .Some(hit) {
+            return .Some(move hit)
+        }
+        if read_row(mut rss, mut expanded, flipped.view_of(), row.view_of(), y.to_u64()) is .Some(hit) {
+            let count = hit.points.len()
+            for i in 0..count {
+                if i >= 2u64 { break }
+                let at = hit.points[i]
+                hit.points[i] = Spot { x: w.to_f32() - at.x - 1.0, y: at.y }
+            }
+            return .Some(move hit)
+        }
+    }
+    .None
+}
+
+priv fn read_linear(mut rss: Rss14State, mut expanded: RssExpandedState, p: Plane, inverted: bool) -> Option<Hit> {
+    if read_lines(mut rss, mut expanded, p, inverted) is .Some(hit) { return .Some(move hit) }
+    let side = turned(p)
+    let hit = read_lines(mut rss, mut expanded, side, inverted)?
+    // Back to the coordinates of the upright picture.
+    for point in mut hit.points {
+        let at = point
+        point = Spot { x: side.h.to_f32() - at.y - 1.0, y: at.x }
+    }
+    .Some(move hit)
+}
+
+priv fn decode_one(gf: Gf256, p: Plane) -> Option<Hit> {
+    if p.w == 0u32 || p.h == 0u32 { return .None }
+    let rss = rss14_state()
+    let expanded = rss_expanded_state()
+    let hybrid = binarize_hybrid(p.luma.view_of(), p.w, p.h)
+    if first_qr(gf, hybrid) is .Some(hit) { return .Some(move hit) }
+    if first_datamatrix(hybrid) is .Some(hit) { return .Some(move hit) }
+    if first_aztec(hybrid) is .Some(hit) { return .Some(move hit) }
+    if first_pdf417(hybrid) is .Some(hit) { return .Some(move hit) }
+    if first_maxicode(hybrid) is .Some(hit) { return .Some(move hit) }
+    if read_linear(mut rss, mut expanded, p, false) is .Some(hit) { return .Some(move hit) }
+    let negative = bit_matrix_invert(hybrid)
+    if first_qr(gf, negative) is .Some(hit) { return .Some(move hit) }
+    if first_datamatrix(negative) is .Some(hit) { return .Some(move hit) }
+    if first_aztec(negative) is .Some(hit) { return .Some(move hit) }
+    if first_pdf417(negative) is .Some(hit) { return .Some(move hit) }
+    if first_maxicode(negative) is .Some(hit) { return .Some(move hit) }
+    read_linear(mut rss, mut expanded, p, true)
+}
+
+priv fn search(gf: Gf256, p: Plane, x_offset: u32, y_offset: u32, depth: u32, mut results: Vec<Hit>) {
+    if depth > MAX_DEPTH { return }
+    let hit = match decode_one(gf, p) {
+        .Some(found) => found
+        .None => return
+    }
+    let min_x = p.w.to_f32()
+    let min_y = p.h.to_f32()
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    let points: Vec<Spot> = Vec.new()
+    for i in 0..hit.points.len() {
+        let at = hit.points[i]
+        if at.x < min_x { min_x = at.x }
+        if at.y < min_y { min_y = at.y }
+        if at.x > max_x { max_x = at.x }
+        if at.y > max_y { max_y = at.y }
+        points.push(Spot { x: at.x + x_offset.to_f32(), y: at.y + y_offset.to_f32() })
+    }
+    results.push(Hit { text: hit.text.clone(), format: hit.format, points })
+    if hit.points.len() == 0u64 { return }
+
+    if min_x > MIN_REMAINDER {
+        let cut = min_x.to_u32_sat()
+        let part = crop(p, 0u32, 0u32, if cut < p.w { cut } else { p.w }, p.h)
+        search(gf, part, x_offset, y_offset, depth + 1u32, mut results)
+    }
+    if min_y > MIN_REMAINDER {
+        let cut = min_y.to_u32_sat()
+        let part = crop(p, 0u32, 0u32, p.w, if cut < p.h { cut } else { p.h })
+        search(gf, part, x_offset, y_offset, depth + 1u32, mut results)
+    }
+    if max_x < p.w.to_f32() - MIN_REMAINDER {
+        let cut = max_x.to_u32_sat()
+        let part = crop(p, cut, 0u32, p.w - cut, p.h)
+        search(gf, part, x_offset + cut, y_offset, depth + 1u32, mut results)
+    }
+    if max_y < p.h.to_f32() - MIN_REMAINDER {
+        let cut = max_y.to_u32_sat()
+        let part = crop(p, 0u32, cut, p.w, p.h - cut)
+        search(gf, part, x_offset, y_offset + cut, depth + 1u32, mut results)
+    }
+}
+
+/// Whether `p` lies inside the four-cornered shape formed by the first four points of `q`.
+priv fn inside(q: [Spot], p: Spot) -> bool {
+    let negative = 0u32
+    let positive = 0u32
+    for i in 0..4u64 {
+        let a = q[i]
+        let b = q[(i + 1u64) % 4u64]
+        let cross = (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+        if cross < 0.0 { negative = negative + 1u32 } else { positive = positive + 1u32 }
+    }
+    positive == 0u32 || negative == 0u32
+}
+
+priv fn boxes_touch(a: [Spot], b: [Spot]) -> bool {
+    let apart_x = b[1u64].x < a[0u64].x || b[0u64].x > a[1u64].x
+    let apart_y = b[3u64].y < a[0u64].y || b[0u64].y > a[3u64].y
+    !(apart_x || apart_y)
+}
+
+/// Whether a later result covers the same symbol, by the reference's own rules.
+priv fn seen_later(results: [Hit], at: u64) -> bool {
+    for j in at + 1u64..results.len() {
+        if results[at].points.len() >= 4u64 {
+            if results[j].points.len() >= 4u64 {
+                if boxes_touch(results[at].points.view_of(), results[j].points.view_of()) { return true }
+            } else {
+                for k in 0..results[j].points.len() {
+                    if inside(results[at].points.view_of(), results[j].points[k]) { return true }
+                }
+            }
+        } else if results[j].points.len() >= 4u64 {
+            for k in 0..results[j].points.len() {
+                if inside(results[j].points.view_of(), results[j].points[k]) { return true }
+            }
+        } else if results[j].text == results[at].text && results[j].format == results[at].format {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_text(mut list: Vec<str>, text: str) {
+    if text.len == 0u64 { return }
+    for i in 0..list.len() {
+        if list[i] == text { return }
+    }
+    list.push(text.clone())
+}
+
+/// Canary `scan(image)`: all unique non-empty texts, in the reference's order. When it finds nothing
+/// at all, a whole-picture threshold gets one more QR try.
+pub fn scan(img: image.Image) -> Vec<str> {
+    let texts: Vec<str> = Vec.new()
+    if img.w == 0u32 || img.h == 0u32 {
+        return texts
+    }
+    let gf = gf_new()
+    let whole = Plane { w: img.w, h: img.h, luma: image_to_luma(img) }
+    let results: Vec<Hit> = Vec.new()
+    search(gf, whole, 0u32, 0u32, 0u32, mut results)
+    for i in 0..results.len() {
+        if !seen_later(results.view_of(), i) { add_text(mut texts, results[i].text) }
+    }
+    if texts.len() == 0u64 {
+        let global = binarize_global(whole.luma.view_of(), img.w, img.h)
+        if first_qr(gf, global) is .Some(hit) {
+            add_text(mut texts, hit.text)
+        } else if first_qr(gf, bit_matrix_invert(global)) is .Some(hit) {
+            add_text(mut texts, hit.text)
+        }
+    }
+    texts
+}

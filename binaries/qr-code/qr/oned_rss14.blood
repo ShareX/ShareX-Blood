@@ -1,0 +1,419 @@
+/// GS1 DataBar Omnidirectional (RSS-14), including stacked forms: the two halves may be read on
+/// different rows. Ported from rxing 0.9.4 `oned/rss/rss_14_reader.rs` (Apache-2.0, see `../NOTICE`).
+namespace qr_code.qr
+
+const RSS_FINDERS: [u32; 36] = [
+    3, 8, 2, 1, 3, 5, 5, 1, 3, 3, 7, 1, 3, 1, 9, 1, 2, 7, 4, 1,
+    2, 5, 6, 1, 2, 3, 8, 1, 1, 5, 7, 1, 1, 3, 9, 1,
+]
+const RSS14_OUT_TOTAL: [u32; 5] = [1, 10, 34, 70, 126]
+const RSS14_IN_TOTAL: [u32; 4] = [4, 20, 48, 81]
+const RSS14_OUT_GSUM: [u32; 5] = [0, 161, 961, 2015, 2715]
+const RSS14_IN_GSUM: [u32; 4] = [0, 336, 1036, 1516]
+const RSS14_OUT_WIDEST: [u32; 5] = [8, 6, 4, 3, 1]
+const RSS14_IN_WIDEST: [u32; 4] = [2, 4, 6, 8]
+
+@derive(Copy)
+priv struct RssPair {
+    value: u32
+    checksum: u32
+    finder: u32
+    start: Spot
+    end: Spot
+    count: u32
+}
+
+/// Halves seen so far in one decode; a symbol needs each half on at least two rows.
+pub struct Rss14State {
+    left: Vec<RssPair>
+    right: Vec<RssPair>
+}
+
+pub fn rss14_state() -> Rss14State {
+    let left: Vec<RssPair> = Vec.new()
+    let right: Vec<RssPair> = Vec.new()
+    Rss14State { left, right }
+}
+
+priv fn combinations(n: i32, r: i32) -> i32 {
+    let low = if n - r > r { r } else { n - r }
+    let high = if n - r > r { n - r } else { r }
+    let value = 1i32
+    let j = 1i32
+    let i = n
+    while i > high {
+        value = value * i
+        if j <= low {
+            value = value / j
+            j = j + 1i32
+        }
+        i = i - 1i32
+    }
+    while j <= low {
+        value = value / j
+        j = j + 1i32
+    }
+    value
+}
+
+/// Index of a set of element widths among all sets with the same total (ISO/IEC 24724).
+pub fn rss_value(widths: [u32], max_width: u32, no_narrow: bool) -> u32 {
+    let elements = widths.len().to_u32()
+    let n = 0u32
+    for i in 0..widths.len() { n = n + widths[i] }
+    let e = elements.to_i32()
+    let max_w = max_width.to_i32()
+    let left = n.to_i32()
+    let value = 0i32
+    let narrow_mask = 0u32
+    for bar in 0..elements - 1u32 {
+        let b = bar.to_i32()
+        let width = 1i32
+        narrow_mask = narrow_mask | (1u32 << bar)
+        while width < widths[bar.to_u64()].to_i32() {
+            let sub = combinations(left - width - 1i32, e - b - 2i32)
+            if no_narrow && narrow_mask == 0u32 && left - width - (e - b - 1i32) >= e - b - 1i32 {
+                sub = sub - combinations(left - width - (e - b), e - b - 2i32)
+            }
+            if e - b - 1i32 > 1i32 {
+                let less = 0i32
+                let widest = left - width - (e - b - 2i32)
+                while widest > max_w {
+                    less = less + combinations(left - width - widest - 1i32, e - b - 3i32)
+                    widest = widest - 1i32
+                }
+                sub = sub - less * (e - 1i32 - b)
+            } else if left - width > max_w {
+                sub = sub - 1i32
+            }
+            value = value + sub
+            width = width + 1i32
+            narrow_mask = narrow_mask & (4294967295u32 ^ (1u32 << bar))
+        }
+        left = left - width
+    }
+    if value < 0i32 { 0u32 } else { value.to_u32() }
+}
+
+priv fn rss_finder_ratio(c: [u32]) -> bool {
+    let first = c[0u64] + c[1u64]
+    let sum = first + c[2u64] + c[3u64]
+    let ratio = first.to_f32() / sum.to_f32()
+    if !(ratio >= 9.5 / 12.0 && ratio <= 12.5 / 14.0) { return false }
+    let smallest = 4294967295u32
+    let largest = 0u32
+    for i in 0..c.len() {
+        if c[i] > largest { largest = c[i] }
+        if c[i] < smallest { smallest = c[i] }
+    }
+    largest < 10u32 * smallest
+}
+
+@derive(Copy)
+priv struct RssFinder {
+    value: u32
+    from: u64
+    to: u64
+    start: Spot
+    end: Spot
+}
+
+priv fn rss14_finder(row: [u8], row_number: u64, right: bool) -> Option<RssFinder> {
+    let counters = counters_new(4u64)
+    let width = row.len()
+    let white = false
+    let offset = 0u64
+    while offset < width {
+        white = row[offset] == 0u8
+        if right == white { break }
+        offset = offset + 1u64
+    }
+    let pos = 0u64
+    let start = offset
+    let x = offset
+    let found = false
+    while x < width {
+        if (row[x] != 0u8) != white {
+            counters[pos] = counters[pos] + 1u32
+        } else {
+            if pos == 3u64 {
+                if rss_finder_ratio(counters.view_of()) { found = true; break }
+                start = start + (counters[0u64] + counters[1u64]).to_u64()
+                counters[0u64] = counters[2u64]
+                counters[1u64] = counters[3u64]
+                counters[2u64] = 0u32
+                counters[3u64] = 0u32
+                pos = pos - 1u64
+            } else {
+                pos = pos + 1u64
+            }
+            counters[pos] = 1u32
+            white = !white
+        }
+        x = x + 1u64
+    }
+    if !found || start == 0u64 { return .None }
+
+    // The finder's first element lies before the four runs just matched.
+    let first_black = row[start] != 0u8
+    let back = start
+    while back > 0u64 {
+        back = back - 1u64
+        if (row[back] != 0u8) == first_black { back = back + 1u64; break }
+    }
+    let first_count = (start - back).to_u32()
+    let shifted: [u32; 4] = [first_count, counters[0u64], counters[1u64], counters[2u64]]
+    let value = 99u32
+    for i in 0..9u64 {
+        if pattern_variance(shifted, RSS_FINDERS[i * 4u64..i * 4u64 + 4u64], 0.45) < 0.2 {
+            value = i.to_u32()
+            break
+        }
+    }
+    if value == 99u32 { return .None }
+    let from_x = back
+    let to_x = x
+    if right {
+        from_x = width - 1u64 - from_x
+        to_x = width - 1u64 - to_x
+    }
+    let y = row_number.to_f32()
+    .Some(RssFinder {
+        value,
+        from: back,
+        to: x,
+        start: Spot { x: from_x.to_f32(), y },
+        end: Spot { x: to_x.to_f32(), y },
+    })
+}
+
+/// Splits `modules` over the eight runs: odd and even widths with their rounding errors.
+pub fn rss_widths(counters: [u32], element: f32, mut odd: Vec<u32>, mut even: Vec<u32>, mut odd_error: Vec<f32>, mut even_error: Vec<f32>, lowest: f32, highest: f32) -> bool {
+    for i in 0..counters.len() {
+        let value = counters[i].to_f32() / element
+        let count = (value + 0.5).to_u32_sat()
+        if count < 1u32 {
+            if value < lowest { return false }
+            count = 1u32
+        } else if count > 8u32 {
+            if value > highest { return false }
+            count = 8u32
+        }
+        let at = i / 2u64
+        if (i & 1u64) == 0u64 {
+            odd[at] = count
+            odd_error[at] = value - count.to_f32()
+        } else {
+            even[at] = count
+            even_error[at] = value - count.to_f32()
+        }
+    }
+    true
+}
+
+pub fn rss_increment(mut array: Vec<u32>, errors: [f32]) {
+    let index = 0u64
+    for i in 1..array.len() {
+        if errors[i] > errors[index] { index = i }
+    }
+    array[index] = array[index] + 1u32
+}
+
+pub fn rss_decrement(mut array: Vec<u32>, errors: [f32]) {
+    let index = 0u64
+    for i in 1..array.len() {
+        if errors[i] < errors[index] { index = i }
+    }
+    if array[index] > 0u32 { array[index] = array[index] - 1u32 }
+}
+
+priv fn rss14_adjust(mut odd: Vec<u32>, mut even: Vec<u32>, odd_error: [f32], even_error: [f32], outside: bool, modules: u32) -> bool {
+    let odd_sum = counters_sum(odd.view_of())
+    let even_sum = counters_sum(even.view_of())
+    let inc_odd = false
+    let dec_odd = false
+    let inc_even = false
+    let dec_even = false
+    if outside {
+        if odd_sum > 12u32 { dec_odd = true } else if odd_sum < 4u32 { inc_odd = true }
+        if even_sum > 12u32 { dec_even = true } else if even_sum < 4u32 { inc_even = true }
+    } else {
+        if odd_sum > 11u32 { dec_odd = true } else if odd_sum < 5u32 { inc_odd = true }
+        if even_sum > 10u32 { dec_even = true } else if even_sum < 4u32 { inc_even = true }
+    }
+    let mismatch = (odd_sum + even_sum).to_i32() - modules.to_i32()
+    let odd_bad = (odd_sum & 1u32) == (if outside { 1u32 } else { 0u32 })
+    let even_bad = (even_sum & 1u32) == 1u32
+    if mismatch == 1i32 {
+        if odd_bad {
+            if even_bad { return false }
+            dec_odd = true
+        } else {
+            if !even_bad { return false }
+            dec_even = true
+        }
+    } else if mismatch == -1i32 {
+        if odd_bad {
+            if even_bad { return false }
+            inc_odd = true
+        } else {
+            if !even_bad { return false }
+            inc_even = true
+        }
+    } else if mismatch == 0i32 {
+        if odd_bad {
+            if !even_bad { return false }
+            if odd_sum < even_sum {
+                inc_odd = true
+                dec_even = true
+            } else {
+                dec_odd = true
+                inc_even = true
+            }
+        } else if even_bad {
+            return false
+        }
+    } else {
+        return false
+    }
+    if inc_odd {
+        if dec_odd { return false }
+        rss_increment(mut odd, odd_error)
+    }
+    if dec_odd { rss_decrement(mut odd, odd_error) }
+    if inc_even {
+        if dec_even { return false }
+        rss_increment(mut even, even_error)
+    }
+    if dec_even { rss_decrement(mut even, even_error) }
+    true
+}
+
+/// `(value, checksum portion)` of one data character beside a finder.
+priv fn rss14_character(row: [u8], from: u64, to: u64, outside: bool) -> Option<(u32, u32)> {
+    let counters = counters_new(8u64)
+    if outside {
+        if !record_pattern_reverse(row, from, mut counters) { return .None }
+    } else {
+        if !record_pattern(row, to, mut counters) { return .None }
+        let i = 0u64
+        let j = 7u64
+        while i < j {
+            let held = counters[i]
+            counters[i] = counters[j]
+            counters[j] = held
+            i = i + 1u64
+            j = j - 1u64
+        }
+    }
+    let modules = if outside { 16u32 } else { 15u32 }
+    let element = counters_sum(counters.view_of()).to_f32() / modules.to_f32()
+    let odd = counters_new(4u64)
+    let even = counters_new(4u64)
+    let odd_error: Vec<f32> = Vec.new()
+    let even_error: Vec<f32> = Vec.new()
+    for _ in 0..4u64 { odd_error.push(0.0); even_error.push(0.0) }
+    let _ = rss_widths(counters.view_of(), element, mut odd, mut even, mut odd_error, mut even_error, 0.0, 100.0)
+    if !rss14_adjust(mut odd, mut even, odd_error.view_of(), even_error.view_of(), outside, modules) {
+        return .None
+    }
+    let odd_sum = 0u32
+    let odd_check = 0u32
+    let even_sum = 0u32
+    let even_check = 0u32
+    let k = 4u64
+    while k > 0u64 {
+        k = k - 1u64
+        odd_check = odd_check * 9u32 + odd[k]
+        odd_sum = odd_sum + odd[k]
+        even_check = even_check * 9u32 + even[k]
+        even_sum = even_sum + even[k]
+    }
+    let checksum = odd_check + 3u32 * even_check
+    if outside {
+        if (odd_sum & 1u32) != 0u32 || odd_sum > 12u32 || odd_sum < 4u32 { return .None }
+        let group = ((12u32 - odd_sum) / 2u32).to_u64()
+        let odd_widest = RSS14_OUT_WIDEST[group]
+        let v_odd = rss_value(odd.view_of(), odd_widest, false)
+        let v_even = rss_value(even.view_of(), 9u32 - odd_widest, true)
+        .Some((v_odd * RSS14_OUT_TOTAL[group] + v_even + RSS14_OUT_GSUM[group], checksum))
+    } else {
+        if (even_sum & 1u32) != 0u32 || even_sum > 10u32 || even_sum < 4u32 { return .None }
+        let group = ((10u32 - even_sum) / 2u32).to_u64()
+        let odd_widest = RSS14_IN_WIDEST[group]
+        let v_odd = rss_value(odd.view_of(), odd_widest, true)
+        let v_even = rss_value(even.view_of(), 9u32 - odd_widest, false)
+        .Some((v_even * RSS14_IN_TOTAL[group] + v_odd + RSS14_IN_GSUM[group], checksum))
+    }
+}
+
+priv fn rss14_pair(row: [u8], right: bool, row_number: u64) -> Option<RssPair> {
+    let finder = rss14_finder(row, row_number, right)?
+    let (outside, outside_check) = rss14_character(row, finder.from, finder.to, true)?
+    let (inside, inside_check) = rss14_character(row, finder.from, finder.to, false)?
+    .Some(RssPair {
+        value: 1597u32 * outside + inside,
+        checksum: outside_check + 4u32 * inside_check,
+        finder: finder.value,
+        start: finder.start,
+        end: finder.end,
+        count: 0u32,
+    })
+}
+
+priv fn rss14_tally(mut pairs: Vec<RssPair>, pair: RssPair) {
+    for i in 0..pairs.len() {
+        if pairs[i].value == pair.value {
+            let seen = pairs[i]
+            seen.count = seen.count + 1u32
+            pairs[i] = seen
+            return
+        }
+    }
+    // One row adds at most one half per side; noise cannot grow the list without bound.
+    if pairs.len() < 4096u64 { pairs.push(pair) }
+}
+
+priv fn rss14_result(left: RssPair, right: RssPair) -> Hit {
+    let value = 4537077u64 * left.value.to_u64() + right.value.to_u64()
+    let digits: Vec<u8> = Vec.new()
+    // Thirteen digits, or fourteen for an out-of-range pair: the reference keeps the extra digit.
+    let divisor = if value >= 10000000000000u64 { 10000000000000u64 } else { 1000000000000u64 }
+    while divisor > 0u64 {
+        digits.push((48u64 + value / divisor % 10u64).to_u8())
+        divisor = divisor / 10u64
+    }
+    let check = 0u32
+    for i in 0..digits.len() {
+        let digit = (digits[i] - 48u8).to_u32()
+        check = check + (if (i & 1u64) == 0u64 { digit * 3u32 } else { digit })
+    }
+    check = (10u32 - check % 10u32) % 10u32
+    digits.push((48u32 + check).to_u8())
+    let points: Vec<Spot> = Vec.new()
+    points.push(left.start)
+    points.push(left.end)
+    points.push(right.start)
+    points.push(right.end)
+    Hit { text: text_of(digits.view_of()), format: FMT_RSS14, points }
+}
+
+/// `flipped` is `row` reversed.
+pub fn rss14_row(mut state: Rss14State, row: [u8], flipped: [u8], row_number: u64) -> Option<Hit> {
+    if rss14_pair(row, false, row_number) is .Some(pair) { rss14_tally(mut state.left, pair) }
+    if rss14_pair(flipped, true, row_number) is .Some(pair) { rss14_tally(mut state.right, pair) }
+    for i in 0..state.left.len() {
+        let left = state.left[i]
+        if left.count <= 1u32 { continue }
+        for j in 0..state.right.len() {
+            let right = state.right[j]
+            if right.count <= 1u32 { continue }
+            let check = (left.checksum + 16u32 * right.checksum) % 79u32
+            let target = 9u32 * left.finder + right.finder
+            if target > 72u32 { target = target - 1u32 }
+            if target > 8u32 { target = target - 1u32 }
+            if check == target { return .Some(rss14_result(left, right)) }
+        }
+    }
+    .None
+}

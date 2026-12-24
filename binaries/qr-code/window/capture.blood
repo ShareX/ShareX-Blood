@@ -1,0 +1,181 @@
+/// Screen pictures for Scan screen and Scan region. Everything here is pure; the screen itself is
+/// read by `ui.read_screen` in the event loop (`ShareX` Blood fork, patch 10).
+namespace qr_code.window
+
+/// Largest desktop picture that is scanned (eight 4K displays).
+pub const MAX_SCREEN_PIXELS: u64 = qr_code.qr.MAX_SCAN_PIXELS
+/// A drag smaller than this on either side (picture pixels) selects nothing.
+pub const MIN_REGION_PX: i64 = 4i64
+
+@derive(Copy, Eq, Show)
+pub enum CaptureStage {
+    Idle,
+    /// Scan screen was asked for; the event loop reads the screen next.
+    WantScreen,
+    /// Scan region was asked for.
+    WantRegion,
+    /// Frozen pictures cover the displays and a rectangle is being picked.
+    Picking,
+}
+
+/// A rectangle dragged on display `display`, in picture pixels: `(ax, ay)` is where it started.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    pub display: u64
+    pub ax: i64
+    pub ay: i64
+    pub bx: i64
+    pub by: i64
+}
+
+/// `(left, top, width, height)` of `r` clipped to a `w` x `h` picture.
+pub fn region_bounds(r: Region, w: u32, h: u32) -> (i64, i64, i64, i64) {
+    let mw = w.to_i64()
+    let mh = h.to_i64()
+    let x0 = std.num.max<i64>(0i64, std.num.min<i64>(std.num.min<i64>(r.ax, r.bx), mw))
+    let y0 = std.num.max<i64>(0i64, std.num.min<i64>(std.num.min<i64>(r.ay, r.by), mh))
+    let x1 = std.num.max<i64>(0i64, std.num.min<i64>(std.num.max<i64>(r.ax, r.bx), mw))
+    let y1 = std.num.max<i64>(0i64, std.num.min<i64>(std.num.max<i64>(r.ay, r.by), mh))
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+priv fn well_formed(d: ui.DisplayShot) -> bool {
+    let px = d.pixel_w.to_u64() * d.pixel_h.to_u64()
+    px > 0u64 && px <= MAX_SCREEN_PIXELS && d.rgba.len() == px * 4u64
+}
+
+/// The part of `d` inside `r`, or `None` when the drag was too small.
+pub fn crop_region(d: ui.DisplayShot, r: Region) -> Option<image.Image> {
+    if !well_formed(d) { return .None }
+    let (x, y, w, h) = region_bounds(r, d.pixel_w, d.pixel_h)
+    if w < MIN_REGION_PX || h < MIN_REGION_PX { return .None }
+    let out: Vec<u8> = Vec.with_capacity((w * h).to_u64() * 4u64)
+    let stride = d.pixel_w.to_u64() * 4u64
+    for row in 0..h.to_u64() {
+        let from = (y.to_u64() + row) * stride + x.to_u64() * 4u64
+        for i in 0..w.to_u64() * 4u64 {
+            out.push(d.rgba[from + i])
+        }
+    }
+    .Some(image.Image { w: w.to_u64().to_u32(), h: h.to_u64().to_u32(), pixels: out })
+}
+
+/// Where display `d` starts on the desktop in picture pixels (Canary: logical origin x scale).
+priv fn physical_origin(d: ui.DisplayShot) -> (i64, i64) {
+    let sc = if std.f64.is_finite(d.scale) && d.scale > 0.0 && d.scale <= 16.0 { d.scale } else { 1.0 }
+    (std.f64.floor(d.origin_x.to_f64() * sc + 0.5).to_i64(), std.f64.floor(d.origin_y.to_f64() * sc + 0.5).to_i64())
+}
+
+/// Every display on one picture, placed as on the desktop. Gaps stay transparent, which scans as
+/// white. `None` when there is nothing to scan or the desktop is larger than `MAX_SCREEN_PIXELS`.
+pub fn compose_desktop(shots: [ui.DisplayShot]) -> Option<image.Image> {
+    let any = false
+    let left: i64 = 0i64
+    let top: i64 = 0i64
+    let right: i64 = 0i64
+    let bottom: i64 = 0i64
+    for i in 0..shots.len() {
+        if !well_formed(shots[i]) { continue }
+        let (x, y) = physical_origin(shots[i])
+        let x1 = x + shots[i].pixel_w.to_i64()
+        let y1 = y + shots[i].pixel_h.to_i64()
+        if !any || x < left { left = x }
+        if !any || y < top { top = y }
+        if !any || x1 > right { right = x1 }
+        if !any || y1 > bottom { bottom = y1 }
+        any = true
+    }
+    if !any { return .None }
+    let w = right - left
+    let h = bottom - top
+    if w <= 0i64 || h <= 0i64 || w > MAX_SCREEN_PIXELS.to_i64() / h { return .None }
+    let out: Vec<u8> = Vec.with_capacity((w * h).to_u64() * 4u64)
+    for _ in 0..(w * h).to_u64() * 4u64 {
+        out.push(0u8)
+    }
+    for i in 0..shots.len() {
+        if !well_formed(shots[i]) { continue }
+        let (x, y) = physical_origin(shots[i])
+        let stride = shots[i].pixel_w.to_u64() * 4u64
+        for row in 0..shots[i].pixel_h.to_u64() {
+            let to = (((y - top).to_u64() + row) * w.to_u64() + (x - left).to_u64()) * 4u64
+            for k in 0..stride {
+                out[to + k] = shots[i].rgba[row * stride + k]
+            }
+        }
+    }
+    .Some(image.Image { w: w.to_u64().to_u32(), h: h.to_u64().to_u32(), pixels: out })
+}
+
+/// Puts scan results into the content box (joined by a blank line, as Canary does) and makes the
+/// preview from them. Returns how many codes there were.
+pub fn set_scanned(mut s: State, move found: Vec<str>) -> u64 {
+    let count = found.len()
+    let joined = ""
+    for i in 0..count {
+        if i > 0u64 { joined.push("\n\n") }
+        joined.push(found[i])
+    }
+    s.scanned_results = move found
+    s.content_editor.set(joined)
+    if count == 0u64 {
+        s.matrix = .None
+        s.preview_dirty = true
+        s.status_is_error = false
+    } else {
+        // Leaves an error status when the text is too long to encode.
+        regenerate_state(mut s)
+    }
+    count
+}
+
+/// The whole of display `index`, frozen, with the dragged rectangle.
+pub fn draw_cover(state: State, index: u64, mut v: ui.View<Msg>) {
+    if index >= state.shots.len() { return }
+    let w = state.shots[index].width_pt.to_f32()
+    let h = state.shots[index].height_pt.to_f32()
+    let pw = state.shots[index].pixel_w
+    let ph = state.shots[index].pixel_h
+    let pal = blood_sheet.palette(state.theme)
+    let chosen: Option<Region> = match state.selection {
+        .Some(r) => if r.display == index { .Some(r) } else { .None }
+        .None => .None
+    }
+    v.stack("cover", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .RegionCancel)
+        if index < state.shot_images.len() && !state.shot_images[index].is_none() {
+            v.image("picture", ui.Size { w, h }, state.shot_images[index])
+            v.describe(0u8, "Frozen screen")
+        }
+        if chosen is .Some(r) && pw > 0u32 && ph > 0u32 {
+            let (x, y, rw, rh) = region_bounds(r, pw, ph)
+            let kx = w / pw.to_f32()
+            let ky = h / ph.to_f32()
+            let edge = v.style(ui.Style { border_w: 2.0, border: .Some(pal.red), corners: .Sharp })
+            v.col("sel_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x.to_f32() * kx, top: y.to_f32() * ky } }, |mut v| {
+                v.rect("sel", ui.Box { w: .Fixed { pt: std.num.max<f32>(1.0, rw.to_f32() * kx) }, h: .Fixed { pt: std.num.max<f32>(1.0, rh.to_f32() * ky) }, style: edge })
+            })
+        }
+        let hint_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+        let chip_st = v.style(ui.Style { bg: .Some(pal.ground), border_w: 1.0, border: .Some(pal.rule_strong), radius: 3.0, pad: ui.Insets.all(8.0) })
+        v.col("hint_at", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 24.0 } }, |mut v| {
+            v.col("hint_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
+                v.text("hint", "Drag to select a region to scan. Esc or right click cancels.", hint_st)
+            })
+        })
+    })
+    let fw = pw.to_f32()
+    let fh = ph.to_f32()
+    let dragging = state.selecting
+    v.on_input(|move e| {
+        let px = std.f32.floor(e.x * fw / std.num.max<f32>(1.0, e.rect.w)).to_i64()
+        let py = std.f32.floor(e.y * fh / std.num.max<f32>(1.0, e.rect.h)).to_i64()
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.RegionDown { display: index, x: px, y: py })
+            .Down { button: .Right, .. } => .Send(.RegionCancel)
+            .Move => if dragging { .Send(.RegionMove { x: px, y: py }) } else { .Pass }
+            .Up { button: .Left } => .Send(.RegionUp { x: px, y: py })
+            _ => .Pass
+        }
+    })
+}

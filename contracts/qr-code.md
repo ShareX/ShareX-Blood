@@ -1,6 +1,6 @@
 # QR Code contract 1
 
-`qr-code` turns UTF-8 text into a QR code image (PNG, JPEG, BMP, or SVG) and scans images for QR codes.
+`qr-code` turns UTF-8 text into a QR code image (PNG, JPEG, BMP, or SVG) and scans images for QR codes and linear (1D) and 2D barcodes.
 
 | Started with | What it does |
 |---|---|
@@ -8,14 +8,14 @@
 | `--job` | Reads one JSON request on stdin, writes one JSON response on stdout |
 | `--version` | Prints `qr-code 0.1.0 contract 1` |
 | `generate ...` | Generates a QR code from text and writes PNG/JPEG/BMP/SVG (to `--output FILE` or stdout) |
-| `scan FILE` | Scans an image file for QR codes and writes decoded texts to stdout (one per line, or JSON with `--json`) |
+| `scan FILE` | Scans an image file for QR codes and barcodes and writes decoded texts to stdout (one per line, or JSON with `--json`) |
 | `check ...` | Checks whether text fits Canary's QR code limit (1 to 2952 UTF-8 bytes) |
 
 All JSON is plain UTF-8 without a byte order mark. Diagnostics go to stderr and are for people. A closed stdout ends the program quietly.
 
 ## Canary reference features, inputs, limits, and barcode formats
 
-Reference: `ShareX/ShareX-Canary` (`develop` commit `57405976191d4c0016de985d4dc45705eb9aae6a`), files `crates/sharex-tools/src/qr_code.rs` and `crates/sharex-nsh-app/src/tool_qr_code.rs`, plus `ShareX/ShareX-GPUI` `crates/sharex-app/src/qr_code_window.rs`. Uses `rxing 0.9.4` with features `encoders`, `decoders`, `full_barcode_format_support`, `multi_barcode_readers`, `encoding_rs`.
+Reference: `ShareX/ShareX-Canary` (`develop` commit `57405976191d4c0016de985d4dc45705eb9aae6a`), files `crates/sharex-tools/src/qr_code.rs` and `crates/sharex-nsh-app/src/tool_qr_code.rs`, plus `ShareX/ShareX-GPUI` `crates/sharex-app/src/qr_code_window.rs`. Uses `rxing 0.9.4` with features `encoders`, `decoders`, `full_barcode_format_support`, `multi_barcode_readers`, `encoding_rs`. The barcode scan goldens were captured later from commit `eeed78a2729cb8668c70b5257b222263434f28da`, where both files are unchanged.
 
 ### Features, inputs, and limits
 
@@ -27,11 +27,11 @@ Reference: `ShareX/ShareX-Canary` (`develop` commit `57405976191d4c0016de985d4dc
 | Window size control | `0` = auto (`360` px output, clamped up to `modules + 2 * margin`), or `64..=2048` step `64` px | Done |
 | Save as PNG, JPEG, BMP, SVG | Suggested filename: first 80 chars, control and `< > : " / \ \| ? *` replaced with `_`, trimmed, fallback `qr-code.png`. Confirms before overwriting an existing file; rejects mismatched extension/format (e.g. `.svg` with PNG selected). | Done |
 | `scan(image)` luminance | `BGRA/RGBA` to luma: `(19562*R + 38550*G + 7424*B) >> 16`, blended onto white by alpha | Done |
-| `scan(image)` multiple & inverted | Multiple codes per image, rotated and mirrored codes, `AlsoInverted`, non-empty, deduplicated in first-seen order | Partial (QR Code Model 2; Kanji mode and Shift-JIS decoding missing) |
+| `scan(image)` multiple & inverted | Multiple codes per image, rotated codes, `AlsoInverted`, non-empty, deduplicated, rxing's order | Done (all 19 formats Canary returns, including Kanji/Shift-JIS, Big5, GB18030, EUC-KR, and QR Hanzi mode) |
 | Window `Scan image...` | Open PNG, JPEG, BMP, GIF, WebP, QOI, PPM via bounded pure-Blood decoder (`pkg/image`) | Done (scrolling in-window browser with Home, Up, Show hidden) |
-| Window `Scan screen` | Full desktop capture | Missing (disabled with plain reason; no desktop capture API in Blood `pkg/ui` or `std`) |
-| Window `Scan region...` | Interactive region capture | Missing (disabled with plain reason; no desktop capture API in Blood `pkg/ui` or `std`) |
-| Window `Copy image` | Copy rendered QR image to clipboard | Missing (disabled with plain reason; Blood `pkg/ui` clipboard is UTF-8 text only) |
+| Window `Scan screen` | Full desktop capture | Done (`ui.read_screen`, Blood fork patch 10; says so when the desktop cannot be captured) |
+| Window `Scan region...` | Interactive region capture | Done (frozen picture over each display; drag to pick, Escape cancels) |
+| Window `Copy image` | Copy rendered QR image to clipboard | Done (PNG, Blood fork patches 5 and 11) |
 | Window `Upload` | Upload rendered QR image | Missing (disabled with plain reason; Wave 5 `uploader` not built yet and TLS is unaudited) |
 | Window `Copy text` / `Paste text` | Copy or paste UTF-8 text via `pkg/ui` clipboard | New convenience on top of Canary |
 | Window `Dark` / `Light` theme | Blood Sheet Obsidian / Parchment palettes | New (matches `docs/theme.md`) |
@@ -42,29 +42,33 @@ Canary calls `rxing::helpers::detect_multiple_in_luma_with_hints` with `full_bar
 
 | Group | Format | Status in `qr-code` 0.1.0 |
 |---|---|---|
-| 2D | `QR_CODE` (Model 2, versions 1–40, normal, rotated, inverted, mirrored) | Partial (Kanji mode 8 and Shift-JIS decoding missing: Kanji mode and ECI 20 return no result, unlabelled Shift-JIS bytes come back as wrong Latin-1 text) |
-| 2D | `MICRO_QR_CODE` | Missing |
-| 2D | `RECTANGULAR_MICRO_QR_CODE` | Missing |
-| 2D | `DATA_MATRIX` | Missing |
-| 2D | `AZTEC` | Missing |
-| 2D | `PDF_417` | Missing |
-| 2D | `MAXICODE` | Missing |
-| 1D | `EAN_13` | Missing |
-| 1D | `EAN_8` | Missing |
-| 1D | `UPC_A` | Missing |
-| 1D | `UPC_E` | Missing |
-| 1D | `UPC_EAN_EXTENSION` | Missing |
-| 1D | `CODE_39` | Missing |
-| 1D | `CODE_93` | Missing |
-| 1D | `CODE_128` | Missing |
-| 1D | `ITF` | Missing |
-| 1D | `CODABAR` | Missing |
-| 1D | `RSS_14` | Missing |
-| 1D | `RSS_EXPANDED` | Missing |
-| 1D | `TELEPEN` | Missing |
-| 1D | `DXFilmEdge` | Missing |
+| 2D | `QR_CODE` (Model 2, versions 1–40, normal, rotated, inverted, mirrored, Kanji mode 8, Hanzi mode 13, ECI 20/28/29/30/32, unlabelled Shift-JIS) | Done |
+| 2D | `MICRO_QR_CODE` | Done |
+| 2D | `RECTANGULAR_MICRO_QR_CODE` | Done |
+| 2D | `DATA_MATRIX` | Done |
+| 2D | `AZTEC` | Done |
+| 2D | `PDF_417` | Done |
+| 2D | `MAXICODE` | Done |
+| 1D | `EAN_13` | Done |
+| 1D | `EAN_8` | Done |
+| 1D | `UPC_A` | Done |
+| 1D | `UPC_E` | Done |
+| 1D | `UPC_EAN_EXTENSION` | Not returned by Canary (see evidence below); an add-on beside EAN/UPC leaves the main number unchanged |
+| 1D | `CODE_39` | Done |
+| 1D | `CODE_93` | Done |
+| 1D | `CODE_128` | Done |
+| 1D | `ITF` | Done |
+| 1D | `CODABAR` | Done |
+| 1D | `RSS_14` | Done |
+| 1D | `RSS_EXPANDED` | Done |
+| 1D | `TELEPEN` | Done |
+| 1D | `DXFilmEdge` | Not returned by Canary (see evidence below) |
 
-Every missing format is named explicitly here and will remain tracked until implemented.
+Every barcode format returned by Canary's `scan` is now implemented and tested against golden fixtures.
+
+Evidence for what Canary returns: a temporary program outside the repo ran Canary's `scan` (same luminance, `TryHarder` and `AlsoInverted`, no format list) on images made with zint 2.16.0. It returned text for all 19 formats marked Done above (RSS forms stacked and unstacked). It returned nothing for 24 DXFilmEdge variants, although the same images decode when `PossibleFormats` names DXFilmEdge, so Canary's call never reaches that reader. A UPC/EAN extension on its own returned nothing. Micro PDF417, Aztec runes, RSS Limited, Code 11 and MSI also returned nothing and are not listed.
+
+Text forms match Canary: Codabar without start and stop letters, Code 39 without extended mode, EAN/UPC without the add-on, RSS-14 as 14 digits (15 when rxing's own value overflows 14), RSS Expanded as GS1 element text.
 
 ## `--job` JSON protocol
 
@@ -183,7 +187,12 @@ Image files are untrusted input:
 - Max decoded dimensions: **16,777,216 pixels** (e.g. `4096 × 4096`), checked in the header before pixel allocation via `image.Caps`.
 - Only regular files are opened for image scanning and settings reads (checked with `stat_follow_os` before `open_os`), so named pipes (FIFOs), sockets, devices, and folders fail cleanly with `image-invalid` (exit code `1`) instead of hanging.
 - Damaged or truncated files fail cleanly with `image-invalid` (exit code `1`), never crashing.
-- Finder pattern candidate sets are capped so adversarial noise images finish promptly.
+- Finder pattern candidate sets are capped so adversarial noise images finish promptly. One QR search samples at most 400 finder triples from the picture.
+- A MaxiCode circle check stops at a run longer than twice the radius.
+- The search for further codes stops after 4 levels of sub-regions.
+- RSS Expanded keeps at most 64 candidate pairs and 25 partial rows, and spends at most 20,000 search steps.
+- Data Matrix scan lines run from the middle of the picture to its edges; line trace iterations stop at 2,000, and gap trace steps at 2,000; MaxiCode caps circle candidates at 128 and tries the top 8.
+- A 16 megapixel noise picture finishes promptly (see verification notes); the window shows no progress while it scans.
 
 ## Settings file and single instance
 
@@ -192,13 +201,20 @@ The window shares `QRCode.json` in ShareX's personal folder (`{ "QRCodeSize": 0 
 ## Intentional differences from Canary
 
 1. Output PNG comparison is on decoded pixels, not compressed PNG file bytes.
-2. Only `QR_CODE` Model 2 is decoded in `0.1.0`; the 20 other barcode formats accepted by Canary's `rxing` are listed as missing above.
-3. Screen capture, region capture, image clipboard copy, and upload buttons remain visible but disabled with plain reasons until Blood adds desktop capture / image clipboard APIs and Wave 5 `uploader` lands.
-4. `Copy text` and `Paste text` buttons use Blood's existing UTF-8 text clipboard API.
-5. `qr-code` provides a standalone window, `--job`, typed CLI, `--version`, and `QRCode.json` single-instance locking.
-6. The window content editor is a pure multi-line editor preserving `\n` and `\r\n` verbatim across typing, pasting, navigation, deletion, and live QR regeneration, with vertical scrolling for long text.
-7. `QR_CODE` decoding supports normal, rotated, inverted, and mirrored codes; Kanji mode (mode 8) and Shift-JIS are not yet implemented. Kanji mode and bytes labelled ECI 20 return no result. Unlabelled Shift-JIS bytes are not detected: they are not valid UTF-8, so they are read as ISO-8859-1 and come back as wrong text.
-8. Saving checks extension/format agreement (refusing e.g. `.svg` with PNG selected), keeps errors visible inside the save dialog (not behind the dimmed backdrop), and asks confirmation before overwriting an existing file.
-9. The window renders the live QR preview as an uploaded GPU image (`View.image`) so large codes (up to version 40, 177×177 modules) never hit the 128-triangle canvas limit.
-10. Disabled footer actions (`Copy image`, `Upload`) display their disabled reasons as visible text in the footer.
-11. Known editor limits in `0.1.0`: a very long single line is cut off with `...` instead of wrapping or scrolling sideways (the QR code still holds the full text), a partial selection highlights the whole line, and undo, mouse drag selection and Shift+click are not implemented yet.
+2. `Upload` stays visible but disabled with a plain reason until the Wave 5 `uploader` lands.
+3. `Copy text` and `Paste text` buttons use Blood's existing UTF-8 text clipboard API.
+4. `qr-code` provides a standalone window, `--job`, typed CLI, `--version`, and `QRCode.json` single-instance locking.
+5. The window content editor is a pure multi-line editor preserving `\n` and `\r\n` verbatim across typing, pasting, navigation, deletion, and live QR regeneration, with vertical scrolling for long text.
+6. Saving checks extension/format agreement (refusing e.g. `.svg` with PNG selected), keeps errors visible inside the save dialog (not behind the dimmed backdrop), and asks confirmation before overwriting an existing file.
+7. The window renders the live QR preview as an uploaded GPU image (`View.image`) so large codes (up to version 40, 177×177 modules) never hit the 128-triangle canvas limit.
+8. The disabled `Upload` button shows its reason as visible text in the footer.
+9. `Scan region` picks a rectangle inside one display, does not snap to windows, and ignores a drag smaller than 4 pixels on either side. Neither program hides its own window before reading the screen.
+10. A desktop picture over 67,108,864 pixels is refused with a message.
+11. The text editor wraps long lines and has undo and redo (the usual command key with `z` and `y`), drag selection, Shift+click, and Ctrl+Home / Ctrl+End to jump to the start or end of the whole text.
+12. When the reference search finds nothing at all, one extra QR try uses a single threshold for the whole picture.
+13. 16 bit images are reduced to 8 bits by `pkg/image` by keeping the high byte, while Canary's image library rounds. Pixels can differ by one level, which only matters for borderline pictures such as pure noise.
+14. Big5 (ECI 28, including combining marks and HKSCS astral characters), GB18030 (ECI 29 and 32, including GBK/GB2312 and 4-byte astral characters, plus QR Hanzi mode 13), and EUC-KR (ECI 30, including CP949 Hangul extensions) decode via compact tables generated from `encoding_rs` 0.8.44.
+15. MaxiCode searches rotated orientation triads across 2-degree increments (`0..358` degrees) and 5 estimated scale factors (`0.065, 0.069, 0.07, 0.075, 0.08`), filters and deduplicates bullseye center candidates (matching rxing's center std-dev and area variance), and keeps an unrotated + bounding-box fallback.
+16. **New behaviour (reads more valid codes than Canary):** in two measured 248-image zint comparison sets (seeds 7 and 42), `qr-code` matched every code Canary read in those two sets, invented no text in them, and also decoded additional valid symbols that Canary missed: inverted large Aztec (`aztec_1500_inv`), rotated and scaled-down MaxiCode (`maxi_10_rot180`, `maxi_15_rot180`, `maxi_80_scale60`, `maxi_85_scale60`), and blurred/tilted/scaled-down rMQR (9 images in seed 7, 12 images in seed 42).
+17. **Window scan status & save errors:** after scanning an image, screen, or region, the status line counts `code` or `codes` (singular/plural) instead of `QR code(s)`. Save validation and write errors appear only inside the save dialog (not duplicated in the footer). Text above 2952 UTF-8 bytes shows a "Text is too long" message in the preview pane.
+18. Damaged PDF417 symbols are read less well than in Canary. The reader does not retry error correction with other values for uncertain codewords.

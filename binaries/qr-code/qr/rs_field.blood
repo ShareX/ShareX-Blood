@@ -1,0 +1,186 @@
+/// Reed-Solomon correction over any GF(2^m), as Data Matrix, Aztec and MaxiCode need it. Ported
+/// from rxing 0.9.4 `common/reedsolomon/` (Apache-2.0, see `../NOTICE`). QR keeps `gf256.blood`.
+namespace qr_code.qr
+
+pub struct Field {
+    exp: Vec<u16>
+    log: Vec<u16>
+    size: u32
+    base: u32
+}
+
+fn field_new(primitive: u32, size: u32, base: u32) -> Field {
+    let exp: Vec<u16> = Vec.with_capacity(size.to_u64())
+    let log: Vec<u16> = Vec.with_capacity(size.to_u64())
+    for _ in 0..size { log.push(0u16) }
+    let x = 1u32
+    for _ in 0..size {
+        exp.push(x.to_u16())
+        x = x * 2u32
+        if x >= size { x = (x ^ primitive) & (size - 1u32) }
+    }
+    for i in 0..size - 1u32 { log[exp[i.to_u64()].to_u64()] = i.to_u16() }
+    Field { exp, log, size, base }
+}
+
+priv fn Field.mul(f: Field, a: u16, b: u16) -> u16 {
+    if a == 0u16 || b == 0u16 { return 0u16 }
+    let at = (f.log[a.to_u64()].to_u32() + f.log[b.to_u64()].to_u32()) % (f.size - 1u32)
+    f.exp[at.to_u64()]
+}
+
+/// `a` must not be zero.
+priv fn Field.inverse(f: Field, a: u16) -> u16 {
+    f.exp[(f.size - f.log[a.to_u64()].to_u32() - 1u32).to_u64()]
+}
+
+// Polynomials are stored highest degree first with no leading zeros (zero is `[0]`).
+
+priv fn field_poly_trim(p: [u16]) -> Vec<u16> {
+    let start = 0u64
+    while start + 1u64 < p.len() && p[start] == 0u16 { start = start + 1u64 }
+    let out: Vec<u16> = Vec.with_capacity(p.len() - start)
+    for i in start..p.len() { out.push(p[i]) }
+    out
+}
+
+priv fn field_poly_constant(value: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    out.push(value)
+    out
+}
+
+priv fn field_poly_add(a: [u16], b: [u16]) -> Vec<u16> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from_end = n - 1u64 - i
+        let left: u16 = if from_end < a.len() { a[a.len() - 1u64 - from_end] } else { 0u16 }
+        let right: u16 = if from_end < b.len() { b[b.len() - 1u64 - from_end] } else { 0u16 }
+        out.push(left ^ right)
+    }
+    field_poly_trim(out.view_of())
+}
+
+priv fn field_poly_mul(f: Field, a: [u16], b: [u16]) -> Vec<u16> {
+    if a[0u64] == 0u16 || b[0u64] == 0u16 { return field_poly_constant(0u16) }
+    let n = a.len() + b.len() - 1u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u16) }
+    for i in 0..a.len() {
+        for j in 0..b.len() { out[i + j] = out[i + j] ^ f.mul(a[i], b[j]) }
+    }
+    field_poly_trim(out.view_of())
+}
+
+/// `a` times `coeff * x^degree`.
+priv fn field_poly_term(f: Field, a: [u16], degree: u64, coeff: u16) -> Vec<u16> {
+    if coeff == 0u16 { return field_poly_constant(0u16) }
+    let out: Vec<u16> = Vec.with_capacity(a.len() + degree)
+    for i in 0..a.len() { out.push(f.mul(a[i], coeff)) }
+    for _ in 0..degree { out.push(0u16) }
+    field_poly_trim(out.view_of())
+}
+
+priv fn field_poly_eval(f: Field, p: [u16], x: u16) -> u16 {
+    if x == 0u16 { return p[p.len() - 1u64] }
+    let result = 0u16
+    for i in 0..p.len() { result = f.mul(x, result) ^ p[i] }
+    result
+}
+
+/// Corrects `received` (data followed by `two_s` check words) in place. False when it cannot.
+fn field_decode(f: Field, mut received: Vec<u16>, two_s: u64) -> bool {
+    let n = received.len()
+    if n == 0u64 || two_s == 0u64 || two_s >= f.size.to_u64() { return false }
+    for i in 0..n {
+        if received[i].to_u32() >= f.size { return false }
+    }
+    let syndromes: Vec<u16> = Vec.with_capacity(two_s)
+    for _ in 0..two_s { syndromes.push(0u16) }
+    let clean = true
+    for i in 0..two_s {
+        let at = (i + f.base.to_u64()) % f.size.to_u64()
+        let value = field_poly_eval(f, received.view_of(), f.exp[at])
+        syndromes[two_s - 1u64 - i] = value
+        if value != 0u16 { clean = false }
+    }
+    if clean { return true }
+
+    // Extended Euclidean algorithm on x^two_s and the syndrome polynomial.
+    let monomial: Vec<u16> = Vec.with_capacity(two_s + 1u64)
+    monomial.push(1u16)
+    for _ in 0..two_s { monomial.push(0u16) }
+    let r_last = move monomial
+    let r = field_poly_trim(syndromes.view_of())
+    let t_last = field_poly_constant(0u16)
+    let t = field_poly_constant(1u16)
+    while 2u64 * (r.len() - 1u64) >= two_s {
+        let r_prev = r_last
+        let t_prev = t_last
+        r_last = r
+        t_last = t
+        if r_last[0u64] == 0u16 { return false }
+        let inverse = f.inverse(r_last[0u64])
+        let quotient = field_poly_constant(0u16)
+        let rest = r_prev
+        while rest[0u64] != 0u16 && rest.len() >= r_last.len() {
+            let degree = rest.len() - r_last.len()
+            let scale = f.mul(rest[0u64], inverse)
+            let term: Vec<u16> = Vec.with_capacity(degree + 1u64)
+            term.push(scale)
+            for _ in 0..degree { term.push(0u16) }
+            quotient = field_poly_add(quotient.view_of(), term.view_of())
+            let product = field_poly_term(f, r_last.view_of(), degree, scale)
+            rest = field_poly_add(rest.view_of(), product.view_of())
+        }
+        r = rest
+        let product = field_poly_mul(f, quotient.view_of(), t_last.view_of())
+        t = field_poly_add(product.view_of(), t_prev.view_of())
+        if r.len() >= r_last.len() { return false }
+    }
+    let at_zero = t[t.len() - 1u64]
+    if at_zero == 0u16 { return false }
+    let inverse = f.inverse(at_zero)
+    let sigma = field_poly_term(f, t.view_of(), 0u64, inverse)
+    let omega = field_poly_term(f, r.view_of(), 0u64, inverse)
+
+    let errors = sigma.len() - 1u64
+    let locations: Vec<u16> = Vec.with_capacity(errors)
+    if errors == 1u64 {
+        locations.push(sigma[0u64])
+    } else {
+        for i in 1..f.size {
+            if locations.len() >= errors { break }
+            if field_poly_eval(f, sigma.view_of(), i.to_u16()) == 0u16 { locations.push(f.inverse(i.to_u16())) }
+        }
+        if locations.len() != errors { return false }
+    }
+
+    let positions: Vec<u64> = Vec.with_capacity(errors)
+    let magnitudes: Vec<u16> = Vec.with_capacity(errors)
+    for i in 0..errors {
+        if locations[i] == 0u16 { return false }
+        let inverse_x = f.inverse(locations[i])
+        let denominator = 1u16
+        for j in 0..errors {
+            if i != j {
+                let term = f.mul(locations[j], inverse_x)
+                let plus_one = if (term & 1u16) == 0u16 { term | 1u16 } else { term & 0xfffeu16 }
+                denominator = f.mul(denominator, plus_one)
+            }
+        }
+        if denominator == 0u16 { return false }
+        let magnitude = f.mul(field_poly_eval(f, omega.view_of(), inverse_x), f.inverse(denominator))
+        if f.base != 0u32 { magnitude = f.mul(magnitude, inverse_x) }
+        let back = f.log[locations[i].to_u64()].to_u64()
+        if back >= n { return false }
+        positions.push(n - 1u64 - back)
+        magnitudes.push(magnitude)
+    }
+    for i in 0..errors {
+        let at = positions[i]
+        received[at] = received[at] ^ magnitudes[i]
+    }
+    true
+}

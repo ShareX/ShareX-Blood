@@ -1,0 +1,711 @@
+/// Shared 2D edge tracing, regression line fitting, and concentric corner finding.
+/// Ported from rxing 0.9.4 `common/cpp_essentials/` (Apache-2.0, see `../NOTICE`).
+namespace qr_code.qr
+
+priv const VAL_WHITE: u32 = 0u32
+priv const VAL_BLACK: u32 = 1u32
+priv const VAL_INVALID: u32 = 2u32
+
+priv const DIR_LEFT: i32 = -1i32
+priv const DIR_RIGHT: i32 = 1i32
+
+priv fn pt_add(a: Pt, b: Pt) -> Pt { Pt { x: a.x + b.x, y: a.y + b.y } }
+priv fn pt_sub(a: Pt, b: Pt) -> Pt { Pt { x: a.x - b.x, y: a.y - b.y } }
+priv fn pt_scale(a: Pt, s: f64) -> Pt { Pt { x: a.x * s, y: a.y * s } }
+priv fn pt_dot(a: Pt, b: Pt) -> f64 { a.x * b.x + a.y * b.y }
+priv fn pt_len(a: Pt) -> f64 { sqrt_f64(a.x * a.x + a.y * a.y) }
+priv fn pt_max_abs(a: Pt) -> f64 {
+    let ax = abs_f64(a.x)
+    let ay = abs_f64(a.y)
+    if ax > ay { ax } else { ay }
+}
+priv fn pt_norm(a: Pt) -> Pt {
+    let l = pt_len(a)
+    if l < 1e-9 { Pt { x: 0.0, y: 0.0 } } else { Pt { x: a.x / l, y: a.y / l } }
+}
+priv fn pt_floor(a: Pt) -> Pt {
+    Pt { x: std.f64.floor(a.x), y: std.f64.floor(a.y) }
+}
+priv fn pt_centered(a: Pt) -> Pt {
+    Pt { x: std.f64.floor(a.x) + 0.5, y: std.f64.floor(a.y) + 0.5 }
+}
+priv fn pt_bresenham(d: Pt) -> Pt {
+    let m = pt_max_abs(d)
+    if m < 1e-9 { Pt { x: 0.0, y: 0.0 } } else { Pt { x: d.x / m, y: d.y / m } }
+}
+priv fn pt_main_dir(d: Pt) -> Pt {
+    if abs_f64(d.x) > abs_f64(d.y) {
+        Pt { x: if d.x >= 0.0 { 1.0 } else { -1.0 }, y: 0.0 }
+    } else {
+        Pt { x: 0.0, y: if d.y >= 0.0 { 1.0 } else { -1.0 } }
+    }
+}
+priv fn pt_round_i(a: Pt) -> Pt {
+    Pt { x: std.f64.round(a.x), y: std.f64.round(a.y) }
+}
+priv fn pt_eq_px(a: Pt, b: Pt) -> bool {
+    a.x.to_i32() == b.x.to_i32() && a.y.to_i32() == b.y.to_i32()
+}
+priv fn pt_is_in(bm: BitMatrix, p: Pt) -> bool {
+    let x = p.x.to_i32()
+    let y = p.y.to_i32()
+    p.x >= 0.0 && p.y >= 0.0 && x >= 0i32 && y >= 0i32 && x < bm.w.to_i32() && y < bm.h.to_i32()
+}
+priv fn bm_test_at(bm: BitMatrix, p: Pt) -> u32 {
+    if !pt_is_in(bm, p) { VAL_INVALID }
+    else if bm.get(p.x.to_u32(), p.y.to_u32()) { VAL_BLACK }
+    else { VAL_WHITE }
+}
+
+/// Fitted 2D line `a*x + b*y = c` with unit normal `(a, b)`.
+priv struct RegLine {
+    points: Vec<Pt>
+    inward: Pt
+    a: f64
+    b: f64
+    c: f64
+    valid: bool
+}
+
+priv fn reg_line_new() -> RegLine {
+    RegLine {
+        points: Vec.new(),
+        inward: Pt { x: 0.0, y: 0.0 },
+        a: 0.0,
+        b: 0.0,
+        c: 0.0,
+        valid: false,
+    }
+}
+
+priv fn reg_reset(mut l: RegLine) {
+    l.points.clear()
+    l.inward = Pt { x: 0.0, y: 0.0 }
+    l.a = 0.0
+    l.b = 0.0
+    l.c = 0.0
+    l.valid = false
+}
+
+priv fn reg_normal(l: RegLine) -> Pt {
+    if l.valid { Pt { x: l.a, y: l.b } } else { l.inward }
+}
+
+priv fn reg_signed_dist(l: RegLine, p: Pt) -> f64 {
+    pt_dot(reg_normal(l), p) - l.c
+}
+
+priv fn reg_dist(l: RegLine, p: Pt) -> f64 {
+    abs_f64(reg_signed_dist(l, p))
+}
+
+priv fn reg_project(l: RegLine, p: Pt) -> Pt {
+    pt_sub(p, pt_scale(reg_normal(l), reg_signed_dist(l, p)))
+}
+
+priv fn reg_length(l: RegLine) -> f64 {
+    if l.points.len() >= 2u64 {
+        dist_pts(l.points[0u64], l.points[l.points.len() - 1u64])
+    } else {
+        0.0
+    }
+}
+
+priv fn reg_set_inward(mut l: RegLine, d: Pt) {
+    l.inward = pt_norm(d)
+}
+
+priv fn reg_add(mut l: RegLine, p: Pt) -> bool {
+    if l.inward.x == 0.0 && l.inward.y == 0.0 { return false }
+    l.points.push(p)
+    if l.points.len() == 1u64 {
+        l.c = pt_dot(reg_normal(l), p)
+    }
+    true
+}
+
+priv fn reg_reverse(mut l: RegLine) {
+    l.points.reverse()
+}
+
+priv fn reg_eval_slice(mut l: RegLine, pts: [Pt]) -> bool {
+    if pts.len() < 2u64 { return false }
+    let mx = 0.0
+    let my = 0.0
+    for i in 0..pts.len() {
+        mx = mx + pts[i].x
+        my = my + pts[i].y
+    }
+    let nf = pts.len().to_f64()
+    let mean = Pt { x: mx / nf, y: my / nf }
+    let sxx = 0.0
+    let syy = 0.0
+    let sxy = 0.0
+    for i in 0..pts.len() {
+        let dx = pts[i].x - mean.x
+        let dy = pts[i].y - mean.y
+        sxx = sxx + dx * dx
+        syy = syy + dy * dy
+        sxy = sxy + dx * dy
+    }
+    if syy >= sxx {
+        let len = sqrt_f64(syy * syy + sxy * sxy)
+        if len < 1e-12 { return false }
+        l.a = syy / len
+        l.b = -sxy / len
+    } else {
+        let len = sqrt_f64(sxx * sxx + sxy * sxy)
+        if len < 1e-12 { return false }
+        l.a = sxy / len
+        l.b = -sxx / len
+    }
+    l.valid = true
+    if pt_dot(l.inward, Pt { x: l.a, y: l.b }) < 0.0 {
+        l.a = -l.a
+        l.b = -l.b
+    }
+    l.c = pt_dot(Pt { x: l.a, y: l.b }, mean)
+    pt_dot(l.inward, Pt { x: l.a, y: l.b }) > 0.5
+}
+
+priv fn reg_eval_max(mut l: RegLine, max_signed: f64, update_points: bool) -> bool {
+    let ok = reg_eval_slice(mut l, l.points.view_of())
+    if !l.valid { return false }
+    if max_signed > 0.0 {
+        let kept: Vec<Pt> = Vec.with_capacity(l.points.len())
+        for i in 0..l.points.len() { kept.push(l.points[i]) }
+        let iters = 0u32
+        while iters < 16u32 {
+            iters = iters + 1u32
+            let before = kept.len()
+            let next: Vec<Pt> = Vec.with_capacity(before)
+            for i in 0..before {
+                let sd = reg_signed_dist(l, kept[i])
+                if !(sd > max_signed || sd < -2.0 * max_signed) {
+                    next.push(kept[i])
+                }
+            }
+            if next.len() == before { break }
+            kept = move next
+            if kept.len() < 2u64 { return false }
+            ok = reg_eval_slice(mut l, kept.view_of())
+        }
+        if update_points { l.points = move kept }
+    }
+    ok
+}
+
+priv fn reg_line_two_pts(p1: Pt, p2: Pt) -> RegLine {
+    let l = reg_line_new()
+    l.inward = Pt { x: -(p2.y - p1.y), y: p2.x - p1.x }
+    if l.inward.x == 0.0 && l.inward.y == 0.0 { return l }
+    l.inward = pt_norm(l.inward)
+    let pts: [Pt; 2] = [p1, p2]
+    let _ = reg_eval_slice(mut l, pts[0u64..2u64])
+    l
+}
+
+priv fn reg_line_from_slice(pts: [Pt]) -> RegLine {
+    let l = reg_line_new()
+    if pts.len() < 2u64 { return l }
+    let d = pt_sub(pts[pts.len() - 1u64], pts[0u64])
+    l.inward = pt_norm(Pt { x: -d.y, y: d.x })
+    let _ = reg_eval_slice(mut l, pts)
+    l
+}
+
+priv fn reg_intersect(l1: RegLine, l2: RegLine) -> Option<Pt> {
+    if !l1.valid || !l2.valid { return .None }
+    let d = l1.a * l2.b - l1.b * l2.a
+    if abs_f64(d) < 1e-9 { return .None }
+    .Some(Pt {
+        x: (l1.c * l2.b - l1.b * l2.c) / d,
+        y: (l1.a * l2.c - l1.c * l2.a) / d,
+    })
+}
+
+priv fn reg_average(vals: [f64], mean: f64, tol: f64) -> f64 {
+    let sum = 0.0
+    let count = 0u64
+    for i in 0..vals.len() {
+        let v = vals[i]
+        if tol <= 0.0 || abs_f64(v - mean) < tol {
+            sum = sum + v
+            count = count + 1u64
+        }
+    }
+    if count == 0u64 { 0.0 } else { sum / count.to_f64() }
+}
+
+/// Estimates how many 2-module timing transitions fit between `beg` and `end`.
+priv fn reg_modules(mut l: RegLine, beg: Pt, end: Pt) -> Option<f64> {
+    if l.points.len() <= 3u64 { return .None }
+    let _ = reg_eval_max(mut l, 1.0, true)
+    if l.points.len() <= 3u64 || !l.valid { return .None }
+    let n = l.points.len()
+    let gap_sizes: Vec<f64> = Vec.with_capacity(n)
+    for i in 1u64..n {
+        gap_sizes.push(dist_pts(reg_project(l, l.points[i]), reg_project(l, l.points[i - 1u64])))
+    }
+    let unit_px = pt_len(pt_bresenham(pt_sub(l.points[n - 1u64], l.points[0u64])))
+    if unit_px < 1e-6 { return .None }
+    let mod_sizes: Vec<f64> = Vec.new()
+    let sum_front = dist_pts(beg, reg_project(l, l.points[0u64])) - unit_px
+    let sum_back = 0.0
+    for i in 0..gap_sizes.len() {
+        let dist = gap_sizes[i]
+        if dist > 1.9 * unit_px {
+            mod_sizes.push(sum_back)
+            sum_back = 0.0
+        }
+        sum_front = sum_front + dist
+        sum_back = sum_back + dist
+        if dist > 1.9 * unit_px {
+            mod_sizes.push(sum_front)
+            sum_front = 0.0
+        }
+    }
+    mod_sizes.push(sum_front + dist_pts(end, reg_project(l, l.points[n - 1u64])))
+    if mod_sizes.len() < 2u64 { return .None }
+    mod_sizes[0u64] = 0.0
+    let line_len = dist_pts(beg, end) - unit_px
+    let mean = reg_average(mod_sizes.view_of(), 0.0, 0.0)
+    if mean < 1e-6 { return .None }
+    mean = reg_average(mod_sizes.view_of(), mean, mean / 2.0)
+    if mean < 1e-6 { return .None }
+    mean = reg_average(mod_sizes.view_of(), mean, mean / 3.0)
+    if mean < 1e-6 { return .None }
+    .Some(line_len / mean)
+}
+
+/// Cursor walking across a `BitMatrix` along edges and diagonals.
+@derive(Copy)
+priv struct Cursor {
+    p: Pt
+    d: Pt
+    state: u8
+}
+
+priv fn cursor_new(p: Pt, d: Pt) -> Cursor {
+    Cursor { p, d: pt_bresenham(d), state: 0u8 }
+}
+
+priv fn cur_back(c: Cursor) -> Pt { Pt { x: -c.d.x, y: -c.d.y } }
+priv fn cur_left(c: Cursor) -> Pt { Pt { x: c.d.y, y: -c.d.x } }
+priv fn cur_right(c: Cursor) -> Pt { Pt { x: -c.d.y, y: c.d.x } }
+priv fn cur_turn_left(mut c: Cursor) { c.d = cur_left(c) }
+priv fn cur_turn_right(mut c: Cursor) { c.d = cur_right(c) }
+priv fn cur_turn(mut c: Cursor, dir: i32) {
+    if dir == DIR_LEFT { c.d = cur_left(c) } else { c.d = cur_right(c) }
+}
+priv fn cur_set_dir(mut c: Cursor, dir: Pt) { c.d = pt_bresenham(dir) }
+
+priv fn cur_edge_at(c: Cursor, bm: BitMatrix, d: Pt) -> u32 {
+    let v = bm_test_at(bm, c.p)
+    if bm_test_at(bm, pt_add(c.p, d)) != v { v } else { VAL_INVALID }
+}
+
+priv fn cur_step(mut c: Cursor, bm: BitMatrix, s: f64) -> bool {
+    c.p = pt_add(c.p, pt_scale(c.d, s))
+    pt_is_in(bm, c.p)
+}
+
+priv fn cur_step_to_edge(mut c: Cursor, bm: BitMatrix, nth: i32, range: i32, backup: bool) -> i32 {
+    let left_n = nth
+    let steps = 0i32
+    let lv = bm_test_at(bm, c.p)
+    while left_n > 0i32 && (range <= 0i32 || steps < range) && lv != VAL_INVALID {
+        steps = steps + 1i32
+        let v = bm_test_at(bm, pt_add(c.p, pt_scale(c.d, steps.to_f64())))
+        if lv != v {
+            lv = v
+            left_n = left_n - 1i32
+        }
+    }
+    if backup { steps = steps - 1i32 }
+    c.p = pt_add(c.p, pt_scale(c.d, steps.to_f64()))
+    if left_n == 0i32 { steps } else { 0i32 }
+}
+
+priv fn cur_step_along_edge(mut c: Cursor, bm: BitMatrix, dir: i32, skip_corner: bool) -> bool {
+    let d_side = if dir == DIR_LEFT { cur_left(c) } else { cur_right(c) }
+    if cur_edge_at(c, bm, d_side) == VAL_INVALID {
+        cur_turn(mut c, dir)
+    } else if cur_edge_at(c, bm, c.d) != VAL_INVALID {
+        cur_turn(mut c, -dir)
+        if cur_edge_at(c, bm, c.d) != VAL_INVALID {
+            cur_turn(mut c, -dir)
+            if cur_edge_at(c, bm, c.d) != VAL_INVALID { return false }
+        }
+    }
+    let ok = cur_step(mut c, bm, 1.0)
+    if ok && skip_corner {
+        let ds = if dir == DIR_LEFT { cur_left(c) } else { cur_right(c) }
+        if cur_edge_at(c, bm, ds) == VAL_INVALID {
+            cur_turn(mut c, dir)
+            ok = cur_step(mut c, bm, 1.0)
+        }
+    }
+    ok
+}
+
+priv fn cur_update_dir(mut c: Cursor, origin: Pt) -> bool {
+    let old_d = c.d
+    cur_set_dir(mut c, pt_sub(c.p, origin))
+    if pt_dot(c.d, old_d) < 0.0 { return false }
+    let md_new = pt_main_dir(c.d)
+    let md_old = pt_main_dir(old_d)
+    if abs_f64(c.d.x) == abs_f64(c.d.y) {
+        c.d = pt_add(md_old, pt_scale(pt_sub(c.d, md_old), 0.99))
+    } else if md_new.x != md_old.x || md_new.y != md_old.y {
+        c.d = pt_add(md_old, pt_scale(md_new, 0.99))
+    }
+    true
+}
+
+priv fn collect_ring_points(bm: BitMatrix, center: Pt, range: i32, edge_index: i32, backup: bool) -> Vec<Pt> {
+    let center_i = pt_floor(center)
+    let cur = cursor_new(center_i, Pt { x: 0.0, y: 1.0 })
+    let out: Vec<Pt> = Vec.new()
+    if cur_step_to_edge(mut cur, bm, edge_index, range, backup) == 0i32 { return out }
+    cur_turn_right(mut cur)
+    let edge_dir = if backup { DIR_LEFT } else { DIR_RIGHT }
+    let mask = 0u32
+    let start = cur.p
+    let max_pts = (range.to_u64()) * 8u64
+    loop {
+        out.push(pt_centered(cur.p))
+        let bd = pt_round_i(pt_bresenham(pt_sub(cur.p, center_i)))
+        let bit = (4.0 + pt_dot(bd, Pt { x: 1.0, y: 3.0 })).to_i32()
+        if bit >= 0i32 && bit < 9i32 { mask = mask | (1u32 << bit.to_u32()) }
+        if !cur_step_along_edge(mut cur, bm, edge_dir, false) { return Vec.new() }
+        if pt_max_abs(pt_sub(cur.p, center_i)) > range.to_f64()
+            || pt_eq_px(center_i, cur.p)
+            || out.len() > max_pts
+        {
+            return Vec.new()
+        }
+        if pt_eq_px(cur.p, start) { break }
+    }
+    if mask != 0x1efu32 { return Vec.new() }
+    out
+}
+
+priv fn fit_quad_to_points(center: Pt, pts: [Pt]) -> Option<[Pt; 4]> {
+    let n = pts.len()
+    if n < 8u64 { return .None }
+    let max_i = 0u64
+    let max_d = -1.0
+    for i in 0..n {
+        let d = dist_pts(pts[i], center)
+        if d > max_d { max_d = d; max_i = i }
+    }
+    let rot: Vec<Pt> = Vec.with_capacity(n)
+    for i in 0..n { rot.push(pts[(max_i + i) % n]) }
+
+    let c0 = rot[0u64]
+    let p2_lo = (n * 3u64) / 8u64
+    let p2_hi = (n * 5u64) / 8u64
+    let i2 = p2_lo
+    let d2 = -1.0
+    for i in p2_lo..=p2_hi {
+        if i >= n { break }
+        let d = dist_pts(rot[i], center)
+        if d > d2 { d2 = d; i2 = i }
+    }
+    let c2 = rot[i2]
+    let diag = reg_line_two_pts(c0, c2)
+    if !diag.valid { return .None }
+
+    let p1_lo = n / 8u64
+    let p1_hi = (n * 3u64) / 8u64
+    let i1 = p1_lo
+    let d1 = -1.0
+    for i in p1_lo..=p1_hi {
+        if i >= n { break }
+        let d = reg_dist(diag, rot[i])
+        if d > d1 { d1 = d; i1 = i }
+    }
+    let p3_lo = (n * 5u64) / 8u64
+    let p3_hi = (n * 7u64) / 8u64
+    let i3 = p3_lo
+    let d3 = -1.0
+    for i in p3_lo..=p3_hi {
+        if i >= n { break }
+        let d = reg_dist(diag, rot[i])
+        if d > d3 { d3 = d; i3 = i }
+    }
+    if !(i1 > 0u64 && i2 > i1 && i3 > i2 && n > i3 + 1u64) { return .None }
+    let r = rot.view_of()
+    let l0 = reg_line_from_slice(r[1u64..i1])
+    let l1 = reg_line_from_slice(r[i1 + 1u64..i2])
+    let l2 = reg_line_from_slice(r[i2 + 1u64..i3])
+    let l3 = reg_line_from_slice(r[i3 + 1u64..n])
+    if !l0.valid || !l1.valid || !l2.valid || !l3.valid { return .None }
+
+    let starts: [u64; 4] = [1u64, i1 + 1u64, i2 + 1u64, i3 + 1u64]
+    let ends: [u64; 4] = [i1, i2, i3, n]
+    for s in 0..4u64 {
+        let seg_len = (ends[s] - starts[s]).to_f64()
+        if seg_len <= 3.0 { continue }
+        let lim = seg_len / 8.0
+        if lim < 1.0 { lim = 1.0 }
+        if lim > 8.0 { lim = 8.0 }
+        let line = if s == 0u64 { l0 } else if s == 1u64 { l1 } else if s == 2u64 { l2 } else { l3 }
+        for k in starts[s]..ends[s] {
+            if reg_dist(line, r[k]) > lim { return .None }
+        }
+    }
+    let q0 = reg_intersect(l0, l1)?
+    let q1 = reg_intersect(l1, l2)?
+    let q2 = reg_intersect(l2, l3)?
+    let q3 = reg_intersect(l3, l0)?
+    .Some([q0, q1, q2, q3])
+}
+
+priv fn fit_square_to_points(bm: BitMatrix, center: Pt, range: i32, line_index: i32, backup: bool) -> Option<[Pt; 4]> {
+    let pts = collect_ring_points(bm, center, range, line_index, backup)
+    if pts.len() == 0u64 { return .None }
+    let q = fit_quad_to_points(center, pts.view_of())?
+    let min_e = dist_pts(q[0u64], q[3u64])
+    let max_e = min_e
+    for i in 1..4u64 {
+        let e = dist_pts(q[i - 1u64], q[i])
+        if e < min_e { min_e = e }
+        if e > max_e { max_e = e }
+    }
+    let li = (line_index - if backup { 1i32 } else { 0i32 }).to_f64()
+    if min_e < li * 2.0 || min_e <= max_e / 3.0 { return .None }
+    .Some(q)
+}
+
+priv fn find_concentric_corners(bm: BitMatrix, center: Pt, range: i32, line_index: i32) -> Option<[Pt; 4]> {
+    let inner = fit_square_to_points(bm, center, range, line_index, false)?
+    let outer = fit_square_to_points(bm, center, range, line_index + 1i32, true)?
+    // Blend inner and outer corners, matching rotation to nearest corner.
+    let best_off = 0u64
+    let best_sum = 1e18
+    for off in 0..4u64 {
+        let s = 0.0
+        for i in 0..4u64 { s = s + dist_pts(inner[i], outer[(i + off) % 4u64]) }
+        if s < best_sum { best_sum = s; best_off = off }
+    }
+    let p0 = pt_scale(pt_add(inner[0u64], outer[best_off % 4u64]), 0.5)
+    let p1 = pt_scale(pt_add(inner[1u64], outer[(1u64 + best_off) % 4u64]), 0.5)
+    let p2 = pt_scale(pt_add(inner[2u64], outer[(2u64 + best_off) % 4u64]), 0.5)
+    let p3 = pt_scale(pt_add(inner[3u64], outer[(3u64 + best_off) % 4u64]), 0.5)
+    .Some([p0, p1, p2, p3])
+}
+
+priv fn center_of_ring(bm: BitMatrix, center: Pt, range: i32, edge_index: i32, require_circle: bool) -> Option<Pt> {
+    let inner = edge_index < 0i32
+    let nth = if inner { -edge_index } else { edge_index }
+    let ci = pt_floor(center)
+    let cur = cursor_new(ci, Pt { x: 0.0, y: 1.0 })
+    let radius = range
+    if cur_step_to_edge(mut cur, bm, nth, radius, inner) == 0i32 { return .None }
+    cur_turn_right(mut cur)
+    let edge_dir = if inner { DIR_LEFT } else { DIR_RIGHT }
+    let sx = 0.0
+    let sy = 0.0
+    let n = 0u64
+    let mask = 0u32
+    let start = cur.p
+    let max_pts = (range.to_u64()) * 8u64
+    loop {
+        let pc = pt_centered(cur.p)
+        sx = sx + pc.x
+        sy = sy + pc.y
+        n = n + 1u64
+        let bd = pt_round_i(pt_bresenham(pt_sub(cur.p, ci)))
+        let bit = (4.0 + pt_dot(bd, Pt { x: 1.0, y: 3.0 })).to_i32()
+        if bit >= 0i32 && bit < 9i32 { mask = mask | (1u32 << bit.to_u32()) }
+        if !cur_step_along_edge(mut cur, bm, edge_dir, false) { return .None }
+        if pt_max_abs(pt_sub(cur.p, ci)) > range.to_f64() || pt_eq_px(ci, cur.p) || n > max_pts {
+            return .None
+        }
+        if pt_eq_px(cur.p, start) { break }
+    }
+    if require_circle && mask != 0x1efu32 { return .None }
+    if n == 0u64 { return .None }
+    .Some(Pt { x: sx / n.to_f64(), y: sy / n.to_f64() })
+}
+
+priv fn sample_quad_grid(bm: BitMatrix, w: u32, h: u32, s0: Pt, s1: Pt, s2: Pt, s3: Pt, d0: Pt, d1: Pt, d2: Pt, d3: Pt) -> BitMatrix {
+    let tr = quad_to_quad(s0, s1, s2, s3, d0, d1, d2, d3)
+    let out = bit_matrix_new(w, h)
+    for y in 0..h {
+        let yf = y.to_f64() + 0.5
+        for x in 0..w {
+            let p = homography_map(tr, x.to_f64() + 0.5, yf)
+            let ix = p.x.to_i32()
+            let iy = p.y.to_i32()
+            if p.x >= 0.0 && p.y >= 0.0 && ix >= 0i32 && iy >= 0i32 && ix < bm.w.to_i32() && iy < bm.h.to_i32() {
+                if bm.get(ix.to_u32(), iy.to_u32()) { out.set(x, y, true) }
+            }
+        }
+    }
+    out
+}
+
+priv fn cur_step_to_next_edge(mut c: Cursor, bm: BitMatrix, range: i32) -> i32 {
+    if range <= 0i32 || !pt_is_in(bm, c.p) { return 0i32 }
+    let start_v = bm_test_at(bm, c.p)
+    let steps = 1i32
+    while steps < range {
+        let np = pt_add(c.p, pt_scale(c.d, steps.to_f64()))
+        let v = bm_test_at(bm, np)
+        if v == VAL_INVALID { return 0i32 }
+        if v != start_v {
+            c.p = np
+            return steps
+        }
+        steps = steps + 1i32
+    }
+    0i32
+}
+
+priv fn is_concentric_e2e_pattern(res: [u32], len: u64) -> bool {
+    let bars = 0.0
+    let spaces = 0.0
+    let n_bars = (len + 1u64) / 2u64
+    let n_spaces = len / 2u64
+    if n_bars == 0u64 || n_spaces == 0u64 { return false }
+    for i in 0u64..len {
+        if (i & 1u64) == 0u64 { bars = bars + res[i].to_f64() }
+        else { spaces = spaces + res[i].to_f64() }
+    }
+    let mb = bars / n_bars.to_f64()
+    let ms = spaces / n_spaces.to_f64()
+    let mn = if mb < ms { mb } else { ms }
+    let mx = if mb > ms { mb } else { ms }
+    if mn <= 0.0 || mx > 4.0 * mn { return false }
+    let tb = mb * 0.75 + 0.5
+    let ts = ms / (if len < 6u64 { 3.0 } else { 2.0 }) + 0.5
+    for i in 0u64..len {
+        let want = if (i & 1u64) == 0u64 { mb } else { ms }
+        let thr = if (i & 1u64) == 0u64 { tb } else { ts }
+        if abs_f64(res[i].to_f64() - want) > thr { return false }
+    }
+    true
+}
+
+priv fn check_symmetric_all_ones(mut c: Cursor, bm: BitMatrix, len: u64, range: i32, update_pos: bool) -> i32 {
+    if range <= 0i32 || (len & 1u64) == 0u64 || len > 11u64 { return 0i32 }
+    let fwd = c
+    let bwd = Cursor { p: c.p, d: cur_back(c), state: 0u8 }
+    let cf = cur_step_to_next_edge(mut fwd, bm, range)
+    if cf == 0i32 { return 0i32 }
+    let cb = cur_step_to_next_edge(mut bwd, bm, range)
+    if cb == 0i32 { return 0i32 }
+    let res: [u32; 11] = [0u32; 11]
+    let half = len / 2u64
+    let center_w = cf + cb - 1i32
+    if center_w <= 0i32 { return 0i32 }
+    res[half] = center_w.to_u32()
+    let rem = range - center_w
+    for i in 1u64..=half {
+        let vf = cur_step_to_next_edge(mut fwd, bm, rem)
+        if vf == 0i32 { return 0i32 }
+        let vb = cur_step_to_next_edge(mut bwd, bm, rem)
+        if vb == 0i32 { return 0i32 }
+        res[half + i] = vf.to_u32()
+        res[half - i] = vb.to_u32()
+        rem = rem - vf - vb
+        if rem <= 0i32 && i < half { return 0i32 }
+    }
+    if !is_concentric_e2e_pattern(res[0u64..len], len) { return 0i32 }
+    if update_pos {
+        let shift = (center_w / 2i32 - (cb - 1i32)).to_f64()
+        c.p = pt_add(c.p, pt_scale(c.d, shift))
+    }
+    let total = 0i32
+    for i in 0u64..len { total = total + res[i].to_i32() }
+    total
+}
+
+priv fn center_of_rings(bm: BitMatrix, center: Pt, range: i32, num_rings: u32) -> Option<Pt> {
+    let n = 1u32
+    let sum = center
+    let ci = pt_floor(center)
+    for i in 2u32..=num_rings {
+        let c = center_of_ring(bm, ci, range, i.to_i32(), true)?
+        if dist_pts(c, center) > range.to_f64() / num_rings.to_f64() / 2.0 { return .None }
+        sum = pt_add(sum, c)
+        n = n + 1u32
+    }
+    .Some(pt_scale(sum, 1.0 / n.to_f64()))
+}
+
+priv fn avg_edge_pixels(bm: BitMatrix, center: Pt, d: Pt, range: i32, num_edges: u32) -> Option<Pt> {
+    let cur = cursor_new(center, d)
+    let sx = 0.0
+    let sy = 0.0
+    for _ in 0u32..num_edges {
+        if !pt_is_in(bm, cur.p) { return .None }
+        if cur_step_to_edge(mut cur, bm, 1i32, range, false) == 0i32 { return .None }
+        let p1 = pt_centered(cur.p)
+        let p2 = pt_centered(pt_add(cur.p, cur_back(cur)))
+        sx = sx + p1.x + p2.x
+        sy = sy + p1.y + p2.y
+    }
+    let div = (2u32 * num_edges).to_f64()
+    .Some(Pt { x: sx / div, y: sy / div })
+}
+
+priv fn center_of_double_cross(bm: BitMatrix, center: Pt, range: i32, num_edges: u32) -> Option<Pt> {
+    let dirs: [Pt; 4] = [
+        Pt { x: 0.0, y: 1.0 },
+        Pt { x: 1.0, y: 0.0 },
+        Pt { x: 1.0, y: 1.0 },
+        Pt { x: 1.0, y: -1.0 },
+    ]
+    let sum = Pt { x: 0.0, y: 0.0 }
+    for i in 0u64..4u64 {
+        let d = dirs[i]
+        let a = avg_edge_pixels(bm, center, d, range, num_edges)?
+        let b = avg_edge_pixels(bm, center, Pt { x: -d.x, y: -d.y }, range, num_edges)?
+        sum = pt_add(sum, pt_add(a, b))
+    }
+    .Some(pt_scale(sum, 0.125))
+}
+
+priv fn locate_concentric_all_ones(bm: BitMatrix, center: Pt, len: u64, range: i32) -> Option<(Pt, i32)> {
+    let cur = cursor_new(pt_floor(center), Pt { x: 0.0, y: 1.0 })
+    let min_s = bm.w.to_i32()
+    let max_s = 0i32
+    let dirs: [Pt; 4] = [
+        Pt { x: 0.0, y: 1.0 },
+        Pt { x: 1.0, y: 0.0 },
+        Pt { x: 1.0, y: 1.0 },
+        Pt { x: 1.0, y: -1.0 },
+    ]
+    for i in 0u64..4u64 {
+        cur_set_dir(mut cur, dirs[i])
+        let r = if i < 2u64 { range } else { range * 2i32 }
+        let sp = check_symmetric_all_ones(mut cur, bm, len, r, i < 2u64)
+        if sp == 0i32 { return .None }
+        if sp < min_s { min_s = sp }
+        if sp > max_s { max_s = sp }
+    }
+    if max_s > 5i32 * min_s { return .None }
+    let ci = pt_floor(cur.p)
+    let r1 = center_of_ring(bm, ci, range, 1i32, true)?
+    if !pt_is_in(bm, r1) || !bm.get(r1.x.to_u32(), r1.y.to_u32()) { return .None }
+    let size = (max_s + min_s) / 2i32
+    if center_of_rings(bm, r1, range, (len / 2u64).to_u32()) is .Some(r2) {
+        if pt_is_in(bm, r2) && bm.get(r2.x.to_u32(), r2.y.to_u32()) {
+            return .Some((r2, size))
+        }
+        return .None
+    }
+    if fit_square_to_points(bm, r1, range, 1i32, false) is .Some(_) {
+        return .Some((r1, size))
+    }
+    if center_of_double_cross(bm, pt_floor(r1), range, (len / 2u64 + 1u64).to_u32()) is .Some(r3) {
+        if pt_is_in(bm, r3) && bm.get(r3.x.to_u32(), r3.y.to_u32()) {
+            return .Some((r3, size))
+        }
+    }
+    .None
+}

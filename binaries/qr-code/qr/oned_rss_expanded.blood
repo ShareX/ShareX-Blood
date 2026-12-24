@@ -1,0 +1,503 @@
+/// GS1 DataBar Expanded, including stacked forms: pairs found on different rows are joined. Ported
+/// from rxing 0.9.4 `oned/rss/expanded/rss_expanded_reader.rs` (Apache-2.0, see `../NOTICE`).
+namespace qr_code.qr
+
+const RSSX_FINDERS: [u32; 24] = [1, 8, 4, 1, 3, 6, 4, 1, 3, 4, 6, 1, 3, 2, 8, 1, 2, 6, 5, 1, 2, 2, 9, 1]
+const RSSX_WIDEST: [u32; 5] = [7, 5, 4, 3, 1]
+const RSSX_EVEN_TOTAL: [u32; 5] = [4, 20, 52, 104, 204]
+const RSSX_GSUM: [u32; 5] = [0, 348, 1388, 2948, 3988]
+const RSSX_WEIGHTS: [u32; 184] = [
+    1, 3, 9, 27, 81, 32, 96, 77, 20, 60, 180, 118, 143, 7, 21, 63,
+    189, 145, 13, 39, 117, 140, 209, 205, 193, 157, 49, 147, 19, 57, 171, 91,
+    62, 186, 136, 197, 169, 85, 44, 132, 185, 133, 188, 142, 4, 12, 36, 108,
+    113, 128, 173, 97, 80, 29, 87, 50, 150, 28, 84, 41, 123, 158, 52, 156,
+    46, 138, 203, 187, 139, 206, 196, 166, 76, 17, 51, 153, 37, 111, 122, 155,
+    43, 129, 176, 106, 107, 110, 119, 146, 16, 48, 144, 10, 30, 90, 59, 177,
+    109, 116, 137, 200, 178, 112, 125, 164, 70, 210, 208, 202, 184, 130, 179, 115,
+    134, 191, 151, 31, 93, 68, 204, 190, 148, 22, 66, 198, 172, 94, 71, 2,
+    6, 18, 54, 162, 64, 192, 154, 40, 120, 149, 25, 75, 14, 42, 126, 167,
+    79, 26, 78, 23, 69, 207, 199, 175, 103, 98, 83, 38, 114, 131, 182, 124,
+    161, 61, 183, 127, 170, 88, 53, 159, 55, 165, 73, 8, 24, 72, 5, 15,
+    45, 135, 194, 160, 58, 174, 100, 89,
+]
+/// The ten legal finder orders (A = 0 .. F = 5), each preceded by its length.
+const RSSX_SEQUENCES: [u32; 75] = [
+    2, 0, 0,
+    3, 0, 1, 1,
+    4, 0, 2, 1, 3,
+    5, 0, 4, 1, 3, 2,
+    6, 0, 4, 1, 3, 3, 5,
+    7, 0, 4, 1, 3, 4, 5, 5,
+    8, 0, 0, 1, 1, 2, 2, 3, 3,
+    9, 0, 0, 1, 1, 2, 2, 3, 4, 4,
+    10, 0, 0, 1, 1, 2, 2, 3, 4, 5, 5,
+    11, 0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5,
+]
+/// Bound on row combinations tried for one scanned row (noise cannot make the search explode).
+const RSSX_SEARCH_BUDGET: u32 = 20000
+
+@derive(Copy)
+priv struct XPair {
+    left_value: u32
+    left_check: u32
+    has_right: bool
+    right_value: u32
+    right_check: u32
+    finder: u32
+    from: u64
+    to: u64
+    row: u64
+}
+
+priv struct XRow {
+    pairs: Vec<XPair>
+    number: u64
+}
+
+pub struct RssExpandedState {
+    pairs: Vec<XPair>
+    rows: Vec<XRow>
+    budget: u32
+}
+
+pub fn rss_expanded_state() -> RssExpandedState {
+    let pairs: Vec<XPair> = Vec.new()
+    let rows: Vec<XRow> = Vec.new()
+    RssExpandedState { pairs, rows, budget: 0u32 }
+}
+
+priv fn same_pair(a: XPair, b: XPair) -> bool {
+    a.finder == b.finder && a.left_value == b.left_value && a.left_check == b.left_check
+        && a.has_right == b.has_right
+        && (!a.has_right || (a.right_value == b.right_value && a.right_check == b.right_check))
+}
+
+priv fn has_pair(list: [XPair], p: XPair) -> bool {
+    for i in 0..list.len() {
+        if same_pair(list[i], p) { return true }
+    }
+    false
+}
+
+priv fn all_in(part: [XPair], whole: [XPair]) -> bool {
+    for i in 0..part.len() {
+        if !has_pair(whole, part[i]) { return false }
+    }
+    true
+}
+
+priv fn same_pairs(a: [XPair], b: [XPair]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_pair(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn copy_pairs(list: [XPair]) -> Vec<XPair> {
+    let out: Vec<XPair> = Vec.new()
+    for i in 0..list.len() { out.push(list[i]) }
+    out
+}
+
+priv fn cut_pairs(mut list: Vec<XPair>, length: u64) {
+    while list.len() > length {
+        let _ = list.pop() catch { std.NotFound { .. } => return }
+    }
+}
+
+priv fn valid_sequence(pairs: [XPair]) -> bool {
+    let at = 0u64
+    while at < 75u64 {
+        let length = RSSX_SEQUENCES[at].to_u64()
+        if pairs.len() <= length {
+            let matched = for j in 0..pairs.len() {
+                if pairs[j].finder != RSSX_SEQUENCES[at + 1u64 + j] { break false }
+            } else { true }
+            if matched { return true }
+        }
+        at = at + 1u64 + length
+    }
+    false
+}
+
+priv fn checksum_ok(pairs: [XPair]) -> bool {
+    if pairs.len() == 0u64 || !pairs[0u64].has_right { return false }
+    let sum = pairs[0u64].right_check
+    let symbols = 2i64
+    for i in 1..pairs.len() {
+        sum = sum + pairs[i].left_check
+        symbols = symbols + 1i64
+        if pairs[i].has_right {
+            sum = sum + pairs[i].right_check
+            symbols = symbols + 1i64
+        }
+    }
+    let expected = 211i64 * (symbols - 4i64) + (sum % 211u32).to_i64()
+    expected == pairs[0u64].left_value.to_i64()
+}
+
+priv fn reverse4(mut c: Vec<u32>) {
+    let a = c[0u64]
+    let b = c[1u64]
+    c[0u64] = c[3u64]
+    c[1u64] = c[2u64]
+    c[2u64] = b
+    c[3u64] = a
+}
+
+priv fn rssx_finder_ratio(c: [u32]) -> bool {
+    let first = c[0u64] + c[1u64]
+    let sum = first + c[2u64] + c[3u64]
+    let ratio = first.to_f32() / sum.to_f32()
+    if !(ratio >= 9.5 / 12.0 && ratio <= 12.5 / 14.0) { return false }
+    let smallest = 4294967295u32
+    let largest = 0u32
+    for i in 0..c.len() {
+        if c[i] > largest { largest = c[i] }
+        if c[i] < smallest { smallest = c[i] }
+    }
+    largest < 10u32 * smallest
+}
+
+/// Finds the next four-run window shaped like a finder at or after `offset`.
+priv fn next_finder(row: [u8], offset: u64, even: bool, mut counters: Vec<u32>) -> Option<(u64, u64)> {
+    for i in 0..4u64 { counters[i] = 0u32 }
+    let width = row.len()
+    let at = offset
+    let white = false
+    while at < width {
+        white = row[at] == 0u8
+        if !white { break }
+        at = at + 1u64
+    }
+    let pos = 0u64
+    let start = at
+    let x = at
+    while x < width {
+        if (row[x] != 0u8) != white {
+            counters[pos] = counters[pos] + 1u32
+        } else {
+            if pos == 3u64 {
+                if even { reverse4(mut counters) }
+                if rssx_finder_ratio(counters.view_of()) { return .Some((start, x)) }
+                if even { reverse4(mut counters) }
+                start = start + (counters[0u64] + counters[1u64]).to_u64()
+                counters[0u64] = counters[2u64]
+                counters[1u64] = counters[3u64]
+                counters[2u64] = 0u32
+                counters[3u64] = 0u32
+                pos = pos - 1u64
+            } else {
+                pos = pos + 1u64
+            }
+            counters[pos] = 1u32
+            white = !white
+        }
+        x = x + 1u64
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct XFinder {
+    value: u32
+    from: u64
+    to: u64
+}
+
+/// Reads the finder's value from the window found by `next_finder` plus one more run.
+priv fn finder_value(row: [u8], from: u64, to: u64, odd: bool, window: [u32]) -> Option<XFinder> {
+    let start = from
+    let end = to
+    let extra = 0u64
+    if odd {
+        while start > 0u64 && row[start - 1u64] == 0u8 { start = start - 1u64 }
+        extra = from - start
+    } else {
+        end = next_unset(row, to + 1u64)
+        extra = if end > to { end - to } else { 0u64 }
+    }
+    let shifted: [u32; 4] = [extra.to_u32(), window[0u64], window[1u64], window[2u64]]
+    for i in 0..6u64 {
+        if pattern_variance(shifted, RSSX_FINDERS[i * 4u64..i * 4u64 + 4u64], 0.45) < 0.2 {
+            return .Some(XFinder { value: i.to_u32(), from: start, to: end })
+        }
+    }
+    .None
+}
+
+/// `(value, checksum portion)` of the data character on one side of a finder.
+priv fn rssx_character(row: [u8], finder: XFinder, odd_pattern: bool, left: bool) -> Option<(u32, u32)> {
+    let counters = counters_new(8u64)
+    if left {
+        if !record_pattern_reverse(row, finder.from, mut counters) { return .None }
+    } else {
+        if !record_pattern(row, finder.to, mut counters) { return .None }
+        let i = 0u64
+        let j = 7u64
+        while i < j {
+            let held = counters[i]
+            counters[i] = counters[j]
+            counters[j] = held
+            i = i + 1u64
+            j = j - 1u64
+        }
+    }
+    let element = counters_sum(counters.view_of()).to_f32() / 17.0
+    let expected = (finder.to - finder.from).to_f32() / 15.0
+    let drift = if element > expected { element - expected } else { expected - element }
+    if drift / expected > 0.3 { return .None }
+
+    let odd = counters_new(4u64)
+    let even = counters_new(4u64)
+    let odd_error: Vec<f32> = Vec.new()
+    let even_error: Vec<f32> = Vec.new()
+    for _ in 0..4u64 { odd_error.push(0.0); even_error.push(0.0) }
+    if !rss_widths(counters.view_of(), element, mut odd, mut even, mut odd_error, mut even_error, 0.3, 8.7) {
+        return .None
+    }
+
+    let odd_sum = counters_sum(odd.view_of())
+    let even_sum = counters_sum(even.view_of())
+    let inc_odd = odd_sum < 4u32
+    let dec_odd = odd_sum > 13u32
+    let inc_even = even_sum < 4u32
+    let dec_even = even_sum > 13u32
+    let mismatch = (odd_sum + even_sum).to_i32() - 17i32
+    let odd_bad = (odd_sum & 1u32) == 1u32
+    let even_bad = (even_sum & 1u32) == 0u32
+    if mismatch == 1i32 {
+        if odd_bad {
+            if even_bad { return .None }
+            dec_odd = true
+        } else {
+            if !even_bad { return .None }
+            dec_even = true
+        }
+    } else if mismatch == -1i32 {
+        if odd_bad {
+            if even_bad { return .None }
+            inc_odd = true
+        } else {
+            if !even_bad { return .None }
+            inc_even = true
+        }
+    } else if mismatch == 0i32 {
+        if odd_bad {
+            if !even_bad { return .None }
+            if odd_sum < even_sum {
+                inc_odd = true
+                dec_even = true
+            } else {
+                dec_odd = true
+                inc_even = true
+            }
+        } else if even_bad {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    if inc_odd {
+        if dec_odd { return .None }
+        rss_increment(mut odd, odd_error.view_of())
+    }
+    if dec_odd { rss_decrement(mut odd, odd_error.view_of()) }
+    if inc_even {
+        if dec_even { return .None }
+        rss_increment(mut even, odd_error.view_of())
+    }
+    if dec_even { rss_decrement(mut even, even_error.view_of()) }
+
+    // The first finder of a symbol has a check character on its left, which carries no weight.
+    let weighted = !(finder.value == 0u32 && odd_pattern && left)
+    let row_number = 4u64 * finder.value.to_u64() + (if odd_pattern { 0u64 } else { 2u64 })
+        + (if left { 0u64 } else { 1u64 })
+    let base = if weighted { (row_number - 1u64) * 8u64 } else { 0u64 }
+    let sum = 0u32
+    let checksum = 0u32
+    for i in 0..4u64 {
+        if weighted {
+            checksum = checksum + odd[i] * RSSX_WEIGHTS[base + 2u64 * i]
+                + even[i] * RSSX_WEIGHTS[base + 2u64 * i + 1u64]
+        }
+        sum = sum + odd[i]
+    }
+    if (sum & 1u32) != 0u32 || sum < 4u32 || sum > 13u32 { return .None }
+    let group = ((13u32 - sum) / 2u32).to_u64()
+    let widest = RSSX_WIDEST[group]
+    let v_odd = rss_value(odd.view_of(), widest, true)
+    let v_even = rss_value(even.view_of(), 9u32 - widest, false)
+    .Some((v_odd * RSSX_EVEN_TOTAL[group] + v_even + RSSX_GSUM[group], checksum))
+}
+
+priv fn next_pair(row: [u8], previous: [XPair], from_even: bool, row_number: u64) -> Option<XPair> {
+    let count = previous.len()
+    let odd_pattern = (count % 2u64 == 0u64) != from_even
+    let window = counters_new(4u64)
+    let offset = if count == 0u64 { 0u64 } else { previous[count - 1u64].to }
+    let finder = XFinder { value: 0u32, from: 0u64, to: 0u64 }
+    while true {
+        let (from, to) = next_finder(row, offset, !odd_pattern, mut window)?
+        if finder_value(row, from, to, odd_pattern, window.view_of()) is .Some(found) {
+            finder = found
+            break
+        }
+        // Skip to the second bar of the window that did not hold a finder.
+        offset = if row[from] != 0u8 {
+            next_set(row, next_unset(row, from))
+        } else {
+            next_unset(row, next_set(row, from))
+        }
+    }
+    let (left_value, left_check) = rssx_character(row, finder, odd_pattern, true)?
+    if count > 0u64 && !previous[count - 1u64].has_right { return .None }
+    let has_right = false
+    let right_value = 0u32
+    let right_check = 0u32
+    if rssx_character(row, finder, odd_pattern, false) is .Some((value, check)) {
+        has_right = true
+        right_value = value
+        right_check = check
+    }
+    .Some(XPair {
+        left_value,
+        left_check,
+        has_right,
+        right_value,
+        right_check,
+        finder: finder.value,
+        from: finder.from,
+        to: finder.to,
+        row: row_number,
+    })
+}
+
+priv fn equivalent_at(rows: [XRow], at: u64, pairs: [XPair]) -> bool {
+    same_pairs(rows[at].pairs.view_of(), pairs)
+}
+
+/// Remembers this row's pairs, ordered by row number, dropping rows that add nothing.
+priv fn store_row(mut state: RssExpandedState, row_number: u64) {
+    let at = 0u64
+    let previous_same = false
+    let next_same = false
+    while at < state.rows.len() {
+        if state.rows[at].number > row_number {
+            next_same = equivalent_at(state.rows.view_of(), at, state.pairs.view_of())
+            break
+        }
+        previous_same = equivalent_at(state.rows.view_of(), at, state.pairs.view_of())
+        at = at + 1u64
+    }
+    if next_same || previous_same { return }
+    for i in 0..state.rows.len() {
+        if all_in(state.pairs.view_of(), state.rows[i].pairs.view_of()) { return }
+    }
+    let kept: Vec<XRow> = Vec.new()
+    for i in 0..state.rows.len() + 1u64 {
+        if i == at {
+            kept.push(XRow { pairs: copy_pairs(state.pairs.view_of()), number: row_number })
+        }
+        if i < state.rows.len() {
+            let other = state.rows[i].pairs.view_of()
+            if other.len() == state.pairs.len() || !all_in(other, state.pairs.view_of()) {
+                kept.push(XRow { pairs: copy_pairs(other), number: state.rows[i].number })
+            }
+        }
+    }
+    state.rows = move kept
+}
+
+/// Depth-first search over stored rows for a sequence whose checksum holds.
+priv fn join_rows(mut state: RssExpandedState, first: u64, reversed: bool) -> bool {
+    let count = state.rows.len()
+    for i in first..count {
+        if state.budget == 0u32 { return false }
+        state.budget = state.budget - 1u32
+        let at = if reversed { count - 1u64 - i } else { i }
+        let before = state.pairs.len()
+        for k in 0..state.rows[at].pairs.len() {
+            let pair = state.rows[at].pairs[k]
+            state.pairs.push(pair)
+        }
+        if valid_sequence(state.pairs.view_of()) {
+            if checksum_ok(state.pairs.view_of()) { return true }
+            if join_rows(mut state, i + 1u64, reversed) { return true }
+        }
+        cut_pairs(mut state.pairs, before)
+    }
+    false
+}
+
+priv fn check_rows(mut state: RssExpandedState, reversed: bool) -> bool {
+    cut_pairs(mut state.pairs, 0u64)
+    if state.rows.len() > 25u64 {
+        let empty: Vec<XRow> = Vec.new()
+        state.rows = move empty
+        return false
+    }
+    state.budget = RSSX_SEARCH_BUDGET
+    join_rows(mut state, 0u64, reversed)
+}
+
+/// Fills `state.pairs` with a complete, checksum-true symbol, or returns false.
+priv fn collect_pairs(mut state: RssExpandedState, row: [u8], from_even: bool, row_number: u64) -> bool {
+    cut_pairs(mut state.pairs, 0u64)
+    while state.pairs.len() < 64u64 {
+        match next_pair(row, state.pairs.view_of(), from_even, row_number) {
+            .Some(pair) => state.pairs.push(pair)
+            .None => break
+        }
+    }
+    if state.pairs.len() == 0u64 { return false }
+    if checksum_ok(state.pairs.view_of()) { return true }
+    let stacked = state.rows.len() > 0u64
+    store_row(mut state, row_number)
+    if stacked {
+        if check_rows(mut state, false) { return true }
+        return check_rows(mut state, true)
+    }
+    false
+}
+
+priv fn push_bits(mut bits: Vec<u8>, value: u32) {
+    let i = 12u32
+    while i > 0u32 {
+        i = i - 1u32
+        bits.push(((value >> i) & 1u32).to_u8())
+    }
+}
+
+priv fn expanded_hit(pairs: [XPair]) -> Option<Hit> {
+    if pairs.len() == 0u64 || !pairs[0u64].has_right { return .None }
+    let bits: Vec<u8> = Vec.new()
+    push_bits(mut bits, pairs[0u64].right_value)
+    for i in 1..pairs.len() {
+        push_bits(mut bits, pairs[i].left_value)
+        if pairs[i].has_right { push_bits(mut bits, pairs[i].right_value) }
+    }
+    // The bit count follows the pair count and the last pair, so a half pair before the end leaves
+    // zeros at the tail, as in the reference.
+    let characters = pairs.len() * 2u64 - (if pairs[pairs.len() - 1u64].has_right { 1u64 } else { 2u64 })
+    let wanted = 12u64 * characters
+    if wanted > bits.len() { bits.resize_u8(wanted, 0u8) }
+    let text = gs1_text(bits.view_of())?
+    let first = pairs[0u64]
+    let last = pairs[pairs.len() - 1u64]
+    let points: Vec<Spot> = Vec.new()
+    points.push(Spot { x: first.from.to_f32(), y: first.row.to_f32() })
+    points.push(Spot { x: first.to.to_f32(), y: first.row.to_f32() })
+    points.push(Spot { x: last.from.to_f32(), y: last.row.to_f32() })
+    points.push(Spot { x: last.to.to_f32(), y: last.row.to_f32() })
+    .Some(Hit { text: move text, format: FMT_RSSEXP, points })
+}
+
+pub fn rss_expanded_row(mut state: RssExpandedState, row: [u8], row_number: u64) -> Option<Hit> {
+    if collect_pairs(mut state, row, false, row_number) {
+        if expanded_hit(state.pairs.view_of()) is .Some(hit) { return .Some(move hit) }
+    }
+    if !collect_pairs(mut state, row, true, row_number) { return .None }
+    expanded_hit(state.pairs.view_of())
+}

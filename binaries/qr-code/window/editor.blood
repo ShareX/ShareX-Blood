@@ -1,19 +1,40 @@
 /// Pure multi-line UTF-8 text editor for the QR Code window.
 /// Preserves `\n` and `\r\n` verbatim so editing pasted or scanned multi-line QR text never
-/// flattens line breaks. All cursor and selection offsets are UTF-8 byte offsets aligned to
-/// extended grapheme cluster boundaries via `ui.doc.boundary`.
+/// flattens line breaks. Long lines wrap on screen only (the text itself never changes). Cursor and
+/// selection offsets are UTF-8 byte offsets aligned to grapheme boundaries via `ui.doc.boundary`.
 namespace qr_code.window
 
 pub const EDITOR_VISIBLE_LINES: u64 = 5u64
 pub const EDITOR_LINE_H: f32 = 17.0
 pub const EDITOR_PAD_X: f32 = 8.0
 pub const EDITOR_PAD_Y: f32 = 6.0
+/// Room kept per column when wrapping. A little wider than the usual mono advance at 11.5 pt, so a
+/// wrapped row never runs out of the box.
+pub const EDITOR_WRAP_ADVANCE: f32 = 7.2
+priv const MAX_UNDO_STEPS: u64 = 200u64
+priv const MAX_UNDO_BYTES: u64 = 4_194_304u64
+
+@derive(Copy, Eq)
+pub enum EditKind {
+    /// A step of its own.
+    Other,
+    /// Typing one character: consecutive ones undo together.
+    Typing,
+    /// Deleting one character: consecutive ones undo together.
+    Deleting,
+}
+
+pub struct EditSnapshot {
+    pub value: str
+    pub anchor: u64
+    pub caret: u64
+}
 
 @derive(Copy, Eq)
 pub struct LineSpan {
     /// Byte offset where this line starts (inclusive).
     pub start: u64
-    /// Byte offset of the line break (`\r` or `\n`) or end of text (exclusive).
+    /// Byte offset of the line break (`\r` or `\n`), wrap point or end of text (exclusive).
     pub display_end: u64
     /// Byte offset where the next line starts (equals `text.len` for the final line).
     pub next_start: u64
@@ -25,20 +46,98 @@ pub struct MultiLineEditor {
     pub caret: u64 = 0u64
     pub scroll_line: u64 = 0u64
     pub focused: bool = false
+    /// Columns a row holds before it wraps.
+    pub cols: u64 = 38u64
+    /// The left button is down in the editor, so moving the pointer extends the selection.
+    pub dragging: bool = false
+    pub undo_steps: Vec<EditSnapshot> = Vec.new()
+    pub redo_steps: Vec<EditSnapshot> = Vec.new()
+    pub last_kind: EditKind = .Other
+    /// Caret after the last edit, to tell whether the next one continues it.
+    pub last_edit_end: u64 = 0u64
 }
 
 pub fn MultiLineEditor.new(text: str) -> MultiLineEditor {
     let e = MultiLineEditor {}
-    e.set(text)
+    e.value = text.clone()
+    e.anchor = e.value.len
+    e.caret = e.value.len
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
     e
 }
 
+/// Replaces the whole text (paste button, clear, scan result). Undo brings the old text back.
 pub fn MultiLineEditor.set(mut e: MultiLineEditor, text: str) {
+    if e.value != text {
+        e.remember(.Other, 0u64)
+    }
     e.value = text.clone()
     e.anchor = e.value.len
     e.caret = e.value.len
     e.scroll_line = 0u64
+    e.last_kind = .Other
     e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+pub fn MultiLineEditor.set_cols(mut e: MultiLineEditor, cols: u64) {
+    if cols == e.cols || cols == 0u64 { return }
+    e.cols = cols
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+/// Saves the text as it is now, before an edit of `kind` that starts at `at`.
+priv fn MultiLineEditor.remember(mut e: MultiLineEditor, kind: EditKind, at: u64) {
+    let joins = !(kind is .Other) && kind == e.last_kind && at == e.last_edit_end && e.undo_steps.len() > 0u64
+    e.redo_steps = Vec.new()
+    if joins { return }
+    e.undo_steps.push(EditSnapshot { value: e.value.clone(), anchor: e.anchor, caret: e.caret })
+    let bytes: u64 = 0u64
+    let keep: u64 = 0u64
+    let n = e.undo_steps.len()
+    while keep < n && keep < MAX_UNDO_STEPS {
+        bytes = bytes + e.undo_steps[n - 1u64 - keep].value.len
+        if bytes > MAX_UNDO_BYTES && keep > 0u64 { break }
+        keep = keep + 1u64
+    }
+    if e.undo_steps.len() > keep {
+        let kept: Vec<EditSnapshot> = Vec.with_capacity(keep)
+        for i in e.undo_steps.len() - keep..e.undo_steps.len() {
+            kept.push(e.undo_steps[i].clone())
+        }
+        e.undo_steps = kept
+    }
+}
+
+priv fn MultiLineEditor.restore(mut e: MultiLineEditor, snap: EditSnapshot) {
+    e.value = snap.value.clone()
+    e.anchor = snap.anchor
+    e.caret = snap.caret
+    e.last_kind = .Other
+    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+}
+
+/// True when the text changed.
+pub fn MultiLineEditor.undo(mut e: MultiLineEditor) -> bool {
+    let last: Option<EditSnapshot> = try { .Some(e.undo_steps.pop()?) } catch { std.NotFound { .. } => .None }
+    if move last is .Some(snap) {
+        e.redo_steps.push(EditSnapshot { value: e.value.clone(), anchor: e.anchor, caret: e.caret })
+        e.restore(snap)
+        true
+    } else {
+        false
+    }
+}
+
+/// True when the text changed.
+pub fn MultiLineEditor.redo(mut e: MultiLineEditor) -> bool {
+    let last: Option<EditSnapshot> = try { .Some(e.redo_steps.pop()?) } catch { std.NotFound { .. } => .None }
+    if move last is .Some(snap) {
+        e.undo_steps.push(EditSnapshot { value: e.value.clone(), anchor: e.anchor, caret: e.caret })
+        e.restore(snap)
+        true
+    } else {
+        false
+    }
 }
 
 pub fn MultiLineEditor.sel_start(e: MultiLineEditor) -> u64 {
@@ -62,8 +161,70 @@ pub fn MultiLineEditor.selected_text(e: MultiLineEditor) -> str {
 pub fn MultiLineEditor.select_all(mut e: MultiLineEditor) {
     e.anchor = 0u64
     e.caret = e.value.len
+    e.last_kind = .Other
 }
 
+/// Code point starting at byte `i` and its length. `str` is valid UTF-8.
+priv fn code_point(s: str, i: u64) -> (u32, u64) {
+    let b = s.byte(i)
+    if b < 0x80u8 { return (b.to_u32(), 1u64) }
+    let len: u64 = if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else { 2u64 }
+    let cp: u32 = if len == 4u64 { (b & 0x07u8).to_u32() } else if len == 3u64 { (b & 0x0Fu8).to_u32() } else { (b & 0x1Fu8).to_u32() }
+    let k: u64 = 1u64
+    while k < len && i + k < s.len {
+        cp = (cp << 6u32) | (s.byte(i + k) & 0x3Fu8).to_u32()
+        k = k + 1u64
+    }
+    (cp, len)
+}
+
+/// Screen columns of one code point: 0 for marks that join the previous one, 2 for wide scripts.
+pub fn code_point_cols(cp: u32) -> u64 {
+    if (cp >= 0x300u32 && cp <= 0x36Fu32) || cp == 0x200Du32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32) || (cp >= 0x3099u32 && cp <= 0x309Au32) {
+        return 0u64
+    }
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32) || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32) || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32) || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFDu32) {
+        return 2u64
+    }
+    1u64
+}
+
+/// Adds the rows of the logical line `start..end` whose line break ends at `next`.
+priv fn wrap_line(mut out: Vec<LineSpan>, s: str, start: u64, end: u64, next: u64, cols: u64) {
+    let row = start
+    let used: u64 = 0u64
+    let space_end: u64 = 0u64
+    let i = start
+    while i < end {
+        let (cp, len) = code_point(s, i)
+        let w = code_point_cols(cp)
+        if used + w > cols && i > row {
+            // Break after the last space of the row when there is one.
+            let cut = if space_end > row { space_end } else { i }
+            out.push(LineSpan { start: row, display_end: cut, next_start: cut })
+            row = cut
+            used = 0u64
+            let k = cut
+            while k < i {
+                let (c, l) = code_point(s, k)
+                used = used + code_point_cols(c)
+                k = k + l
+            }
+        }
+        used = used + w
+        i = i + len
+        if cp == 32u32 { space_end = i }
+    }
+    out.push(LineSpan { start: row, display_end: end, next_start: next })
+}
+
+/// The rows as drawn: logical lines, wrapped at `cols` columns. A wrapped row has
+/// `display_end == next_start`.
 pub fn MultiLineEditor.lines(e: MultiLineEditor) -> Vec<LineSpan> {
     let out: Vec<LineSpan> = Vec.new()
     let s = e.value
@@ -72,28 +233,30 @@ pub fn MultiLineEditor.lines(e: MultiLineEditor) -> Vec<LineSpan> {
     let i: u64 = 0u64
     while i < n {
         let b = s.byte(i)
-        if b == '\r' {
-            let next = if i + 1u64 < n && s.byte(i + 1u64) == '\n' { i + 2u64 } else { i + 1u64 }
-            out.push(LineSpan { start, display_end: i, next_start: next })
-            start = next
-            i = next
-        } else if b == '\n' {
-            let next = i + 1u64
-            out.push(LineSpan { start, display_end: i, next_start: next })
+        if b == '\r' || b == '\n' {
+            let next = if b == '\r' && i + 1u64 < n && s.byte(i + 1u64) == '\n' { i + 2u64 } else { i + 1u64 }
+            wrap_line(mut out, s, start, i, next, e.cols)
             start = next
             i = next
         } else {
             i = i + 1u64
         }
     }
-    out.push(LineSpan { start, display_end: n, next_start: n })
+    wrap_line(mut out, s, start, n, n, e.cols)
     out
 }
 
 pub fn MultiLineEditor.replace_range(mut e: MultiLineEditor, lo: u64, hi: u64, insert: str) {
+    e.edit(lo, hi, insert, .Other)
+}
+
+priv fn MultiLineEditor.edit(mut e: MultiLineEditor, lo: u64, hi: u64, insert: str, kind: EditKind) {
     let a = if lo > e.value.len { e.value.len } else { lo }
     let b = if hi > e.value.len { e.value.len } else { hi }
     let (start, end) = if a <= b { (a, b) } else { (b, a) }
+    if start == end && insert.len == 0u64 { return }
+    // A run of deleting continues where the previous deletion left the caret.
+    e.remember(kind, if kind is .Deleting { if e.caret == end { end } else { start } } else { start })
     let buf = std.bytes.Bytes.with_capacity(e.value.len - (end - start) + insert.len)
     let orig = std.bytes.of_str(e.value).view_of()
     if start > 0u64 {
@@ -109,6 +272,8 @@ pub fn MultiLineEditor.replace_range(mut e: MultiLineEditor, lo: u64, hi: u64, i
     let pos = start + insert.len
     e.anchor = pos
     e.caret = pos
+    e.last_kind = kind
+    e.last_edit_end = pos
     e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
 }
 
@@ -116,7 +281,8 @@ pub fn MultiLineEditor.insert_text(mut e: MultiLineEditor, text: str) {
     if text.len == 0u64 { return }
     let lo = e.sel_start()
     let hi = e.sel_end()
-    e.replace_range(lo, hi, text)
+    let typed = lo == hi && text != " " && text != "\n" && ui.doc.boundary(text, 1u64, .After) == text.len
+    e.edit(lo, hi, text, if typed { .Typing } else { .Other })
 }
 
 pub fn MultiLineEditor.insert_newline(mut e: MultiLineEditor) {
@@ -132,7 +298,7 @@ pub fn MultiLineEditor.backspace(mut e: MultiLineEditor) {
     }
     if e.caret == 0u64 { return }
     let prev = ui.doc.boundary(e.value, e.caret - 1u64, .Before)
-    e.replace_range(prev, e.caret, "")
+    e.edit(prev, e.caret, "", .Deleting)
 }
 
 pub fn MultiLineEditor.delete_forward(mut e: MultiLineEditor) {
@@ -144,13 +310,14 @@ pub fn MultiLineEditor.delete_forward(mut e: MultiLineEditor) {
     }
     if e.caret >= e.value.len { return }
     let next = ui.doc.boundary(e.value, e.caret + 1u64, .After)
-    e.replace_range(e.caret, next, "")
+    e.edit(e.caret, next, "", .Deleting)
 }
 
 priv fn place_caret(mut e: MultiLineEditor, pos: u64, extend: bool) {
     let clamped = if pos > e.value.len { e.value.len } else { pos }
     e.caret = clamped
     if !extend { e.anchor = clamped }
+    e.last_kind = .Other
     e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
 }
 
@@ -180,20 +347,15 @@ pub fn MultiLineEditor.move_right(mut e: MultiLineEditor, extend: bool) {
     place_caret(mut e, next, extend)
 }
 
+/// Row and column of `caret`. At a wrap point the caret belongs to the start of the next row.
 priv fn caret_line_and_col(spans: [LineSpan], text: str, caret: u64) -> (u64, u64) {
-    let row: u64 = 0u64
+    let row = spans.len() - 1u64
     for i in 0..spans.len() {
-        let sp = spans[i]
-        let is_last = i + 1u64 == spans.len()
-        if caret >= sp.start && (caret <= sp.display_end || (is_last && caret <= sp.next_start)) {
+        if caret < spans[i].next_start {
             row = i
             break
         }
-        if caret >= sp.next_start {
-            row = i + 1u64
-        }
     }
-    if row >= spans.len() { row = spans.len() - 1u64 }
     let sp = spans[row]
     let col: u64 = 0u64
     let p = sp.start
@@ -204,6 +366,15 @@ priv fn caret_line_and_col(spans: [LineSpan], text: str, caret: u64) -> (u64, u6
         col = col + 1u64
     }
     (row, col)
+}
+
+/// The last caret position of a row: before the wrap point on a wrapped row.
+priv fn row_end(sp: LineSpan, text: str, is_last: bool) -> u64 {
+    if !is_last && sp.display_end == sp.next_start && sp.display_end > sp.start {
+        ui.doc.boundary(text, sp.display_end - 1u64, .Before)
+    } else {
+        sp.display_end
+    }
 }
 
 priv fn offset_at_line_col(sp: LineSpan, text: str, target_col: u64) -> u64 {
@@ -227,7 +398,15 @@ pub fn MultiLineEditor.move_home(mut e: MultiLineEditor, extend: bool) {
 pub fn MultiLineEditor.move_end(mut e: MultiLineEditor, extend: bool) {
     let spans = e.lines()
     let (row, _) = caret_line_and_col(spans.view_of(), e.value, e.caret)
-    place_caret(mut e, spans[row].display_end, extend)
+    place_caret(mut e, row_end(spans[row], e.value, row + 1u64 == spans.len()), extend)
+}
+
+pub fn MultiLineEditor.move_doc_home(mut e: MultiLineEditor, extend: bool) {
+    place_caret(mut e, 0u64, extend)
+}
+
+pub fn MultiLineEditor.move_doc_end(mut e: MultiLineEditor, extend: bool) {
+    place_caret(mut e, e.value.len, extend)
 }
 
 pub fn MultiLineEditor.move_up(mut e: MultiLineEditor, extend: bool) {
@@ -236,7 +415,8 @@ pub fn MultiLineEditor.move_up(mut e: MultiLineEditor, extend: bool) {
     if row == 0u64 {
         place_caret(mut e, 0u64, extend)
     } else {
-        place_caret(mut e, offset_at_line_col(spans[row - 1u64], e.value, col), extend)
+        let up = spans[row - 1u64]
+        place_caret(mut e, std.num.min<u64>(offset_at_line_col(up, e.value, col), row_end(up, e.value, false)), extend)
     }
 }
 
@@ -246,24 +426,42 @@ pub fn MultiLineEditor.move_down(mut e: MultiLineEditor, extend: bool) {
     if row + 1u64 >= spans.len() {
         place_caret(mut e, e.value.len, extend)
     } else {
-        place_caret(mut e, offset_at_line_col(spans[row + 1u64], e.value, col), extend)
+        let down = spans[row + 1u64]
+        place_caret(mut e, std.num.min<u64>(offset_at_line_col(down, e.value, col), row_end(down, e.value, row + 2u64 == spans.len())), extend)
     }
 }
 
-pub fn MultiLineEditor.click_at(mut e: MultiLineEditor, x: f32, y: f32, char_w: f32) {
+/// Puts the caret at editor point `(x, y)`; `extend` keeps the anchor (drag and Shift+click).
+/// `narrow` and `wide` are the measured advances of a one-column and a two-column character.
+/// A point above or below the box scrolls one row that way.
+pub fn MultiLineEditor.point_at(mut e: MultiLineEditor, x: f32, y: f32, narrow: f32, wide: f32, extend: bool) {
     e.focused = true
     let spans = e.lines()
     let rel_y = y - EDITOR_PAD_Y
-    let line_off: u64 = if rel_y <= 0.0 { 0u64 } else { (rel_y / EDITOR_LINE_H).to_u64() }
-    let row = e.scroll_line + line_off
+    let row: u64 = if rel_y < 0.0 {
+        if e.scroll_line > 0u64 { e.scroll_line - 1u64 } else { 0u64 }
+    } else {
+        let off = std.num.min<f32>(rel_y / EDITOR_LINE_H, EDITOR_VISIBLE_LINES.to_f32()).to_u64()
+        e.scroll_line + off
+    }
     let clamped_row = if row >= spans.len() { spans.len() - 1u64 } else { row }
+    let sp = spans[clamped_row]
+    let end = row_end(sp, e.value, clamped_row + 1u64 == spans.len())
     let rel_x = x - EDITOR_PAD_X
-    let step = if char_w > 1.0 { char_w } else { 7.0 }
-    let col: u64 = if rel_x <= 0.0 { 0u64 } else { ((rel_x + step * 0.5) / step).to_u64() }
-    let pos = offset_at_line_col(spans[clamped_row], e.value, col)
-    e.anchor = pos
-    e.caret = pos
-    e.ensure_caret_visible(EDITOR_VISIBLE_LINES)
+    let one = if narrow > 1.0 { narrow } else { 7.0 }
+    let two = if wide > one { wide } else { one * 2.0 }
+    let pos = sp.start
+    let edge: f32 = 0.0
+    while pos < end {
+        let next = ui.doc.boundary(e.value, pos + 1u64, .After)
+        if next <= pos || next > end { break }
+        let (cp, _) = code_point(e.value, pos)
+        let w = if code_point_cols(cp) == 2u64 { two } else { one }
+        if rel_x < edge + w * 0.5 { break }
+        edge = edge + w
+        pos = next
+    }
+    place_caret(mut e, pos, extend)
 }
 
 pub fn MultiLineEditor.caret_line_index(e: MultiLineEditor) -> u64 {

@@ -1,0 +1,1072 @@
+/// PDF417 detector and decoder (0/90/180/270 rotations, mod-929 Reed-Solomon EC, Text, Byte,
+/// Numeric, and ECI compaction). Ported from rxing 0.9.4 `pdf417/` (Apache-2.0, see `../NOTICE`).
+/// Reuses `eci.blood` and `pdf417_table.blood`.
+namespace qr_code.qr
+
+priv const P417_MOD: u32 = 929u32
+priv const P417_MIN_ROWS: u32 = 3u32
+priv const P417_MAX_ROWS: u32 = 90u32
+priv const P417_MAX_CW: u32 = 928u32
+priv const P417_SKEW: u32 = 2u32
+priv const P417_ROW_STEP: u32 = 5u32
+priv const P417_MIN_HEIGHT: u32 = 10u32
+priv const P417_SKIP_MAX: u32 = 25u32
+priv const P417_PIXEL_DRIFT: u32 = 3u32
+priv const P417_PATTERN_DRIFT: u32 = 5u32
+
+priv const P417_TEXT_LATCH: u32 = 900u32
+priv const P417_BYTE_LATCH: u32 = 901u32
+priv const P417_NUM_LATCH: u32 = 902u32
+priv const P417_BYTE_SHIFT: u32 = 913u32
+priv const P417_MACRO_TERM: u32 = 922u32
+priv const P417_MACRO_OPT: u32 = 923u32
+priv const P417_BYTE_LATCH_6: u32 = 924u32
+priv const P417_ECI_USER: u32 = 925u32
+priv const P417_ECI_GEN: u32 = 926u32
+priv const P417_ECI_CHARSET: u32 = 927u32
+priv const P417_MACRO_BEGIN: u32 = 928u32
+
+priv const P417_PUNCT: [u8; 29] = [
+    ';', '<', '>', '@', '[', '\\', ']', '_', '`', '~', '!', '\r', '\t', ',', ':', '\n',
+    '-', '.', '$', '/', '"', '|', '*', '(', ')', '?', '{', '}', '\'',
+]
+
+priv const P417_MIXED: [u8; 25] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '&', '\r', '\t', ',', ':', '#',
+    '-', '.', '$', '/', '+', '%', '*', '=', '^',
+]
+
+// --- GF(929) arithmetic and Reed-Solomon decoder ---
+
+priv struct Mod929 {
+    exp: Vec<u32>
+    log: Vec<u32>
+}
+
+priv fn mod929_new() -> Mod929 {
+    let exp: Vec<u32> = Vec.with_capacity(929u64)
+    let log: Vec<u32> = Vec.with_capacity(929u64)
+    for _ in 0u64..929u64 { exp.push(0u32); log.push(0u32) }
+    let x = 1u32
+    for i in 0u64..929u64 {
+        exp[i] = x
+        x = (x * 3u32) % 929u32
+    }
+    for i in 0u64..928u64 {
+        log[exp[i].to_u64()] = i.to_u32()
+    }
+    Mod929 { exp, log }
+}
+
+priv fn m_add(a: u32, b: u32) -> u32 { (a + b) % 929u32 }
+priv fn m_sub(a: u32, b: u32) -> u32 { (929u32 + a - b) % 929u32 }
+priv fn m_mul(f: Mod929, a: u32, b: u32) -> u32 {
+    if a == 0u32 || b == 0u32 { return 0u32 }
+    f.exp[((f.log[a.to_u64()] + f.log[b.to_u64()]) % 928u32).to_u64()]
+}
+priv fn m_inv(f: Mod929, a: u32) -> u32 {
+    f.exp[(928u32 - f.log[a.to_u64()]).to_u64()]
+}
+
+// Polynomials stored highest-degree first with no leading zeros.
+priv fn mp_trim(p: [u32]) -> Vec<u32> {
+    let s = 0u64
+    while s + 1u64 < p.len() && p[s] == 0u32 { s = s + 1u64 }
+    let out: Vec<u32> = Vec.with_capacity(p.len() - s)
+    for i in s..p.len() { out.push(p[i]) }
+    out
+}
+priv fn mp_const(v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    out.push(v % 929u32)
+    out
+}
+priv fn mp_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let fe = n - 1u64 - i
+        let la = if fe < a.len() { a[a.len() - 1u64 - fe] } else { 0u32 }
+        let rb = if fe < b.len() { b[b.len() - 1u64 - fe] } else { 0u32 }
+        out.push(m_add(la, rb))
+    }
+    mp_trim(out.view_of())
+}
+priv fn mp_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let fe = n - 1u64 - i
+        let la = if fe < a.len() { a[a.len() - 1u64 - fe] } else { 0u32 }
+        let rb = if fe < b.len() { b[b.len() - 1u64 - fe] } else { 0u32 }
+        out.push(m_sub(la, rb))
+    }
+    mp_trim(out.view_of())
+}
+priv fn mp_neg(a: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    for i in 0u64..a.len() { out.push(m_sub(0u32, a[i])) }
+    mp_trim(out.view_of())
+}
+priv fn mp_mul(f: Mod929, a: [u32], b: [u32]) -> Vec<u32> {
+    if a[0u64] == 0u32 || b[0u64] == 0u32 { return mp_const(0u32) }
+    let n = a.len() + b.len() - 1u64
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(0u32) }
+    for i in 0u64..a.len() {
+        for j in 0u64..b.len() {
+            out[i + j] = m_add(out[i + j], m_mul(f, a[i], b[j]))
+        }
+    }
+    mp_trim(out.view_of())
+}
+priv fn mp_scale(f: Mod929, a: [u32], c: u32) -> Vec<u32> {
+    if c == 0u32 { return mp_const(0u32) }
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    for i in 0u64..a.len() { out.push(m_mul(f, a[i], c)) }
+    mp_trim(out.view_of())
+}
+priv fn mp_term(f: Mod929, a: [u32], deg: u64, c: u32) -> Vec<u32> {
+    if c == 0u32 { return mp_const(0u32) }
+    let out: Vec<u32> = Vec.with_capacity(a.len() + deg)
+    for i in 0u64..a.len() { out.push(m_mul(f, a[i], c)) }
+    for _ in 0u64..deg { out.push(0u32) }
+    mp_trim(out.view_of())
+}
+priv fn mp_eval(f: Mod929, p: [u32], x: u32) -> u32 {
+    if x == 0u32 { return p[p.len() - 1u64] }
+    let res = 0u32
+    for i in 0u64..p.len() { res = m_add(m_mul(f, x, res), p[i]) }
+    res
+}
+
+priv fn p417_rs_decode(f: Mod929, mut received: Vec<u32>, num_ec: u32) -> bool {
+    let n = received.len()
+    if n == 0u64 || num_ec == 0u32 || num_ec >= P417_MOD { return false }
+    let ec = num_ec.to_u64()
+    let syn: Vec<u32> = Vec.with_capacity(ec)
+    for _ in 0u64..ec { syn.push(0u32) }
+    let has_err = false
+    for i in 1u32..=num_ec {
+        let v = mp_eval(f, received.view_of(), f.exp[i.to_u64()])
+        syn[(num_ec - i).to_u64()] = v
+        if v != 0u32 { has_err = true }
+    }
+    if !has_err { return true }
+
+    let r_last: Vec<u32> = Vec.with_capacity(ec + 1u64)
+    r_last.push(1u32)
+    for _ in 0u64..ec { r_last.push(0u32) }
+    let r = mp_trim(syn.view_of())
+    let t_last = mp_const(0u32)
+    let t = mp_const(1u32)
+    while r.len() - 1u64 >= ec / 2u64 {
+        let r_prev = r_last
+        let t_prev = t_last
+        r_last = r
+        t_last = t
+        if r_last[0u64] == 0u32 { return false }
+        let inv = m_inv(f, r_last[0u64])
+        let q = mp_const(0u32)
+        let rest = r_prev
+        while rest[0u64] != 0u32 && rest.len() >= r_last.len() {
+            let dd = rest.len() - r_last.len()
+            let sc = m_mul(f, rest[0u64], inv)
+            let mono: Vec<u32> = Vec.with_capacity(dd + 1u64)
+            mono.push(sc)
+            for _ in 0u64..dd { mono.push(0u32) }
+            q = mp_add(q.view_of(), mono.view_of())
+            let prod = mp_term(f, r_last.view_of(), dd, sc)
+            rest = mp_sub(rest.view_of(), prod.view_of())
+        }
+        r = rest
+        let qt = mp_mul(f, q.view_of(), t_last.view_of())
+        t = mp_neg(mp_sub(qt.view_of(), t_prev.view_of()).view_of())
+        if r.len() >= r_last.len() { return false }
+    }
+    let stz = t[t.len() - 1u64]
+    if stz == 0u32 { return false }
+    let inv = m_inv(f, stz)
+    let sigma = mp_scale(f, t.view_of(), inv)
+    let omega = mp_scale(f, r.view_of(), inv)
+
+    let num_err = sigma.len() - 1u64
+    let locs: Vec<u32> = Vec.with_capacity(num_err)
+    let i = 1u32
+    while i < P417_MOD && locs.len() < num_err {
+        if mp_eval(f, sigma.view_of(), i) == 0u32 { locs.push(m_inv(f, i)) }
+        i = i + 1u32
+    }
+    if locs.len() != num_err { return false }
+
+    if num_err >= 1u64 {
+        let deriv: Vec<u32> = Vec.with_capacity(num_err)
+        for _ in 0u64..num_err { deriv.push(0u32) }
+        for k in 1u64..=num_err {
+            let coef = sigma[sigma.len() - 1u64 - k]
+            deriv[num_err - k] = m_mul(f, k.to_u32() % 929u32, coef)
+        }
+        for k in 0u64..num_err {
+            let xi_inv = m_inv(f, locs[k])
+            let num = m_sub(0u32, mp_eval(f, omega.view_of(), xi_inv))
+            let dv = mp_eval(f, deriv.view_of(), xi_inv)
+            if dv == 0u32 { return false }
+            let mag = m_mul(f, num, m_inv(f, dv))
+            let back = f.log[locs[k].to_u64()].to_u64()
+            if back >= n { return false }
+            let pos = n - 1u64 - back
+            received[pos] = m_sub(received[pos], mag)
+        }
+    }
+    true
+}
+
+// --- Symbol table lookup ---
+
+priv fn p417_codeword_for(symbol: u32) -> i32 {
+    let target = symbol & 0x3ffffu32
+    let lo = 0i64
+    let hi = 2786i64
+    while lo <= hi {
+        let mid = (lo + hi) / 2i64
+        let v = PDF417_SYMBOL_TABLE[mid.to_u64()]
+        if v == target {
+            return ((PDF417_CODEWORD_TABLE[mid.to_u64()].to_u32() - 1u32) % P417_MOD).to_i32()
+        }
+        if v < target { lo = mid + 1i64 } else { hi = mid - 1i64 }
+    }
+    -1i32
+}
+
+priv fn p417_build_ratios() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(2787u64 * 8u64)
+    for _ in 0u64..(2787u64 * 8u64) { out.push(0.0) }
+    for i in 0u64..2787u64 {
+        let sym = PDF417_SYMBOL_TABLE[i]
+        let cur = sym & 1u32
+        for j in 0u64..8u64 {
+            let sz = 0u32
+            while (sym & 1u32) == cur {
+                sz = sz + 1u32
+                sym = sym >> 1u32
+            }
+            cur = sym & 1u32
+            out[i * 8u64 + (7u64 - j)] = sz.to_f32() / 17.0
+        }
+    }
+    out
+}
+
+priv fn p417_bit_value(mbc: [u32; 8]) -> u32 {
+    let res = 0u32
+    for i in 0u64..8u64 {
+        let bit = if (i & 1u64) == 0u64 { 1u32 } else { 0u32 }
+        for _ in 0u32..mbc[i] { res = (res << 1u32) | bit }
+    }
+    res
+}
+
+priv fn p417_decoded_value(ratios: [f32], mbc: [u32; 8]) -> u32 {
+    let sum = 0u32
+    for i in 0u64..8u64 { sum = sum + mbc[i] }
+    if sum > 0u32 {
+        let sampled: [u32; 8] = [0u32; 8]
+        let idx = 0u64
+        let prev = 0u32
+        let sf = sum.to_f32()
+        for i in 0u32..17u32 {
+            let target = sf / 34.0 + (i.to_f32() * sf) / 17.0
+            if (prev + mbc[idx]).to_f32() <= target {
+                prev = prev + mbc[idx]
+                if idx < 7u64 { idx = idx + 1u64 }
+            }
+            sampled[idx] = sampled[idx] + 1u32
+        }
+        let bv = p417_bit_value(sampled)
+        if p417_codeword_for(bv) >= 0i32 { return bv }
+    }
+    let br: [f32; 8] = [0.0; 8]
+    if sum > 1u32 {
+        let sf = sum.to_f32()
+        for i in 0u64..8u64 { br[i] = mbc[i].to_f32() / sf }
+    }
+    let best_err: f32 = 1e30
+    let best_sym = 0u32
+    for j in 0u64..2787u64 {
+        let base = j * 8u64
+        let err: f32 = 0.0
+        for k in 0u64..8u64 {
+            let d = ratios[base + k] - br[k]
+            err = err + d * d
+            if err >= best_err { break }
+        }
+        if err < best_err {
+            best_err = err
+            best_sym = PDF417_SYMBOL_TABLE[j]
+        }
+    }
+    best_sym
+}
+
+priv fn p417_bucket(sym: u32) -> u32 {
+    let counts: [u32; 8] = [0u32; 8]
+    let cur = 0u32
+    let i = 7i32
+    let s = sym
+    loop {
+        if (s & 1u32) != cur {
+            cur = s & 1u32
+            i = i - 1i32
+            if i < 0i32 { break }
+        }
+        counts[i.to_u64()] = counts[i.to_u64()] + 1u32
+        s = s >> 1u32
+    }
+    ((counts[0u64].to_i32() - counts[2u64].to_i32() + counts[4u64].to_i32() - counts[6u64].to_i32() + 9i32) % 9i32).to_u32()
+}
+
+// --- Compaction decoder ---
+
+priv fn p417_base900_to_dec(cw: [u32], count: u64) -> Option<Vec<u8>> {
+    // Little-endian decimal digits in `digits`.
+    let digits: Vec<u8> = Vec.new()
+    digits.push(0u8)
+    for i in 0u64..count {
+        let carry = cw[i]
+        for d in mut digits {
+            let v = d.to_u32() * 900u32 + carry
+            d = (v % 10u32).to_u8()
+            carry = v / 10u32
+        }
+        while carry > 0u32 {
+            digits.push((carry % 10u32).to_u8())
+            carry = carry / 10u32
+        }
+    }
+    if digits.len() < 2u64 || digits[digits.len() - 1u64] != 1u8 { return .None }
+    let out: Vec<u8> = Vec.with_capacity_u8(digits.len() - 1u64)
+    let k = digits.len() - 1u64
+    while k > 0u64 {
+        k = k - 1u64
+        out.push('0' + digits[k])
+    }
+    .Some(move out)
+}
+
+priv fn p417_decode_text_run(td: [u32], bd: [u32], len: u64, mut out: Content, start_mode: u32) -> u32 {
+    // Modes: 0=Alpha, 1=Lower, 2=Mixed, 3=Punct, 4=AlphaShift, 5=PunctShift
+    let mode = start_mode
+    let prior = start_mode
+    let latched = start_mode
+    for i in 0u64..len {
+        let ch = td[i]
+        let emit = 0u32
+        if mode == 0u32 {
+            if ch <= 25u32 { emit = 65u32 + ch }
+            else if ch == 26u32 { emit = 32u32 }
+            else if ch == 27u32 { mode = 1u32; latched = 1u32 }
+            else if ch == 28u32 { mode = 2u32; latched = 2u32 }
+            else if ch == 29u32 { prior = mode; mode = 5u32 }
+            else if ch == P417_BYTE_SHIFT { out.push(bd[i].to_u8()) }
+            else if ch == P417_TEXT_LATCH { mode = 0u32; latched = 0u32 }
+        } else if mode == 1u32 {
+            if ch <= 25u32 { emit = 97u32 + ch }
+            else if ch == 26u32 { emit = 32u32 }
+            else if ch == 27u32 { prior = mode; mode = 4u32 }
+            else if ch == 28u32 { mode = 2u32; latched = 2u32 }
+            else if ch == 29u32 { prior = mode; mode = 5u32 }
+            else if ch == P417_BYTE_SHIFT { out.push(bd[i].to_u8()) }
+            else if ch == P417_TEXT_LATCH { mode = 0u32; latched = 0u32 }
+        } else if mode == 2u32 {
+            if ch <= 24u32 { emit = P417_MIXED[ch.to_u64()].to_u32() }
+            else if ch == 25u32 { mode = 3u32; latched = 3u32 }
+            else if ch == 26u32 { emit = 32u32 }
+            else if ch == 27u32 { mode = 1u32; latched = 1u32 }
+            else if ch == 28u32 || ch == P417_TEXT_LATCH { mode = 0u32; latched = 0u32 }
+            else if ch == 29u32 { prior = mode; mode = 5u32 }
+            else if ch == P417_BYTE_SHIFT { out.push(bd[i].to_u8()) }
+        } else if mode == 3u32 {
+            if ch <= 28u32 { emit = P417_PUNCT[ch.to_u64()].to_u32() }
+            else if ch == 29u32 || ch == P417_TEXT_LATCH { mode = 0u32; latched = 0u32 }
+            else if ch == P417_BYTE_SHIFT { out.push(bd[i].to_u8()) }
+        } else if mode == 4u32 {
+            mode = prior
+            if ch <= 25u32 { emit = 65u32 + ch }
+            else if ch == 26u32 { emit = 32u32 }
+            else if ch == P417_TEXT_LATCH { mode = 0u32 }
+        } else {
+            mode = prior
+            if ch <= 28u32 { emit = P417_PUNCT[ch.to_u64()].to_u32() }
+            else if ch == 29u32 || ch == P417_TEXT_LATCH { mode = 0u32 }
+            else if ch == P417_BYTE_SHIFT { out.push(bd[i].to_u8()) }
+        }
+        if emit != 0u32 { out.push(emit.to_u8()) }
+    }
+    latched
+}
+
+priv fn p417_text_compact(cw: [u32], data_len: u64, start: u64, mut out: Content) -> Option<u64> {
+    if start > data_len { return .None }
+    let idx = start
+    let cap = (data_len - start) * 2u64 + 2u64
+    let td: Vec<u32> = Vec.with_capacity(cap)
+    let bd: Vec<u32> = Vec.with_capacity(cap)
+    let sub_mode = 0u32
+    while idx < data_len {
+        let code = cw[idx]
+        idx = idx + 1u64
+        if code < P417_TEXT_LATCH {
+            td.push(code / 30u32); bd.push(0u32)
+            td.push(code % 30u32); bd.push(0u32)
+        } else if code == P417_TEXT_LATCH {
+            td.push(P417_TEXT_LATCH); bd.push(0u32)
+        } else if code == P417_BYTE_LATCH || code == P417_BYTE_LATCH_6 || code == P417_NUM_LATCH
+            || code == P417_MACRO_BEGIN || code == P417_MACRO_OPT || code == P417_MACRO_TERM
+        {
+            idx = idx - 1u64
+            break
+        } else if code == P417_BYTE_SHIFT {
+            if idx >= data_len { return .None }
+            td.push(P417_BYTE_SHIFT); bd.push(cw[idx])
+            idx = idx + 1u64
+        } else if code == P417_ECI_CHARSET {
+            if idx >= data_len { return .None }
+            let cs = cw[idx]
+            idx = idx + 1u64
+            sub_mode = p417_decode_text_run(td.view_of(), bd.view_of(), td.len(), mut out, sub_mode)
+            out.append_eci(eci_from_value(cs))
+            td.clear(); bd.clear()
+        } else if code == P417_ECI_GEN {
+            if idx + 2u64 > data_len { return .None }
+            idx = idx + 2u64
+        } else if code == P417_ECI_USER {
+            if idx + 1u64 > data_len { return .None }
+            idx = idx + 1u64
+        }
+    }
+    let _ = p417_decode_text_run(td.view_of(), bd.view_of(), td.len(), mut out, sub_mode)
+    .Some(idx)
+}
+
+priv fn p417_byte_compact(mode: u32, cw: [u32], data_len: u64, start: u64, mut out: Content) -> Option<u64> {
+    let idx = start
+    while idx < data_len {
+        while idx < data_len && cw[idx] == P417_ECI_CHARSET {
+            if idx + 1u64 >= data_len { return .None }
+            out.append_eci(eci_from_value(cw[idx + 1u64]))
+            idx = idx + 2u64
+        }
+        if idx >= data_len || cw[idx] >= P417_TEXT_LATCH { break }
+        let val = 0u64
+        let cnt = 0u64
+        while cnt < 5u64 && idx < data_len && cw[idx] < P417_TEXT_LATCH {
+            val = 900u64 * val + cw[idx].to_u64()
+            idx = idx + 1u64
+            cnt = cnt + 1u64
+        }
+        if cnt == 5u64 && (mode == P417_BYTE_LATCH_6 || (idx < data_len && cw[idx] < P417_TEXT_LATCH)) {
+            for i in 0u64..6u64 { out.push(((val >> (8u64 * (5u64 - i))) & 0xffu64).to_u8()) }
+        } else {
+            idx = idx - cnt
+            while idx < data_len {
+                let c = cw[idx]
+                idx = idx + 1u64
+                if c < P417_TEXT_LATCH {
+                    out.push(c.to_u8())
+                } else if c == P417_ECI_CHARSET {
+                    if idx >= data_len { return .None }
+                    out.append_eci(eci_from_value(cw[idx]))
+                    idx = idx + 1u64
+                } else {
+                    idx = idx - 1u64
+                    return .Some(idx)
+                }
+            }
+        }
+    }
+    .Some(idx)
+}
+
+priv fn p417_num_compact(cw: [u32], data_len: u64, start: u64, mut out: Content) -> Option<u64> {
+    let idx = start
+    let buf: Vec<u32> = Vec.with_capacity(15u64)
+    let done = false
+    while idx < data_len && !done {
+        let code = cw[idx]
+        idx = idx + 1u64
+        if idx == data_len { done = true }
+        if code < P417_TEXT_LATCH {
+            buf.push(code)
+        } else if code == P417_TEXT_LATCH || code == P417_BYTE_LATCH || code == P417_BYTE_LATCH_6
+            || code == P417_MACRO_BEGIN || code == P417_MACRO_OPT || code == P417_MACRO_TERM
+            || code == P417_ECI_CHARSET || code == P417_ECI_GEN || code == P417_ECI_USER
+        {
+            idx = idx - 1u64
+            done = true
+        }
+        if (buf.len() >= 15u64 || code == P417_NUM_LATCH || done) && buf.len() > 0u64 {
+            let dec = p417_base900_to_dec(buf.view_of(), buf.len())?
+            out.push_bytes(dec.view_of())
+            buf.clear()
+        }
+    }
+    .Some(idx)
+}
+
+priv fn p417_parse_codewords(cw: [u32]) -> Option<str> {
+    if cw.len() == 0u64 { return .None }
+    let data_len = cw[0u64].to_u64()
+    if data_len == 0u64 || data_len > cw.len() { return .None }
+    let out = content_new()
+    let idx = p417_text_compact(cw, data_len, 1u64, mut out)?
+    while idx < data_len {
+        let code = cw[idx]
+        idx = idx + 1u64
+        if code == P417_TEXT_LATCH {
+            idx = p417_text_compact(cw, data_len, idx, mut out)?
+        } else if code == P417_BYTE_LATCH || code == P417_BYTE_LATCH_6 {
+            idx = p417_byte_compact(code, cw, data_len, idx, mut out)?
+        } else if code == P417_BYTE_SHIFT {
+            if idx >= data_len { return .None }
+            out.push(cw[idx].to_u8())
+            idx = idx + 1u64
+        } else if code == P417_NUM_LATCH {
+            idx = p417_num_compact(cw, data_len, idx, mut out)?
+        } else if code == P417_ECI_CHARSET {
+            if idx >= data_len { return .None }
+            out.append_eci(eci_from_value(cw[idx]))
+            idx = idx + 1u64
+        } else if code == P417_ECI_GEN {
+            if idx + 2u64 > data_len { return .None }
+            idx = idx + 2u64
+        } else if code == P417_ECI_USER {
+            if idx + 1u64 > data_len { return .None }
+            idx = idx + 1u64
+        } else if code == P417_MACRO_BEGIN {
+            // Skip macro block tail if present without failing ordinary payload.
+            break
+        } else if code == P417_MACRO_OPT || code == P417_MACRO_TERM {
+            return .None
+        } else {
+            idx = p417_text_compact(cw, data_len, idx - 1u64, mut out)?
+        }
+    }
+    let txt = out.text()
+    if out.len() == 0u64 { .None } else { .Some(move txt) }
+}
+
+// --- Detector ---
+
+priv fn p417_variance(counters: [u32], pattern: [u32]) -> f64 {
+    let n = counters.len()
+    let total = 0u32
+    let plen = 0u32
+    for i in 0u64..n { total = total + counters[i]; plen = plen + pattern[i] }
+    if total < plen || plen == 0u32 { return 1e30 }
+    let unit = total.to_f64() / plen.to_f64()
+    let max_ind = 0.8 * unit
+    let sum = 0.0
+    for i in 0u64..n {
+        let cf = counters[i].to_f64()
+        let sf = pattern[i].to_f64() * unit
+        let d = abs_f64(cf - sf)
+        if d > max_ind { return 1e30 }
+        sum = sum + d
+    }
+    sum / total.to_f64()
+}
+
+priv fn p417_find_guard(bm: BitMatrix, col: u32, row: u32, width: u32, pattern: [u32], mut counters: Vec<u32>) -> Option<(u32, u32)> {
+    let plen = pattern.len()
+    for i in 0u64..plen { counters[i] = 0u32 }
+    let pat_start = col
+    let drift = 0u32
+    while pat_start > 0u32 && bm.get(pat_start, row) && drift < P417_PIXEL_DRIFT {
+        drift = drift + 1u32
+        pat_start = pat_start - 1u32
+    }
+    let x = pat_start
+    let pos = 0u64
+    let is_white = false
+    while x < width {
+        if bm.get(x, row) != is_white {
+            counters[pos] = counters[pos] + 1u32
+        } else {
+            if pos == plen - 1u64 {
+                if p417_variance(counters.view_of(), pattern) < 0.42 {
+                    return .Some((pat_start, x))
+                }
+                pat_start = pat_start + counters[0u64] + counters[1u64]
+                for k in 0u64..(pos - 1u64) { counters[k] = counters[k + 2u64] }
+                counters[pos - 1u64] = 0u32
+                counters[pos] = 0u32
+                pos = pos - 1u64
+            } else {
+                pos = pos + 1u64
+            }
+            counters[pos] = 1u32
+            is_white = !is_white
+        }
+        x = x + 1u32
+    }
+    if pos == plen - 1u64 && p417_variance(counters.view_of(), pattern) < 0.42 {
+        return .Some((pat_start, x - 1u32))
+    }
+    .None
+}
+
+priv fn p417_find_rows(bm: BitMatrix, start_row_in: u32, start_col: u32, pattern: [u32]) -> Option<(bool, u32, u32, u32, u32, u32, u32)> {
+    let w = bm.w
+    let h = bm.h
+    let sr = start_row_in
+    let counters: Vec<u32> = Vec.with_capacity(pattern.len())
+    for _ in 0u64..pattern.len() { counters.push(0u32) }
+    let found = false
+    let tx0 = 0u32
+    let tx1 = 0u32
+    while sr < h {
+        if p417_find_guard(bm, start_col, sr, w, pattern, mut counters) is .Some((a, b)) {
+            tx0 = a; tx1 = b
+            while sr > 0u32 {
+                sr = sr - 1u32
+                if p417_find_guard(bm, start_col, sr, w, pattern, mut counters) is .Some((pa, pb)) {
+                    tx0 = pa; tx1 = pb
+                } else {
+                    sr = sr + 1u32
+                    break
+                }
+            }
+            found = true
+            break
+        }
+        sr = sr + P417_ROW_STEP
+    }
+    if !found { return .Some((false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)) }
+    let stop_row = sr + 1u32
+    let skipped = 0u32
+    let px0 = tx0
+    let px1 = tx1
+    while stop_row < h {
+        if p417_find_guard(bm, px0, stop_row, w, pattern, mut counters) is .Some((a, b)) {
+            let d0 = if px0 > a { px0 - a } else { a - px0 }
+            let d1 = if px1 > b { px1 - b } else { b - px1 }
+            if d0 < P417_PATTERN_DRIFT && d1 < P417_PATTERN_DRIFT {
+                px0 = a; px1 = b
+                skipped = 0u32
+            } else if skipped > P417_SKIP_MAX {
+                break
+            } else {
+                skipped = skipped + 1u32
+            }
+        } else if skipped > P417_SKIP_MAX {
+            break
+        } else {
+            skipped = skipped + 1u32
+        }
+        stop_row = stop_row + 1u32
+    }
+    let bot_row = if stop_row > skipped + 1u32 { stop_row - skipped - 1u32 } else { sr }
+    if stop_row - sr < P417_MIN_HEIGHT {
+        return .Some((false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32))
+    }
+    .Some((true, tx0, tx1, sr, px0, px1, bot_row))
+}
+
+// --- Scanning decoder ---
+
+@derive(Copy)
+priv struct P417Cw {
+    start_x: u32
+    end_x: u32
+    bucket: u32
+    value: u32
+    row: i32
+}
+
+priv fn p417_cw_set_row(mut c: P417Cw) {
+    c.row = ((c.value / 30u32) * 3u32 + c.bucket / 3u32).to_i32()
+}
+
+priv struct P417Vote {
+    vals: Vec<u32>
+    cnts: Vec<u32>
+}
+priv fn p417_vote_new() -> P417Vote { P417Vote { vals: Vec.new(), cnts: Vec.new() } }
+priv fn p417_vote_add(mut v: P417Vote, val: u32) {
+    for i in 0u64..v.vals.len() {
+        if v.vals[i] == val { v.cnts[i] = v.cnts[i] + 1u32; return }
+    }
+    v.vals.push(val); v.cnts.push(1u32)
+}
+priv fn p417_vote_best(v: P417Vote) -> Vec<u32> {
+    let max_c = 0u32
+    let out: Vec<u32> = Vec.new()
+    for i in 0u64..v.vals.len() {
+        if v.cnts[i] > max_c {
+            max_c = v.cnts[i]
+            out.clear()
+            out.push(v.vals[i])
+        } else if v.cnts[i] == max_c {
+            out.push(v.vals[i])
+        }
+    }
+    out
+}
+
+priv fn p417_adjust_start(bm: BitMatrix, min_c: u32, max_c: u32, ltr: bool, start: u32, row: u32) -> u32 {
+    let cur = start.to_i32()
+    let inc = if ltr { -1i32 } else { 1i32 }
+    let want = ltr
+    for _ in 0u32..2u32 {
+        while (if want { cur >= min_c.to_i32() } else { cur < max_c.to_i32() })
+            && cur >= 0i32 && cur < bm.w.to_i32()
+            && bm.get(cur.to_u32(), row) == want
+        {
+            let diff = if cur > start.to_i32() { cur - start.to_i32() } else { start.to_i32() - cur }
+            if diff.to_u32() > P417_SKEW { return start }
+            cur = cur + inc
+            if cur < 0i32 || cur >= bm.w.to_i32() { return 0u32 }
+        }
+        inc = -inc
+        want = !want
+    }
+    cur.to_u32()
+}
+
+priv fn p417_detect_cw(bm: BitMatrix, ratios: [f32], min_c: u32, max_c: u32, ltr: bool, start_col: u32, row: u32, min_w: u32, max_w: u32) -> Option<P417Cw> {
+    let sc = p417_adjust_start(bm, min_c, max_c, ltr, start_col, row)
+    let mbc: [u32; 8] = [0u32; 8]
+    let col = sc.to_i32()
+    let mnum = 0u64
+    let inc = if ltr { 1i32 } else { -1i32 }
+    let prev = ltr
+    while (if ltr { col < max_c.to_i32() } else { col >= min_c.to_i32() }) && mnum < 8u64 {
+        if col < 0i32 || col >= bm.w.to_i32() { break }
+        if bm.get(col.to_u32(), row) == prev {
+            mbc[mnum] = mbc[mnum] + 1u32
+            col = col + inc
+        } else {
+            mnum = mnum + 1u64
+            prev = !prev
+        }
+    }
+    let at_end = col == (if ltr { max_c.to_i32() } else { min_c.to_i32() })
+    if !(mnum == 8u64 || (at_end && mnum == 7u64)) { return .None }
+    let width = 0u32
+    for i in 0u64..8u64 { width = width + mbc[i] }
+    let sx = sc
+    let ex = sc + width
+    if !ltr {
+        for i in 0u64..4u64 {
+            let tmp = mbc[i]
+            mbc[i] = mbc[7u64 - i]
+            mbc[7u64 - i] = tmp
+        }
+        if sc < width { return .None }
+        ex = sc
+        sx = sc - width
+    }
+    if !(min_w.to_i32() - P417_SKEW.to_i32() <= width.to_i32() && width <= max_w + P417_SKEW) { return .None }
+    let sym = p417_decoded_value(ratios, mbc)
+    let val = p417_codeword_for(sym)
+    if val < 0i32 { return .None }
+    .Some(P417Cw { start_x: sx, end_x: ex, bucket: p417_bucket(sym), value: val.to_u32(), row: -1i32 })
+}
+
+priv fn p417_read_indicator(bm: BitMatrix, ratios: [f32], min_y: u32, max_y: u32, start_x: u32, start_y: u32, left: bool, min_w: u32, max_w: u32) -> Vec<Option<P417Cw>> {
+    let n = (max_y - min_y + 1u32).to_u64()
+    let col: Vec<Option<P417Cw>> = Vec.with_capacity(n)
+    for _ in 0u64..n { col.push(.None) }
+    for pass in 0u32..2u32 {
+        let inc = if pass == 0u32 { 1i32 } else { -1i32 }
+        let sc = start_x
+        let r = start_y.to_i32()
+        while r >= min_y.to_i32() && r <= max_y.to_i32() {
+            if p417_detect_cw(bm, ratios, 0u32, bm.w, left, sc, r.to_u32(), min_w, max_w) is .Some(cw) {
+                col[(r.to_u32() - min_y).to_u64()] = .Some(cw)
+                sc = if left { cw.start_x } else { cw.end_x }
+            }
+            r = r + inc
+        }
+    }
+    col
+}
+
+priv fn p417_meta_of(mut col: Vec<Option<P417Cw>>, left: bool) -> Option<(u32, u32, u32, u32)> {
+    let cols_v = p417_vote_new()
+    let row_hi = p417_vote_new()
+    let row_lo = p417_vote_new()
+    let ec_v = p417_vote_new()
+    for i in 0u64..col.len() {
+        if col[i] is .Some(cw) {
+            let cwm = cw
+            p417_cw_set_row(mut cwm)
+            col[i] = .Some(cwm)
+            let riv = cwm.value % 30u32
+            let rn = cwm.row + (if left { 0i32 } else { 2i32 })
+            let rem = ((rn % 3i32) + 3i32) % 3i32
+            if rem == 0i32 { p417_vote_add(mut row_hi, riv * 3u32 + 1u32) }
+            else if rem == 1i32 { p417_vote_add(mut ec_v, riv / 3u32); p417_vote_add(mut row_lo, riv % 3u32) }
+            else { p417_vote_add(mut cols_v, riv + 1u32) }
+        }
+    }
+    let bc = p417_vote_best(cols_v)
+    let rh = p417_vote_best(row_hi)
+    let rl = p417_vote_best(row_lo)
+    let be = p417_vote_best(ec_v)
+    if bc.len() == 0u64 || rh.len() == 0u64 || rl.len() == 0u64 || be.len() == 0u64 { return .None }
+    let rows = rh[0u64] + rl[0u64]
+    if bc[0u64] < 1u32 || rows < P417_MIN_ROWS || rows > P417_MAX_ROWS { return .None }
+    .Some((bc[0u64], rows, be[0u64], rh[0u64]))
+}
+
+priv fn p417_decode_region(bm: BitMatrix, ratios: [f32], f929: Mod929, tl_x: u32, tl_y: u32, bl_x: u32, bl_y: u32, tr_x: u32, tr_y: u32, br_x: u32, br_y: u32, has_l: bool, has_r: bool) -> Option<Hit> {
+    let min_x = bm.w; let max_x = 0u32; let min_y = bm.h; let max_y = 0u32
+    if has_l {
+        if tl_x < min_x { min_x = tl_x }
+        if bl_x < min_x { min_x = bl_x }
+        if tl_y < min_y { min_y = tl_y }
+        if bl_y > max_y { max_y = bl_y }
+    }
+    if has_r {
+        if tr_x > max_x { max_x = tr_x }
+        if br_x > max_x { max_x = br_x }
+        if tr_y < min_y { min_y = tr_y }
+        if br_y > max_y { max_y = br_y }
+    }
+    if !has_l { min_x = 0u32 }
+    if !has_r { max_x = bm.w - 1u32 }
+    if max_y <= min_y || max_x <= min_x { return .None }
+
+    let min_w = 0u32
+    let max_w = 0u32
+    if has_l && has_r {
+        let span = if max_x > min_x { max_x - min_x } else { 0u32 }
+        min_w = 0u32
+        max_w = span
+    } else {
+        min_w = 0u32
+        max_w = bm.w
+    }
+
+    let left_col: Vec<Option<P417Cw>> = if has_l {
+        p417_read_indicator(bm, ratios, min_y, max_y, tl_x, tl_y, true, min_w, max_w)
+    } else { Vec.new() }
+    let right_col: Vec<Option<P417Cw>> = if has_r {
+        p417_read_indicator(bm, ratios, min_y, max_y, tr_x, tr_y, false, min_w, max_w)
+    } else { Vec.new() }
+
+    // Tighten min/max codeword widths from indicator columns.
+    let est_min = 999999u32
+    let est_max = 0u32
+    for i in 0u64..left_col.len() {
+        if left_col[i] is .Some(cw) {
+            let w = cw.end_x - cw.start_x
+            if w < est_min { est_min = w }
+            if w > est_max { est_max = w }
+        }
+    }
+    for i in 0u64..right_col.len() {
+        if right_col[i] is .Some(cw) {
+            let w = cw.end_x - cw.start_x
+            if w < est_min { est_min = w }
+            if w > est_max { est_max = w }
+        }
+    }
+    if est_max == 0u32 { return .None }
+    min_w = est_min
+    max_w = est_max
+
+    let left_meta: Option<(u32, u32, u32, u32)> = if has_l { p417_meta_of(mut left_col, true) } else { .None }
+    let right_meta: Option<(u32, u32, u32, u32)> = if has_r { p417_meta_of(mut right_col, false) } else { .None }
+    let (bc_cols, bc_rows, bc_ec, _) = match (left_meta, right_meta) {
+        (.Some(lm), .Some(rm)) => {
+            if lm.0 != rm.0 && lm.2 != rm.2 && lm.1 != rm.1 {
+                return .None
+            }
+            lm
+        }
+        (.Some(lm), .None) => lm
+        (.None, .Some(rm)) => rm
+        (.None, .None) => return .None
+    }
+    let total_cols = (bc_cols + 2u32).to_u64()
+    let n_rows_px = (max_y - min_y + 1u32).to_u64()
+    let grid: Vec<Vec<Option<P417Cw>>> = Vec.with_capacity(total_cols)
+    for c in 0u64..total_cols {
+        if c == 0u64 && has_l {
+            grid.push(move left_col)
+            left_col = Vec.new()
+        } else if c == total_cols - 1u64 && has_r {
+            grid.push(move right_col)
+            right_col = Vec.new()
+        } else {
+            let blank: Vec<Option<P417Cw>> = Vec.with_capacity(n_rows_px)
+            for _ in 0u64..n_rows_px { blank.push(.None) }
+            grid.push(move blank)
+        }
+    }
+
+    let ltr = has_l
+    for step in 1u64..(total_cols - 1u64) {
+        let c = if ltr { step } else { total_cols - 1u64 - step }
+        let prev_sc = -1i32
+        for ri in 0u64..n_rows_px {
+            let prev_c = if ltr { c - 1u64 } else { c + 1u64 }
+            let sc = -1i32
+            if grid[prev_c][ri] is .Some(pcw) {
+                sc = (if ltr { pcw.end_x } else { pcw.start_x }).to_i32()
+            } else if prev_sc >= 0i32 {
+                sc = prev_sc
+            } else {
+                sc = (if ltr { min_x } else { max_x }).to_i32()
+            }
+            if sc < 0i32 || sc > max_x.to_i32() { continue }
+            let y = min_y + ri.to_u32()
+            if p417_detect_cw(bm, ratios, min_x, max_x, ltr, sc.to_u32(), y, min_w, max_w) is .Some(cw) {
+                grid[c][ri] = .Some(cw)
+                prev_sc = sc
+                if cw.end_x - cw.start_x < min_w { min_w = cw.end_x - cw.start_x }
+                if cw.end_x - cw.start_x > max_w { max_w = cw.end_x - cw.start_x }
+            }
+        }
+    }
+
+    // Assign row numbers for data columns from row indicators on the same scanline.
+    let votes: Vec<P417Vote> = Vec.with_capacity(bc_rows.to_u64() * bc_cols.to_u64())
+    for _ in 0u64..(bc_rows.to_u64() * bc_cols.to_u64()) { votes.push(p417_vote_new()) }
+    for ri in 0u64..n_rows_px {
+        let rn = -1i32
+        if has_l {
+            if grid[0u64][ri] is .Some(lc) {
+                if lc.row >= 0i32 && lc.row < bc_rows.to_i32() { rn = lc.row }
+            }
+        }
+        if rn < 0i32 && has_r {
+            if grid[total_cols - 1u64][ri] is .Some(rc) {
+                if rc.row >= 0i32 && rc.row < bc_rows.to_i32() { rn = rc.row }
+            }
+        }
+        if rn < 0i32 { continue }
+        for dc in 0u64..bc_cols.to_u64() {
+            if grid[dc + 1u64][ri] is .Some(cw) {
+                let want_bucket = ((rn % 3i32) * 3i32).to_u32()
+                if cw.bucket == want_bucket {
+                    p417_vote_add(mut votes[rn.to_u64() * bc_cols.to_u64() + dc], cw.value)
+                }
+            }
+        }
+    }
+    let total_cells = bc_rows.to_u64() * bc_cols.to_u64()
+    if total_cells < 4u64 || total_cells > P417_MAX_CW.to_u64() { return .None }
+    let num_ec = 2u32 << bc_ec
+    if num_ec == 0u32 || num_ec >= total_cells.to_u32() || num_ec > 512u32 { return .None }
+    let calc_data = total_cells.to_u32() - num_ec
+    if calc_data < 1u32 || calc_data > P417_MAX_CW { return .None }
+    let codewords: Vec<u32> = Vec.with_capacity(total_cells)
+    let erasures = 0u64
+    for i in 0u64..total_cells {
+        let best = p417_vote_best(votes[i])
+        if best.len() == 0u64 {
+            if i != 0u64 { erasures = erasures + 1u64 }
+            codewords.push(if i == 0u64 { calc_data } else { 0u32 })
+        } else {
+            codewords.push(best[0u64])
+        }
+    }
+    // Match rxing `adjustCodewordCount` and `correctErrors` erasure bound (MAX_ERRORS = 3).
+    if codewords[0u64] != calc_data {
+        codewords[0u64] = calc_data
+    }
+    if erasures > (num_ec / 2u32 + 3u32).to_u64() { return .None }
+    if !p417_rs_decode(f929, mut codewords, num_ec) { return .None }
+    if codewords[0u64] > total_cells.to_u32() { return .None }
+    if codewords[0u64] == 0u32 {
+        codewords[0u64] = calc_data
+    }
+    let txt = p417_parse_codewords(codewords.view_of())?
+    let pts: Vec<Spot> = Vec.new()
+    pts.push(Spot { x: min_x.to_f32(), y: min_y.to_f32() })
+    pts.push(Spot { x: max_x.to_f32(), y: min_y.to_f32() })
+    pts.push(Spot { x: max_x.to_f32(), y: max_y.to_f32() })
+    pts.push(Spot { x: min_x.to_f32(), y: max_y.to_f32() })
+    .Some(Hit { text: move txt, format: FMT_PDF417, points: move pts })
+}
+
+priv fn p417_rotate(bm: BitMatrix, deg: u32) -> BitMatrix {
+    if deg == 0u32 { return bm.clone() }
+    let w = bm.w
+    let h = bm.h
+    if deg == 180u32 {
+        let out = bit_matrix_new(w, h)
+        for y in 0u32..h {
+            for x in 0u32..w {
+                if bm.get(x, y) { out.set(w - 1u32 - x, h - 1u32 - y, true) }
+            }
+        }
+        return out
+    }
+    if deg == 90u32 {
+        let out = bit_matrix_new(h, w)
+        for y in 0u32..h {
+            for x in 0u32..w {
+                if bm.get(x, y) { out.set(h - 1u32 - y, x, true) }
+            }
+        }
+        return out
+    }
+    let out = bit_matrix_new(h, w)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if bm.get(x, y) { out.set(y, w - 1u32 - x, true) }
+        }
+    }
+    out
+}
+
+priv fn p417_detect_oriented(bm: BitMatrix, ratios: [f32], f929: Mod929) -> Option<Hit> {
+    let start_pat: [u32; 8] = [8u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 3u32]
+    let stop_pat: [u32; 9] = [7u32, 1u32, 1u32, 3u32, 1u32, 1u32, 1u32, 2u32, 1u32]
+    let (s_ok, _, st1, sy0, _, sb1, sy1) = p417_find_rows(bm, 0u32, 0u32, start_pat[0u64..8u64])?
+    if !s_ok { return .None }
+    let (e_ok, et0, _, ey0, eb0, _, ey1) = p417_find_rows(bm, sy0, st1, stop_pat[0u64..9u64])?
+    p417_decode_region(bm, ratios, f929, st1, sy0, sb1, sy1, et0, ey0, eb0, ey1, s_ok, e_ok)
+}
+
+priv fn p417_unrotate_hit(mut hit: Hit, w: u32, h: u32, deg: u32) {
+    if deg == 0u32 { return }
+    let wf = (w - 1u32).to_f32()
+    let hf = (h - 1u32).to_f32()
+    for p in mut hit.points {
+        let rx = p.x
+        let ry = p.y
+        if deg == 180u32 {
+            p = Spot { x: wf - rx, y: hf - ry }
+        } else if deg == 90u32 {
+            p = Spot { x: ry, y: hf - rx }
+        } else {
+            p = Spot { x: wf - ry, y: rx }
+        }
+    }
+}
+
+/// First PDF417 symbol in `bm`.
+fn first_pdf417(bm: BitMatrix) -> Option<Hit> {
+    if bm.w < 40u32 || bm.h < 10u32 { return .None }
+    let ratios = p417_build_ratios()
+    let rv = ratios.view_of()
+    let f929 = mod929_new()
+    if p417_detect_oriented(bm, rv, f929) is .Some(hit) {
+        return .Some(move hit)
+    }
+    let rots: [u32; 3] = [180u32, 270u32, 90u32]
+    for i in 0u64..3u64 {
+        let deg = rots[i]
+        let mat = p417_rotate(bm, deg)
+        if p417_detect_oriented(mat, rv, f929) is .Some(hit) {
+            p417_unrotate_hit(mut hit, bm.w, bm.h, deg)
+            return .Some(move hit)
+        }
+    }
+    .None
+}

@@ -1,0 +1,358 @@
+/// Data Matrix ECC 200 detector (zxing-cpp L-finder and timing-edge tracer). Ported from
+/// rxing 0.9.4 `datamatrix/detector/zxing_cpp_detector/cpp_new_detector.rs` and
+/// `common/cpp_essentials/edge_tracer.rs` (Apache-2.0, see `../NOTICE`).
+namespace qr_code.qr
+
+priv const STEP_FOUND: u32 = 0u32
+priv const STEP_OPEN_END: u32 = 1u32
+priv const STEP_CLOSED_END: u32 = 2u32
+
+priv const DM_MAX_TRACE_ITERS: u32 = 2000u32
+
+priv fn dm_trace_step(
+    bm: BitMatrix,
+    mut c: Cursor,
+    mut hist: Vec<u8>,
+    use_hist: bool,
+    d_edge: Pt,
+    max_step: i32,
+    good_dir: bool,
+) -> u32 {
+    let de = pt_main_dir(d_edge)
+    let max_breadth = if max_step == 1i32 { 2i32 } else if good_dir { 1i32 } else { 3i32 }
+    let w = bm.w
+    for breadth in 1i32..=max_breadth {
+        for step in 1i32..=max_step {
+            let max_i = 2i32 * (step / 4i32 + 1i32) * breadth
+            for i in 0i32..=max_i {
+                let off = if (i & 1i32) != 0i32 { (i + 1i32) / 2i32 } else { -i / 2i32 }
+                let pe = pt_add(pt_add(c.p, pt_scale(c.d, step.to_f64())), pt_scale(de, off.to_f64()))
+                if bm_test_at(bm, pt_add(pe, de)) != VAL_BLACK { continue }
+                let lim = if max_step > 3i32 { max_step } else { 3i32 }
+                for _ in 0i32..lim {
+                    if bm_test_at(bm, pe) == VAL_WHITE {
+                        let np = pt_centered(pe)
+                        if pt_eq_px(c.p, np) { return STEP_CLOSED_END }
+                        c.p = np
+                        if use_hist && max_step == 1i32 {
+                            let idx = c.p.y.to_u32().to_u64() * w.to_u64() + c.p.x.to_u32().to_u64()
+                            if idx < hist.len() {
+                                if hist[idx] == c.state { return STEP_CLOSED_END }
+                                hist[idx] = c.state
+                            }
+                        }
+                        return STEP_FOUND
+                    }
+                    pe = pt_sub(pe, de)
+                    if bm_test_at(bm, pt_sub(pe, c.d)) == VAL_BLACK {
+                        pe = pt_sub(pe, c.d)
+                    }
+                    if !pt_is_in(bm, pe) { break }
+                }
+                return STEP_CLOSED_END
+            }
+        }
+    }
+    STEP_OPEN_END
+}
+
+priv fn dm_trace_line(
+    bm: BitMatrix,
+    mut c: Cursor,
+    mut hist: Vec<u8>,
+    use_hist: bool,
+    d_edge: Pt,
+    mut line: RegLine,
+) -> bool {
+    reg_set_inward(mut line, d_edge)
+    let iters = 0u32
+    loop {
+        iters = iters + 1u32
+        if iters > DM_MAX_TRACE_ITERS { return false }
+        if !reg_add(mut line, c.p) { return false }
+        let plen = line.points.len()
+        if plen % 50u64 == 10u64 {
+            if !reg_eval_max(mut line, -1.0, false) { return false }
+            let proj = reg_project(line, c.p)
+            let origin = pt_add(pt_sub(c.p, proj), line.points[0u64])
+            if !cur_update_dir(mut c, origin) { return false }
+        }
+        let res = dm_trace_step(bm, mut c, mut hist, use_hist, d_edge, 1i32, line.valid)
+        if res != STEP_FOUND {
+            return res == STEP_OPEN_END && line.points.len() > 1u64
+        }
+    }
+    false
+}
+
+priv fn dm_trace_corner(
+    bm: BitMatrix,
+    mut c: Cursor,
+    mut hist: Vec<u8>,
+    use_hist: bool,
+    dir: Pt,
+) -> Option<Pt> {
+    let _ = cur_step(mut c, bm, 1.0)
+    let corner = c.p
+    let old_d = c.d
+    c.d = dir
+    let _ = dm_trace_step(bm, mut c, mut hist, use_hist, pt_scale(old_d, -1.0), 2i32, false)
+    if pt_is_in(bm, corner) && pt_is_in(bm, c.p) { .Some(corner) } else { .None }
+}
+
+priv fn dm_trace_gaps(
+    bm: BitMatrix,
+    mut c: Cursor,
+    mut hist: Vec<u8>,
+    use_hist: bool,
+    d_edge: Pt,
+    mut line: RegLine,
+    max_step_in: i32,
+    mut finish_line: RegLine,
+    has_finish: bool,
+) -> bool {
+    let max_step = if max_step_in < 1i32 { 1i32 } else { max_step_in }
+    let max_per_gap = max_step
+    let steps = 0i32
+    reg_set_inward(mut line, d_edge)
+    let gaps = 0i32
+    let last_p = Pt { x: -1.0, y: -1.0 }
+    loop {
+        steps = steps + 1i32
+        let limit = (if gaps == 0i32 { 2i32 } else { gaps + 1i32 }) * max_per_gap
+        if (c.p.x == last_p.x && c.p.y == last_p.y) || steps > limit || steps > 2000i32 {
+            return false
+        }
+        last_p = c.p
+        let plen = line.points.len()
+        if plen > 0u64 && c.p.x == line.points[plen - 1u64].x && c.p.y == line.points[plen - 1u64].y {
+            return false
+        }
+        if line.valid && reg_signed_dist(line, c.p) < -5.0 {
+            if !reg_eval_max(mut line, -1.0, false) || reg_signed_dist(line, c.p) < -5.0 { return false }
+        }
+        if line.valid && reg_signed_dist(line, c.p) > 3.0 {
+            if abs_f64(pt_dot(pt_norm(c.d), reg_normal(line))) > 0.7 { return false }
+            if !reg_eval_max(mut line, 1.5, false) { return false }
+            let np = reg_project(line, c.p)
+            let last_proj = reg_project(line, line.points[line.points.len() - 1u64])
+            let guard = 0u32
+            while dist_pts(np, last_proj) < 1.0 {
+                guard = guard + 1u32
+                if guard > 32u32 { return false }
+                np = pt_add(np, c.d)
+            }
+            c.p = pt_centered(np)
+        } else {
+            let step_len = if plen == 0u64 {
+                0.0
+            } else {
+                pt_dot(pt_main_dir(c.d), pt_sub(c.p, line.points[plen - 1u64]))
+            }
+            if !reg_add(mut line, c.p) { return false }
+            if step_len > 1.0 {
+                gaps = gaps + 1i32
+                if gaps >= 2i32 || line.points.len() > 5u64 {
+                    if !reg_eval_max(mut line, 1.5, false) { return false }
+                    let proj = reg_project(line, c.p)
+                    let origin = pt_add(pt_sub(c.p, proj), line.points[0u64])
+                    if !cur_update_dir(mut c, origin) { return false }
+                    if !has_finish && gaps == 4i32 {
+                        let _ = (try line.points.pop()).ok()
+                        return true
+                    }
+                }
+            } else if gaps == 0i32 && line.points.len().to_i32() >= 2i32 * max_step {
+                return false
+            }
+        }
+        if has_finish && finish_line.valid {
+            let sd = reg_signed_dist(finish_line, c.p).to_i32()
+            if sd < max_step { max_step = sd }
+        }
+        if max_step < 1i32 {
+            return has_finish && finish_line.valid && reg_signed_dist(finish_line, c.p).to_i32() <= 1i32
+        }
+        let res = dm_trace_step(bm, mut c, mut hist, use_hist, d_edge, max_step, line.valid)
+        if res != STEP_FOUND {
+            return res == STEP_OPEN_END
+                && has_finish
+                && finish_line.valid
+                && reg_signed_dist(finish_line, c.p).to_i32() <= max_step + 1i32
+        }
+    }
+    false
+}
+
+priv fn dm_moved_towards(a: Pt, b1: Pt, b2: Pt, d: f64) -> Pt {
+    let v = pt_norm(pt_add(pt_norm(pt_sub(b1, a)), pt_norm(pt_sub(b2, a))))
+    pt_add(a, pt_scale(v, d))
+}
+
+priv fn dm_scan_from(bm: BitMatrix, mut start: Cursor, mut hist: Vec<u8>, use_hist: bool) -> Option<Hit> {
+    let steps = 0u32
+    let max_steps = (bm.w + bm.h) * 2u32
+    while cur_step(mut start, bm, 1.0) {
+        steps = steps + 1u32
+        if steps > max_steps { return .None }
+        if cur_edge_at(start, bm, cur_back(start)) != VAL_WHITE { continue }
+
+        let line_l = reg_line_new()
+        let line_b = reg_line_new()
+        let line_r = reg_line_new()
+        let line_t = reg_line_new()
+
+        let t = start
+        cur_turn_right(mut t)
+        t.state = 1u8
+        if !dm_trace_line(bm, mut t, mut hist, use_hist, cur_right(t), mut line_l) { continue }
+        let tl = match dm_trace_corner(bm, mut t, mut hist, use_hist, cur_right(t)) {
+            .Some(p) => p
+            .None => continue
+        }
+        reg_reverse(mut line_l)
+        let tl_tracer = t
+
+        t = start
+        t.state = 1u8
+        cur_set_dir(mut t, cur_right(tl_tracer))
+        if !dm_trace_line(bm, mut t, mut hist, use_hist, cur_left(t), mut line_l) { continue }
+        if !line_l.valid { let _ = cur_update_dir(mut t, tl) }
+        let up = cur_back(t)
+        let bl = match dm_trace_corner(bm, mut t, mut hist, use_hist, cur_left(t)) {
+            .Some(p) => p
+            .None => continue
+        }
+
+        t.state = 2u8
+        if !dm_trace_line(bm, mut t, mut hist, use_hist, cur_left(t), mut line_b) { continue }
+        if !line_b.valid { let _ = cur_update_dir(mut t, bl) }
+        let right = t.d
+        let br = match dm_trace_corner(bm, mut t, mut hist, use_hist, cur_left(t)) {
+            .Some(p) => p
+            .None => continue
+        }
+
+        let len_l = dist_pts(tl, bl) - 1.0
+        let len_b = dist_pts(bl, br) - 1.0
+        if !(len_l >= 8.0 && len_b >= 10.0 && len_b >= len_l / 4.0 && len_b <= len_l * 18.0) { continue }
+
+        let max_step = (len_b / 5.0 + 1.0).to_i32()
+        cur_set_dir(mut tl_tracer, right)
+        let dummy = reg_line_new()
+        if !dm_trace_gaps(bm, mut tl_tracer, mut hist, use_hist, cur_right(tl_tracer), mut line_t, max_step, mut dummy, false) {
+            continue
+        }
+
+        let a = reg_length(line_t).to_i32() / 3i32
+        let b = (len_l / 5.0).to_i32()
+        let ms2 = (if a < b { a } else { b }) * 2i32
+        if ms2 < 1i32 { continue }
+
+        cur_set_dir(mut t, up)
+        t.state = 3u8
+        if !dm_trace_gaps(bm, mut t, mut hist, use_hist, cur_left(t), mut line_r, ms2, mut line_t, true) {
+            continue
+        }
+        let tr = match dm_trace_corner(bm, mut t, mut hist, use_hist, cur_left(t)) {
+            .Some(p) => p
+            .None => continue
+        }
+        let len_t = dist_pts(tl, tr) - 1.0
+        let len_r = dist_pts(tr, br) - 1.0
+        if !(abs_f64(len_t - len_b) / len_b < 0.5 && abs_f64(len_r - len_l) / len_l < 0.5 && line_t.points.len() >= 5u64 && line_r.points.len() >= 5u64) {
+            continue
+        }
+        if !dm_trace_gaps(bm, mut tl_tracer, mut hist, use_hist, cur_right(tl_tracer), mut line_t, ms2, mut line_r, true) {
+            continue
+        }
+
+        let _ = reg_eval_max(mut line_l, 1.0, false)
+        let _ = reg_eval_max(mut line_b, 1.0, false)
+        let _ = reg_eval_max(mut line_t, 1.0, false)
+        let _ = reg_eval_max(mut line_r, 1.0, false)
+
+        let p_bl = match reg_intersect(line_b, line_l) { .Some(p) => p, .None => continue }
+        let p_tl = match reg_intersect(line_t, line_l) { .Some(p) => p, .None => continue }
+        let p_tr = match reg_intersect(line_t, line_r) { .Some(p) => p, .None => continue }
+        let p_br = match reg_intersect(line_b, line_r) { .Some(p) => p, .None => continue }
+
+        let d_t = match reg_modules(mut line_t, p_tl, p_tr) { .Some(v) => v, .None => continue }
+        let d_r = match reg_modules(mut line_r, p_br, p_tr) { .Some(v) => v, .None => continue }
+        let dim_t = (d_t + 0.5).to_i32()
+        let frac_t = abs_f64(d_t - dim_t.to_f64())
+        let dim_r = (d_r + 0.5).to_i32()
+        let frac_r = abs_f64(d_r - dim_r.to_f64())
+        if dim_t - dim_r < 5i32 && dim_r - dim_t < 5i32 {
+            dim_r = if frac_r < frac_t { dim_r } else { dim_t }
+            dim_t = dim_r
+        }
+        dim_t = dim_t * 2i32
+        dim_r = dim_r * 2i32
+        if !(dim_t >= 10i32 && dim_t <= 144i32 && dim_r >= 8i32 && dim_r <= 144i32) { continue }
+
+        let s0 = dm_moved_towards(p_tl, p_tr, p_bl, 0.5)
+        let s1 = dm_moved_towards(p_tr, p_br, p_tl, 0.3)
+        let s2 = dm_moved_towards(p_br, p_bl, p_tr, 0.5)
+        let s3 = dm_moved_towards(p_bl, p_tl, p_br, 0.5)
+        let sampled = sample_quad_grid(
+            bm, dim_t.to_u32(), dim_r.to_u32(),
+            Pt { x: 0.0, y: 0.0 },
+            Pt { x: dim_t.to_f64(), y: 0.0 },
+            Pt { x: dim_t.to_f64(), y: dim_r.to_f64() },
+            Pt { x: 0.0, y: dim_r.to_f64() },
+            s0, s1, s2, s3,
+        )
+        if dm_decode(sampled) is .Some(txt) {
+            let pts: Vec<Spot> = Vec.new()
+            pts.push(Spot { x: s0.x.to_f32(), y: s0.y.to_f32() })
+            pts.push(Spot { x: s1.x.to_f32(), y: s1.y.to_f32() })
+            pts.push(Spot { x: s2.x.to_f32(), y: s2.y.to_f32() })
+            pts.push(Spot { x: s3.x.to_f32(), y: s3.y.to_f32() })
+            return .Some(Hit { text: move txt, format: FMT_DATA_MATRIX, points: move pts })
+        }
+    }
+    .None
+}
+
+/// First Data Matrix ECC 200 symbol in `bm`.
+fn first_datamatrix(bm: BitMatrix) -> Option<Hit> {
+    if bm.w < 16u32 || bm.h < 16u32 { return .None }
+    let min_sym = 16i32
+    let hist_len = bm.w.to_u64() * bm.h.to_u64()
+    let use_hist = hist_len <= MAX_SCAN_PIXELS
+    let hist: Vec<u8> = if use_hist { Vec.with_capacity_u8(hist_len) } else { Vec.new() }
+    if use_hist {
+        for _ in 0u64..hist_len { hist.push(0u8) }
+    }
+    let dirs: [Pt; 4] = [
+        Pt { x: -1.0, y: 0.0 },
+        Pt { x: 1.0, y: 0.0 },
+        Pt { x: 0.0, y: -1.0 },
+        Pt { x: 0.0, y: 1.0 },
+    ]
+    let cx = (bm.w / 2u32).to_f64()
+    let cy = (bm.h / 2u32).to_f64()
+    let max_dim = (if bm.w > bm.h { bm.w } else { bm.h }).to_i32()
+    for di in 0u64..4u64 {
+        let dir = dirs[di]
+        if use_hist {
+            for k in 0u64..hist_len { hist[k] = 0u8 }
+        }
+        let sx = cx - cx * dir.x + 8.0 * dir.x + 0.5
+        let sy = cy - cy * dir.y + 8.0 * dir.y + 0.5
+        let i = 1i32
+        while i <= max_dim {
+            let t = cursor_new(Pt { x: sx, y: sy }, dir)
+            let sign = if (i & 1i32) != 0i32 { -1.0 } else { 1.0 }
+            let shift = ((i / 2i32) * min_sym).to_f64() * sign
+            t.p = pt_add(t.p, pt_scale(cur_right(t), shift))
+            if !pt_is_in(bm, t.p) { break }
+            if dm_scan_from(bm, mut t, mut hist, use_hist) is .Some(hit) {
+                return .Some(move hit)
+            }
+            i = i + 1i32
+        }
+    }
+    .None
+}
