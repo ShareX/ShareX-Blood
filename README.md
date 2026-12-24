@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/ShareX_Logo.png" alt="ShareX Blood" width="128" />
+</p>
+
 # ShareX Blood
 
 **More experimental than Canary.**
@@ -11,16 +15,91 @@ test, replace and ship independently.
 Stable is for everyone. Canary is the bleeding edge. Blood is what happens when
 we take that literally.
 
+## Tools
+
+Every tool launches by itself with its own native Blood Sheet window (Obsidian
+dark and Parchment light themes) with no ShareX running, and also speaks a
+versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
+
+| Tool | Binary | Contract | Highlights |
+| --- | --- | --- | --- |
+| [Folder Indexer](#folder-indexer) | [`binaries/folder-indexer`](binaries/folder-indexer) | [`contracts/folder-indexer.md`](contracts/folder-indexer.md) | Folder walk to HTML, text, XML or JSON with live HTML preview |
+| [Hash Checker](#hash-checker) | [`binaries/hash-checker`](binaries/hash-checker) | [`contracts/hash-checker.md`](contracts/hash-checker.md) | CRC-32, MD5, SHA-1, SHA-256, SHA-384 and SHA-512 for files and text |
+| [QR Code](#qr-code) | [`binaries/qr-code`](binaries/qr-code) | [`contracts/qr-code.md`](contracts/qr-code.md) | Pure-Blood QR encoder and image decoder with live preview |
+| [Metadata](#metadata) | [`binaries/metadata`](binaries/metadata) | [`contracts/metadata.md`](contracts/metadata.md) | Inspect, search and safely strip EXIF, XMP, IPTC and ICC tags |
+| [Monitor Test](#monitor-test) | [`binaries/monitor-test`](binaries/monitor-test) | [`contracts/monitor-test.md`](contracts/monitor-test.md) | Five display calibration patterns plus multi-monitor Display Diagnostics |
+| [Network Monitor](#network-monitor) | [`binaries/network-monitor`](binaries/network-monitor) | [`contracts/network-monitor.md`](contracts/network-monitor.md) | Live ICMP latency chart, availability stats and disconnect log |
+| [History](#history) | [`binaries/history`](binaries/history) | [`contracts/history.md`](contracts/history.md) | SQLite capture history browser, image grid and activity stats |
+
+### Folder Indexer
+
+Walks a folder tree and outputs HTML (with built-in Blood Sheet or classic
+ShareX CSS), plain text, XML or JSON indexes matching ShareX Canary byte for
+byte. Includes a three-pane interactive window with live tree browsing and
+native HTML preview.
+
+![Folder Indexer in Dark theme showing folder tree and live Blood Sheet HTML preview](docs/assets/screenshots/folder-indexer.png)
+
+### Hash Checker
+
+Computes and compares CRC-32, MD5, SHA-1, SHA-256, SHA-384 and SHA-512 digests
+for single files, two-file comparisons or text, with live progress and instant
+target-hash verification.
+
+![Hash Checker in Light theme showing a computed SHA-256 digest](docs/assets/screenshots/hash-checker.png)
+
+### QR Code
+
+Encodes URLs and UTF-8 text into crisp PNG QR codes and decodes QR codes from
+image files, with live version/mask readout and configurable output size.
+
+![QR Code in Light theme previewing an encoded ShareX URL](docs/assets/screenshots/qr-code.png)
+
+### Metadata
+
+Reads and filters EXIF, XMP, IPTC, ICC and container metadata from images, with
+one-click copy and safe metadata stripping.
+
+![Metadata in Dark theme inspecting EXIF tags from a JPEG file](docs/assets/screenshots/metadata.png)
+
+### Monitor Test
+
+Provides five fullscreen calibration modes (Grayscale, RGB, Gradient, Pattern
+and Motion) alongside a Display Diagnostics view that maps attached monitors,
+primary screen bounds, scaling and reserved taskbar areas.
+
+![Monitor Test in Dark theme displaying the horizontal line pattern mode](docs/assets/screenshots/monitor-test.png)
+
+![Monitor Test Display Diagnostics on Windows ARM64 showing dual-monitor layout and display report](docs/assets/screenshots/monitor-test-diagnostics.png)
+
+### Network Monitor
+
+Continuously probes connectivity over ICMP with preset targets (Automatic,
+Cloudflare, Google DNS, Quad9), configurable check intervals, a live latency
+history chart and a timestamped connection event log.
+
+![Network Monitor in Light theme showing live latency chart, availability and connection events](docs/assets/screenshots/network-monitor.png)
+
+### History
+
+Browses ShareX's SQLite `History.db` directly with instant search, filters,
+multi-select, inline image and text previews, an Image History thumbnail grid,
+and a Stats view with activity heatmaps and PNG export.
+
+![History in Dark theme showing capture list and inline image preview](docs/assets/screenshots/history.png)
+
+![History Stats in Dark theme showing 26-week activity heatmap, time-of-day chart and top destinations](docs/assets/screenshots/history-stats.png)
+
 ## The goal
 
 Rewrite ShareX in individual binaries, easiest and most self-contained first,
 until the whole application is Blood:
 
 1. **Indexer** first: the folder indexer. Pure folder walk in, HTML, text, XML
-   or JSON index out. No GUI, no network, deterministic output we can
-   golden-test byte for byte against ShareX Canary.
-2. Then the other tools, one binary each: hash checker, QR, image effects,
-   OCR, and onward.
+   or JSON index out, golden-tested byte for byte against ShareX Canary, plus
+   its own Blood Sheet window.
+2. Then the other tools, one binary each: hash checker, QR, metadata, monitor
+   test, network monitor, history, image tools, OCR, and onward.
 3. Each binary gets its own visible-action user interface in Blood's `ui`
    library. No hidden right-click menus: overflow buttons, selection
    toolbars, command palette, keyboard first.
@@ -53,9 +132,10 @@ with no big-bang rewrite and no flag day.
 
 ```
 binaries/    one standalone Blood binary per ShareX tool
+pkg/         shared Blood libraries (blood_sheet, collation, history)
 contracts/   versioned stdin/stdout contract per binary
 fixtures/    golden input/output captured from ShareX Canary
-docs/        guides, such as checking a port against the original (porting.md)
+docs/        guides (theme.md, porting.md, releases.md) and assets/screenshots
 ```
 
 ## Licence
