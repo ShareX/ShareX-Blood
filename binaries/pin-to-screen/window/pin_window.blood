@@ -1,0 +1,1041 @@
+/// The floating pin window: always-on-top Wayland layer surface (or normal window when
+/// `TopMost` is false or on compositors without layer shell), dragging within and across displays,
+/// zoom/opacity via wheel and keys, double-click minimize, middle-click reset, right-click close,
+/// click-through shadow margin, live hover toolbar readable on light and dark images, and live Options.
+namespace pin_to_screen.window
+
+priv const DOUBLE_CLICK_NS: u64 = 400_000_000u64
+priv const DOUBLE_CLICK_DIST: f32 = 6.0
+
+@derive(Copy, Eq)
+pub enum PinMsg {
+    Zoom { delta: i32 },
+    Opacity { delta: i32 },
+    Reset,
+    ToggleMinimize,
+    Copy,
+    OpenOptions,
+    Close,
+    Move { dx: i32, dy: i32 },
+}
+
+priv struct PinState {
+    orig: pin_to_screen.core.LoadedImage = pin_to_screen.core.LoadedImage {},
+    opts: pin_to_screen.core.PinToScreenOptions = pin_to_screen.core.PinToScreenOptions {},
+    /// What a save compares with: the options as they were at the last save that worked.
+    saved_opts: pin_to_screen.core.PinToScreenOptions = pin_to_screen.core.PinToScreenOptions {},
+    see_through: bool = false,
+    scale_pct: i32 = 100i32,
+    opacity_pct: i32 = 100i32,
+    minimized: bool = false,
+    hovered: bool = false,
+    /// The scene redraws only for its own input, so every other change of what is shown sets this.
+    redraw: bool = true,
+    x: i32 = 0i32,
+    y: i32 = 0i32,
+    win_w: i32 = 100i32,
+    win_h: i32 = 100i32,
+    /// Transparent room around the pin window that only an outside strip uses.
+    room_x: i32 = 0i32,
+    room_y: i32 = 0i32,
+    /// The outside strip as it is shown now, in pin window points.
+    strip: Option<pin_to_screen.core.RectI> = .None,
+    img_w_pt: i32 = 100i32,
+    img_h_pt: i32 = 100i32,
+    display_index: u32 = 0u32,
+    display_scale: f32 = 1.0,
+    displays: Vec<pin_to_screen.core.DisplayRect> = Vec.new(),
+    dragging: bool = false,
+    /// The window system moves the pin with the pointer, so its place is read back, not counted.
+    following: bool = false,
+    drag_start_x: f32 = 0.0,
+    drag_start_y: f32 = 0.0,
+    last_click_ns: u64 = 0u64,
+    last_click_x: f32 = 0.0,
+    last_click_y: f32 = 0.0,
+    tex: ui.ImageId = ui.ImageId.none(),
+    tex_w: u64 = 0u64,
+    tex_h: u64 = 0u64,
+    tex_hq: bool = true,
+    tex_dirty: bool = true,
+    need_reopen: bool = false,
+    need_resize: bool = false,
+    need_input_region: bool = true,
+    close_requested: bool = false,
+    layer_shell: bool = false,
+    /// Set by the first click: until then the pin never takes the keyboard.
+    takes_keys: bool = false,
+    status_toast: str = "",
+    toast_until_ns: u64 = 0u64,
+    state_broken: Option<str> = .None,
+    options_theme: blood_sheet.ThemeMode = .Dark,
+    want_options: bool = false,
+    /// While its Options window is open the pin stays under normal windows, so it cannot cover it.
+    behind: bool = false,
+}
+
+/// Longest wait for input when nothing on the pin moves; input itself ends the wait at once.
+priv const IDLE_WAIT_MS: u64 = 1000u64
+/// How often a pin looks whether its Options window has closed.
+priv const OPTIONS_WAIT_MS: u64 = 100u64
+priv const FRAME_WAIT_MS: u64 = 16u64
+
+/// How long the pin may sleep: a frame while something moves, else until its message ends.
+pub fn wait_ms(moving: bool, now_ns: u64, toast_until_ns: u64) -> u64 {
+    if moving { return FRAME_WAIT_MS }
+    if now_ns >= toast_until_ns { return IDLE_WAIT_MS }
+    std.num.min<u64>(IDLE_WAIT_MS, (toast_until_ns - now_ns) / 1_000_000u64 + 1u64)
+}
+
+priv fn read_displays(win: ui.Window) -> Vec<pin_to_screen.core.DisplayRect> needs { ui.WindowHost } {
+    let h = win.host_handle()
+    if h == 0u64 { return Vec.new() }
+    let empty: Vec<ui.DisplayMetrics> = []
+    let count = ui.WindowHost.displays(h, mut empty.slice_mut(0u64, 0u64))
+    if count == 0u64 { return Vec.new() }
+    let raw: Vec<ui.DisplayMetrics> = Vec.with_capacity(count)
+    for _ in 0..count { raw.push(ui.DisplayMetrics.zero()) }
+    let got = ui.WindowHost.displays(h, mut raw.slice_mut(0u64, count))
+    let out: Vec<pin_to_screen.core.DisplayRect> = Vec.with_capacity(got)
+    for i in 0..got {
+        let m = raw[i]
+        let fr = m.frame_rect()
+        out.push(pin_to_screen.core.DisplayRect {
+            index: i.to_u32(),
+            x: fr.x,
+            y: fr.y,
+            w: fr.w,
+            h: fr.h,
+            scale: if m.scale > 0.0 { m.scale } else { 1.0 },
+        })
+    }
+    out
+}
+
+priv fn current_display(st: PinState) -> pin_to_screen.core.DisplayRect {
+    for i in 0..st.displays.len() {
+        if st.displays[i].index == st.display_index { return st.displays[i] }
+    }
+    if !st.displays.is_empty() { return st.displays[0u64] }
+    pin_to_screen.core.DisplayRect { index: 0u32, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale: 1.0 }
+}
+
+priv fn compute_sizes(mut st: PinState) {
+    let (iw, ih) = pin_to_screen.core.displayed_size_pt(st.orig.w, st.orig.h, st.scale_pct, st.minimized, st.opts, st.display_scale)
+    let inset = pin_to_screen.core.inset_pt(st.opts)
+    st.img_w_pt = iw
+    st.img_h_pt = ih
+    st.win_w = iw + inset * 2i32
+    st.win_h = ih + inset * 2i32
+    let (rx, ry) = if st.opts.top_most { pin_to_screen.core.strip_room(st.win_w, st.win_h) } else { (0i32, 0i32) }
+    st.room_x = rx
+    st.room_y = ry
+}
+
+priv fn surface_w(st: PinState) -> i32 { std.num.max<i32>(10i32, st.win_w + st.room_x * 2i32) }
+priv fn surface_h(st: PinState) -> i32 { std.num.max<i32>(10i32, st.win_h + st.room_y * 2i32) }
+
+priv fn place(st: PinState, mut win: ui.Window) needs { ui.WindowHost } {
+    let _ = win.set_panel_origin((st.x - st.room_x).to_f32(), (st.y - st.room_y).to_f32())
+}
+
+/// Shows, moves or hides the outside strip to match the pointer and the place of the pin.
+priv fn sync_strip(mut st: PinState) {
+    let next: Option<pin_to_screen.core.RectI> = .None
+    if st.room_y > 0i32 && st.hovered {
+        let d = current_display(st)
+        let frame = pin_to_screen.core.frame_hit_rect(st.opts, st.img_w_pt, st.img_h_pt)
+        next = .Some(pin_to_screen.core.outside_strip(frame, st.x, st.y, d.w.to_i32(), d.h.to_i32()))
+    }
+    if next != st.strip {
+        st.strip = next
+        st.need_input_region = true
+        st.redraw = true
+    }
+}
+
+/// `px` and `py` are relative to the pin window. The strip counts while it is shown.
+priv fn is_inside(st: PinState, px: f32, py: f32) -> bool {
+    if st.strip is .Some(r) && r.contains(px, py) { return true }
+    px >= 0.0 && py >= 0.0 && px <= st.win_w.to_f32() && py <= st.win_h.to_f32()
+}
+
+/// When the pin's middle is on another display, moves it there; its window must then open again.
+priv fn change_display(mut st: PinState) -> bool {
+    if st.displays.len() < 2u64 { return false }
+    let cur_d = current_display(st)
+    let cx = cur_d.x + st.x.to_f32() + st.win_w.to_f32() / 2.0
+    let cy = cur_d.y + st.y.to_f32() + st.win_h.to_f32() / 2.0
+    let .Some(target) = pin_to_screen.core.find_display_at(st.displays.view_of(), cx, cy) else { return false }
+    if target.index == st.display_index { return false }
+    let (tx, ty) = pin_to_screen.core.translate_between_displays(st.x, st.y, cur_d, target)
+    st.display_index = target.index
+    st.display_scale = target.scale
+    st.x = tx
+    st.y = ty
+    st.need_reopen = true
+    // The release goes to the closed window, so the drag ends here.
+    st.dragging = false
+    st.following = false
+    true
+}
+
+/// Reads where the window system has moved the pin; true when it must open on another display.
+priv fn follow(mut st: PinState, win: ui.Window) -> bool needs { ui.WindowHost } {
+    if win.panel_origin() is .Some((ox, oy)) {
+        let nx = std.f32.round(ox).to_i32() + st.room_x
+        let ny = std.f32.round(oy).to_i32() + st.room_y
+        if st.hovered && (nx != st.x || ny != st.y) { st.redraw = true }
+        st.x = nx
+        st.y = ny
+    }
+    change_display(mut st)
+}
+
+priv fn open_pin_surface(st: PinState) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let w = surface_w(st).to_f32()
+    let h = surface_h(st).to_f32()
+    if st.opts.top_most {
+        let mode: ui.SurfaceMode = .FloatingPanel { focus: .NonActivating }
+        let wl_opts = ui.WaylandOptions {
+            layer: .Some(if st.behind { .Bottom } else { .Top }),
+            top: .Some(st.y - st.room_y),
+            left: .Some(st.x - st.room_x),
+            exclusive_zone: -1i32,
+            keyboard: if st.takes_keys { .OnDemand } else { .None },
+            output: .Some(st.display_index),
+        }
+        let win = ui.Window.open_layer(w, h, "ShareX - Pinned image", .Dark, mode, wl_opts)
+        if win.is_open() {
+            let _ = win.set_window_level(if st.behind { .Normal } else { .Floating })
+            place(st, mut win)
+        }
+        win
+    } else {
+        ui.Window.open(w, h, "ShareX - Pinned image", .Dark, .Standard {})
+    }
+}
+
+priv fn sync_pin_texture(mut st: PinState, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let (dw, dh) = pin_to_screen.core.displayed_size_px(st.orig.w, st.orig.h, st.scale_pct, st.minimized, st.opts, st.display_scale)
+    let (dw, dh) = pin_to_screen.core.texture_size_px(st.orig.w, st.orig.h, dw, dh)
+    if !st.tex_dirty && !st.tex.is_none() && st.tex_w == dw && st.tex_h == dh && st.tex_hq == st.opts.high_quality_scale {
+        return
+    }
+    let old = st.tex.raw.to_u64()
+    let raw = if st.see_through {
+        let pixels = pin_to_screen.core.scale_rgba(st.orig, dw, dh, st.opts.high_quality_scale)
+        pin_to_screen.core.put_background(mut pixels, st.opts.background_color)
+        ui.WindowHost.image(handle, old, pixels.view_of(), dw, dh)
+    } else if dw == st.orig.w && dh == st.orig.h {
+        ui.WindowHost.image(handle, old, st.orig.rgba.view_of(), dw, dh)
+    } else {
+        let pixels = pin_to_screen.core.scale_rgba(st.orig, dw, dh, st.opts.high_quality_scale)
+        ui.WindowHost.image(handle, old, pixels.view_of(), dw, dh)
+    }
+    st.tex = ui.ImageId { raw: raw.to_u32() }
+    st.redraw = true
+    st.tex_w = dw
+    st.tex_h = dh
+    st.tex_hq = st.opts.high_quality_scale
+    st.tex_dirty = false
+}
+
+priv fn surface_clip(st: PinState, r: pin_to_screen.core.RectI) -> ui.engine.ClipRect {
+    ui.engine.clip_rect(ui.Rect.new((r.x + st.room_x).to_f32(), (r.y + st.room_y).to_f32(), r.w.to_f32(), r.h.to_f32()))
+}
+
+priv fn sync_input_region(mut st: PinState, win: ui.Window) needs { ui.WindowHost } {
+    if !st.need_input_region || !st.layer_shell { return }
+    let h = win.host_handle()
+    if h == 0u64 { return }
+    let r = pin_to_screen.core.frame_hit_rect(st.opts, st.img_w_pt, st.img_h_pt)
+    let clips: Vec<ui.engine.ClipRect> = [surface_clip(st, r)]
+    if st.strip is .Some(s) { clips.push(surface_clip(st, s)) }
+    let _ = ui.WindowHost.set_overlay_hits(h, clips.view_of(), clips.len())
+    st.need_input_region = false
+}
+
+priv fn apply_resize(mut st: PinState, mut win: ui.Window, keep_center: bool) needs { ui.WindowHost } {
+    let old_w = st.win_w
+    let old_h = st.win_h
+    compute_sizes(mut st)
+    let (nx, ny) = pin_to_screen.core.resized_origin(st.x, st.y, old_w, old_h, st.win_w, st.win_h, keep_center)
+    st.x = nx
+    st.y = ny
+    st.tex_dirty = true
+    st.need_input_region = true
+    if win.is_open() {
+        win.set_logical_size(surface_w(st).to_u32(), surface_h(st).to_u32())
+        place(st, mut win)
+    }
+    st.need_resize = false
+}
+
+priv fn apply_pin_msg(mut st: PinState, mut win: ui.Window, msg: PinMsg, now_ns: u64) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+    st.redraw = true
+    match msg {
+        .Zoom { delta } => {
+            if st.minimized { return }
+            let next = pin_to_screen.core.clamp_scale(st.scale_pct + delta)
+            if next != st.scale_pct {
+                st.scale_pct = next
+                apply_resize(mut st, mut win, st.opts.keep_center_location)
+            }
+        }
+        .Opacity { delta } => {
+            if st.minimized { return }
+            st.opacity_pct = pin_to_screen.core.clamp_opacity(st.opacity_pct + delta)
+        }
+        .Reset => {
+            st.scale_pct = 100i32
+            st.opacity_pct = 100i32
+            st.minimized = false
+            apply_resize(mut st, mut win, st.opts.keep_center_location)
+        }
+        .ToggleMinimize => {
+            st.minimized = !st.minimized
+            apply_resize(mut st, mut win, st.opts.keep_center_location)
+        }
+        .Copy => {
+            match pin_to_screen.core.encode_png_bytes(st.orig.w, st.orig.h, st.orig.rgba.view_of()) {
+                .Ok(png) => {
+                    match (try ui.desktop.clipboard_write_png(png.view_of())) {
+                        .Ok(()) => {
+                            st.status_toast = "Copied"
+                            st.toast_until_ns = now_ns + 1_500_000_000u64
+                        }
+                        .Err(_) => {
+                            st.status_toast = "Copy failed"
+                            st.toast_until_ns = now_ns + 2_000_000_000u64
+                        }
+                    }
+                }
+                .Err(_) => {
+                    st.status_toast = "Copy failed"
+                    st.toast_until_ns = now_ns + 2_000_000_000u64
+                }
+            }
+        }
+        .Move { dx, dy } => {
+            st.x += dx
+            st.y += dy
+            place(st, mut win)
+        }
+        .Close => st.close_requested = true
+        .OpenOptions => st.want_options = true
+    }
+}
+
+/// Starts the Options window of this pin as its own process, so the pin keeps answering.
+priv fn start_options(st: PinState) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args.push("--internal-options")
+        cmd.args.push(if st.options_theme is .Light { "light" } else { "dark" })
+        cmd.args.push(pin_to_screen.core.encode_state_json(pin_to_screen.core.SavedState { options: st.opts }))
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn hold_options(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    if move std.mem.replace<Option<std.sys.IoChild>>(mut slot, .Some(move child)) is .Some(old) {
+        std.sys.IoChild.abort(move old)
+    }
+}
+
+/// Puts a pin that is always on top under or over the other windows. Its window opens again for
+/// that, without the keyboard until the next click.
+priv fn put_behind(mut st: PinState, behind: bool) {
+    st.behind = behind
+    st.takes_keys = false
+    if st.opts.top_most { st.need_reopen = true }
+}
+
+/// True when the Options window has ended, or can no longer be asked.
+priv fn options_ended(mut child: std.sys.IoChild) -> bool {
+    let left = try { std.sys.IoChild.try_wait(mut child)? } catch {
+        std.sys.IoError { .. } => return true
+    }
+    left is .Some(_)
+}
+
+/// Uses and saves what the closed Options window printed: the theme, then the options after Save.
+priv fn finish_options(mut st: PinState, mut win: ui.Window, move child: std.sys.IoChild, now_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    st.redraw = true
+    let text = try { std.sys.IoChild.close(move child)?.stdout } catch {
+        std.sys.IoError { kind, .. } => {
+            st.status_toast = "Options failed: $kind"
+            st.toast_until_ns = now_ns + 3_000_000_000u64
+            return
+        }
+    }
+    let (light, saved) = match read_options_answer(text) {
+        .Ok(answer) => answer
+        .Err(reason) => {
+            st.status_toast = reason
+            st.toast_until_ns = now_ns + 3_000_000_000u64
+            return
+        }
+    }
+    st.options_theme = if light { .Light } else { .Dark }
+    let .Some(next) = saved else { return }
+    let before = st.opts
+    st.opts = pin_to_screen.core.normalize_options(next)
+    st.tex_dirty = true
+    st.need_input_region = true
+    if st.opts.top_most != before.top_most {
+        // The picture stays where it was while the room around it changes.
+        let shift = pin_to_screen.core.inset_pt(before) - pin_to_screen.core.inset_pt(st.opts)
+        st.x += shift
+        st.y += shift
+        compute_sizes(mut st)
+        st.need_reopen = true
+    } else {
+        apply_resize(mut st, mut win, st.opts.keep_center_location)
+    }
+    match save_changed_options(st.saved_opts, st.opts) {
+        .Ok(()) => {
+            st.saved_opts = st.opts
+            st.status_toast = "Saved"
+            st.toast_until_ns = now_ns + 1_200_000_000u64
+        }
+        .Err(save_err) => {
+            st.status_toast = save_err
+            st.toast_until_ns = now_ns + 3_000_000_000u64
+        }
+    }
+}
+
+priv fn draw_pin(st: PinState, now_ns: u64, mut v: ui.View<PinMsg>) {
+    let sh = pin_to_screen.core.shadow_pt(st.opts).to_f32()
+    let bd = pin_to_screen.core.border_pt(st.opts).to_f32()
+    let iw = st.img_w_pt.to_f32()
+    let ih = st.img_h_pt.to_f32()
+    let alpha: f32 = if st.minimized { 1.0 } else { pin_to_screen.core.clamp_opacity(st.opacity_pct).to_f32() / 100.0 }
+    let img_st = v.style(ui.Style { opacity: alpha })
+    // The background is already behind the pixels of the picture, so nothing shows through it here.
+    let frame_st = v.style(ui.Style {
+        border_w: bd,
+        border: if bd > 0.0 { .Some(st.opts.border_color.to_ui(alpha)) } else { .None },
+        corners: .Sharp,
+    })
+
+    let room = ui.Insets { left: st.room_x.to_f32(), right: st.room_x.to_f32(), top: st.room_y.to_f32(), bottom: st.room_y.to_f32() }
+    v.stack("pin_root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+      v.stack("pin", ui.Box { w: .Fill, h: .Fill, pad: room }, |mut v| {
+        // Soft shadow inside the margin. Each ring is hollow, so a faded picture has no dark ground.
+        if st.opts.shadow && sh > 0.0 {
+            let fw = iw + bd * 2.0
+            let fh = ih + bd * 2.0
+            for ring in 0..4u64 {
+                let spread = (4u64 - ring).to_f32() * 2.0
+                let op = (0.06 + ring.to_f32() * 0.04) * alpha
+                let s_st = v.style(ui.Style { border_w: spread, border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, op)), radius: spread, corners: .Rounded })
+                v.col("sh_$ring", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: sh - spread, top: sh - spread } }, |mut v| {
+                    v.rect("sr", ui.Box { w: .Fixed { pt: fw + spread * 2.0 }, h: .Fixed { pt: fh + spread * 2.0 }, style: s_st })
+                })
+            }
+        }
+
+        // Background + Border + Image
+        v.col("frame_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: sh, top: sh } }, |mut v| {
+            v.col("frame", ui.Box { w: .Fixed { pt: iw + bd * 2.0 }, h: .Fixed { pt: ih + bd * 2.0 }, pad: ui.Insets.all(bd), style: frame_st }, |mut v| {
+                if !st.tex.is_none() {
+                    v.image_styled("img", ui.Size { w: iw, h: ih }, st.tex, img_st)
+                }
+            })
+        })
+
+        // Toast confirmation (Copied / Saved)
+        if !st.status_toast.is_empty() && now_ns < st.toast_until_ns {
+            let toast_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 0.90)),
+                border_w: 1.0,
+                border: .Some(ui.Color.from_rgb(0x3a3a3au32, 1.0)),
+                radius: 3.0,
+                corners: .Rounded,
+                pad: ui.Insets.xy(8.0, 3.0),
+            })
+            let t_txt = v.style(ui.Style { font: blood_sheet.ui_font(11.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
+            v.col("toast_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { bottom: sh + bd + 6.0 }, align: .Center, justify: .End }, |mut v| {
+                v.row("toast", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, style: toast_st }, |mut v| {
+                    v.text("tl", st.status_toast, t_txt)
+                })
+            })
+        }
+
+        // Hover toolbar readable on both light and dark pictures
+        let tb = pin_to_screen.core.toolbar_mode(st.hovered, st.win_w.to_f32(), st.win_h.to_f32())
+        if tb is .Full || tb is .Compact || (tb is .Outside && st.room_y == 0i32) {
+            draw_toolbar(st, tb, sh + bd, mut v)
+        }
+      })
+        if st.strip is .Some(r) {
+            v.col("strip_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (r.x + st.room_x).to_f32(), top: (r.y + st.room_y).to_f32() } }, |mut v| {
+                v.row("strip_in", ui.Box { w: .Fixed { pt: r.w.to_f32() }, h: .Fixed { pt: r.h.to_f32() } }, |mut v| {
+                    draw_toolbar(st, .Outside, -2.0, mut v)
+                })
+            })
+        }
+    })
+}
+
+priv fn draw_toolbar(st: PinState, mode: pin_to_screen.core.ToolbarMode, top_inset: f32, mut v: ui.View<PinMsg>) {
+    let full = mode is .Full
+    // An outside strip lines up with the side of the picture that it starts from.
+    // Inside the picture, clamp horizontally to the visible slice of the current display.
+    let (pad_l, pad_r, side): (f32, f32, ui.Align) = match st.strip {
+        .Some(r) if mode is .Outside => (0.0, 0.0, if r.x < 0i32 { .End } else { .Start }),
+        _ => {
+            let d = current_display(st)
+            let est_w = if full { 360i32 } else { pin_to_screen.core.STRIP_W }
+            let (pl, pr, al) = pin_to_screen.core.visible_toolbar_box(
+                st.x,
+                st.win_w,
+                std.f32.round(d.w).to_i32(),
+                std.f32.round(top_inset).to_i32(),
+                est_w,
+            )
+            (pl.to_f32(), pr.to_f32(), al)
+        }
+    }
+    let bar_h: f32 = if full { 28.0 } else { 22.0 }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(12u8, 12u8, 14u8, 0.90)),
+        border_w: 1.0,
+        border: .Some(ui.Color.srgb(90u8, 90u8, 96u8, 0.95)),
+        radius: 4.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(if full { 4.0 } else { 2.0 }, 2.0),
+    })
+    let zoom_step = pin_to_screen.core.clamp_scale_step(st.opts.scale_step)
+    let op_step = pin_to_screen.core.clamp_opacity_step(st.opts.opacity_step)
+    v.col("tb_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: pad_l, right: pad_r, top: std.num.max<f32>(2.0, top_inset + 2.0) }, align: side }, |mut v| {
+        v.row("tb", ui.Box { w: .Hug, h: .Fixed { pt: bar_h }, gap: if full { 3.0 } else { 1.0 }, align: .Center, style: bar_st }, |mut v| {
+            let words = full
+            tb_btn(mut v, "zm", "-", "Zoom out (-)", bar_h - 4.0, false, !st.minimized, .Zoom { delta: 0i32 - zoom_step })
+            tb_btn(mut v, "rst", "${st.scale_pct.to_i64()}%", "Reset zoom and opacity to 100%", bar_h - 4.0, false, true, .Reset)
+            tb_btn(mut v, "zp", "+", "Zoom in (+)", bar_h - 4.0, false, !st.minimized, .Zoom { delta: zoom_step })
+            tb_btn(mut v, "om", "Op-", "Decrease opacity", bar_h - 4.0, false, !st.minimized, .Opacity { delta: 0i32 - op_step })
+            tb_btn(mut v, "op", "Op+", "Increase opacity", bar_h - 4.0, false, !st.minimized, .Opacity { delta: op_step })
+            tb_btn(mut v, "min", if st.minimized { if words { "Restore" } else { "Max" } } else { "Min" }, if st.minimized { "Restore" } else { "Minimize to a small preview" }, bar_h - 4.0, false, true, .ToggleMinimize)
+            tb_btn(mut v, "cpy", "Copy", "Copy image (Ctrl+C)", bar_h - 4.0, false, true, .Copy)
+            tb_btn(mut v, "opt", if words { "Options" } else { "Opt" }, "Pin to screen options", bar_h - 4.0, false, true, .OpenOptions)
+            tb_btn(mut v, "cls", if full { "Close" } else { "X" }, "Close pin (right-click)", bar_h - 4.0, true, true, .Close)
+        })
+    })
+}
+
+priv fn tb_btn(mut v: ui.View<PinMsg>, key: str, label: str, tip: str, h: f32, danger: bool, enabled: bool, move msg: PinMsg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(if h >= 22.0 { 11.5 } else { 10.0 }, ui.FACE_MEDIUM, .Center),
+        pad: ui.Insets.xy(if h >= 22.0 { 6.0 } else { 3.0 }, 2.0),
+        radius: 3.0,
+        corners: .Rounded,
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if danger { ui.Color.from_rgb(0xdc1f3au32, 0.90) } else { ui.Color.srgb(55u8, 55u8, 62u8, 0.95) }),
+        color: .Some(if !enabled { ui.Color.srgb(120u8, 120u8, 126u8, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }),
+    })
+    if enabled {
+        v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+        v.describe(0u8, tip)
+    } else {
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, style: st }, |mut v| {
+            let tst = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(ui.Color.srgb(120u8, 120u8, 126u8, 1.0)) })
+            v.text("t", label, tst)
+        })
+    }
+}
+
+/// Draws what changed; true while another frame is needed.
+priv fn present_pin_frame(st: PinState, now_ns: u64, mut win: ui.Window, mut scene: ui.Scene<PinMsg>) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = surface_w(st).to_f32()
+    scene.slab.v.vh = surface_h(st).to_f32()
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_pin(st, now_ns, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+priv fn route_pin_ev(mut st: PinState, mut win: ui.Window, mut scene: ui.Scene<PinMsg>, ev: ui.engine.HostEvent, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+    let handled = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_pin(st, now_ns, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                handled = true
+                apply_pin_msg(mut st, mut win, msg, now_ns)
+                pump = .Draw
+            }
+        }
+    }
+    handled
+}
+
+/// Tells the starting program; false when it no longer waits, so the pin must not stay.
+priv fn report_ready(ready_sock: Option<str>, msg: str) -> bool needs { std.sys.Clock, std.os.Libc } {
+    let .Some(path) = ready_sock else { return true }
+    pin_to_screen.core.send_line(path, msg, 2_000_000_000u64) is .Ok("OK")
+}
+
+/// Runs the detached pin worker process until closed by user or `--close-all`.
+pub fn run_pin_worker(req: pin_to_screen.cli.PinRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.WaylandHost, ui.desktop.Host } {
+    let .Some(file_path) = req.file else {
+        let _ = report_ready(req.ready_sock, "ERR load-failed missing file path")
+        return 1u8
+    }
+    let img = match pin_to_screen.core.load_image_file(file_path) {
+        .Ok(i) => i
+        .Err(err) => {
+            let _ = report_ready(req.ready_sock, "ERR load-failed $err")
+            std.sys.Stdio.eprintln("pin-to-screen: $err")
+            if req.is_temp_file { let _ = try std.sys.Fs.remove(file_path) }
+            return 1u8
+        }
+    }
+    if req.is_temp_file {
+        let _ = try std.sys.Fs.remove(file_path)
+    }
+
+    let dir = match pin_to_screen.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(err) => {
+            let _ = report_ready(req.ready_sock, "ERR io-error $err")
+            std.sys.Stdio.eprintln("pin-to-screen: $err")
+            return 1u8
+        }
+    }
+    let sock_path = pin_to_screen.core.unique_socket_path(dir, "pin")
+    let listener = match pin_to_screen.core.listen_at(sock_path) {
+        .Ok(l) => l
+        .Err(err) => {
+            let _ = report_ready(req.ready_sock, "ERR io-error $err")
+            std.sys.Stdio.eprintln("pin-to-screen: $err")
+            return 1u8
+        }
+    }
+    defer listener.close()
+
+    let see_through = pin_to_screen.core.is_see_through(img.rgba.view_of())
+    let st = PinState {
+        see_through,
+        orig: move img,
+        opts: pin_to_screen.core.normalize_options(req.options),
+        saved_opts: pin_to_screen.core.normalize_options(req.options),
+        scale_pct: pin_to_screen.core.clamp_scale(req.options.initial_scale),
+        opacity_pct: pin_to_screen.core.clamp_opacity(req.options.initial_opacity),
+        state_broken: req.state_broken.clone(),
+    }
+
+    // Open temporarily to read displays and exact scale before final placement.
+    compute_sizes(mut st)
+    let win = open_pin_surface(st)
+    if !win.is_open() {
+        let _ = report_ready(req.ready_sock, "ERR open-failed cannot open pin window")
+        std.sys.Stdio.eprintln("pin-to-screen: cannot open pin window")
+        return 1u8
+    }
+    st.layer_shell = win.uses_layer_shell()
+    st.displays = read_displays(win)
+    let d0 = current_display(st)
+    let wanted: Option<pin_to_screen.core.DisplayRect> = .None
+    if req.explicit_x is .Some(ex) && req.explicit_y is .Some(ey) {
+        wanted = pin_to_screen.core.find_display_at(st.displays.view_of(), ex.to_f32(), ey.to_f32())
+    }
+    if wanted is .Some(d) { d0 = d }
+    let other_display = d0.index != st.display_index
+    st.display_index = d0.index
+    st.display_scale = d0.scale
+    compute_sizes(mut st)
+    if wanted is .Some(d) {
+        // A point on no display uses the placement instead, so the pin can always be reached.
+        let (px, py) = pin_to_screen.core.window_origin_for_picture(req.explicit_x ?? 0i32, req.explicit_y ?? 0i32, d, st.opts)
+        st.x = px
+        st.y = py
+    } else {
+        let (px, py) = pin_to_screen.core.placement_position(
+            st.opts.placement,
+            st.opts.placement_offset,
+            0i32, 0i32,
+            std.f32.round(d0.w).to_i32(),
+            std.f32.round(d0.h).to_i32(),
+            st.win_w, st.win_h,
+        )
+        st.x = px
+        st.y = py
+    }
+    if other_display {
+        win.close()
+        win = open_pin_surface(st)
+        if !win.is_open() {
+            let _ = report_ready(req.ready_sock, "ERR open-failed cannot open pin window")
+            std.sys.Stdio.eprintln("pin-to-screen: cannot open pin window")
+            return 1u8
+        }
+        st.layer_shell = win.uses_layer_shell()
+    } else {
+        win.set_logical_size(surface_w(st).to_u32(), surface_h(st).to_u32())
+        place(st, mut win)
+    }
+    st.need_input_region = true
+
+    // Upload image and present the first frame BEFORE notifying parent ready.
+    let scene = ui.Scene.new<PinMsg>(surface_w(st).to_f32(), surface_h(st).to_f32())
+    sync_pin_texture(mut st, win.host_handle())
+    sync_input_region(mut st, win)
+    let now0 = std.sys.Clock.now()
+    let _ = present_pin_frame(st, now0, mut win, mut scene)
+
+    let pid = std.sys.Process.pid().to_i64()
+    let desk_x = std.f32.round(d0.x).to_i64() + st.x.to_i64()
+    let desk_y = std.f32.round(d0.y).to_i64() + st.y.to_i64()
+    if !report_ready(req.ready_sock, "OK $pid ${st.win_w.to_i64()} ${st.win_h.to_i64()} $desk_x $desk_y ${if st.layer_shell { "1" } else { "0" }}") {
+        win.close()
+        return 1u8
+    }
+
+    let fd_watch = win.watch_fd(listener.fd(), 0x4001u32)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+
+    let options_run: Option<std.sys.IoChild> = .None
+    while !st.close_requested {
+        match move std.mem.replace<Option<std.sys.IoChild>>(mut options_run, .None) {
+            .Some(c) => {
+                let child = move c
+                if options_ended(mut child) {
+                    put_behind(mut st, false)
+                    finish_options(mut st, mut win, move child, std.sys.Clock.now())
+                } else {
+                    hold_options(mut options_run, move child)
+                }
+            }
+            .None => {
+                if st.want_options {
+                    match move start_options(st) {
+                        .Some(c) => {
+                            hold_options(mut options_run, move c)
+                            put_behind(mut st, true)
+                        }
+                        .None => {
+                            st.status_toast = "Options did not open"
+                            st.toast_until_ns = std.sys.Clock.now() + 3_000_000_000u64
+                            st.redraw = true
+                        }
+                    }
+                }
+            }
+        }
+        st.want_options = false
+        if st.need_reopen {
+            let old_watch = std.mem.replace<Option<ui.FdWake>>(mut fd_watch, .None)
+            if move old_watch is .Some(w) { w.close() }
+            win.close()
+            win = open_pin_surface(st)
+            if !win.is_open() { break }
+            st.layer_shell = win.uses_layer_shell()
+            st.tex = ui.ImageId.none()
+            st.tex_dirty = true
+            st.need_input_region = true
+            st.need_reopen = false
+            // The new window has not seen the pointer yet, so nothing stays lit from the old one.
+            st.hovered = false
+            scene = ui.Scene.new<PinMsg>(surface_w(st).to_f32(), surface_h(st).to_f32())
+            st.redraw = true
+            fd_watch = win.watch_fd(listener.fd(), 0x4001u32)
+        }
+        if !win.is_open() { break }
+        if st.following && follow(mut st, win) { continue }
+        sync_strip(mut st)
+        sync_pin_texture(mut st, win.host_handle())
+        sync_input_region(mut st, win)
+        let now = std.sys.Clock.now()
+        if !st.status_toast.is_empty() && now >= st.toast_until_ns {
+            st.status_toast = ""
+            st.redraw = true
+        }
+        if st.redraw {
+            scene.invalidate()
+            st.redraw = false
+        }
+        let moving = present_pin_frame(st, now, mut win, mut scene)
+
+        let wait = wait_ms(moving, now, st.toast_until_ns)
+        if options_run is .Some(_) { wait = std.num.min<u64>(wait, OPTIONS_WAIT_MS) }
+        let n = win.poll(wait, mut evs.slice_mut(0u64, 64u64))
+        for i in 0..n {
+            let ev = evs[i]
+            if ev.kind == 0x4001u32 {
+                if listener.serve_command() is .Some(cmd) && cmd == "CLOSE" {
+                    st.close_requested = true
+                    break
+                }
+                if fd_watch is .Some(w) { let _ = w.rearm() }
+                continue
+            }
+            if ev.kind == ui.engine.EV_QUIT {
+                st.close_requested = true
+                break
+            }
+            let now_ev = std.sys.Clock.now()
+            if ev.kind == ui.engine.EV_MOVE {
+                let px = ev.a.to_f32() / 16.0 - st.room_x.to_f32()
+                let py = ev.b.to_f32() / 16.0 - st.room_y.to_f32()
+                // While it is dragged the pin can be behind the pointer; it is still in use.
+                let inside = st.dragging || is_inside(st, px, py)
+                if inside != st.hovered {
+                    st.hovered = inside
+                    st.redraw = true
+                }
+                if st.following {
+                    if follow(mut st, win) { continue }
+                } else if st.dragging {
+                    let dx = std.f32.round(px - st.drag_start_x).to_i32()
+                    let dy = std.f32.round(py - st.drag_start_y).to_i32()
+                    if dx != 0i32 || dy != 0i32 {
+                        st.x += dx
+                        st.y += dy
+                        if st.hovered { st.redraw = true }
+                        if change_display(mut st) { continue }
+                        place(st, mut win)
+                    }
+                }
+                let _ = route_pin_ev(mut st, mut win, mut scene, ev, now_ev)
+                continue
+            }
+            if ev.kind == ui.engine.EV_DOWN {
+                if !st.takes_keys && st.layer_shell {
+                    st.takes_keys = true
+                    let _ = win.set_layer_keyboard(.OnDemand)
+                }
+                let btn = ui.engine.button_from_mods(ev.mods)
+                let px = ev.a.to_f32() / 16.0 - st.room_x.to_f32()
+                let py = ev.b.to_f32() / 16.0 - st.room_y.to_f32()
+                if btn is .Left {
+                    if route_pin_ev(mut st, mut win, mut scene, ev, now_ev) { continue }
+                    // A press on a toolbar button acts on release. It must not also start a drag,
+                    // and two quick presses are two clicks, not a double click on the picture.
+                    if !scene.pressed().is_none() {
+                        st.last_click_ns = 0u64
+                        continue
+                    }
+                    let dt = if now_ev >= st.last_click_ns { now_ev - st.last_click_ns } else { DOUBLE_CLICK_NS }
+                    let dist = std.f32.abs(px - st.last_click_x) + std.f32.abs(py - st.last_click_y)
+                    if dt < DOUBLE_CLICK_NS && dist <= DOUBLE_CLICK_DIST {
+                        st.last_click_ns = 0u64
+                        st.dragging = false
+                        apply_pin_msg(mut st, mut win, .ToggleMinimize, now_ev)
+                    } else {
+                        st.last_click_ns = now_ev
+                        st.last_click_x = px
+                        st.last_click_y = py
+                        st.dragging = true
+                        st.drag_start_x = px
+                        st.drag_start_y = py
+                        st.following = win.begin_panel_move()
+                    }
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_UP {
+                let btn = ui.engine.button_from_mods(ev.mods)
+                if btn is .Left {
+                    st.dragging = false
+                    let moved = st.following && follow(mut st, win)
+                    st.following = false
+                    if moved { continue }
+                    let _ = route_pin_ev(mut st, mut win, mut scene, ev, now_ev)
+                } else if btn is .Right {
+                    st.close_requested = true
+                    break
+                } else if btn is .Middle {
+                    apply_pin_msg(mut st, mut win, .Reset, now_ev)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_SCROLL {
+                if !st.minimized {
+                    let dy = ev.b.to_f32() / 16.0
+                    let dir: i32 = if dy > 0.0 { 1i32 } else if dy < 0.0 { -1i32 } else { 0i32 }
+                    if dir != 0i32 {
+                        let ctrl = (ev.mods & 1u32) != 0u32
+                        if ctrl {
+                            let step = pin_to_screen.core.clamp_opacity_step(st.opts.opacity_step)
+                            apply_pin_msg(mut st, mut win, .Opacity { delta: dir * step }, now_ev)
+                        } else {
+                            let step = pin_to_screen.core.clamp_scale_step(st.opts.scale_step)
+                            apply_pin_msg(mut st, mut win, .Zoom { delta: dir * step }, now_ev)
+                        }
+                    }
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_TEXT {
+                // A plain key that prints something comes as its character.
+                let step = pin_to_screen.core.clamp_scale_step(st.opts.scale_step)
+                if ev.b == 43i32 || ev.b == 61i32 {
+                    apply_pin_msg(mut st, mut win, .Zoom { delta: step }, now_ev)
+                } else if ev.b == 45i32 {
+                    apply_pin_msg(mut st, mut win, .Zoom { delta: 0i32 - step }, now_ev)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_KEY {
+                let kc = ev.a
+                let ctrl = (ev.mods & 1u32) != 0u32
+                let shift = (ev.mods & 2u32) != 0u32
+                if pin_to_screen.core.arrow_step(kc, shift) is .Some((dx, dy)) {
+                    apply_pin_msg(mut st, mut win, .Move { dx, dy }, now_ev)
+                } else if ctrl && (kc == 99i32 || kc == 67i32) {
+                    apply_pin_msg(mut st, mut win, .Copy, now_ev)
+                } else if kc == 43i32 || kc == 61i32 {
+                    if ctrl {
+                        apply_pin_msg(mut st, mut win, .Opacity { delta: pin_to_screen.core.clamp_opacity_step(st.opts.opacity_step) }, now_ev)
+                    } else {
+                        apply_pin_msg(mut st, mut win, .Zoom { delta: pin_to_screen.core.clamp_scale_step(st.opts.scale_step) }, now_ev)
+                    }
+                } else if kc == 45i32 {
+                    if ctrl {
+                        apply_pin_msg(mut st, mut win, .Opacity { delta: 0i32 - pin_to_screen.core.clamp_opacity_step(st.opts.opacity_step) }, now_ev)
+                    } else {
+                        apply_pin_msg(mut st, mut win, .Zoom { delta: 0i32 - pin_to_screen.core.clamp_scale_step(st.opts.scale_step) }, now_ev)
+                    }
+                }
+                continue
+            }
+        }
+    }
+    // The Options window belongs to its pin and closes with it.
+    if move options_run is .Some(c) { std.sys.IoChild.abort(move c) }
+    if move fd_watch is .Some(w) { w.close() }
+    if win.is_open() { win.close() }
+    0u8
+}
+
+priv fn parse_i64_or_zero(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+}
+
+/// Spawns a detached pin worker for `file_path` and waits until the pin reports visible.
+/// Returns `(pid, w, h, x, y, layer_shell)`.
+pub fn spawn_file_pin(req: pin_to_screen.cli.PinRequest, file_path: str, temp_file: bool) -> Result<(i64, i64, i64, i64, i64, bool), (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return .Err(("load-failed", "File not found: $file_path"))
+    }
+    let dir = match pin_to_screen.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(e) => return .Err(("io-error", e))
+    }
+    let ready_path = pin_to_screen.core.unique_socket_path(dir, "ready")
+    let ready_listener = match pin_to_screen.core.listen_at(ready_path) {
+        .Ok(l) => l
+        .Err(e) => return .Err(("io-error", e))
+    }
+    defer ready_listener.close()
+
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return .Err(("spawn-failed", "cannot locate own executable"))
+    }
+    let cmd = std.sys.command(exe)
+    let wargs = pin_to_screen.cli.worker_args(req, file_path, ready_path, temp_file)
+    for a in wargs { cmd.args.push(a.clone()) }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, detached: true, reset_sigpipe: true })?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(("spawn-failed", "could not spawn pin worker: $kind"))
+    }
+    let line = match move pin_to_screen.core.accept_ready_line(ready_listener, mut child) {
+        .Ok(l) => l
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(e)
+        }
+    }
+    if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+        std.sys.IoChild.abort(move kept)
+        return .Err(("spawn-failed", "could not detach pin worker"))
+    }
+    if line.starts_with("OK ") {
+        let parts = line.split(" ")
+        if parts.len() >= 7u64 {
+            let pid = parse_i64_or_zero(parts[1u64])
+            let w = parse_i64_or_zero(parts[2u64])
+            let h = parse_i64_or_zero(parts[3u64])
+            let x = parse_i64_or_zero(parts[4u64])
+            let y = parse_i64_or_zero(parts[5u64])
+            let layer = parts[6u64] == "1"
+            return .Ok((pid, w, h, x, y, layer))
+        }
+        return .Ok((0i64, 0i64, 0i64, 0i64, 0i64, false))
+    }
+    if line.starts_with("ERR ") {
+        let rest = line.split(" ")
+        let code = if rest.len() >= 2u64 { rest[1u64].clone() } else { "open-failed" }
+        let msg = if line.len() > 4u64 + code.len() + 1u64 {
+            let m: view str = line[(5u64 + code.len())..line.len()]
+            m.to_owned()
+        } else { line.clone() }
+        return .Err((code, msg))
+    }
+    .Err(("open-failed", "unexpected readiness reply: $line"))
+}
+
+/// Writes PNG bytes to a private temp file and spawns a detached pin worker that deletes it after loading.
+pub fn spawn_png_bytes(req: pin_to_screen.cli.PinRequest, png: [u8], x: Option<i32>, y: Option<i32>) -> Result<(i64, i64, i64, i64, i64, bool), (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let dir = match pin_to_screen.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(e) => return .Err(("io-error", e))
+    }
+    let tmp = std.path.join(dir, "clip-${std.sys.Process.pid()}-${std.sys.Clock.now()}.png")
+    try {
+        std.sys.Fs.write(tmp, png.to_vec())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(("io-error", "cannot write temp image: $kind"))
+    }
+    let r = req
+    if x is .Some(xv) { r.explicit_x = .Some(xv) }
+    if y is .Some(yv) { r.explicit_y = .Some(yv) }
+    match spawn_file_pin(r, tmp, true) {
+        .Ok(res) => .Ok(res)
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            .Err(err)
+        }
+    }
+}
+
+pub fn spawn_picked_region(req: pin_to_screen.cli.PinRequest, picked: PickedRegion) -> Result<(i64, i64, i64, i64, i64, bool), (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let png = match pin_to_screen.core.encode_png_bytes(picked.w, picked.h, picked.rgba.view_of()) {
+        .Ok(b) => b
+        .Err(e) => return .Err(("load-failed", e))
+    }
+    spawn_png_bytes(req, png.view_of(), .Some(picked.x), .Some(picked.y))
+}

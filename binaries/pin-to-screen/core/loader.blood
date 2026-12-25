@@ -1,0 +1,132 @@
+/// Single isolated image loader/scaler/encoder module for `pin-to-screen`.
+/// Currently uses Blood's `pkg/image` (PNG, JPEG, GIF, BMP, WebP).
+/// Swap this one file to `pkg/imaging` when ready (ICO, TIFF, EXIF, ICC).
+namespace pin_to_screen.core
+
+pub struct LoadedImage {
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub rgba: Vec<u8> = Vec.new(),
+}
+
+priv fn load_caps() -> image.Caps {
+    // Allow large screenshots (up to 64 MP) while still rejecting zip bombs.
+    image.Caps { max_pixels: 67_108_864u64 }
+}
+
+/// Decodes PNG, JPEG, GIF (first frame), BMP, or WebP bytes to straight RGBA8.
+pub fn decode_image_bytes(bytes: [u8]) -> Result<LoadedImage, str> {
+    if bytes.is_empty() { return .Err("image data is empty") }
+    let img = try { image.decode(bytes, load_caps())? } catch {
+        _ => return .Err("unsupported or corrupt image data")
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0u64 || h == 0u64 || img.pixels.len() < w * h * 4u64 {
+        return .Err("decoded image is empty or truncated")
+    }
+    .Ok(LoadedImage { w, h, rgba: img.pixels })
+}
+
+/// Reads and decodes an image file from disk.
+pub fn load_image_file(path: str) -> Result<LoadedImage, str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read '$path': $kind")
+    }
+    decode_image_bytes(bytes.view_of())
+}
+
+/// Encodes straight RGBA8 pixels as PNG bytes (used when copying a pin to the clipboard).
+pub fn encode_png_bytes(w: u64, h: u64, rgba: [u8]) -> Result<Vec<u8>, str> {
+    if w == 0u64 || h == 0u64 || rgba.len() < w * h * 4u64 {
+        return .Err("invalid image dimensions")
+    }
+    let src = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: rgba.to_vec() }
+    try { .Ok(image.png_encode(src)?) } catch {
+        _ => .Err("failed to encode PNG")
+    }
+}
+
+/// Nearest-neighbor resize for `HighQualityScale = false`.
+pub fn resize_nearest(src: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64) -> Vec<u8> {
+    if src_w == 0u64 || src_h == 0u64 || dst_w == 0u64 || dst_h == 0u64 { return Vec.new() }
+    let out = Vec.with_capacity<u8>(dst_w * dst_h * 4u64)
+    for y in 0..dst_h {
+        let sy = (y * src_h) / dst_h
+        let row_off = sy * src_w * 4u64
+        for x in 0..dst_w {
+            let sx = (x * src_w) / dst_w
+            let at = row_off + sx * 4u64
+            out.push(src[at])
+            out.push(src[at + 1u64])
+            out.push(src[at + 2u64])
+            out.push(src[at + 3u64])
+        }
+    }
+    out
+}
+
+/// The largest picture made by enlarging; past it the GPU enlarges. A 4K picture at 500% would
+/// otherwise need 830 MB in the program and again on the GPU.
+priv const MAX_ENLARGED_PIXELS: u64 = 16_777_216u64
+/// The longest side a GPU takes everywhere Blood's window host runs.
+priv const MAX_TEXTURE_SIDE: u64 = 8192u64
+
+/// The size to scale the picture to before it goes to the GPU, for a shown size of `(dw, dh)` pixels.
+pub fn texture_size_px(w: u64, h: u64, dw: u64, dh: u64) -> (u64, u64) {
+    let (tw, th) = if (dw <= w && dh <= h) || dw * dh <= MAX_ENLARGED_PIXELS { (dw, dh) } else { (w, h) }
+    let side = std.num.max<u64>(tw, th)
+    if side <= MAX_TEXTURE_SIDE { return (tw, th) }
+    (std.num.max<u64>(1u64, tw * MAX_TEXTURE_SIDE / side), std.num.max<u64>(1u64, th * MAX_TEXTURE_SIDE / side))
+}
+
+/// Scales `orig` to `(dst_w, dst_h)` using smooth filtering (`high_quality`) or nearest-neighbor.
+/// Note: when `(dst_w, dst_h) == (orig.w, orig.h)`, callers should upload `orig.rgba` directly.
+pub fn scale_rgba(orig: LoadedImage, dst_w: u64, dst_h: u64, high_quality: bool) -> Vec<u8> {
+    if dst_w == 0u64 || dst_h == 0u64 { return Vec.new() }
+    if dst_w == orig.w && dst_h == orig.h {
+        return orig.rgba.clone()
+    }
+    if !high_quality {
+        return resize_nearest(orig.rgba.view_of(), orig.w, orig.h, dst_w, dst_h)
+    }
+    let src = image.Image { w: orig.w.to_u32(), h: orig.h.to_u32(), pixels: orig.rgba.clone() }
+    try {
+        let out = image.resize_with_cap(src, dst_w.to_u32(), dst_h.to_u32(), 67_108_864u64)?
+        out.pixels
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => resize_nearest(orig.rgba.view_of(), orig.w, orig.h, dst_w, dst_h)
+    }
+}
+
+/// True when any pixel lets something behind the picture show.
+pub fn is_see_through(rgba: [u8]) -> bool {
+    let i = 3u64
+    while i < rgba.len() {
+        if rgba[i] != 255u8 { return true }
+        i += 4u64
+    }
+    false
+}
+
+/// Puts `bg` behind the pixels (straight alpha), so the picture and its background fade as one.
+pub fn put_background(mut rgba: Vec<u8>, bg: Rgba) {
+    if bg.a == 0u8 { return }
+    let ba = bg.a.to_u32()
+    let back = [bg.r.to_u32(), bg.g.to_u32(), bg.b.to_u32()]
+    let i = 0u64
+    while i + 3u64 < rgba.len() {
+        let a = rgba[i + 3u64].to_u32()
+        if a != 255u32 {
+            // Both weights are out of 255 * 255.
+            let front_w = a * 255u32
+            let back_w = ba * (255u32 - a)
+            let sum = front_w + back_w
+            for c in 0..3u64 {
+                rgba[i + c] = ((rgba[i + c].to_u32() * front_w + back[c] * back_w + sum / 2u32) / sum).to_u8()
+            }
+            rgba[i + 3u64] = ((sum + 127u32) / 255u32).to_u8()
+        }
+        i += 4u64
+    }
+}

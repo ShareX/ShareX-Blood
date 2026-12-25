@@ -1,0 +1,541 @@
+/// Command line and `--job` interface for `pin-to-screen`.
+/// Contract: `contracts/pin-to-screen.md`.
+namespace pin_to_screen.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65536u64
+
+priv const HELP: str = "pin-to-screen: ShareX Blood floating picture pin\n\nUsage:\n  pin-to-screen                 Open the start window\n  pin-to-screen --file PATH     Pin an image file (PNG, JPEG, GIF, BMP, WebP)\n  pin-to-screen --clipboard     Pin the image on the clipboard\n  pin-to-screen --region        Pick a screen region and pin it where it was\n  pin-to-screen --close-all     Close every live pin owned by this user\n  pin-to-screen --options       Open the Pin to screen options window\n  pin-to-screen --job           Read one JSON request on stdin, answer on stdout\n  pin-to-screen --version       Print 'pin-to-screen 0.1.0 contract 1'\n\nOverrides for this pin only (do not overwrite saved options):\n  --scale N                     Initial zoom percent (20..500)\n  --opacity N                   Initial opacity percent (10..100)\n  --placement NAME              TopLeft..BottomRight (9 alignments)\n  --offset N                    Screen edge offset in points (0..300)\n  --border, --no-border         Show or hide border\n  --border-size N               Border width in points (1..30)\n  --border-color COLOR          Border color (#RRGGBB, R, G, B, or name)\n  --bg-color COLOR              Background color behind transparency\n  --shadow, --no-shadow         Show or hide drop shadow\n  --top-most, --no-top-most     Always on top (or normal window)\n  --keep-center, --no-keep-center Keep center while zooming/resizing\n  --high-quality, --no-high-quality Smooth vs nearest-neighbor scaling\n  --minimize-size W,H           Minimized preview size in points (1..1000)\n  --x N --y N                   Where the picture's top left corner goes on the desktop, in points\n  -h, --help                    Show this help\n  -V, --version                 Print the version line\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Startup,
+    PinFile,
+    PinClipboard,
+    PinRegion,
+    CloseAll,
+    Options,
+}
+
+pub struct PinRequest {
+    pub action: Action = .Startup,
+    pub job: bool = false,
+    pub file: Option<str> = .None,
+    pub explicit_x: Option<i32> = .None,
+    pub explicit_y: Option<i32> = .None,
+    pub options: pin_to_screen.core.PinToScreenOptions = pin_to_screen.core.PinToScreenOptions {},
+    pub state_broken: Option<str> = .None,
+    /// Worker-only fields (hidden from CLI/job callers).
+    pub ready_sock: Option<str> = .None,
+    pub is_temp_file: bool = false,
+    pub light_theme: bool = false,
+}
+
+pub enum Next {
+    Exit { code: u8 },
+    Startup { request: PinRequest },
+    OptionsWindow { request: PinRequest },
+    SpawnPin { request: PinRequest },
+    RegionThenSpawn { request: PinRequest },
+    CloseAll { job: bool },
+    Worker { request: PinRequest },
+    PinOptions { request: PinRequest },
+}
+
+pub fn action_name(a: Action) -> str {
+    match a {
+        .Startup => "OpenStartup"
+        .PinFile => "PinFile"
+        .PinClipboard => "PinClipboard"
+        .PinRegion => "PinRegion"
+        .CloseAll => "CloseAll"
+        .Options => "OpenOptions"
+    }
+}
+
+pub fn action_from_name(name: str) -> Option<Action> {
+    match name {
+        "OpenStartup" => .Some(.Startup)
+        "PinFile" => .Some(.PinFile)
+        "PinClipboard" => .Some(.PinClipboard)
+        "PinRegion" => .Some(.PinRegion)
+        "CloseAll" => .Some(.CloseAll)
+        "OpenOptions" => .Some(.Options)
+        _ => .None
+    }
+}
+
+priv fn arg_str(raw: [std.bytes.Bytes], i: u64) -> str { std.text.from_utf8_lossy(raw[i].view_of()) }
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if raw.len() == 0u64 {
+        let req = base_request()
+        return .Startup { request: req }
+    }
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) {
+            return .Exit { code: refuse("argument ${i + 1u64} is not valid UTF-8 text") }
+        }
+    }
+    let first = arg_str(raw, 0u64)
+    if first == "--version" || first == "-V" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--version takes no extra arguments") } }
+        return .Exit { code: write_out("pin-to-screen ${pin_to_screen.VERSION} contract ${pin_to_screen.CONTRACT}\n") }
+    }
+    if first == "--help" || first == "-h" {
+        return .Exit { code: write_out(HELP) }
+    }
+    if first == "--job" {
+        if raw.len() > 1u64 { return .Exit { code: refuse("--job takes its arguments from stdin JSON") } }
+        return run_job()
+    }
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { args.push(arg_str(raw, i)) }
+    let base = base_request()
+    match move parse_cli_args(args.view_of(), move base) {
+        .Ok(next) => next
+        .Err(msg) => .Exit { code: refuse(msg) }
+    }
+}
+
+priv fn base_request() -> PinRequest needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let r = PinRequest {}
+    match move pin_to_screen.core.load_state(pin_to_screen.core.state_path()) {
+        .Ok(saved) => r.options = saved.options
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("pin-to-screen: saved options cannot be read ($reason), using defaults")
+            r.state_broken = .Some(reason)
+        }
+    }
+    r
+}
+
+/// Pure argument parser for unit tests.
+pub fn parse_cli_args(args: [str], move base: PinRequest) -> Result<Next, str> {
+    let r = base
+    let worker = false
+    let has_action = false
+    let i = 0u64
+    while i < args.len() {
+        let f = args[i]
+        i += 1u64
+        match f {
+            "--internal-worker" => worker = true
+            "--internal-options" => {
+                if args.len() != 3u64 || i != 1u64 { return .Err("--internal-options requires a theme and options") }
+                r.light_theme = args[1u64] == "light"
+                match pin_to_screen.core.parse_state_json(args[2u64]) {
+                    .Ok(s) => r.options = s.options
+                    .Err(e) => return .Err("--internal-options: $e")
+                }
+                return .Ok(.PinOptions { request: r })
+            }
+            "--temp-file" => r.is_temp_file = true
+            "--ready-sock" => {
+                if i >= args.len() || args[i].is_empty() { return .Err("--ready-sock requires a path") }
+                r.ready_sock = .Some(args[i].clone())
+                i += 1u64
+            }
+            "--file" => {
+                if has_action { return .Err("only one action may be given") }
+                if i >= args.len() || args[i].is_empty() { return .Err("--file requires a path") }
+                r.action = .PinFile
+                r.file = .Some(args[i].clone())
+                has_action = true
+                i += 1u64
+            }
+            "--clipboard" => {
+                if has_action { return .Err("only one action may be given") }
+                r.action = .PinClipboard
+                has_action = true
+            }
+            "--region" => {
+                if has_action { return .Err("only one action may be given") }
+                r.action = .PinRegion
+                has_action = true
+            }
+            "--close-all" => {
+                if has_action { return .Err("only one action may be given") }
+                r.action = .CloseAll
+                has_action = true
+            }
+            "--options" => {
+                if has_action { return .Err("only one action may be given") }
+                r.action = .Options
+                has_action = true
+            }
+            "--scale" => {
+                if i >= args.len() { return .Err("--scale requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--scale must be a number") }
+                r.options.initial_scale = pin_to_screen.core.clamp_scale(n)
+                i += 1u64
+            }
+            "--opacity" => {
+                if i >= args.len() { return .Err("--opacity requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--opacity must be a number") }
+                r.options.initial_opacity = pin_to_screen.core.clamp_opacity(n)
+                i += 1u64
+            }
+            "--placement" => {
+                if i >= args.len() { return .Err("--placement requires a name") }
+                let .Some(p) = pin_to_screen.core.placement_from_name(args[i]) else { return .Err("unknown --placement '${args[i]}'") }
+                r.options.placement = p
+                i += 1u64
+            }
+            "--offset" => {
+                if i >= args.len() { return .Err("--offset requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--offset must be a number") }
+                r.options.placement_offset = pin_to_screen.core.clamp_offset(n)
+                i += 1u64
+            }
+            "--border" => r.options.border = true
+            "--no-border" => r.options.border = false
+            "--border-size" => {
+                if i >= args.len() { return .Err("--border-size requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--border-size must be a number") }
+                r.options.border_size = pin_to_screen.core.clamp_border_size(n)
+                i += 1u64
+            }
+            "--border-color" => {
+                if i >= args.len() { return .Err("--border-color requires a color") }
+                let .Some(c) = pin_to_screen.core.parse_color(args[i]) else { return .Err("invalid --border-color '${args[i]}'") }
+                r.options.border_color = c
+                i += 1u64
+            }
+            "--bg-color" => {
+                if i >= args.len() { return .Err("--bg-color requires a color") }
+                let .Some(c) = pin_to_screen.core.parse_color(args[i]) else { return .Err("invalid --bg-color '${args[i]}'") }
+                r.options.background_color = c
+                i += 1u64
+            }
+            "--shadow" => r.options.shadow = true
+            "--no-shadow" => r.options.shadow = false
+            "--top-most" => r.options.top_most = true
+            "--no-top-most" => r.options.top_most = false
+            "--keep-center" => r.options.keep_center_location = true
+            "--no-keep-center" => r.options.keep_center_location = false
+            "--high-quality" => r.options.high_quality_scale = true
+            "--no-high-quality" => r.options.high_quality_scale = false
+            "--minimize-size" => {
+                if i >= args.len() { return .Err("--minimize-size requires W,H") }
+                let .Some(sz) = pin_to_screen.core.parse_dsize(args[i]) else { return .Err("--minimize-size must be W,H") }
+                r.options.minimize_size = sz
+                i += 1u64
+            }
+            "--x" => {
+                if i >= args.len() { return .Err("--x requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--x must be a number") }
+                r.explicit_x = .Some(n)
+                i += 1u64
+            }
+            "--y" => {
+                if i >= args.len() { return .Err("--y requires a number") }
+                let .Some(n) = pin_to_screen.core.parse_i32_trimmed(args[i]) else { return .Err("--y must be a number") }
+                r.explicit_y = .Some(n)
+                i += 1u64
+            }
+            _ => return .Err("unknown option '$f' (try --help)")
+        }
+    }
+    if (r.explicit_x is .None) != (r.explicit_y is .None) { return .Err("--x and --y go together") }
+    if worker {
+        if !(r.action is .PinFile) || r.file is .None {
+            return .Err("--internal-worker requires --file PATH")
+        }
+        return .Ok(.Worker { request: r })
+    }
+    if !has_action {
+        return .Err("missing action (try --help)")
+    }
+    match r.action {
+        .Startup => .Ok(.Startup { request: r })
+        .Options => .Ok(.OptionsWindow { request: r })
+        .CloseAll => .Ok(.CloseAll { job: false })
+        .PinRegion => .Ok(.RegionThenSpawn { request: r })
+        .PinFile | .PinClipboard => .Ok(.SpawnPin { request: r })
+    }
+}
+
+/// Builds worker CLI args so the spawned pin inherits all resolved options cleanly.
+pub fn worker_args(req: PinRequest, file_path: str, ready_sock: str, temp_file: bool) -> Vec<str> {
+    let o = pin_to_screen.core.normalize_options(req.options)
+    let args: Vec<str> = [
+        "--internal-worker",
+        "--file", file_path.clone(),
+        "--ready-sock", ready_sock.clone(),
+        "--scale", "${o.initial_scale.to_i64()}",
+        "--opacity", "${o.initial_opacity.to_i64()}",
+        "--placement", o.placement.canary_name(),
+        "--offset", "${o.placement_offset.to_i64()}",
+        "--border-size", "${o.border_size.to_i64()}",
+        "--border-color", o.border_color.to_canary(),
+        "--bg-color", o.background_color.to_canary(),
+        "--minimize-size", o.minimize_size.to_canary(),
+        if o.border { "--border" } else { "--no-border" },
+        if o.shadow { "--shadow" } else { "--no-shadow" },
+        if o.top_most { "--top-most" } else { "--no-top-most" },
+        if o.keep_center_location { "--keep-center" } else { "--no-keep-center" },
+        if o.high_quality_scale { "--high-quality" } else { "--no-high-quality" },
+    ]
+    if temp_file { args.push("--temp-file") }
+    if req.explicit_x is .Some(x) {
+        args.push("--x")
+        args.push("${x.to_i64()}")
+    }
+    if req.explicit_y is .Some(y) {
+        args.push("--y")
+        args.push("${y.to_i64()}")
+    }
+    args
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "File")
+    file: Option<str> = .None,
+    @std.Json(rename: "X")
+    x: Option<i32> = .None,
+    @std.Json(rename: "Y")
+    y: Option<i32> = .None,
+    @std.Json(rename: "Scale")
+    scale: Option<i32> = .None,
+    @std.Json(rename: "Opacity")
+    opacity: Option<i32> = .None,
+    @std.Json(rename: "Placement")
+    placement: Option<str> = .None,
+    @std.Json(rename: "PlacementOffset")
+    placement_offset: Option<i32> = .None,
+    @std.Json(rename: "TopMost")
+    top_most: Option<bool> = .None,
+    @std.Json(rename: "KeepCenterLocation")
+    keep_center_location: Option<bool> = .None,
+    @std.Json(rename: "Shadow")
+    shadow: Option<bool> = .None,
+    @std.Json(rename: "Border")
+    border: Option<bool> = .None,
+    @std.Json(rename: "BorderSize")
+    border_size: Option<i32> = .None,
+    @std.Json(rename: "BorderColor")
+    border_color: Option<str> = .None,
+    @std.Json(rename: "BackgroundColor")
+    background_color: Option<str> = .None,
+    @std.Json(rename: "HighQualityScale")
+    high_quality_scale: Option<bool> = .None,
+    @std.Json(rename: "MinimizeWidth")
+    minimize_width: Option<i32> = .None,
+    @std.Json(rename: "MinimizeHeight")
+    minimize_height: Option<i32> = .None,
+}
+
+@derive(std.Json)
+priv struct PinResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Pid")
+    pid: i64,
+    @std.Json(rename: "Width")
+    width: i64,
+    @std.Json(rename: "Height")
+    height: i64,
+    @std.Json(rename: "X")
+    x: i64,
+    @std.Json(rename: "Y")
+    y: i64,
+    @std.Json(rename: "LayerShell")
+    layer_shell: bool,
+}
+
+@derive(std.Json)
+priv struct OpenResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+}
+
+@derive(std.Json)
+priv struct CloseResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Closed")
+    closed: u64,
+    @std.Json(rename: "Failed")
+    failed: u64,
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    @std.Json(rename: "Code")
+    code: str,
+    @std.Json(rename: "Message")
+    message: str,
+}
+
+@derive(std.Json)
+priv struct FailedResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Error")
+    error: ErrorBody,
+}
+
+/// Pure `--job` JSON parser for unit tests.
+pub fn parse_job_bytes(raw: [u8], move base: PinRequest) -> Result<PinRequest, (str, str)> {
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = value.get("Contract")?
+        if !(asked is .Number { .. }) { return .Err(("bad-request", "Contract must be a number")) }
+        let number = std.json.encode<std.json.Value>(asked.clone())
+        if number != "${pin_to_screen.CONTRACT}" {
+            return .Err(("unsupported-contract", "This program speaks contract ${pin_to_screen.CONTRACT}"))
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "The request is not a JSON object"))
+        std.NotFound { .. } => return .Err(("bad-request", "The request has no Contract"))
+    }
+    let req = try { std.json.decode_bytes<JobRequest>(raw)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "The request has a missing, unknown or mistyped field"))
+    }
+    let .Some(action) = action_from_name(req.action) else {
+        return .Err(("bad-request", "Action must be PinFile, PinClipboard, PinRegion, CloseAll, OpenOptions or OpenStartup"))
+    }
+    let r = base
+    r.action = action
+    r.job = true
+    if req.file is .Some(f) {
+        if !f.starts_with("/") { return .Err(("bad-request", "File must be an absolute path")) }
+        r.file = .Some(f.clone())
+    }
+    if action is .PinFile && r.file is .None {
+        return .Err(("bad-request", "PinFile requires File"))
+    }
+    if req.x is .Some(x) { r.explicit_x = .Some(x) }
+    if req.y is .Some(y) { r.explicit_y = .Some(y) }
+    if (r.explicit_x is .None) != (r.explicit_y is .None) { return .Err(("bad-request", "X and Y go together")) }
+    if req.scale is .Some(v) { r.options.initial_scale = pin_to_screen.core.clamp_scale(v) }
+    if req.opacity is .Some(v) { r.options.initial_opacity = pin_to_screen.core.clamp_opacity(v) }
+    if req.placement is .Some(p) {
+        let .Some(pl) = pin_to_screen.core.placement_from_name(p) else { return .Err(("bad-request", "Unknown Placement '$p'")) }
+        r.options.placement = pl
+    }
+    if req.placement_offset is .Some(v) { r.options.placement_offset = pin_to_screen.core.clamp_offset(v) }
+    if req.top_most is .Some(v) { r.options.top_most = v }
+    if req.keep_center_location is .Some(v) { r.options.keep_center_location = v }
+    if req.shadow is .Some(v) { r.options.shadow = v }
+    if req.border is .Some(v) { r.options.border = v }
+    if req.border_size is .Some(v) { r.options.border_size = pin_to_screen.core.clamp_border_size(v) }
+    if req.border_color is .Some(s) {
+        let .Some(c) = pin_to_screen.core.parse_color(s) else { return .Err(("bad-request", "Invalid BorderColor '$s'")) }
+        r.options.border_color = c
+    }
+    if req.background_color is .Some(s) {
+        let .Some(c) = pin_to_screen.core.parse_color(s) else { return .Err(("bad-request", "Invalid BackgroundColor '$s'")) }
+        r.options.background_color = c
+    }
+    if req.high_quality_scale is .Some(v) { r.options.high_quality_scale = v }
+    if req.minimize_width is .Some(v) { r.options.minimize_size.width = pin_to_screen.core.clamp_minimize_dim(v) }
+    if req.minimize_height is .Some(v) { r.options.minimize_size.height = pin_to_screen.core.clamp_minimize_dim(v) }
+    .Ok(r)
+}
+
+priv fn run_job() -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "The request could not be read") }
+    }
+    let base = base_request()
+    match move parse_job_bytes(raw.view_of(), move base) {
+        .Ok(r) => match r.action {
+            .CloseAll => .CloseAll { job: true }
+            .Startup => .Startup { request: r }
+            .Options => .OptionsWindow { request: r }
+            .PinRegion => .RegionThenSpawn { request: r }
+            .PinFile | .PinClipboard => .SpawnPin { request: r }
+        }
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
+}
+
+pub fn reply_pin_ok(req: PinRequest, pid: i64, w: i64, h: i64, x: i64, y: i64, layer_shell: bool) -> u8 needs { std.sys.Stdio } {
+    if req.job {
+        let json = std.json.encode<PinResp>(PinResp {
+            contract: pin_to_screen.CONTRACT,
+            ok: true,
+            action: action_name(req.action),
+            pid, width: w, height: h, x, y, layer_shell,
+        })
+        return write_out("$json\n")
+    }
+    if !layer_shell && req.options.top_most {
+        std.sys.Stdio.eprintln("pin-to-screen: compositor has no layer windows (for example GNOME); opened as a normal window")
+    }
+    write_out("pinned pid=$pid size=${w}x${h} pos=$x,$y layer=$layer_shell\n")
+}
+
+/// Answers a `--job` caller as soon as the Start or Options window is on screen.
+pub fn reply_window_open(req: PinRequest) needs { std.sys.Stdio } {
+    if !req.job { return }
+    let json = std.json.encode<OpenResp>(OpenResp { contract: pin_to_screen.CONTRACT, ok: true, action: action_name(req.action) })
+    let _ = write_out("$json\n")
+}
+
+pub fn reply_close_ok(job: bool, closed: u64, failed_count: u64) -> u8 needs { std.sys.Stdio } {
+    if failed_count > 0u64 {
+        return failed(job, EXIT_FAILED, "close-failed", "Closed $closed pin(s), $failed_count did not answer.")
+    }
+    if job {
+        let json = std.json.encode<CloseResp>(CloseResp {
+            contract: pin_to_screen.CONTRACT,
+            ok: true,
+            action: "CloseAll",
+            closed,
+            failed: failed_count,
+        })
+        return write_out("$json\n")
+    }
+    write_out("closed $closed pin(s)\n")
+}
+
+pub fn failed(job: bool, code: u8, error_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if !job {
+        std.sys.Stdio.eprintln("pin-to-screen: $message")
+        return code
+    }
+    let json = std.json.encode<FailedResp>(FailedResp {
+        contract: pin_to_screen.CONTRACT,
+        ok: false,
+        error: ErrorBody { code: error_code.clone(), message: message.clone() },
+    })
+    let _ = write_out("$json\n")
+    code
+}
+
+pub fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(e) {
+        std.sys.Stdio.eprintln("pin-to-screen: could not write to stdout: ${e.kind}")
+        return EXIT_FAILED
+    }
+    0u8
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pin-to-screen: $message")
+    EXIT_USAGE
+}

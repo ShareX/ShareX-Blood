@@ -1,0 +1,229 @@
+/// Standalone region picker for `pin-to-screen`: reads every display via `ui.read_screen()`,
+/// covers each display via `ui.app.Runner` (`WindowSpec.cover`), lets the user drag a rectangle,
+/// and returns the cropped RGBA image and its top-left logical position.
+namespace pin_to_screen.window
+
+pub struct PickedRegion {
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub rgba: Vec<u8> = Vec.new(),
+    pub x: i32 = 0i32,
+    pub y: i32 = 0i32,
+}
+
+@derive(Copy, Eq)
+priv enum PickWin { Cover { index: u32 } }
+
+@derive(Copy)
+priv enum PickMsg {
+    Point { display: u32, x: f32, y: f32 },
+    Press { display: u32, x: f32, y: f32 },
+    Release { display: u32, x: f32, y: f32 },
+    Cancel,
+}
+
+@derive(Copy)
+priv struct PickState {
+    display: u32 = 0u32,
+    dragging: bool = false,
+    start_x: f32 = 0.0,
+    start_y: f32 = 0.0,
+    cur_x: f32 = 0.0,
+    cur_y: f32 = 0.0,
+    done: bool = false,
+    cancelled: bool = false,
+}
+
+priv fn pick_rect(st: PickState) -> (f32, f32, f32, f32) {
+    let x0 = std.num.min<f32>(st.start_x, st.cur_x)
+    let y0 = std.num.min<f32>(st.start_y, st.cur_y)
+    let x1 = std.num.max<f32>(st.start_x, st.cur_x)
+    let y1 = std.num.max<f32>(st.start_y, st.cur_y)
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Freezes the desktop and lets the user drag a rectangle to pin.
+pub fn pick_screen_region() -> Result<PickedRegion, (str, str)> needs { ui.WindowHost, ui.ScreenHost } {
+    let displays = match move ui.read_screen() {
+        .Ok { displays } => displays
+        .Cancelled => return .Err(("cancelled", "Region picking cancelled."))
+        .Denied => return .Err(("denied", "The system refused to share the screen."))
+        .Unsupported => return .Err(("unsupported", "Screen reading is not supported on this desktop."))
+        .Unavailable { reason } => return .Err(("screen-unavailable", "Could not read the screen: $reason"))
+    }
+    if displays.is_empty() {
+        return .Err(("screen-unavailable", "No display was found."))
+    }
+
+    let images: Vec<ui.ImageId> = Vec.with_capacity(displays.len())
+    for _ in 0..displays.len() { images.push(ui.ImageId.none()) }
+    let st = PickState {}
+
+    let r = ui.app.Runner.open<PickWin, PickMsg>()
+    defer r.close()
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() && !st.done && !st.cancelled {
+        clean = false
+        r.sh.clear()
+        for i in 0..displays.len() {
+            let idx = i.to_u32()
+            r.sh.window_with(.Cover { index: idx }, "Pin to screen: select region", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } },
+                cover: .Some(idx),
+            })
+            r.sh.on_close(.Cancel)
+        }
+        r.reconcile_windows()
+        for i in 0..displays.len() {
+            if !r.is_open(.Cover { index: i.to_u32() }) {
+                clean = true
+                return .Err(("open-failed", "Could not open region picker overlay."))
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { st.cancelled = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        let .Cover { index } = lw.id
+                        let idx = index.to_u64()
+                        let d = displays[idx]
+                        if images[idx].is_none() && lw.sh.host_handle() != 0u64 {
+                            images[idx] = ui.ImageId {
+                                raw: ui.WindowHost.image(lw.sh.host_handle(), 0u64, d.rgba.view_of(), d.pixel_w.to_u64(), d.pixel_h.to_u64()).to_u32(),
+                            }
+                        }
+                        draw_picker(st, index, d.width_pt.to_f32(), d.height_pt.to_f32(), images[idx], mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    match move msg {
+                        .Point { display, x, y } => {
+                            if st.dragging && st.display == display {
+                                st.cur_x = x
+                                st.cur_y = y
+                            }
+                        }
+                        .Press { display, x, y } => {
+                            st.display = display
+                            st.dragging = true
+                            st.start_x = x
+                            st.start_y = y
+                            st.cur_x = x
+                            st.cur_y = y
+                        }
+                        .Release { display, x, y } => {
+                            if st.dragging && st.display == display {
+                                st.cur_x = x
+                                st.cur_y = y
+                                st.dragging = false
+                                let (_, _, rw, rh) = pick_rect(st)
+                                if rw >= 4.0 && rh >= 4.0 { st.done = true }
+                            }
+                        }
+                        .Cancel => st.cancelled = true
+                    }
+                    if st.done || st.cancelled { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+
+    if st.cancelled || !st.done {
+        return .Err(("cancelled", "Region picking cancelled."))
+    }
+    let idx = st.display.to_u64()
+    if idx >= displays.len() {
+        return .Err(("cancelled", "No region selected."))
+    }
+    let d = displays[idx]
+    let (rx, ry, rw, rh) = pick_rect(st)
+    if rw < 4.0 || rh < 4.0 {
+        return .Err(("cancelled", "No region selected."))
+    }
+    let sx = d.pixel_w.to_f64() / d.width_pt
+    let sy = d.pixel_h.to_f64() / d.height_pt
+    let px0 = std.num.clamp<i64>(std.f64.floor(rx.to_f64() * sx).to_i64(), 0i64, d.pixel_w.to_i64() - 1i64).to_u64()
+    let py0 = std.num.clamp<i64>(std.f64.floor(ry.to_f64() * sy).to_i64(), 0i64, d.pixel_h.to_i64() - 1i64).to_u64()
+    let px1 = std.num.clamp<i64>(std.f64.ceil((rx + rw).to_f64() * sx).to_i64(), px0.to_i64() + 1i64, d.pixel_w.to_i64()).to_u64()
+    let py1 = std.num.clamp<i64>(std.f64.ceil((ry + rh).to_f64() * sy).to_i64(), py0.to_i64() + 1i64, d.pixel_h.to_i64()).to_u64()
+    let cw = px1 - px0
+    let ch = py1 - py0
+    let out = Vec.with_capacity<u8>(cw * ch * 4u64)
+    let src_w = d.pixel_w.to_u64()
+    for y in 0..ch {
+        let row = ((py0 + y) * src_w + px0) * 4u64
+        for x in 0..(cw * 4u64) {
+            out.push(d.rgba[row + x])
+        }
+    }
+    let ox = d.origin_x + std.f32.round(rx).to_i32()
+    let oy = d.origin_y + std.f32.round(ry).to_i32()
+    .Ok(PickedRegion { w: cw, h: ch, rgba: out, x: ox, y: oy })
+}
+
+priv fn draw_picker(st: PickState, display: u32, vw: f32, vh: f32, tex: ui.ImageId, mut v: ui.View<PickMsg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.25)), corners: .Sharp })
+    let sel_border = v.style(ui.Style { border_w: 2.0, border: .Some(ui.Color.from_rgb(0xdc1f3au32, 1.0)), corners: .Sharp })
+    let hint_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 0.90)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(0x3a3a3au32, 1.0)),
+        radius: 4.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let text_st = v.style(ui.Style { font: blood_sheet.ui_font(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
+    v.stack("pick_root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        if !tex.is_none() {
+            v.image("screen", ui.Size { w: vw, h: vh }, tex)
+        }
+        v.rect("dim", ui.Box { w: .Fill, h: .Fill, style: shade })
+        if st.dragging && st.display == display {
+            let (rx, ry, rw, rh) = pick_rect(st)
+            if rw > 0.0 && rh > 0.0 {
+                v.col("sel_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rx, top: ry } }, |mut v| {
+                    v.rect("sel", ui.Box { w: .Fixed { pt: rw }, h: .Fixed { pt: rh }, style: sel_border })
+                })
+            }
+        }
+        v.col("hint_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 32.0 }, align: .Center }, |mut v| {
+            v.row("hint", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, style: hint_st }, |mut v| {
+                v.text("lbl", "Drag to select region to pin (Esc or right-click cancels)", text_st)
+            })
+        })
+    })
+    v.on_input(|move e| {
+        let lx = e.x - e.rect.x
+        let ly = e.y - e.rect.y
+        match e.kind {
+            .Move => .Send(.Point { display, x: lx, y: ly })
+            .Down { button: .Left, .. } => .Send(.Press { display, x: lx, y: ly })
+            .Up { button: .Left } => .Send(.Release { display, x: lx, y: ly })
+            .Down { button: .Right, .. } => .Send(.Cancel)
+            _ => .Pass
+        }
+    })
+}
