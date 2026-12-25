@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to ShareX Blood are documented in this file.
+
+## [ShareX 0.1.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.1.0) - 2026-12-25 {#v0.1.0}
+
+First combined pre-alpha release of ShareX Blood, shipping all 35 standalone Blood binaries together with 16 shared `pkg/` libraries under a single version and release manifest.
+
+### Added
+
+- All 35 standalone ShareX Blood binaries (`analyze-image`, `audio-editor`, `background-remover`, `capture`, `clipboard-viewer`, `color-picker`, `folder-indexer`, `gif-tools`, `hash-checker`, `history`, `image-comparer`, `image-editor`, `image-effects`, `image-tools`, `image-viewer`, `metadata`, `monitor-test`, `mouse-highlighter`, `network-monitor`, `ocr`, `photo-editor`, `pin-to-screen`, `qr-code`, `remote-browser`, `ruler`, `screen-recorder`, `scrolling-capture`, `sharex`, `sharex-launcher`, `sharex-native-messaging-host`, `sharex-trigger`, `uploader`, `video-editor`, `video-tools`, `window-tools`).
+- Each tool runs standalone with its own Blood `ui` window as well as headless `--job` JSON / CLI modes (except headless clients `sharex-launcher`, `sharex-native-messaging-host`, and `sharex-trigger`), with `sharex` coordinating hotkeys, tray, notifications, watch folders, and After-Capture pipelines across the suite.
+- Combined release packaging assets: Inno Setup 6 installer script (`packaging/windows/ShareX-setup.iss`) with side-by-side GUIDs, mutex, `{autopf}` per-user default (`PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog commandline`, installing to `%LOCALAPPDATA%\Programs\ShareX Blood` by default or `Program Files` on all-users override), root `sharex.exe` beside a `Tools\` folder of shortcuts to all 31 GUI tools (mirrored under Start Menu `ShareX Blood\Tools\`, with helper binaries in `bin\`), Linux FreeDesktop entry (`packaging/linux/sharex.desktop.in`) and nFPM template (`packaging/linux/nfpm.yaml.in`), macOS bundle metadata (`packaging/macos/Info.plist.in`, `LSMinimumSystemVersion` `15.0`), Blood release verifier/packager (`tools/release`), and thin GitHub Actions workflow (`.github/workflows/release.yml`).
+- macOS Intel (`x64`) combined bundle support (`ShareX-0.1.0-macos-x64.zip` and `.dmg`) alongside `macos-arm64`, cross-compiled from Apple Silicon via `blood build --target macos-x64` for macOS 15.0+ and backed by the `pkg/draw` macOS CoreText text backend (`text_mac.m`). Because `pkg/onnx` loads `libonnxruntime.dylib` dynamically at runtime (`dlopen`), Intel macOS builds cleanly without Microsoft's missing Intel ONNX NuGet package (OCR and Background Remover report missing `libonnxruntime.dylib` unless user-supplied).
+- Release policy updated in `docs/releases.md` to combined releases only (`vX.Y.Z` tags, `ShareX-<version>-*` bundles, `sharex-release.json`, and inline changelog + SHA-256 checksums).
+- Pinned `ShareX/blood` fork (base `v0.0.22` `0d07ddcf`) carrying patches 1 to 30: non-inline-asm Linux builds, drag-and-drop, accent focus ring, multi-display/fractional scale, Linux clipboard files/PNG and arbitrary formats, Windows display/icon/console fixes, wheel propagation, screen read and picking overlay, Fontconfig fallback, Wayland layer-shell panel controls/buttons/hit regions/drag, synthetic scrolling input, premultiplied translucent window blending, Linux file dialogs over D-Bus, pointer capture and reuse reads, editable field shortcut precedence, Windows screen reading/cover/front-window/hotkeys, X11 cursor blending, system tray icons and menus, window raise, native desktop notifications, X11/GlobalShortcuts portal global hotkeys, and direct-pointer trap-site records on `x86_64-apple-darwin`.
+
+### Fixed
+
+- Normalized Windows `app.rc` display title casing for `Image Editor`, `Image Effects`, `Pin to Screen`, and `Scrolling Capture`.
+
+### Known limits and platform status
+
+- **Pre-alpha Blood toolchain:** Blood is pre-alpha (`0.0.22+sharex`). Its TLS and crypto (`std.crypto.sha256`, `pkg/tls`) are unaudited; do not treat this build as production-hardened.
+- **Upload destinations:** by project policy, only `img.fish` and Amazon S3 are implemented. Other ShareX destinations are intentionally omitted while their settings are preserved on load/save.
+- **Platform testing:** Linux `x64` (35/35 built with `$ORIGIN` `RUNPATH`, verified, packed into `ShareX-0.1.0-linux-x64.tar.gz`), Windows `arm64` (35/35 built on `SHAREX-NB1`, packed with Inno Setup 6.5.4 into `ShareX-0.1.0-windows-arm64-setup.exe`, installed per-user via `{autopf}` into `%LOCALAPPDATA%\Programs\ShareX Blood`, CLI smoke-tested; full interactive GUI pass pending), macOS `arm64` (35/35 built on `meepbook`, verified, ad-hoc signed, packed into `.zip` and `.dmg`; interactive GUI pass pending), and macOS `x64` Intel (35/35 cross-compiled on `meepbook` with Patch 30, verified via `lipo -archs` with `--cross`, ad-hoc signed, packed into `.zip` and `.dmg`; live Intel/Rosetta execution untested). Windows `x64` native binaries are untested (`ShareX-setup.iss` x64 compilation verified).
+- **Deferred features:** 10-bit HDR capture readback and tone mapping (SDR only for now), `photo-editor` Milestone 2 features, remote HTTP download/signature verification in the A/B updater UI (local-folder SHA-256 staging is live), and `pkg/draw` text/font parity differences against ShareX Canary.
+- **Packaging follow-ups:** automated Blood toolchain provisioning and code-signing secrets are not yet wired in `.github/workflows/release.yml`, and Windows Explorer `Directory\shell` context menu integration awaits `FolderUpload` CLI support in `uploader.exe`.

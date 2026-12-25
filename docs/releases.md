@@ -1,54 +1,63 @@
 # Releases
 
-Status: normative. Accepted by Mike on 24 December 2026.
+Status: normative. Accepted by Mike on 25 December 2026.
 
-Every tool is released on its own, with its own version. Nothing is published without Mike's approval.
+ShareX Blood ships as a **combined release only** containing all 35 standalone Blood binaries together. Individual per-tool releases and per-tool `release.json` files are retired. Nothing is published without Mike's approval.
 
 ## Names
 
 | Part | Form | Example |
 |---|---|---|
-| Tag | `<tool>-v<version>` | `network-monitor-v0.1.0` |
-| Title | `<App name> <version>` | `Network Monitor 0.1.0` |
-| Download | `sharex-<tool>-<version>-<os>-<arch>.<ext>` | `sharex-network-monitor-0.1.0-linux-x64.tar.gz` |
-| Program inside | `<tool>` | `network-monitor` |
+| Tag | `v<version>` | `v0.1.0` |
+| Title | `ShareX <version>` | `ShareX 0.1.0` |
+| Windows installer | `ShareX-<version>-windows-<arch>-setup.exe` | `ShareX-0.1.0-windows-x64-setup.exe` |
+| Windows portable | `ShareX-<version>-windows-<arch>-portable.zip` | `ShareX-0.1.0-windows-arm64-portable.zip` |
+| Linux archive | `ShareX-<version>-linux-<arch>.tar.gz` | `ShareX-0.1.0-linux-x64.tar.gz` |
+| Linux packages | `ShareX-<version>-linux-<arch>.{deb,rpm,AppImage}` | `ShareX-0.1.0-linux-x64.deb` |
+| macOS archive | `ShareX-<version>-macos-<arch>.zip` | `ShareX-0.1.0-macos-arm64.zip`, `ShareX-0.1.0-macos-x64.zip` |
+| macOS disk image | `ShareX-<version>-macos-<arch>.dmg` | `ShareX-0.1.0-macos-arm64.dmg`, `ShareX-0.1.0-macos-x64.dmg` |
+| Release manifest | `sharex-release.json` | `sharex-release.json` |
 
-- `<tool>` is the folder name under `binaries/`. A tool already named `sharex-...` does not get the
-  prefix twice.
-- `<os>` is `windows`, `linux` or `macos`. `<arch>` is `x64` or `arm64`.
-- Windows and macOS use `.zip`, Linux uses `.tar.gz`.
-- The full ShareX keeps plain tags (`v1.0.0`), and only it is marked Latest on GitHub. Every tool is a
-  pre-release for now.
+- `<version>` is a semantic version without a leading `v` (for example `0.1.0`).
+- `<arch>` is `x64` or `arm64`.
+- All releases remain pre-releases on GitHub while Blood is pre-alpha (`0.x` or prerelease suffix).
+- Windows setup installers are built with Inno Setup 6 using `packaging/windows/ShareX-setup.iss`, with fresh `MyAppId` and `MyAppMutex` GUIDs so ShareX Blood installs side by side with C# ShareX and ShareX Canary without colliding. Setup uses `DefaultDirName={autopf}\{#MyAppName}` with `PrivilegesRequired=lowest` and `PrivilegesRequiredOverridesAllowed=dialog commandline`, so it defaults to per-user `%LOCALAPPDATA%\Programs\ShareX Blood` without UAC while letting users pick all-users `Program Files` from the mode dialog or `/ALLUSERS`. The installed folder places `sharex.exe` at the root right beside a `Tools\` folder of shortcuts to all 31 user-facing GUI tools (mirrored under Start Menu `ShareX Blood\Tools\`), while keeping the other 34 executables and optional DLLs tidy under `bin\` so sibling tool handoffs continue to work.
+- Linux `.deb` and `.rpm` packages install under `/usr/lib/sharex-blood/app/` with `/usr/bin/sharex-blood` and `/usr/bin/sharex-blood-trigger` symlinks (`packaging/linux/nfpm.yaml.in`).
+
+## Verification gates (`tools/release`)
+
+Packaging, verification, manifest generation, and release body formatting live in the Blood package `tools/release` (`release-packager`), invoked by the thin workflow `.github/workflows/release.yml`. Before staging or publishing:
+
+- **All 35 binaries present:** every executable listed in `packaging/windows/ShareX-setup.iss` and `tools/release` must exist. No wildcard `*.exe` rule may silently omit a missing binary.
+- **Version checks:** the 34 standard binaries must pass `--version` matching `<tool> <version> contract ...`. `sharex-launcher` intentionally forwards `--version` to `sharex`, so the gate checks `--sharex-launcher-info` JSON for `"version": "<version>"`.
+- **Linux `RUNPATH` check:** `readelf -d` runs on every Linux binary. The gate fails if any `RPATH` or `RUNPATH` entry contains an absolute host path (`/home/`, `/Users/`, `/mnt/`, `/tmp/`, `blood-toolchain`), or if a binary needs `libwgpu_native.so` without `$ORIGIN` in `RUNPATH`/`RPATH`.
+- **macOS architecture and cross-build check:** `verify --os macos --arch <arm64|x64> [--cross]` runs `lipo -archs` (falling back to `file -b`) on every binary to confirm the expected Mach-O slice (`arm64` or `x86_64`). Cross-compiled `macos-x64` builds (`blood build --target macos-x64` from an Apple Silicon host using Apple clang and the MacOSX SDK) pass `--cross` to skip executing target binaries when Rosetta 2 is absent.
+- **Icons and Windows metadata:** `docs/assets/ShareX.ico`, `docs/assets/ShareX_Logo.png`, `docs/assets/ShareX.rc`, and `docs/assets/ShareX.manifest` must exist, and all 35 `binaries/<tool>/app.rc` files must contain `#define APP_VERSION "<version>"`.
+- **Tested-platform rule:** ship downloads only for platforms and architectures that were actually built and verified. Untested targets must be omitted or called out explicitly in `CHANGELOG.md` and the release notes.
 
 ## Contents
 
-- One download for each system the tool was tested on. No download for an untested system.
-- Each download holds the program, the libraries it needs, the licences and a short README.
-- `sharex-<tool>-<version>.json` lists the name, description, version, and the system, processor type,
-  size and SHA-256 checksum of each download.
-- The name, description, category and supported systems are written once, in `release.json` in the
-  tool's folder.
-- The release stops when the tag and the program's `--version` differ, or when the icon is missing.
+- All 35 standalone ShareX Blood executables plus required runtime libraries (`libwgpu_native.so` and `libonnxruntime.so` on Linux, matching DLLs on Windows, matching `.dylib` files on macOS where built).
+- `LICENSE.txt` and `Licenses/` third-party notices.
+- On Linux: `sharex-launcher` beside `app/`, `sharex.png` copied fresh from `docs/assets/ShareX_Logo.png`, rendered `sharex.desktop` (`packaging/linux/sharex.desktop.in`, `StartupWMClass=sharex`, `Icon=sharex`), and a short `README.txt`.
+- On macOS: `ShareX.app` bundle targeting macOS 15.0+ (`LSMinimumSystemVersion` `15.0`, matching Blood's `arm64-apple-macosx15.0` and `x86_64-apple-macosx15.0` floor) with `Contents/Info.plist` rendered from `packaging/macos/Info.plist.in` and `Contents/Resources/ShareX.icns` encoded from `docs/assets/ShareX_Logo.png`. On macOS hosts, `stage-macos` ad-hoc signs `Contents/MacOS/` binaries and `ShareX.app` (unless `--no-sign`), creates `ShareX-<version>-macos-<arch>.dmg` via `hdiutil` with an `Applications` symlink (unless `--skip-dmg`), and packs `ShareX-<version>-macos-<arch>.zip` via `ditto`. Both `macos-arm64` and `macos-x64` (Intel) ship in the combined release matrix; `macos-x64` builds without Microsoft's missing Intel ONNX NuGet package because `pkg/onnx` loads `libonnxruntime.dylib` dynamically at runtime (`dlopen`), so OCR and Background Remover report it missing unless supplied by the user.
+- On Windows portable builds: root `sharex.exe` (the real main window executable; `sharex-launcher.exe` stays under `bin/` until Windows Authenticode verification exists), `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `ShareX.ico`, `LICENSE.txt`, `Licenses/`, and an empty `Portable` marker file, with the remaining 32 executables and optional DLLs under `bin/`.
+- `sharex-release.json` listing `schema: 1`, `product: "sharex-blood"`, `repo: "ShareX/ShareX-Blood"`, `seq`, `version`, `channel`, and each artifact's size and lowercase SHA-256 checksum.
 
-## Release page
+## Release body
 
-In this order: name and version, one-sentence description, download table, Needs, Works without ShareX,
-Uses the internet, What's new, Known limits and untested systems.
+The release body embeds the matching `## [ShareX <version>]...` section from `CHANGELOG.md` inline, followed by a sorted `### Checksums (SHA-256)` table generated by `release-packager manifest --body-out RELEASE_BODY.md`.
+
+Manual runs of `.github/workflows/release.yml` default to `dry_run: true`, which verifies and stages artifacts without creating a GitHub Release. Tag pushes (`vX.Y.Z`) create a draft release only when `dry_run` is not true.
 
 ## The ShareX icon
 
 Every binary carries the ShareX Blood icon, `docs/assets/ShareX.ico`, built from `docs/assets/ShareX_Logo.png` (never copied from ShareX Canary).
 
-- **Windows:** put the tool's `app.rc` beside `ShareX.rc`, `ShareX.manifest` and `ShareX.ico` from
-  `docs/assets/`, compile it with `rc.exe`, and link the result in place of Blood's `blood0.res`.
-  Explorer reads the icon and the name from the file. The window and taskbar need the icon patch in
-  `ShareX/blood`.
-- **Linux:** a program file cannot hold an icon. The download includes a `.desktop` file and the icon,
-  matched to the window's app id. Not built yet.
-- **macOS:** the icon goes in the app bundle. Not built yet.
+- **Windows:** put the tool's `app.rc` beside `ShareX.rc`, `ShareX.manifest`, and `ShareX.ico` from `docs/assets/`, compile it with `rc.exe`, and link the result in place of Blood's `blood0.res`. Explorer reads the icon and display name from the file; window and taskbar icons rely on patch 7 in `ShareX/blood`.
+- **Linux:** programs ship with `packaging/linux/sharex.desktop.in` and `sharex.png` matched to `StartupWMClass=sharex` (Blood's Wayland `app_id_of("ShareX")`).
+- **macOS:** `ShareX.icns` goes in `ShareX.app/Contents/Resources/` and matches `CFBundleIconFile` in `packaging/macos/Info.plist.in`.
 
 ## No console window on Windows
 
-A tool opened from Explorer shows only its own window. A tool started from a terminal still prints
-there. `ShareX.manifest` does this on Windows 11 24H2 and later; on older Windows the console patch in
-`ShareX/blood` closes the console when the window opens, so it may flash briefly.
+A tool opened from Explorer shows only its own window, while a tool started from a terminal still writes output there. `ShareX.manifest` handles this on Windows 11 24H2 and later; on older Windows builds, patch 8 in `ShareX/blood` releases the console when no other process shares it.

@@ -1,0 +1,757 @@
+/// Pure release logic for ShareX Blood: binary inventory, version validation,
+/// `RUNPATH` inspection, `.icns` encoding, template rendering, manifest generation,
+/// and `CHANGELOG.md` section extraction.
+namespace release_packager
+
+pub const VERSION: str = "0.1.0"
+pub const SCHEMA_VERSION: u32 = 1u32
+pub const PRODUCT: str = "sharex-blood"
+pub const REPO: str = "ShareX/ShareX-Blood"
+pub const MIN_UPDATER_VERSION: str = "0.1.0"
+
+/// Exact 35 ShareX Blood binaries in sorted order.
+pub fn all_binaries() -> Vec<str> {
+    [
+        "analyze-image",
+        "audio-editor",
+        "background-remover",
+        "capture",
+        "clipboard-viewer",
+        "color-picker",
+        "folder-indexer",
+        "gif-tools",
+        "hash-checker",
+        "history",
+        "image-comparer",
+        "image-editor",
+        "image-effects",
+        "image-tools",
+        "image-viewer",
+        "metadata",
+        "monitor-test",
+        "mouse-highlighter",
+        "network-monitor",
+        "ocr",
+        "photo-editor",
+        "pin-to-screen",
+        "qr-code",
+        "remote-browser",
+        "ruler",
+        "screen-recorder",
+        "scrolling-capture",
+        "sharex",
+        "sharex-launcher",
+        "sharex-native-messaging-host",
+        "sharex-trigger",
+        "uploader",
+        "video-editor",
+        "video-tools",
+        "window-tools",
+    ]
+}
+
+/// Validates a plain release version like `0.1.0` or `0.1.0-alpha.1` (no leading `v`).
+pub fn is_valid_version(v: str) -> bool {
+    if v.is_empty() || v.starts_with("v") || v.starts_with("V") { return false }
+    if v.contains("/") || v.contains("\\") || v.contains("..") { return false }
+    let core_end = v.len()
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if b == '-' || b == '+' {
+            core_end = i
+            break
+        }
+    }
+    if core_end == 0u64 { return false }
+    let parts = 0u64
+    let digits = 0u64
+    for i in 0u64..core_end {
+        let b = v.byte(i)
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+        } else if b == '.' {
+            if digits == 0u64 || parts >= 2u64 { return false }
+            parts += 1u64
+            digits = 0u64
+        } else {
+            return false
+        }
+    }
+    if digits == 0u64 || parts != 2u64 { return false }
+    for i in core_end..v.len() {
+        let b = v.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '.'
+            || b == '-'
+            || b == '+'
+        if !ok { return false }
+    }
+    if core_end < v.len() && core_end + 1u64 == v.len() { return false }
+    true
+}
+
+/// Returns the executable file name for `tool` on `os_name` (`windows`, `linux`, `macos`).
+pub fn binary_filename(tool: str, os_name: str) -> str {
+    if os_name == "windows" { "${tool}.exe" } else { tool.clone() }
+}
+
+/// Verifies `--version` output (or `--sharex-launcher-info` JSON for `sharex-launcher`).
+pub fn check_version_output(tool: str, version: str, stdout: str) -> Result<(), str> {
+    if tool == "sharex-launcher" {
+        let v: std.json.Value = try {
+            std.json.Value.parse(stdout)?
+        } catch {
+            std.json.Bad { .. } => return .Err("sharex-launcher --sharex-launcher-info returned invalid JSON")
+        }
+        if !v.is_object() {
+            return .Err("sharex-launcher --sharex-launcher-info JSON is not an object")
+        }
+        let got = match v.get_view("version") {
+            .Some(field) => field.as_str() ?? ""
+            .None => ""
+        }
+        if got != version {
+            return .Err("sharex-launcher reported version '$got', expected '$version'")
+        }
+        return .Ok(())
+    }
+    let trimmed = stdout.trim()
+    let expected = "$tool $version contract "
+    if !trimmed.starts_with(expected) {
+        return .Err("$tool --version returned '$trimmed', expected prefix '$expected'")
+    }
+    .Ok(())
+}
+
+/// Extracts the quoted version from `#define APP_VERSION "..."` in a Windows `app.rc` file.
+pub fn parse_app_rc_version(content: str) -> Option<str> {
+    for line in content.lines() {
+        let t = line.trim()
+        let prefix = "#define APP_VERSION \""
+        if t.starts_with(prefix) {
+            let rest_start = prefix.len()
+            if rest_start >= t.len() { return .None }
+            let end_idx = rest_start
+            let found = false
+            while end_idx < t.len() {
+                if t.byte(end_idx) == '"' {
+                    found = true
+                    break
+                }
+                end_idx += 1u64
+            }
+            if found {
+                return .Some(t[rest_start..end_idx].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks that an `app.rc` file defines `APP_VERSION` equal to `expected_version`.
+pub fn check_app_rc(tool: str, expected_version: str, content: str) -> Result<(), str> {
+    match parse_app_rc_version(content) {
+        .Some(got) if got == expected_version => .Ok(())
+        .Some(got) => .Err("binaries/$tool/app.rc defines APP_VERSION \"$got\", expected \"$expected_version\"")
+        .None => .Err("binaries/$tool/app.rc is missing #define APP_VERSION \"$expected_version\"")
+    }
+}
+
+priv fn extract_bracket_value(line: str) -> Option<str> {
+    let open = try { line.find("[")? } catch { NotFound { .. } => return .None }
+    let close = try { line.find_from("]", open + 1u64)? } catch { NotFound { .. } => return .None }
+    .Some(line[(open + 1u64)..close].clone())
+}
+
+priv fn is_host_rpath_entry(entry: str) -> bool {
+    entry.contains("/home/")
+        || entry.contains("/Users/")
+        || entry.contains("/mnt/")
+        || entry.contains("/tmp/")
+        || entry.contains("blood-toolchain")
+}
+
+/// Validates `readelf -d` dynamic section output for one Linux binary.
+/// Returns a list of error strings (empty when clean).
+pub fn check_readelf_dynamic(tool: str, readelf_out: str) -> Vec<str> {
+    let errs: Vec<str> = Vec.new()
+    let needs_wgpu = false
+    let has_origin = false
+    for line in readelf_out.lines() {
+        let is_needed = line.contains("(NEEDED)")
+        let is_rpath = line.contains("(RPATH)") || line.contains("(RUNPATH)")
+        if is_needed {
+            if extract_bracket_value(line) is .Some(lib) {
+                if lib == "libwgpu_native.so" || lib.starts_with("libwgpu_native.so.") {
+                    needs_wgpu = true
+                }
+            }
+        }
+        if is_rpath {
+            if extract_bracket_value(line) is .Some(val) {
+                for raw_entry in val.split(":") {
+                    let entry = raw_entry.trim()
+                    if entry.is_empty() { continue }
+                    if is_host_rpath_entry(entry) {
+                        errs.push("$tool: forbidden host path in RPATH/RUNPATH: '$entry'")
+                    }
+                    if entry == "$$ORIGIN" || entry.starts_with("$$ORIGIN/") || entry == "$${ORIGIN}" || entry.starts_with("$${ORIGIN}/") {
+                        has_origin = true
+                    }
+                }
+            }
+        }
+    }
+    if needs_wgpu && !has_origin {
+        errs.push("$tool: needs libwgpu_native.so but RPATH/RUNPATH lacks $$ORIGIN")
+    }
+    errs
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || b == '_'
+}
+
+priv fn has_arch_token(text: str, token: str) -> bool {
+    let tlen = token.len()
+    if tlen == 0u64 || text.len() < tlen { return false }
+    let from = 0u64
+    loop {
+        let pos = try { text.find_from(token, from)? } catch { NotFound { .. } => return false }
+        let before_ok = pos == 0u64 || !is_token_char(text.byte(pos - 1u64))
+        let after_pos = pos + tlen
+        let after_ok = after_pos >= text.len() || !is_token_char(text.byte(after_pos))
+        if before_ok && after_ok { return true }
+        from = pos + 1u64
+    }
+}
+
+/// Validates `lipo -archs` or `file -b` output for a macOS Mach-O binary against `arch` (`x64` or `arm64`).
+pub fn check_macho_arch(tool: str, arch: str, tool_out: str) -> Result<(), str> {
+    let want = match arch {
+        "x64" | "x86_64" => "x86_64"
+        "arm64" | "aarch64" => "arm64"
+        _ => return .Err("$tool: unsupported macOS arch '$arch' (expected x64 or arm64)")
+    }
+    let trimmed = tool_out.trim()
+    if trimmed.is_empty() {
+        return .Err("$tool: empty Mach-O architecture output")
+    }
+    if trimmed.contains("ELF") || trimmed.contains("PE32") {
+        return .Err("$tool: not a Mach-O binary ('$trimmed')")
+    }
+    if !has_arch_token(trimmed, want) {
+        return .Err("$tool: expected Mach-O arch '$want', got '$trimmed'")
+    }
+    .Ok(())
+}
+
+/// Encodes a single-image 256x256 PNG into a ShareX-Canary-compatible `.icns` (`ic08` chunk).
+pub fn encode_icns(png: [u8]) -> Result<Vec<u8>, str> {
+    if png.len() < 8u64 {
+        return .Err("PNG icon is empty or truncated")
+    }
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0u64..8u64 {
+        if png[i] != sig[i] {
+            return .Err("input icon is not a valid PNG file")
+        }
+    }
+    if png.len() > 0xFFFF_FFEFu64 {
+        return .Err("PNG icon exceeds maximum .icns u32 size")
+    }
+    let chunk_len = (png.len() + 8u64).to_u32()
+    let total_len = (png.len() + 16u64).to_u32()
+    let buf = std.bytes.Bytes.with_capacity(png.len() + 16u64)
+    buf.push_str("icns")
+    buf.push_u32_be(total_len)
+    buf.push_str("ic08")
+    buf.push_u32_be(chunk_len)
+    buf.push_bytes(png)
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn default_desktop_template() -> str {
+    "[Desktop Entry]\nType=Application\nName=ShareX Blood\nExec={{EXEC}} %F\nIcon=sharex\nStartupWMClass=sharex\nTerminal=false\nCategories=Graphics;Utility;\n"
+}
+
+pub fn render_desktop_entry(template: str, exec_val: str) -> str {
+    template.replace("{{EXEC}}", exec_val)
+}
+
+pub fn default_info_plist_template() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleIdentifier</key>\n  <string>com.getsharex.ShareXBlood</string>\n  <key>CFBundleName</key>\n  <string>ShareX Blood</string>\n  <key>CFBundleDisplayName</key>\n  <string>ShareX Blood</string>\n  <key>CFBundleExecutable</key>\n  <string>sharex</string>\n  <key>CFBundleIconFile</key>\n  <string>ShareX</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{{VERSION}}</string>\n  <key>CFBundleVersion</key>\n  <string>{{VERSION}}</string>\n  <key>LSMinimumSystemVersion</key>\n  <string>15.0</string>\n  <key>NSHighResolutionCapable</key>\n  <true/>\n</dict>\n</plist>\n"
+}
+
+pub fn render_info_plist(template: str, version: str) -> str {
+    template.replace("{{VERSION}}", version)
+}
+
+pub fn default_linux_readme(version: str) -> str {
+    "ShareX Blood ${version} (Linux combined bundle)\n\nRun:\n  ./app/sharex\n\nDesktop menu entry (optional):\n  mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps\n  cp sharex.png ~/.local/share/icons/hicolor/256x256/apps/sharex.png\n  sed \"s|^Exec=sharex|Exec=$$(pwd)/app/sharex|\" sharex.desktop > ~/.local/share/applications/sharex-blood.desktop\n\nNotes:\n  - Pre-alpha release built on Blood; Blood TLS/crypto is unaudited.\n  - Upload destinations are img.fish and Amazon S3 only.\n"
+}
+
+/// One artifact entry inside `sharex-release.json`.
+pub struct ArtifactEntry {
+    pub id: str
+    pub kind: str
+    pub os: str
+    pub arch: str
+    pub file: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// Combined release manifest (`sharex-release.json`, schema 1).
+pub struct ReleaseManifest {
+    pub schema: u32 = SCHEMA_VERSION
+    pub product: str = PRODUCT
+    pub repo: str = REPO
+    pub seq: u64 = 1u64
+    pub version: str = VERSION
+    pub channel: str = "prerelease"
+    pub min_updater_version: str = MIN_UPDATER_VERSION
+    pub issued_at: str = ""
+    pub artifacts: Vec<ArtifactEntry> = Vec.new()
+}
+
+priv fn norm_arch(raw: str) -> Option<str> {
+    match raw {
+        "x64" | "x86_64" | "amd64" => .Some("x86_64")
+        "arm64" | "aarch64" => .Some("aarch64")
+        _ => .None
+    }
+}
+
+/// Classifies a `ShareX-<version>-<os>-<arch>...` artifact file name.
+/// Returns `(id, kind, os, normalized_arch)`.
+pub fn classify_artifact(filename: str, version: str) -> Option<(str, str, str, str)> {
+    let prefix = "ShareX-$version-"
+    if !filename.starts_with(prefix) { return .None }
+    let rest = filename[prefix.len()..filename.len()]
+    let os_name = ""
+    let after_os = ""
+    if rest.starts_with("windows-") {
+        os_name = "windows"
+        after_os = rest[8u64..rest.len()]
+    } else if rest.starts_with("linux-") {
+        os_name = "linux"
+        after_os = rest[6u64..rest.len()]
+    } else if rest.starts_with("macos-") {
+        os_name = "macos"
+        after_os = rest[6u64..rest.len()]
+    } else {
+        return .None
+    }
+    // Extract raw arch token up to next `-` or `.`.
+    let sep = 0u64
+    while sep < after_os.len() && after_os.byte(sep) != '-' && after_os.byte(sep) != '.' {
+        sep += 1u64
+    }
+    if sep == 0u64 { return .None }
+    let raw_arch = after_os[0u64..sep]
+    let .Some(arch) = norm_arch(raw_arch) else { return .None }
+    let tail = after_os[sep..after_os.len()]
+    let (id_suf, kind) = match tail {
+        "-setup.exe" => ("installer", "installer")
+        "-portable.zip" => ("portable", "slot")
+        ".tar.gz" if os_name == "linux" => ("tarball", "slot")
+        ".tar.gz" if os_name == "macos" => ("app", "macos-app")
+        ".zip" if os_name == "macos" => ("app", "macos-app")
+        ".zip" if os_name == "windows" => ("portable", "slot")
+        ".deb" => ("deb", "deb")
+        ".rpm" => ("rpm", "rpm")
+        ".AppImage" => ("appimage", "appimage")
+        ".dmg" => ("dmg", "dmg")
+        _ => return .None
+    }
+    .Some(("$os_name-$raw_arch-$id_suf", kind, os_name, arch))
+}
+
+pub fn to_upper_hex(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'f' { b - 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Encodes `ReleaseManifest` as pretty-printed `sharex-release.json`.
+pub fn encode_release_manifest(m: ReleaseManifest) -> str {
+    let sorted: Vec<ArtifactEntry> = Vec.with_capacity(m.artifacts.len())
+    for a in m.artifacts {
+        sorted.push(ArtifactEntry {
+            id: a.id.clone()
+            kind: a.kind.clone()
+            os: a.os.clone()
+            arch: a.arch.clone()
+            file: a.file.clone()
+            size: a.size
+            sha256: a.sha256.clone()
+        })
+    }
+    sorted.sort_by_key(|a| "${a.id}\t${a.file}")
+
+    let obj = std.json.object()
+    obj.push("schema", std.json.Value.from_u64(m.schema.to_u64()))
+    obj.push("product", .Str { value: m.product.clone() })
+    obj.push("repo", .Str { value: m.repo.clone() })
+    obj.push("seq", std.json.Value.from_u64(m.seq))
+    obj.push("version", .Str { value: m.version.clone() })
+    obj.push("channel", .Str { value: m.channel.clone() })
+    obj.push("min_updater_version", .Str { value: m.min_updater_version.clone() })
+    if !m.issued_at.is_empty() {
+        obj.push("issued_at", .Str { value: m.issued_at.clone() })
+    }
+    let ab = std.bytes.Bytes.new()
+    ab.push_byte('[')
+    for i in 0u64..sorted.len() {
+        if i > 0u64 { ab.push_byte(',') }
+        let a = sorted[i]
+        let ao = std.json.object()
+        ao.push("id", .Str { value: a.id.clone() })
+        ao.push("kind", .Str { value: a.kind.clone() })
+        ao.push("os", .Str { value: a.os.clone() })
+        ao.push("arch", .Str { value: a.arch.clone() })
+        ao.push("file", .Str { value: a.file.clone() })
+        ao.push("size", std.json.Value.from_u64(a.size))
+        ao.push("sha256", .Str { value: a.sha256.clone() })
+        ab.push_str(ao.finish().encode())
+    }
+    ab.push_byte(']')
+    let aval = try { std.json.Value.parse_bytes(ab.view_of())? } catch { std.json.Bad { .. } => .Null }
+    obj.push("artifacts", aval)
+    let raw = obj.finish().encode()
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    "${pretty}\n"
+}
+
+/// Arguments for the simple local-feed manifest format accepted by `binaries/sharex/core/updater.blood`.
+pub struct LocalFeedArgs {
+    pub version: str
+    pub seq: u64
+    pub channel: str
+    pub file: str
+    pub sha256: str
+    pub notes: str
+}
+
+/// Encodes the simple local-feed manifest format accepted by `binaries/sharex/core/updater.blood`.
+pub fn encode_local_feed_manifest(args: LocalFeedArgs) -> str {
+    let obj = std.json.object()
+    obj.push("version", .Str { value: args.version.clone() })
+    obj.push("seq", std.json.Value.from_u64(args.seq))
+    obj.push("channel", .Str { value: args.channel.clone() })
+    obj.push("file", .Str { value: args.file.clone() })
+    obj.push("sha256", .Str { value: args.sha256.clone() })
+    obj.push("notes", .Str { value: args.notes.clone() })
+    let raw = obj.finish().encode()
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    "${pretty}\n"
+}
+
+priv fn is_version_char(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || b == '.'
+        || b == '-'
+        || b == '+'
+}
+
+priv fn heading_matches_version(line: str, version: str) -> bool {
+    if !line.starts_with("## ") { return false }
+    let vlen = version.len()
+    if vlen == 0u64 || line.len() < vlen + 3u64 { return false }
+    let from = 3u64
+    loop {
+        let pos = try { line.find_from(version, from)? } catch { NotFound { .. } => return false }
+        let before_ok = if pos == 0u64 {
+            true
+        } else {
+            let prev = line.byte(pos - 1u64)
+            prev == ' ' || prev == 'v' || prev == 'V' || prev == '[' || prev == '(' || prev == '#'
+        }
+        let after_pos = pos + vlen
+        let after_ok = if after_pos >= line.len() {
+            true
+        } else {
+            !is_version_char(line.byte(after_pos))
+        }
+        if before_ok && after_ok { return true }
+        from = pos + 1u64
+    }
+}
+
+/// Extracts the matching `## ...` section for `version` from `CHANGELOG.md`.
+pub fn extract_changelog_section(changelog: str, version: str) -> Option<str> {
+    let lines = changelog.lines()
+    let start: Option<u64> = .None
+    let end = lines.len()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if start is .None {
+            if heading_matches_version(line, version) {
+                start = .Some(i)
+            }
+        } else if line.starts_with("## ") {
+            end = i
+            break
+        }
+    }
+    let .Some(s) = start else { return .None }
+    while end > s && lines[end - 1u64].trim().is_empty() {
+        end -= 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity(end - s)
+    for i in s..end {
+        out.push(lines[i].clone())
+    }
+    .Some(std.text.join(out, "\n"))
+}
+
+/// Formats `RELEASE_BODY.md` from the changelog section and a sorted uppercase SHA-256 table.
+pub fn format_release_body(section: Option<str>, version: str, artifacts: [ArtifactEntry]) -> str {
+    let sorted: Vec<ArtifactEntry> = Vec.with_capacity(artifacts.len())
+    for a in artifacts {
+        sorted.push(ArtifactEntry {
+            id: a.id.clone()
+            kind: a.kind.clone()
+            os: a.os.clone()
+            arch: a.arch.clone()
+            file: a.file.clone()
+            size: a.size
+            sha256: a.sha256.clone()
+        })
+    }
+    sorted.sort_by_key(|a| a.file.clone())
+
+    let body = std.bytes.Bytes.new()
+    match section {
+        .Some(sec) => body.push_str(sec.trim())
+        .None => body.push_str("## ShareX $version")
+    }
+    body.push_str("\n\n### Checksums (SHA-256)\n\n| File | SHA256 |\n| --- | --- |\n")
+    for a in sorted {
+        body.push_str("| `${a.file}` | `${to_upper_hex(a.sha256)}` |\n")
+    }
+    body.to_str() ?? ""
+}
+
+// --- CLI options ---
+
+pub struct VerifyArgs {
+    pub dir: str = ""
+    pub version: str = ""
+    pub os_name: str = ""
+    pub arch: str = ""
+    pub cross: bool = false
+    pub repo_root: str = "."
+}
+
+pub struct StageLinuxArgs {
+    pub dir: str = ""
+    pub version: str = ""
+    pub arch: str = ""
+    pub out_dir: str = ""
+    pub repo_root: str = "."
+    pub wgpu_lib: str = ""
+    pub onnx_lib: str = ""
+    pub notices_dir: str = ""
+    pub keep_stage: bool = false
+}
+
+pub struct StageMacosArgs {
+    pub dir: str = ""
+    pub version: str = ""
+    pub arch: str = ""
+    pub out_dir: str = ""
+    pub repo_root: str = "."
+    pub wgpu_lib: str = ""
+    pub onnx_lib: str = ""
+    pub skip_dmg: bool = false
+    pub no_sign: bool = false
+    pub keep_stage: bool = false
+}
+
+pub struct StageWindowsArgs {
+    pub dir: str = ""
+    pub version: str = ""
+    pub arch: str = ""
+    pub out_dir: str = ""
+    pub repo_root: str = "."
+    pub iscc: str = ""
+    pub skip_setup: bool = false
+}
+
+pub struct ManifestArgs {
+    pub dir: str = ""
+    pub version: str = ""
+    pub seq: u64 = 0u64
+    pub channel: str = ""
+    pub out_path: str = ""
+    pub changelog: str = "CHANGELOG.md"
+    pub body_out: str = ""
+    pub issued_at: str = ""
+    pub local_file: str = ""
+    pub notes: str = ""
+}
+
+pub enum Cmd {
+    Help
+    ShowVersion
+    Verify { args: VerifyArgs }
+    StageLinux { args: StageLinuxArgs }
+    StageMacos { args: StageMacosArgs }
+    StageWindows { args: StageWindowsArgs }
+    Manifest { args: ManifestArgs }
+}
+
+priv fn take_flag_value(args: [str], i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("missing value for $flag")
+    }
+    .Ok(args[i + 1u64].clone())
+}
+
+pub fn parse_args(args: [str]) -> Result<Cmd, str> {
+    if args.is_empty() { return .Ok(.Help) }
+    match args[0u64] {
+        "-h" | "--help" | "help" => {
+            if args.len() != 1u64 { return .Err("unexpected arguments after help") }
+            .Ok(.Help)
+        }
+        "-V" | "--version" => {
+            if args.len() != 1u64 { return .Err("unexpected arguments after --version") }
+            .Ok(.ShowVersion)
+        }
+        "verify" => {
+            let v = VerifyArgs {}
+            let i = 1u64
+            while i < args.len() {
+                match args[i] {
+                    "--dir" => { v.dir = take_flag_value(args, i, "--dir")?; i += 2u64 }
+                    "--version" => { v.version = take_flag_value(args, i, "--version")?; i += 2u64 }
+                    "--os" => { v.os_name = take_flag_value(args, i, "--os")?; i += 2u64 }
+                    "--arch" => { v.arch = take_flag_value(args, i, "--arch")?; i += 2u64 }
+                    "--cross" => { v.cross = true; i += 1u64 }
+                    "--repo-root" => { v.repo_root = take_flag_value(args, i, "--repo-root")?; i += 2u64 }
+                    other => return .Err("unknown verify flag '$other'")
+                }
+            }
+            if v.dir.is_empty() { return .Err("verify requires --dir") }
+            if !is_valid_version(v.version) { return .Err("verify requires valid --version X.Y.Z") }
+            if v.os_name.is_empty() {
+                v.os_name = if std.os.windows() { "windows" } else if std.os.macos() { "macos" } else { "linux" }
+            }
+            if v.os_name != "linux" && v.os_name != "windows" && v.os_name != "macos" {
+                return .Err("--os must be linux, windows, or macos")
+            }
+            if !v.arch.is_empty() && v.arch != "x64" && v.arch != "arm64" {
+                return .Err("verify --arch must be x64 or arm64")
+            }
+            .Ok(.Verify { args: v })
+        }
+        "stage-linux" => {
+            let s = StageLinuxArgs {}
+            let i = 1u64
+            while i < args.len() {
+                match args[i] {
+                    "--dir" => { s.dir = take_flag_value(args, i, "--dir")?; i += 2u64 }
+                    "--version" => { s.version = take_flag_value(args, i, "--version")?; i += 2u64 }
+                    "--arch" => { s.arch = take_flag_value(args, i, "--arch")?; i += 2u64 }
+                    "--out" => { s.out_dir = take_flag_value(args, i, "--out")?; i += 2u64 }
+                    "--repo-root" => { s.repo_root = take_flag_value(args, i, "--repo-root")?; i += 2u64 }
+                    "--wgpu-lib" => { s.wgpu_lib = take_flag_value(args, i, "--wgpu-lib")?; i += 2u64 }
+                    "--onnx-lib" => { s.onnx_lib = take_flag_value(args, i, "--onnx-lib")?; i += 2u64 }
+                    "--notices-dir" => { s.notices_dir = take_flag_value(args, i, "--notices-dir")?; i += 2u64 }
+                    "--keep-stage" => { s.keep_stage = true; i += 1u64 }
+                    other => return .Err("unknown stage-linux flag '$other'")
+                }
+            }
+            if s.dir.is_empty() || s.out_dir.is_empty() { return .Err("stage-linux requires --dir and --out") }
+            if !is_valid_version(s.version) { return .Err("stage-linux requires valid --version X.Y.Z") }
+            if s.arch != "x64" && s.arch != "arm64" { return .Err("stage-linux --arch must be x64 or arm64") }
+            .Ok(.StageLinux { args: s })
+        }
+        "stage-macos" => {
+            let s = StageMacosArgs {}
+            let i = 1u64
+            while i < args.len() {
+                match args[i] {
+                    "--dir" => { s.dir = take_flag_value(args, i, "--dir")?; i += 2u64 }
+                    "--version" => { s.version = take_flag_value(args, i, "--version")?; i += 2u64 }
+                    "--arch" => { s.arch = take_flag_value(args, i, "--arch")?; i += 2u64 }
+                    "--out" => { s.out_dir = take_flag_value(args, i, "--out")?; i += 2u64 }
+                    "--repo-root" => { s.repo_root = take_flag_value(args, i, "--repo-root")?; i += 2u64 }
+                    "--wgpu-lib" => { s.wgpu_lib = take_flag_value(args, i, "--wgpu-lib")?; i += 2u64 }
+                    "--onnx-lib" => { s.onnx_lib = take_flag_value(args, i, "--onnx-lib")?; i += 2u64 }
+                    "--skip-dmg" => { s.skip_dmg = true; i += 1u64 }
+                    "--no-sign" => { s.no_sign = true; i += 1u64 }
+                    "--keep-stage" => { s.keep_stage = true; i += 1u64 }
+                    other => return .Err("unknown stage-macos flag '$other'")
+                }
+            }
+            if s.dir.is_empty() || s.out_dir.is_empty() { return .Err("stage-macos requires --dir and --out") }
+            if !is_valid_version(s.version) { return .Err("stage-macos requires valid --version X.Y.Z") }
+            if s.arch != "arm64" && s.arch != "x64" { return .Err("stage-macos --arch must be arm64 or x64") }
+            .Ok(.StageMacos { args: s })
+        }
+        "stage-windows" => {
+            let s = StageWindowsArgs {}
+            let i = 1u64
+            while i < args.len() {
+                match args[i] {
+                    "--dir" => { s.dir = take_flag_value(args, i, "--dir")?; i += 2u64 }
+                    "--version" => { s.version = take_flag_value(args, i, "--version")?; i += 2u64 }
+                    "--arch" => { s.arch = take_flag_value(args, i, "--arch")?; i += 2u64 }
+                    "--out" => { s.out_dir = take_flag_value(args, i, "--out")?; i += 2u64 }
+                    "--repo-root" => { s.repo_root = take_flag_value(args, i, "--repo-root")?; i += 2u64 }
+                    "--iscc" => { s.iscc = take_flag_value(args, i, "--iscc")?; i += 2u64 }
+                    "--skip-setup" => { s.skip_setup = true; i += 1u64 }
+                    other => return .Err("unknown stage-windows flag '$other'")
+                }
+            }
+            if s.dir.is_empty() || s.out_dir.is_empty() { return .Err("stage-windows requires --dir and --out") }
+            if !is_valid_version(s.version) { return .Err("stage-windows requires valid --version X.Y.Z") }
+            if s.arch != "x64" && s.arch != "arm64" { return .Err("stage-windows --arch must be x64 or arm64") }
+            .Ok(.StageWindows { args: s })
+        }
+        "manifest" => {
+            let m = ManifestArgs {}
+            let i = 1u64
+            while i < args.len() {
+                match args[i] {
+                    "--dir" => { m.dir = take_flag_value(args, i, "--dir")?; i += 2u64 }
+                    "--version" => { m.version = take_flag_value(args, i, "--version")?; i += 2u64 }
+                    "--seq" => {
+                        let raw = take_flag_value(args, i, "--seq")?
+                        let parsed = try { std.num.parse_u64(raw)? } catch { _ => return .Err("--seq must be a positive integer") }
+                        m.seq = parsed
+                        i += 2u64
+                    }
+                    "--channel" => { m.channel = take_flag_value(args, i, "--channel")?; i += 2u64 }
+                    "--out" => { m.out_path = take_flag_value(args, i, "--out")?; i += 2u64 }
+                    "--changelog" => { m.changelog = take_flag_value(args, i, "--changelog")?; i += 2u64 }
+                    "--body-out" => { m.body_out = take_flag_value(args, i, "--body-out")?; i += 2u64 }
+                    "--issued-at" => { m.issued_at = take_flag_value(args, i, "--issued-at")?; i += 2u64 }
+                    "--local-file" => { m.local_file = take_flag_value(args, i, "--local-file")?; i += 2u64 }
+                    "--notes" => { m.notes = take_flag_value(args, i, "--notes")?; i += 2u64 }
+                    other => return .Err("unknown manifest flag '$other'")
+                }
+            }
+            if m.dir.is_empty() || m.out_path.is_empty() { return .Err("manifest requires --dir and --out") }
+            if !is_valid_version(m.version) { return .Err("manifest requires valid --version X.Y.Z") }
+            if m.seq == 0u64 { return .Err("manifest requires --seq >= 1") }
+            if m.channel != "stable" && m.channel != "prerelease" { return .Err("--channel must be stable or prerelease") }
+            .Ok(.Manifest { args: m })
+        }
+        other => .Err("unknown command '$other' (try --help)")
+    }
+}

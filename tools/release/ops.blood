@@ -1,0 +1,821 @@
+/// Filesystem and child-process operations for `release-packager`.
+namespace release_packager
+
+priv const EXEC_MODE: u32 = 493u32 // 0o755
+priv const CMD_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+priv fn ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not create directory '$path': ${kind.message()}")
+    }
+}
+
+priv fn ensure_parent(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.path.parent(path) {
+        .Ok(p) if !p.is_empty() => ensure_dir(p)
+        _ => .Ok(())
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+priv fn file_size(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) if st.kind == .File => .Ok(st.len)
+        .Ok(_) => .Err("'$path' is not a regular file")
+        .Err(std.sys.IoError { kind, .. }) => .Err("could not stat '$path': ${kind.message()}")
+    }
+}
+
+priv fn write_bytes(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_parent(path)?
+    let vec = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() { vec.push(data[i]) }
+    try {
+        std.sys.Fs.write(path, vec)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not write '$path': ${kind.message()}")
+    }
+}
+
+priv fn write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    write_bytes(path, std.bytes.of_str(text).view_of())
+}
+
+priv fn copy_regular(src: str, dst: str, executable: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_regular_file(src) {
+        return .Err("missing regular file '$src' (symlinks are refused)")
+    }
+    ensure_parent(dst)?
+    let copied = try {
+        std.sys.Fs.copy_file(src, dst)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not copy '$src' to '$dst': ${kind.message()}")
+    }
+    let _ = copied
+    if executable && !std.os.windows() {
+        let fd = try {
+            std.sys.Fs.open(dst, std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not open '$dst' to set mode 0755: ${kind.message()}")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.set_file_mode(fd, EXEC_MODE)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not set mode 0755 on '$dst': ${kind.message()}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn copy_dir_files(src_dir: str, dst_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list '$src_dir': ${kind.message()}")
+    }
+    ensure_dir(dst_dir)?
+    for e in entries {
+        let sp = std.path.join(src_dir, e.name)
+        let dp = std.path.join(dst_dir, e.name)
+        if e.kind == .File {
+            copy_regular(sp, dp, false)?
+        }
+    }
+    .Ok(())
+}
+
+/// Computes `(size_bytes, lowercase_sha256_hex)` by streaming 64 KiB chunks.
+pub fn sha256_file(path: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let total = file_size(path)?
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not open '$path': ${kind.message()}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not read '$path': ${kind.message()}")
+        }
+        if n == 0u64 { break }
+        hasher.update(chunk.view_of())
+    }
+    .Ok((total, std.enc.hex_str(hasher.finish())))
+}
+
+priv fn run_cmd(program: str, move args: Vec<str>, cwd: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: CMD_TIMEOUT_NS
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let err_msg = output.stderr.trim()
+            if err_msg.is_empty() {
+                .Err("$program exited non-zero")
+            } else {
+                .Err("$program failed: $err_msg")
+            }
+        }
+        std.sys.IoError { kind, .. } => .Err("failed to run '$program': ${kind.message()}")
+    }
+}
+
+priv fn run_cmd_allow_nonzero(program: str, move args: Vec<str>, cwd: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: CMD_TIMEOUT_NS
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stdout.trim().is_empty() {
+                .Ok(output.stdout)
+            } else {
+                let err_msg = output.stderr.trim()
+                if err_msg.is_empty() { .Err("$program exited non-zero") } else { .Err("$program failed: $err_msg") }
+            }
+        }
+        std.sys.IoError { kind, .. } => .Err("failed to run '$program': ${kind.message()}")
+    }
+}
+
+priv fn print_errors(errs: [str]) needs { std.sys.Stdio } {
+    for e in errs {
+        std.sys.Stdio.eprintln("release-packager: $e")
+    }
+}
+
+priv fn print_line(msg: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str("$msg\n").view_of()) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { .. }) => ()
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(path) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { .. }) => ()
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { .. }) => ()
+    }
+}
+
+pub fn cmd_verify(args: VerifyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let errs: Vec<str> = Vec.new()
+    let bins = all_binaries()
+    for tool in bins {
+        let bin_name = binary_filename(tool, args.os_name)
+        let bin_path = std.path.join(args.dir, bin_name)
+        if !is_regular_file(bin_path) {
+            errs.push("missing binary '$bin_path'")
+            continue
+        }
+        if !args.cross {
+            let flag = if tool == "sharex-launcher" { "--sharex-launcher-info" } else { "--version" }
+            let ver_res = if tool == "sharex-launcher" {
+                run_cmd_allow_nonzero(bin_path, [flag.clone()], "")
+            } else {
+                run_cmd(bin_path, [flag.clone()], "")
+            }
+            match ver_res {
+                .Ok(stdout) => {
+                    if check_version_output(tool, args.version, stdout) is .Err(m) {
+                        errs.push(m)
+                    }
+                }
+                .Err(m) => errs.push("$tool ($flag): $m")
+            }
+        }
+        if args.os_name == "linux" {
+            match run_cmd("readelf", ["-d", bin_path.clone()], "") {
+                .Ok(r_out) => {
+                    for re in check_readelf_dynamic(tool, r_out) {
+                        errs.push(re.clone())
+                    }
+                }
+                .Err(m) => errs.push("$tool (readelf -d): $m")
+            }
+        }
+        if args.os_name == "macos" && !args.arch.is_empty() {
+            let arch_res: Result<str, str> = match run_cmd("lipo", ["-archs", bin_path.clone()], "") {
+                .Ok(out) => .Ok(out)
+                .Err(_) => run_cmd("file", ["-b", bin_path.clone()], "")
+            }
+            match arch_res {
+                .Ok(arch_out) => {
+                    if check_macho_arch(tool, args.arch, arch_out) is .Err(m) {
+                        errs.push(m)
+                    }
+                }
+                .Err(m) => errs.push("$tool (arch check): $m")
+            }
+        }
+    }
+
+    if !args.repo_root.is_empty() {
+        let assets: Vec<str> = [
+            "docs/assets/ShareX.ico",
+            "docs/assets/ShareX_Logo.png",
+            "docs/assets/ShareX.rc",
+            "docs/assets/ShareX.manifest",
+        ]
+        for rel in assets {
+            let p = std.path.join(args.repo_root, rel)
+            if !is_regular_file(p) {
+                errs.push("missing asset '$p'")
+            }
+        }
+        for tool in bins {
+            let rc_path = std.path.join(args.repo_root, "binaries/$tool/app.rc")
+            let opt_rc: Option<str> = try std.sys.Fs.read_text(rc_path)
+            match opt_rc {
+                .Some(text) => {
+                    if check_app_rc(tool, args.version, text) is .Err(m) {
+                        errs.push(m)
+                    }
+                }
+                .None => errs.push("missing or unreadable '$rc_path'")
+            }
+        }
+    }
+
+    if !errs.is_empty() {
+        print_errors(errs.view_of())
+        return 1u8
+    }
+    let arch_note = if args.arch.is_empty() { "" } else { ", arch ${args.arch}" }
+    let cross_note = if args.cross { " (cross)" } else { "" }
+    print_line("verify ok: ${bins.len()} binaries, version ${args.version}, os ${args.os_name}${arch_note}${cross_note}")
+    0u8
+}
+
+priv fn read_template_or_default(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    if is_regular_file(path) {
+        let opt: Option<str> = try std.sys.Fs.read_text(path)
+        if opt is .Some(t) { return t }
+    }
+    fallback.clone()
+}
+
+priv fn stage_linux_inner(args: StageLinuxArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let stage_name = "ShareX-${args.version}-linux-${args.arch}"
+    let stage_dir = std.path.join(args.out_dir, stage_name)
+    let app_dir = std.path.join(stage_dir, "app")
+    let lic_dir = std.path.join(app_dir, "Licenses")
+    let archive_path = std.path.join(args.out_dir, "$stage_name.tar.gz")
+
+    remove_tree_quiet(stage_dir)
+    ensure_dir(app_dir)?
+    ensure_dir(lic_dir)?
+
+    for tool in all_binaries() {
+        let src = std.path.join(args.dir, tool)
+        let dst = std.path.join(app_dir, tool)
+        copy_regular(src, dst, true)?
+    }
+
+    // Required libwgpu_native.so
+    let wgpu_src = if !args.wgpu_lib.is_empty() {
+        args.wgpu_lib.clone()
+    } else {
+        std.path.join(args.dir, "libwgpu_native.so")
+    }
+    if !is_regular_file(wgpu_src) {
+        return .Err("missing required libwgpu_native.so at '$wgpu_src' (pass --wgpu-lib)")
+    }
+    copy_regular(wgpu_src, std.path.join(app_dir, "libwgpu_native.so"), false)?
+
+    // Optional libonnxruntime.so
+    let onnx_src = if !args.onnx_lib.is_empty() {
+        args.onnx_lib.clone()
+    } else {
+        std.path.join(args.dir, "libonnxruntime.so")
+    }
+    if !args.onnx_lib.is_empty() || is_regular_file(onnx_src) {
+        copy_regular(onnx_src, std.path.join(app_dir, "libonnxruntime.so"), false)?
+    }
+
+    // Licenses and optional notice files
+    let lic_src = std.path.join(args.repo_root, "LICENSE.txt")
+    if is_regular_file(lic_src) {
+        copy_regular(lic_src, std.path.join(stage_dir, "LICENSE.txt"), false)?
+        copy_regular(lic_src, std.path.join(lic_dir, "LICENSE.txt"), false)?
+    }
+    if !args.notices_dir.is_empty() {
+        copy_dir_files(args.notices_dir, lic_dir)?
+    }
+
+    // Launcher beside app/
+    copy_regular(std.path.join(args.dir, "sharex-launcher"), std.path.join(stage_dir, "sharex-launcher"), true)?
+
+    // Fresh icon from repo docs/assets/ShareX_Logo.png
+    let icon_src = std.path.join(args.repo_root, "docs/assets/ShareX_Logo.png")
+    copy_regular(icon_src, std.path.join(stage_dir, "sharex.png"), false)?
+
+    // Desktop entry
+    let dt_tpl = read_template_or_default(
+        std.path.join(args.repo_root, "packaging/linux/sharex.desktop.in"),
+        default_desktop_template(),
+    )
+    write_text(std.path.join(stage_dir, "sharex.desktop"), render_desktop_entry(dt_tpl, "sharex"))?
+
+    // Concise README
+    write_text(std.path.join(stage_dir, "README.txt"), default_linux_readme(args.version))?
+
+    // Pack tarball with clean relative paths
+    let _ = run_cmd("tar", ["-czf", archive_path.clone(), "-C", args.out_dir.clone(), stage_name.clone()], "")?
+    if !args.keep_stage {
+        remove_tree_quiet(stage_dir)
+    }
+    .Ok(archive_path)
+}
+
+pub fn cmd_stage_linux(args: StageLinuxArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    match stage_linux_inner(args) {
+        .Ok(archive) => {
+            print_line("staged linux bundle: $archive")
+            0u8
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("release-packager: $m")
+            1u8
+        }
+    }
+}
+
+/// Stages `ShareX.app` contents without archiving so unit tests can inspect `.icns` and `Info.plist`.
+pub fn stage_macos_app(args: StageMacosArgs, stage_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let app_dir = std.path.join(stage_root, "ShareX.app")
+    let contents = std.path.join(app_dir, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let res_dir = std.path.join(contents, "Resources")
+
+    remove_tree_quiet(app_dir)
+    ensure_dir(macos_dir)?
+    ensure_dir(res_dir)?
+
+    for tool in all_binaries() {
+        copy_regular(std.path.join(args.dir, tool), std.path.join(macos_dir, tool), true)?
+    }
+
+    // Optional .dylib libraries
+    let wgpu_src = if !args.wgpu_lib.is_empty() {
+        args.wgpu_lib.clone()
+    } else {
+        std.path.join(args.dir, "libwgpu_native.dylib")
+    }
+    if !args.wgpu_lib.is_empty() || is_regular_file(wgpu_src) {
+        copy_regular(wgpu_src, std.path.join(macos_dir, "libwgpu_native.dylib"), false)?
+    }
+    let onnx_src = if !args.onnx_lib.is_empty() {
+        args.onnx_lib.clone()
+    } else {
+        std.path.join(args.dir, "libonnxruntime.dylib")
+    }
+    if !args.onnx_lib.is_empty() || is_regular_file(onnx_src) {
+        copy_regular(onnx_src, std.path.join(macos_dir, "libonnxruntime.dylib"), false)?
+    }
+
+    // Encode pure-Blood .icns from docs/assets/ShareX_Logo.png
+    let png_path = std.path.join(args.repo_root, "docs/assets/ShareX_Logo.png")
+    let png_bytes = try {
+        std.sys.Fs.read(png_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not read '$png_path': ${kind.message()}")
+    }
+    let icns = encode_icns(png_bytes.view_of())?
+    write_bytes(std.path.join(res_dir, "ShareX.icns"), icns.view_of())?
+
+    // Render Info.plist
+    let plist_tpl = read_template_or_default(
+        std.path.join(args.repo_root, "packaging/macos/Info.plist.in"),
+        default_info_plist_template(),
+    )
+    write_text(std.path.join(contents, "Info.plist"), render_info_plist(plist_tpl, args.version))?
+
+    // LICENSE.txt
+    let lic_src = std.path.join(args.repo_root, "LICENSE.txt")
+    if is_regular_file(lic_src) {
+        copy_regular(lic_src, std.path.join(res_dir, "LICENSE.txt"), false)?
+    }
+    .Ok(app_dir)
+}
+
+priv fn adhoc_sign_macos_app(app_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let macos_dir = std.path.join(app_dir, "Contents/MacOS")
+    let entries = try {
+        std.sys.Fs.list(macos_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list '$macos_dir' for signing: ${kind.message()}")
+    }
+    let helpers: Vec<str> = Vec.new()
+    for e in entries {
+        if e.kind != .File { continue }
+        // Sign helper executables and dylibs before the bundle executable (`sharex`) and bundle seal,
+        // because codesign treats `CFBundleExecutable` as the whole bundle and rejects unsigned subcomponents.
+        if e.name == "sharex" { continue }
+        helpers.push(e.name.clone())
+    }
+    helpers.sort_by_key(|name| name.clone())
+    for name in helpers {
+        let target = std.path.join(macos_dir, name)
+        let _ = run_cmd("codesign", ["--force", "--sign", "-", target], "")?
+    }
+    let _ = run_cmd("codesign", ["--force", "--sign", "-", app_dir.clone()], "")?
+    let _ = run_cmd("codesign", ["--verify", "--strict", "--deep", app_dir.clone()], "")?
+    .Ok(())
+}
+
+priv struct DmgSpec {
+    app_dir: str
+    out_dir: str
+    stage_name: str
+    version: str
+}
+
+priv fn create_macos_dmg(spec: DmgSpec) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let dmg_stage = std.path.join(spec.out_dir, "${spec.stage_name}-dmg")
+    let dmg_path = std.path.join(spec.out_dir, "${spec.stage_name}.dmg")
+    remove_tree_quiet(dmg_stage)
+    ensure_dir(dmg_stage)?
+    let _ = run_cmd("ditto", [spec.app_dir.clone(), std.path.join(dmg_stage, "ShareX.app")], "")?
+    let _ = run_cmd("ln", ["-s", "/Applications", std.path.join(dmg_stage, "Applications")], "")?
+
+    let volname = "ShareX ${spec.version}"
+    let last_err = "hdiutil failed"
+    let attempt = 0u64
+    let ok = false
+    while attempt < 3u64 {
+        attempt += 1u64
+        remove_file_quiet(dmg_path)
+        let dmg_args: Vec<str> = [
+            "create",
+            "-volname",
+            volname.clone(),
+            "-srcfolder",
+            dmg_stage.clone(),
+            "-fs",
+            "HFS+",
+            "-format",
+            "UDZO",
+            dmg_path.clone(),
+        ]
+        match run_cmd("hdiutil", move dmg_args, "") {
+            .Ok(_) => {
+                ok = true
+                break
+            }
+            .Err(m) => {
+                last_err = m
+            }
+        }
+    }
+    remove_tree_quiet(dmg_stage)
+    if !ok {
+        return .Err("hdiutil create failed after 3 attempts: $last_err")
+    }
+    .Ok(dmg_path)
+}
+
+priv fn stage_macos_inner(args: StageMacosArgs) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let created: Vec<str> = Vec.new()
+    let stage_name = "ShareX-${args.version}-macos-${args.arch}"
+    let stage_root = std.path.join(args.out_dir, stage_name)
+    let archive_name = "$stage_name.zip"
+    let archive_path = std.path.join(args.out_dir, archive_name)
+
+    let app_dir = stage_macos_app(args, stage_root)?
+    if std.os.macos() {
+        if !args.no_sign {
+            adhoc_sign_macos_app(app_dir)?
+        }
+        remove_file_quiet(archive_path)
+        let _ = run_cmd("ditto", ["-c", "-k", "--keepParent", app_dir.clone(), archive_path.clone()], "")?
+        created.push(archive_path)
+        if !args.skip_dmg {
+            let dmg_path = create_macos_dmg(DmgSpec {
+                app_dir: app_dir.clone()
+                out_dir: args.out_dir.clone()
+                stage_name: stage_name.clone()
+                version: args.version.clone()
+            })?
+            created.push(dmg_path)
+        }
+    } else {
+        remove_file_quiet(archive_path)
+        let _ = run_cmd("zip", ["-qr", std.path.join("..", archive_name), "ShareX.app"], stage_root)?
+        created.push(archive_path)
+    }
+    if !args.keep_stage {
+        remove_tree_quiet(stage_root)
+    }
+    .Ok(created)
+}
+
+pub fn cmd_stage_macos(args: StageMacosArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    match stage_macos_inner(args) {
+        .Ok(paths) => {
+            for p in paths {
+                print_line("staged macos bundle: $p")
+            }
+            0u8
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("release-packager: $m")
+            1u8
+        }
+    }
+}
+
+priv fn stage_windows_inner(args: StageWindowsArgs) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let created: Vec<str> = Vec.new()
+    let stage_dir = std.path.join(args.out_dir, "stage")
+    let stage_lic = std.path.join(stage_dir, "Licenses")
+    remove_tree_quiet(stage_dir)
+    ensure_dir(stage_dir)?
+    ensure_dir(stage_lic)?
+
+    for tool in all_binaries() {
+        let exe = "$tool.exe"
+        copy_regular(std.path.join(args.dir, exe), std.path.join(stage_dir, exe), false)?
+    }
+
+    // Copy any .dll files present in bins-dir
+    let entries = try {
+        std.sys.Fs.list(args.dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list '${args.dir}': ${kind.message()}")
+    }
+    for e in entries {
+        if e.kind == .File && (e.name.ends_with(".dll") || e.name.ends_with(".DLL")) {
+            copy_regular(std.path.join(args.dir, e.name), std.path.join(stage_dir, e.name), false)?
+        }
+    }
+
+    let ico_src = std.path.join(args.repo_root, "docs/assets/ShareX.ico")
+    copy_regular(ico_src, std.path.join(stage_dir, "ShareX.ico"), false)?
+    let lic_src = std.path.join(args.repo_root, "LICENSE.txt")
+    if is_regular_file(lic_src) {
+        copy_regular(lic_src, std.path.join(stage_dir, "LICENSE.txt"), false)?
+        copy_regular(lic_src, std.path.join(stage_lic, "LICENSE.txt"), false)?
+    }
+    let repo_lic_dir = std.path.join(args.repo_root, "packaging/licenses")
+    let has_repo_lic = match try std.sys.Fs.exists(repo_lic_dir) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if has_repo_lic {
+        let _ = copy_dir_files(repo_lic_dir, stage_lic)
+    }
+
+    // Portable layout: real sharex.exe, sharex-trigger.exe, and sharex-native-messaging-host.exe
+    // at portable root beside Portable marker (sharex-launcher.exe fails closed on Windows until
+    // Authenticode verification exists), with the remaining 32 binaries and optional DLLs under bin/.
+    let port_name = "ShareX-${args.version}-windows-${args.arch}-portable"
+    let port_dir = std.path.join(args.out_dir, port_name)
+    let port_zip = std.path.join(args.out_dir, "$port_name.zip")
+    stage_windows_portable(stage_dir, port_dir, args.repo_root)?
+
+    if std.os.windows() {
+        let ps_dir = port_dir.replace("'", "''")
+        let ps_zip = port_zip.replace("'", "''")
+        let ps_cmd = "Compress-Archive -Path '${ps_dir}\\*' -DestinationPath '${ps_zip}' -Force"
+        let _ = run_cmd("powershell", ["-NoProfile", "-Command", ps_cmd], "")?
+    } else {
+        remove_file_quiet(port_zip)
+        let _ = run_cmd("zip", ["-qr", std.path.join("..", "$port_name.zip"), "."], port_dir)?
+    }
+    created.push(port_zip)
+
+    if !args.skip_setup {
+        let iss = std.path.join(args.repo_root, "packaging/windows/ShareX-setup.iss")
+        if !is_regular_file(iss) {
+            return .Err("missing Inno Setup script '$iss'")
+        }
+        // Inno Setup resolves relative /D paths against the .iss folder rather than caller cwd.
+        let abs_repo = resolve_abs(args.repo_root)?
+        let abs_stage = resolve_abs(stage_dir)?
+        let abs_out = resolve_abs(args.out_dir)?
+        let abs_iss = resolve_abs(iss)?
+        let iscc = if !args.iscc.is_empty() {
+            args.iscc.clone()
+        } else if std.os.windows() {
+            "ISCC.exe"
+        } else {
+            "iscc"
+        }
+        let iscc_args: Vec<str> = [
+            "/DPlatform=${args.arch}",
+            "/DMyAppVersion=${args.version}",
+            "/DMyAppReleaseDirectory=$abs_stage",
+            "/DMyAppOutputDirectory=$abs_out",
+            "/DMyAppRootDirectory=$abs_repo",
+            abs_iss,
+        ]
+        let _ = run_cmd(iscc, move iscc_args, "")?
+        created.push(std.path.join(args.out_dir, "ShareX-${args.version}-windows-${args.arch}-setup.exe"))
+    }
+    .Ok(created)
+}
+
+/// Resolves a filesystem path to an absolute canonical path so external tools (such as `ISCC.exe`)
+/// do not reinterpret relative paths against their own script directory.
+pub fn resolve_abs(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not resolve path '$path': ${kind.message()}")
+    }
+}
+
+/// Stages the Windows portable directory layout from a prepared `stage_dir`.
+/// Places the real `sharex.exe`, `sharex-trigger.exe`, and `sharex-native-messaging-host.exe` at
+/// the portable root beside `Portable` and the remaining 32 executables + DLLs under `bin/`.
+pub fn stage_windows_portable(stage_dir: str, port_dir: str, repo_root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let port_bin = std.path.join(port_dir, "bin")
+    let port_lic = std.path.join(port_dir, "Licenses")
+    let stage_lic = std.path.join(stage_dir, "Licenses")
+    remove_tree_quiet(port_dir)
+    ensure_dir(port_bin)?
+    ensure_dir(port_lic)?
+
+    let entries = try {
+        std.sys.Fs.list(stage_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list '$stage_dir': ${kind.message()}")
+    }
+    for e in entries {
+        if e.kind != .File { continue }
+        let sp = std.path.join(stage_dir, e.name)
+        if e.name == "sharex.exe"
+            || e.name == "sharex-trigger.exe"
+            || e.name == "sharex-native-messaging-host.exe"
+            || e.name == "ShareX.ico"
+            || e.name == "LICENSE.txt"
+        {
+            copy_regular(sp, std.path.join(port_dir, e.name), false)?
+        } else {
+            copy_regular(sp, std.path.join(port_bin, e.name), false)?
+        }
+    }
+    let has_stage_lic = match try std.sys.Fs.exists(stage_lic) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if has_stage_lic {
+        copy_dir_files(stage_lic, port_lic)?
+    }
+    let lic_src = std.path.join(repo_root, "LICENSE.txt")
+    if is_regular_file(lic_src) && !is_regular_file(std.path.join(port_dir, "LICENSE.txt")) {
+        copy_regular(lic_src, std.path.join(port_dir, "LICENSE.txt"), false)?
+    }
+    write_text(std.path.join(port_dir, "Portable"), "")?
+    .Ok(())
+}
+
+pub fn cmd_stage_windows(args: StageWindowsArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    match stage_windows_inner(args) {
+        .Ok(paths) => {
+            for p in paths {
+                print_line("staged windows artifact: $p")
+            }
+            0u8
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("release-packager: $m")
+            1u8
+        }
+    }
+}
+
+priv fn manifest_inner(args: ManifestArgs) -> Result<u64, str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(args.dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list '${args.dir}': ${kind.message()}")
+    }
+    let artifacts: Vec<ArtifactEntry> = Vec.new()
+    for e in entries {
+        if e.kind != .File { continue }
+        let .Some((id, kind, os_name, arch)) = classify_artifact(e.name, args.version) else { continue }
+        let path = std.path.join(args.dir, e.name)
+        let (size, sha) = sha256_file(path)?
+        artifacts.push(ArtifactEntry {
+            id
+            kind
+            os: os_name
+            arch
+            file: e.name.clone()
+            size
+            sha256: sha
+        })
+    }
+    if artifacts.is_empty() {
+        return .Err("no ShareX-${args.version}-* artifacts found in '${args.dir}'")
+    }
+
+    let body_items: Vec<ArtifactEntry> = Vec.new()
+    if !args.body_out.is_empty() {
+        for a in artifacts {
+            body_items.push(ArtifactEntry {
+                id: a.id.clone()
+                kind: a.kind.clone()
+                os: a.os.clone()
+                arch: a.arch.clone()
+                file: a.file.clone()
+                size: a.size
+                sha256: a.sha256.clone()
+            })
+        }
+    }
+
+    if !args.local_file.is_empty() {
+        let found: Option<str> = .None
+        for a in artifacts {
+            if a.file == args.local_file {
+                found = .Some(a.sha256.clone())
+                break
+            }
+        }
+        let .Some(sha) = found else {
+            return .Err("--local-file '${args.local_file}' not found among scanned artifacts")
+        }
+        let local_json = encode_local_feed_manifest(LocalFeedArgs {
+            version: args.version.clone()
+            seq: args.seq
+            channel: args.channel.clone()
+            file: args.local_file.clone()
+            sha256: sha
+            notes: args.notes.clone()
+        })
+        write_text(args.out_path, local_json)?
+    } else {
+        let man = ReleaseManifest {
+            seq: args.seq
+            version: args.version.clone()
+            channel: args.channel.clone()
+            issued_at: args.issued_at.clone()
+            artifacts: move artifacts
+        }
+        write_text(args.out_path, encode_release_manifest(man))?
+    }
+
+    if !args.body_out.is_empty() {
+        let opt_cl: Option<str> = try std.sys.Fs.read_text(args.changelog)
+        let section: Option<str> = match opt_cl {
+            .Some(text) => extract_changelog_section(text, args.version)
+            .None => .None
+        }
+        write_text(args.body_out, format_release_body(section, args.version, body_items.view_of()))?
+    }
+    .Ok(1u64)
+}
+
+pub fn cmd_manifest(args: ManifestArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match manifest_inner(args) {
+        .Ok(_) => {
+            print_line("wrote manifest: ${args.out_path}")
+            0u8
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("release-packager: $m")
+            1u8
+        }
+    }
+}

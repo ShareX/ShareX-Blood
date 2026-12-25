@@ -1,0 +1,294 @@
+/// Unit tests for `release-packager`.
+namespace release_packager
+
+test "all_binaries lists exactly 35 unique sorted ShareX Blood tools" {
+    let bins = all_binaries()
+    assert bins.len() == 35u64
+    for i in 1u64..bins.len() {
+        assert bins[i - 1u64] < bins[i]
+    }
+    assert bins.contains("sharex")
+    assert bins.contains("sharex-launcher")
+    assert bins.contains("sharex-native-messaging-host")
+    assert bins.contains("sharex-trigger")
+    assert bins.contains("window-tools")
+    assert bins.contains("capture")
+}
+
+test "is_valid_version and binary_filename validate inputs" {
+    assert is_valid_version("0.1.0")
+    assert is_valid_version("1.2.3-alpha.1")
+    assert !is_valid_version("")
+    assert !is_valid_version("v0.1.0")
+    assert !is_valid_version("0.1")
+    assert !is_valid_version("0.1.0-")
+    assert !is_valid_version("../0.1.0")
+    std.test.assert_eq("win_bin", binary_filename("capture", "windows"), "capture.exe")
+    std.test.assert_eq("lin_bin", binary_filename("capture", "linux"), "capture")
+    std.test.assert_eq("mac_bin", binary_filename("capture", "macos"), "capture")
+}
+
+test "check_version_output handles 34 standard tools and sharex-launcher JSON" {
+    assert check_version_output("capture", "0.1.0", "capture 0.1.0 contract 2\n") is .Ok(_)
+    assert check_version_output("capture", "0.1.0", "capture 0.2.0 contract 2\n") is .Err(_)
+    assert check_version_output("capture", "0.1.0", "capture 0.1.0\n") is .Err(_)
+    let ok_json = "{\n  \"contract\": 1,\n  \"version\": \"0.1.0\",\n  \"portable\": false\n}\n"
+    let bad_ver = "{\"contract\": 1, \"version\": \"0.1.00\"}"
+    assert check_version_output("sharex-launcher", "0.1.0", ok_json) is .Ok(_)
+    assert check_version_output("sharex-launcher", "0.1.0", bad_ver) is .Err(_)
+    assert check_version_output("sharex-launcher", "0.1.0", "not json") is .Err(_)
+}
+
+test "parse_app_rc_version and check_app_rc match APP_VERSION" {
+    let rc = "#define APP_NAME \"Window Tools\"\n#define APP_FILE \"window-tools.exe\"\n#define APP_VERSION \"0.1.0\"\n#include \"ShareX.rc\"\n"
+    assert parse_app_rc_version(rc) == .Some("0.1.0")
+    assert check_app_rc("window-tools", "0.1.0", rc) is .Ok(_)
+    assert check_app_rc("window-tools", "0.2.0", rc) is .Err(_)
+    assert check_app_rc("window-tools", "0.1.0", "#define APP_NAME \"NoVer\"\n") is .Err(_)
+}
+
+test "check_readelf_dynamic rejects host paths and missing ORIGIN for wgpu" {
+    let clean_wgpu = " 0x0000000000000001 (NEEDED)  Shared library: [libwgpu_native.so]\n 0x000000000000001d (RUNPATH) Library runpath: [$$ORIGIN]\n"
+    assert check_readelf_dynamic("capture", clean_wgpu).is_empty()
+
+    let no_wgpu_no_rpath = " 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]\n"
+    assert check_readelf_dynamic("sharex-trigger", no_wgpu_no_rpath).is_empty()
+
+    let missing_origin = " 0x0000000000000001 (NEEDED)  Shared library: [libwgpu_native.so]\n 0x000000000000001d (RUNPATH) Library runpath: [/usr/lib]\n"
+    let e1 = check_readelf_dynamic("capture", missing_origin)
+    assert e1.len() == 1u64
+
+    let host_home = " 0x0000000000000001 (NEEDED)  Shared library: [libwgpu_native.so]\n 0x000000000000001d (RUNPATH) Library runpath: [$$ORIGIN:/home/dev/blood-toolchain/lib]\n"
+    let e2 = check_readelf_dynamic("capture", host_home)
+    assert e2.len() == 1u64
+    assert e2[0u64].contains("/home/")
+
+    let host_tmp = " 0x000000000000000f (RPATH) Library rpath: [/tmp/stage:/Users/dev/lib:/mnt/x]\n"
+    let e3 = check_readelf_dynamic("qr-code", host_tmp)
+    assert e3.len() == 3u64
+}
+
+test "encode_icns writes Canary-compatible ic08 container" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x01u8, 0x02u8, 0x03u8]
+    let icns = match encode_icns(png.view_of()) {
+        .Ok(v) => v
+        .Err(m) => { assert false; return }
+    }
+    // 16 byte header + 11 byte PNG = 27 bytes; chunk = 8 + 11 = 19 bytes.
+    assert icns.len() == 27u64
+    assert icns[0u64] == 'i' && icns[1u64] == 'c' && icns[2u64] == 'n' && icns[3u64] == 's'
+    assert icns[4u64] == 0u8 && icns[5u64] == 0u8 && icns[6u64] == 0u8 && icns[7u64] == 27u8
+    assert icns[8u64] == 'i' && icns[9u64] == 'c' && icns[10u64] == '0' && icns[11u64] == '8'
+    assert icns[12u64] == 0u8 && icns[13u64] == 0u8 && icns[14u64] == 0u8 && icns[15u64] == 19u8
+    assert icns[16u64] == 0x89u8 && icns[26u64] == 0x03u8
+
+    assert encode_icns([1u8, 2u8, 3u8]) is .Err(_)
+}
+
+test "templates render desktop entry and Info.plist" {
+    let dt = render_desktop_entry(default_desktop_template(), "sharex")
+    assert dt.contains("Exec=sharex %F")
+    assert dt.contains("StartupWMClass=sharex")
+    assert dt.contains("Icon=sharex")
+    let pl = render_info_plist(default_info_plist_template(), "0.1.0")
+    assert pl.contains("<string>0.1.0</string>")
+    assert pl.contains("<key>LSMinimumSystemVersion</key>\n  <string>15.0</string>")
+    assert !pl.contains("{{VERSION}}")
+}
+
+test "check_macho_arch validates lipo and file output" {
+    assert check_macho_arch("sharex", "x64", "x86_64\n") is .Ok(_)
+    assert check_macho_arch("sharex", "arm64", "arm64\n") is .Ok(_)
+    assert check_macho_arch("sharex", "x64", "x86_64 arm64") is .Ok(_)
+    assert check_macho_arch("sharex", "arm64", "x86_64 arm64") is .Ok(_)
+    assert check_macho_arch("sharex", "x64", "Mach-O 64-bit executable x86_64") is .Ok(_)
+    assert check_macho_arch("sharex", "arm64", "Mach-O 64-bit executable arm64") is .Ok(_)
+    assert check_macho_arch("sharex", "x64", "arm64") is .Err(_)
+    assert check_macho_arch("sharex", "arm64", "x86_64") is .Err(_)
+    assert check_macho_arch("sharex", "arm64", "arm64e") is .Err(_)
+    assert check_macho_arch("sharex", "x64", "ELF 64-bit LSB executable, x86-64") is .Err(_)
+    assert check_macho_arch("sharex", "x64", "ASCII text") is .Err(_)
+    assert check_macho_arch("sharex", "x64", "") is .Err(_)
+    assert check_macho_arch("sharex", "ppc", "ppc") is .Err(_)
+}
+
+test "classify_artifact maps all combined bundle names" {
+    assert classify_artifact("ShareX-0.1.0-windows-x64-setup.exe", "0.1.0") == .Some(("windows-x64-installer", "installer", "windows", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-windows-arm64-portable.zip", "0.1.0") == .Some(("windows-arm64-portable", "slot", "windows", "aarch64"))
+    assert classify_artifact("ShareX-0.1.0-linux-x64.tar.gz", "0.1.0") == .Some(("linux-x64-tarball", "slot", "linux", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-linux-x64.deb", "0.1.0") == .Some(("linux-x64-deb", "deb", "linux", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-linux-x64.rpm", "0.1.0") == .Some(("linux-x64-rpm", "rpm", "linux", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-linux-x64.AppImage", "0.1.0") == .Some(("linux-x64-appimage", "appimage", "linux", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-macos-arm64.zip", "0.1.0") == .Some(("macos-arm64-app", "macos-app", "macos", "aarch64"))
+    assert classify_artifact("ShareX-0.1.0-macos-arm64.dmg", "0.1.0") == .Some(("macos-arm64-dmg", "dmg", "macos", "aarch64"))
+    assert classify_artifact("ShareX-0.1.0-macos-x64.zip", "0.1.0") == .Some(("macos-x64-app", "macos-app", "macos", "x86_64"))
+    assert classify_artifact("ShareX-0.1.0-macos-x64.dmg", "0.1.0") == .Some(("macos-x64-dmg", "dmg", "macos", "x86_64"))
+    assert classify_artifact("ShareX-0.2.0-linux-x64.tar.gz", "0.1.0") is .None
+}
+
+test "changelog extraction and release body formatting" {
+    let cl = "# Changelog\n\n## [ShareX 0.2.0](https://example) - 2026-12-30 {#v0.2.0}\n- Next thing\n\n## [ShareX 0.1.0-rc.1] - 2026-12-20\n- RC item\n\n## [ShareX 0.1.0](https://example) - 2026-12-25 {#v0.1.0}\n- Combined release\n- All 35 binaries\n\n## [ShareX 0.0.9] - 2026-12-01\n- Older\n"
+    let sec = extract_changelog_section(cl, "0.1.0")
+    match sec {
+        .Some(text) => {
+            assert text.contains("Combined release")
+            assert text.contains("All 35 binaries")
+            assert !text.contains("RC item")
+            assert !text.contains("Older")
+        }
+        .None => assert false
+    }
+    assert extract_changelog_section(cl, "0.1.01") is .None
+
+    let arts: Vec<ArtifactEntry> = [
+        ArtifactEntry { id: "windows-x64-installer", kind: "installer", os: "windows", arch: "x86_64", file: "ShareX-0.1.0-windows-x64-setup.exe", size: 20u64, sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" },
+        ArtifactEntry { id: "linux-x64-tarball", kind: "slot", os: "linux", arch: "x86_64", file: "ShareX-0.1.0-linux-x64.tar.gz", size: 10u64, sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" },
+    ]
+    let body = format_release_body(sec, "0.1.0", arts.view_of())
+    assert body.contains("### Checksums (SHA-256)")
+    assert body.contains("| `ShareX-0.1.0-linux-x64.tar.gz` | `00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF` |")
+    assert body.contains("| `ShareX-0.1.0-windows-x64-setup.exe` | `ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789` |")
+
+    let man_json = encode_release_manifest(ReleaseManifest {
+        seq: 1u64
+        version: "0.1.0"
+        channel: "prerelease"
+        issued_at: "2026-12-25T00:00:00Z"
+        artifacts: move arts
+    })
+    assert man_json.contains("\"schema\": 1")
+    assert man_json.contains("\"product\": \"sharex-blood\"")
+    assert man_json.contains("\"repo\": \"ShareX/ShareX-Blood\"")
+    assert man_json.contains("\"min_updater_version\": \"0.1.0\"")
+
+    let local_json = encode_local_feed_manifest(LocalFeedArgs {
+        version: "0.1.0"
+        seq: 2u64
+        channel: "prerelease"
+        file: "ShareX-0.1.0-linux-x64.tar.gz"
+        sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        notes: "Test"
+    })
+    assert local_json.contains("\"file\": \"ShareX-0.1.0-linux-x64.tar.gz\"")
+    assert local_json.contains("\"seq\": 2")
+}
+
+test "parse_args handles all subcommands and rejects invalid flags" {
+    assert parse_args(["--help"]) is .Ok(.Help)
+    assert parse_args(["--version"]) is .Ok(.ShowVersion)
+    assert parse_args(["verify", "--dir", "dist", "--version", "0.1.0", "--os", "linux"]) is .Ok(.Verify { .. })
+    match parse_args(["verify", "--dir", "dist", "--version", "0.1.0", "--os", "macos", "--arch", "x64", "--cross"]) {
+        .Ok(.Verify { args }) => {
+            assert args.os_name == "macos"
+            assert args.arch == "x64"
+            assert args.cross
+        }
+        _ => assert false
+    }
+    assert parse_args(["verify", "--dir", "dist", "--version", "0.1.0", "--os", "macos", "--arch", "ia32"]) is .Err(_)
+    assert parse_args(["stage-linux", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o"]) is .Ok(.StageLinux { .. })
+    match parse_args(["stage-macos", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o", "--skip-dmg", "--no-sign"]) {
+        .Ok(.StageMacos { args }) => {
+            assert args.arch == "x64"
+            assert args.skip_dmg
+            assert args.no_sign
+        }
+        _ => assert false
+    }
+    assert parse_args(["stage-windows", "--dir", "b", "--version", "0.1.0", "--arch", "arm64", "--out", "o", "--skip-setup"]) is .Ok(.StageWindows { .. })
+    assert parse_args(["manifest", "--dir", "o", "--version", "0.1.0", "--seq", "1", "--channel", "prerelease", "--out", "m.json"]) is .Ok(.Manifest { .. })
+    assert parse_args(["verify", "--dir", "dist", "--version", "v0.1.0"]) is .Err(_)
+    assert parse_args(["bogus"]) is .Err(_)
+}
+
+test "stage_macos_app writes valid ShareX.icns and rendered Info.plist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = try { std.test.TempDir.with_prefix("sxb-rel-mac-")? } catch { _ => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bins = try { tmp.join("bins")? } catch { _ => { assert false; return } }
+        let repo = try { tmp.join("repo")? } catch { _ => { assert false; return } }
+        let assets = std.path.join(repo, "docs/assets")
+        let out = try { tmp.join("out")? } catch { _ => { assert false; return } }
+        let _ = try std.sys.Fs.make_dir_all(bins)
+        let _ = try std.sys.Fs.make_dir_all(assets)
+        let _ = try std.sys.Fs.make_dir_all(out)
+
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xAAu8, 0xBBu8]
+        let _ = try std.sys.Fs.write(std.path.join(assets, "ShareX_Logo.png"), png)
+        let _ = try std.sys.Fs.write(std.path.join(repo, "LICENSE.txt"), std.bytes.of_str("GPL-3.0"))
+        for tool in all_binaries() {
+            let _ = try std.sys.Fs.write(std.path.join(bins, tool), std.bytes.of_str("stub"))
+        }
+
+        let app_res = stage_macos_app(StageMacosArgs {
+            dir: bins
+            version: "0.1.0"
+            arch: "x64"
+            out_dir: out.clone()
+            repo_root: repo
+        }, out)
+        let app_dir = match app_res {
+            .Ok(p) => p
+            .Err(m) => { assert false; return }
+        }
+        let icns = try { std.sys.Fs.read(std.path.join(app_dir, "Contents/Resources/ShareX.icns"))? } catch { _ => { assert false; return } }
+        assert icns.len() == 26u64
+        assert icns[0u64] == 'i' && icns[1u64] == 'c' && icns[2u64] == 'n' && icns[3u64] == 's'
+        assert icns[8u64] == 'i' && icns[9u64] == 'c' && icns[10u64] == '0' && icns[11u64] == '8'
+        let plist = try { std.sys.Fs.read_text(std.path.join(app_dir, "Contents/Info.plist"))? } catch { _ => { assert false; return } }
+        assert plist.contains("<string>0.1.0</string>")
+        assert plist.contains("<key>LSMinimumSystemVersion</key>\n  <string>15.0</string>")
+        assert plist.contains("com.getsharex.ShareXBlood")
+    }
+}
+
+test "stage_windows_portable ships real sharex.exe at root and 32 binaries under bin" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = try { std.test.TempDir.with_prefix("sxb-rel-win-")? } catch { _ => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let stage = try { tmp.join("stage")? } catch { _ => { assert false; return } }
+        let stage_lic = std.path.join(stage, "Licenses")
+        let repo = try { tmp.join("repo")? } catch { _ => { assert false; return } }
+        let port = try { tmp.join("portable")? } catch { _ => { assert false; return } }
+        let _ = try std.sys.Fs.make_dir_all(stage_lic)
+        let _ = try std.sys.Fs.make_dir_all(repo)
+
+        for tool in all_binaries() {
+            let _ = try std.sys.Fs.write(std.path.join(stage, "$tool.exe"), std.bytes.of_str("bin:$tool"))
+        }
+        let _ = try std.sys.Fs.write(std.path.join(stage, "onnxruntime.dll"), std.bytes.of_str("dll"))
+        let _ = try std.sys.Fs.write(std.path.join(stage, "ShareX.ico"), std.bytes.of_str("ico"))
+        let _ = try std.sys.Fs.write(std.path.join(stage, "LICENSE.txt"), std.bytes.of_str("GPL-3.0"))
+        let _ = try std.sys.Fs.write(std.path.join(stage_lic, "NOTICE.txt"), std.bytes.of_str("notice"))
+
+        assert stage_windows_portable(stage, port, repo) is .Ok(_)
+        let root_sharex = try { std.sys.Fs.read_text(std.path.join(port, "sharex.exe"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_root_sharex", root_sharex, "bin:sharex")
+        let root_trigger = try { std.sys.Fs.read_text(std.path.join(port, "sharex-trigger.exe"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_root_trigger", root_trigger, "bin:sharex-trigger")
+        let root_nmh = try { std.sys.Fs.read_text(std.path.join(port, "sharex-native-messaging-host.exe"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_root_nmh", root_nmh, "bin:sharex-native-messaging-host")
+        let bin_capture = try { std.sys.Fs.read_text(std.path.join(port, "bin/capture.exe"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_bin_capture", bin_capture, "bin:capture")
+        let bin_launcher = try { std.sys.Fs.read_text(std.path.join(port, "bin/sharex-launcher.exe"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_bin_launcher", bin_launcher, "bin:sharex-launcher")
+        let bin_dll = try { std.sys.Fs.read_text(std.path.join(port, "bin/onnxruntime.dll"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_bin_dll", bin_dll, "dll")
+        let marker = try { std.sys.Fs.read_text(std.path.join(port, "Portable"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("portable_marker", marker, "")
+    }
+}
+
+test "resolve_abs canonicalizes relative paths and linux readme sed preserves desktop actions" {
+    provide { std.sys.SystemFs } {
+        let abs = match resolve_abs(".") {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert std.path.is_abs_in(std.path.host_flavor(), abs)
+        assert abs != "."
+    }
+    let readme = default_linux_readme("0.1.0")
+    assert readme.contains("sed \"s|^Exec=sharex|Exec=$$(pwd)/app/sharex|\"")
+    assert !readme.contains("s|^Exec=.*|")
+}
