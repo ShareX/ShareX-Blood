@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.2.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.1) - 2026-12-25 {#v0.2.1}
+## [ShareX 0.2.2](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.2) - 2026-12-25 {#v0.2.2}
 
 First full multi-platform installer and binary bundle release of **ShareX Blood** — shipping all **37 standalone binaries** with bundled **ONNX Runtime** across all six targets (**Windows `x64`/`arm64`**, **Linux `x64`/`arm64`**, and **macOS `arm64`/`x64`**), complete with Inno Setup Windows installers, portable archives, macOS disk images, and `sharex-release.json`.
 
@@ -10,28 +10,29 @@ First full multi-platform installer and binary bundle release of **ShareX Blood*
 
 - **All six platform installers & bundles:** Automated native CI builds and packages all 37 standalone binaries for Windows (`x64` & `arm64` Inno Setup 6 `.exe` installers + portable `.zip`), Linux (`x64` & `arm64` `.tar.gz`), and macOS (`arm64` & `x64` `.dmg` + `.zip`), plus `sharex-release.json`.
 - **Bundled ONNX Runtime:** All six release packages now ship ONNX Runtime out of the box so **Background Remover** (`background-remover`) and **OCR** (`ocr`) work without separate runtime setup.
-- **Blood toolchain version visibility:** The About Window (`about`), `--info` / `--job` diagnostics, `monitor-test` Display Diagnostics, and the `sharex` Debug Log now display the exact pinned Blood fork version (`0.0.22+sharex.4`, commit `d25ca6b7`, 31 fork patches).
+- **Blood toolchain version visibility:** The About Window (`about`), `--info` / `--job` diagnostics, `monitor-test` Display Diagnostics, and the `sharex` Debug Log now display the exact pinned Blood fork version (`0.0.22+sharex.5`, commit `101809c8`, 32 fork patches).
 - **Clear `ShareX Blood` branding on every shortcut:** Main window title, Windows installer Start Menu / Desktop / `Tools\` shortcuts, and Linux `.desktop` actions are clearly labeled **ShareX Blood** so side-by-side installs never get confused with C# ShareX or ShareX Canary.
 
 ### Added
 
 - **Six-target release pipeline (`release-packager build-all`):** Builds all 37 standalone binaries on `windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64`, and `macos-x64`, verifies `--version`, icons, and bundled ONNX Runtime, stages platform archives/installers, and generates `sharex-release.json` + `RELEASE_BODY.md`.
-- **Blood version reporting:** Added `Blood Version: 0.0.22+sharex.4 (d25ca6b7, 31 fork patches)` to the About Window overview card, Copy System Info, `--info`, `--job` JSON (`BloodVersion` / `BloodCommit`), `monitor-test` Display Diagnostics, and the `sharex` Debug Log startup header.
+- **Blood version reporting:** Added `Blood Version: 0.0.22+sharex.5 (101809c8, 32 fork patches)` to the About Window overview card, Copy System Info, `--info`, `--job` JSON (`BloodVersion` / `BloodCommit`), `monitor-test` Display Diagnostics, and the `sharex` Debug Log startup header.
 
 ### Changed
 
 - **Side-by-side shortcut naming:** Prefixed all Start Menu, Tools folder, and Linux desktop action shortcuts with `ShareX Blood` (including the new `About` and `Toast Window` shortcuts).
-- **Pinned `ShareX/blood` fork updated to `0.0.22+sharex.4` (`d25ca6b7`, 31 patches):** Includes Patch #31 fixing `ui.desktop` Windows `x86_64` builds under Clang `-fno-gnu-inline-asm` (`anomalyco/blood#214`).
+- **Pinned `ShareX/blood` fork updated to `0.0.22+sharex.5` (`101809c8`, 32 patches):** Includes Patch #31 (`ui.desktop` Windows `x86_64` Clang inline-asm fix, `anomalyco/blood#214`) and Patch #32 (Intel macOS `stat$INODE64` ABI fix, backport of `anomalyco/blood#4582`).
 
 ### Fixed
 
+- **Intel macOS file stat ABI:** Fixed `stat`/`lstat`/`fstat`/`fstatat` on `x86_64` macOS using `$INODE64` symbols so existing files are recognized properly across all tools (including `background-remover` and `ocr`).
 - **Windows bundled ONNX Runtime discovery:** Fixed `background-remover` and `ocr` failing to locate `onnxruntime.dll` (and `Models`) beside the executable on Windows when `self_path()` contains backslash separators.
 - **Windows `History.db` & upload recording:** Fixed `USERPROFILE` resolution for `History.db` on Windows and ensured completed uploads are recorded in history.
 - **Cross-platform CI builds:** Fixed Windows `arm64` C builds, resolved Clang `intrin.h` inline-asm failure in `desktop_win.c`, switched Linux CI to `clang-19` for C23 `#embed` shader support, and added `libx11-dev` for `window-tools`.
 
 ### Known limits & platform notes
 
-- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.4`) is pre-alpha; its TLS and crypto packages are unaudited — do not treat this release as production-hardened.
+- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.5`) is pre-alpha; its TLS and crypto packages are unaudited — do not treat this release as production-hardened.
 - **Upload destinations:** By project policy, only `img.fish` and Amazon S3 are built; other ShareX destinations are intentionally omitted while preserving their settings on load/save.
 - **Unsigned binaries:** Windows `.exe` installers and macOS `.app`/`.dmg` bundles are not yet Authenticode- or Apple-notarized (macOS uses ad-hoc signing).
 
