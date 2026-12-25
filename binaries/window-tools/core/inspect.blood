@@ -581,15 +581,69 @@ priv fn hypr_is_hex_addr(addr: str) -> bool {
     true
 }
 
+/// Builds `(lua_eval, classic_dispatch)` Hyprland IPC command pairs for TopMost (`pin`),
+/// sending the Hyprland 0.57+/Omarchy Lua form first and falling back to the classic form.
+pub fn top_most_hypr_commands(addr: str, floating: bool, want: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if !hypr_is_hex_addr(addr) { return out }
+    if want && !floating {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:${addr}\", action = \"float\" }))",
+            "/dispatch setfloating address:${addr}",
+        ))
+    }
+    out.push((
+        "/eval hl.dispatch(hl.dsp.window.pin({ window = \"address:${addr}\" }))",
+        "/dispatch pin address:${addr}",
+    ))
+    out
+}
+
+/// Builds `(lua_eval, classic_dispatch)` Hyprland IPC command pair for setting window opacity.
+pub fn opacity_hypr_command(addr: str, frac: str) -> (str, str) {
+    (
+        "/eval hl.dispatch(hl.dsp.window.set_prop({ window = \"address:${addr}\", prop = \"alpha\", value = \"${frac} lock\" }))",
+        "/dispatch setprop address:${addr} alpha ${frac} lock",
+    )
+}
+
+/// Builds `(lua_eval, classic_dispatch)` Hyprland IPC command pairs for focusing and toggling fullscreen.
+pub fn borderless_hypr_commands(addr: str) -> ((str, str), (str, str)) {
+    (
+        (
+            "/eval hl.dispatch(hl.dsp.focus({ window = \"address:${addr}\" }))",
+            "/dispatch focuswindow address:${addr}",
+        ),
+        (
+            "/eval hl.dispatch(hl.dsp.window.fullscreen({ mode = \"fullscreen\" }))",
+            "/dispatch fullscreen 0",
+        ),
+    )
+}
+
+priv fn hypr_dispatch_pair(sock: str, lua_cmd: str, classic_cmd: str) -> str needs { std.sys.Clock, std.os.Libc } {
+    let first = (hypr_ask(sock, lua_cmd) ?? "").trim()
+    if first == "ok" { return first }
+    // On Hyprland 0.57+, runtime warnings (e.g. window not found) mean Lua ran and reported the real error.
+    if first.starts_with("warning:") { return first }
+    let fallback = (hypr_ask(sock, classic_cmd) ?? "").trim()
+    if fallback == "ok" { return fallback }
+    if !first.is_empty() { first } else { fallback }
+}
+
 pub fn set_top_most_hypr(d: WindowDetails, want: bool) -> Result<bool, str> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
     let .Some(sock) = hypr_socket_path() else { return .Err("TopMost requires Hyprland on Wayland") }
     if !hypr_is_hex_addr(d.address) { return .Err("Invalid window address") }
     if d.top_most == want { return .Ok(want) }
-    if want && !d.floating {
-        let _ = hypr_ask(sock, "/dispatch setfloating address:${d.address}")
+    let cmds = top_most_hypr_commands(d.address, d.floating, want)
+    let n = cmds.len()
+    for i in 0u64..n {
+        let (lua_cmd, classic_cmd) = cmds[i]
+        let reply = hypr_dispatch_pair(sock, lua_cmd, classic_cmd)
+        if i + 1u64 == n && reply != "ok" {
+            return .Err("Hyprland refused pin: ${reply}")
+        }
     }
-    let reply = (hypr_ask(sock, "/dispatch pin address:${d.address}") ?? "").trim()
-    if reply != "ok" { return .Err("Hyprland refused pin: ${reply}") }
     .Ok(want)
 }
 
@@ -601,7 +655,8 @@ pub fn set_opacity_hypr(d: WindowDetails, percent: i32) -> Result<u8, str> needs
     let tenths = pct / 10i32
     let rem = pct % 10i32
     let frac = if pct == 100i32 { "1.0" } else { "0.${tenths}${rem}" }
-    let reply = (hypr_ask(sock, "/dispatch setprop address:${d.address} alpha ${frac} lock") ?? "").trim()
+    let (lua_cmd, classic_cmd) = opacity_hypr_command(d.address, frac)
+    let reply = hypr_dispatch_pair(sock, lua_cmd, classic_cmd)
     if reply != "ok" { return .Err("Hyprland refused opacity: ${reply}") }
     .Ok(alpha)
 }
@@ -609,9 +664,10 @@ pub fn set_opacity_hypr(d: WindowDetails, percent: i32) -> Result<u8, str> needs
 pub fn toggle_borderless_hypr(d: WindowDetails) -> Result<bool, str> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
     let .Some(sock) = hypr_socket_path() else { return .Err("Borderless toggle requires Windows or Hyprland") }
     if !hypr_is_hex_addr(d.address) { return .Err("Invalid window address") }
-    let focus_reply = (hypr_ask(sock, "/dispatch focuswindow address:${d.address}") ?? "").trim()
+    let ((focus_lua, focus_classic), (fs_lua, fs_classic)) = borderless_hypr_commands(d.address)
+    let focus_reply = hypr_dispatch_pair(sock, focus_lua, focus_classic)
     if focus_reply != "ok" { return .Err("Hyprland refused focuswindow: ${focus_reply}") }
-    let reply = (hypr_ask(sock, "/dispatch fullscreen 0") ?? "").trim()
+    let reply = hypr_dispatch_pair(sock, fs_lua, fs_classic)
     if reply != "ok" { return .Err("Hyprland refused fullscreen toggle: ${reply}") }
     .Ok(!d.fullscreen)
 }
