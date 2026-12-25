@@ -1,0 +1,302 @@
+/// Window runner for `mouse-highlighter`: runs the 60 FPS interactive preview pad and persists settings.
+namespace mouse_highlighter.window
+
+pub const TITLE: str = "ShareX - Mouse highlighter"
+priv const DEFAULT_W: f32 = 960.0
+priv const DEFAULT_H: f32 = 640.0
+priv const MIN_W: f32 = 740.0
+priv const MIN_H: f32 = 540.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Main
+}
+
+priv fn make_field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub on_wayland: bool = false
+    pub hl: mouse_highlighter.core.Highlighter = mouse_highlighter.core.Highlighter {}
+    pub primary_field: ui.TextField = ui.TextField {}
+    pub secondary_field: ui.TextField = ui.TextField {}
+    pub middle_field: ui.TextField = ui.TextField {}
+    pub always_field: ui.TextField = ui.TextField {}
+    pub start_ns: u64 = 0u64
+    pub pad_tex: ui.ImageId = ui.ImageId.none()
+    pub pad_dirty: bool = true
+    pub note: str = "Ready."
+    pub note_bad: bool = false
+    pub settings_file: str = ""
+    pub settings_broken: bool = false
+}
+
+pub enum Msg {
+    Theme { mode: blood_sheet.ThemeMode }
+    SetMode { mode: mouse_highlighter.core.Mode }
+    ToggleButton { button: mouse_highlighter.core.Button }
+    ToggleCrosshairs { button: mouse_highlighter.core.Button }
+    ColorText { slot: u8, change: ui.FieldChange }
+    StepRadius { delta: i32 }
+    StepFadeDelay { delta: i32 }
+    StepFadeDuration { delta: i32 }
+    StepRippleSize { delta: i32 }
+    StepRippleIntensity { delta: f64 }
+    StepRippleDuration { delta: i32 }
+    ToggleFollow
+    ResetDefaults
+    DemoClick
+    PadMove { x: i32, y: i32 }
+    PadDown { button: mouse_highlighter.core.Button, x: i32, y: i32 }
+    PadUp { button: mouse_highlighter.core.Button, x: i32, y: i32 }
+}
+
+priv fn sync_color_fields(mut s: State) {
+    s.primary_field = make_field(mouse_highlighter.core.format_hex_rgba(s.hl.options.primary_color))
+    s.secondary_field = make_field(mouse_highlighter.core.format_hex_rgba(s.hl.options.secondary_color))
+    s.middle_field = make_field(mouse_highlighter.core.format_hex_rgba(s.hl.options.middle_color))
+    s.always_field = make_field(mouse_highlighter.core.format_hex_rgba(s.hl.options.always_color))
+}
+
+priv fn now_ms(s: State) -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= s.start_ns { 0.0 } else { (now - s.start_ns).to_f64() / 1_000_000.0 }
+}
+
+pub fn run_window(job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let s = State {
+        on_wayland: !wayland.is_empty()
+        start_ns: std.sys.Clock.now()
+        settings_file: mouse_highlighter.core.settings_path()
+    }
+    match mouse_highlighter.core.load_settings(s.settings_file) {
+        .Ok(saved) => {
+            s.theme = if saved.theme == "Light" { .Light } else { .Dark }
+            s.hl = mouse_highlighter.core.highlighter_new(mouse_highlighter.core.options_from_saved(saved), (PAD_W / 2u32).to_i32(), (PAD_H / 2u32).to_i32())
+        }
+        .Err(m) => {
+            s.settings_broken = true
+            s.note = m
+            s.note_bad = true
+            s.hl = mouse_highlighter.core.highlighter_new(mouse_highlighter.core.Options {}, (PAD_W / 2u32).to_i32(), (PAD_H / 2u32).to_i32())
+        }
+    }
+    sync_color_fields(mut s)
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                return mouse_highlighter.cli.failed(job, mouse_highlighter.cli.EXIT_FAILED, "open-failed", "Could not open Mouse highlighter window")
+            }
+            if job { mouse_highlighter.cli.opened() }
+            opened = true
+        }
+
+        let t_ms = now_ms(s)
+        let had = !s.hl.highlights.is_empty()
+        s.hl.tick(t_ms)
+        let active = !s.hl.highlights.is_empty()
+        if had || active {
+            s.pad_dirty = true
+            r.invalidate(.Main)
+        }
+        r.set_idle_wait_ms(if active { 16u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        persist(s)
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        sync_pad(mut s, lw.sh.host_handle(), now_ms(s))
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, move msg)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    persist(s)
+    0u8
+}
+
+priv fn persist(s: State) needs { std.sys.Fs } {
+    if s.settings_broken || s.settings_file == "" { return }
+    let theme_str = if s.theme is .Light { "Light" } else { "Dark" }
+    let _ = mouse_highlighter.core.save_settings(s.settings_file, mouse_highlighter.core.saved_from_options(theme_str, s.hl.options))
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+            visible: true
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    })
+}
+
+priv fn sync_pad(mut s: State, handle: u64, t_ms: f64) needs { ui.WindowHost } {
+    if handle == 0u64 || !s.pad_dirty { return }
+    let bg = if s.theme is .Light {
+        mouse_highlighter.core.Rgba { r: 245u8, g: 240u8, b: 235u8, a: 255u8 }
+    } else {
+        mouse_highlighter.core.Rgba { r: 20u8, g: 20u8, b: 22u8, a: 255u8 }
+    }
+    let bounds = mouse_highlighter.core.Rect { x: 0i32, y: 0i32, w: PAD_W.to_i32(), h: PAD_H.to_i32() }
+    let img = s.hl.render_rgba(bounds, t_ms, bg)
+    s.pad_tex = ui.ImageId {
+        raw: ui.WindowHost.image(handle, s.pad_tex.raw.to_u64(), img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()).to_u32()
+    }
+    s.pad_dirty = false
+}
+
+priv fn handle_msg(mut s: State, move msg: Msg) needs { std.sys.Clock } {
+    let t = now_ms(s)
+    s.pad_dirty = true
+    match move msg {
+        .Theme { mode } => { s.theme = mode }
+        .SetMode { mode } => {
+            let o = s.hl.options.clone_opts()
+            o.mode = mode
+            s.hl.update_options(move o)
+            s.note = if mode is .Ripple { "Mode: Ripple" } else { "Mode: Circle" }
+            s.note_bad = false
+        }
+        .ToggleButton { button } => {
+            match button {
+                .Primary => { s.hl.options.highlight_primary_clicks = !s.hl.options.highlight_primary_clicks }
+                .Secondary => { s.hl.options.highlight_secondary_clicks = !s.hl.options.highlight_secondary_clicks }
+                .Middle => { s.hl.options.highlight_middle_clicks = !s.hl.options.highlight_middle_clicks }
+            }
+        }
+        .ToggleCrosshairs { button } => {
+            match button {
+                .Primary => { s.hl.options.show_primary_release_crosshairs = !s.hl.options.show_primary_release_crosshairs }
+                .Secondary => { s.hl.options.show_secondary_release_crosshairs = !s.hl.options.show_secondary_release_crosshairs }
+                .Middle => { s.hl.options.show_middle_release_crosshairs = !s.hl.options.show_middle_release_crosshairs }
+            }
+        }
+        .ColorText { slot, change } => {
+            if slot == 0u8 {
+                let _ = s.primary_field.apply_change(change)
+                if mouse_highlighter.core.parse_hex_rgba(s.primary_field.value) is .Some(c) {
+                    s.hl.options.primary_color = c
+                    s.note = "Primary color updated."
+                    s.note_bad = false
+                }
+            } else if slot == 1u8 {
+                let _ = s.secondary_field.apply_change(change)
+                if mouse_highlighter.core.parse_hex_rgba(s.secondary_field.value) is .Some(c) {
+                    s.hl.options.secondary_color = c
+                    s.note = "Secondary color updated."
+                    s.note_bad = false
+                }
+            } else if slot == 2u8 {
+                let _ = s.middle_field.apply_change(change)
+                if mouse_highlighter.core.parse_hex_rgba(s.middle_field.value) is .Some(c) {
+                    s.hl.options.middle_color = c
+                    s.note = "Middle color updated."
+                    s.note_bad = false
+                }
+            } else {
+                let _ = s.always_field.apply_change(change)
+                if mouse_highlighter.core.parse_hex_rgba(s.always_field.value) is .Some(c) {
+                    s.hl.options.always_color = c
+                    s.note = "Always-on color updated."
+                    s.note_bad = false
+                }
+            }
+        }
+        .StepRadius { delta } => {
+            s.hl.options.radius += delta
+            s.hl.options.validate()
+        }
+        .StepFadeDelay { delta } => {
+            s.hl.options.fade_delay += delta
+            s.hl.options.validate()
+        }
+        .StepFadeDuration { delta } => {
+            s.hl.options.fade_duration += delta
+            s.hl.options.validate()
+        }
+        .StepRippleSize { delta } => {
+            s.hl.options.ripple_size += delta
+            s.hl.options.validate()
+        }
+        .StepRippleIntensity { delta } => {
+            s.hl.options.ripple_intensity += delta
+            s.hl.options.validate()
+        }
+        .StepRippleDuration { delta } => {
+            s.hl.options.ripple_duration += delta
+            s.hl.options.validate()
+        }
+        .ToggleFollow => { s.hl.options.follow_cursor_while_held = !s.hl.options.follow_cursor_while_held }
+        .ResetDefaults => {
+            s.hl.update_options(mouse_highlighter.core.Options {})
+            sync_color_fields(mut s)
+            s.note = "Restored ShareX default settings."
+            s.note_bad = false
+        }
+        .DemoClick => {
+            let cx = (PAD_W / 2u32).to_i32()
+            let cy = (PAD_H / 2u32).to_i32()
+            s.hl.press(.Primary, cx, cy, t)
+            s.hl.release(.Primary, cx, cy, t)
+            s.note = "Triggered demo highlight."
+            s.note_bad = false
+        }
+        .PadMove { x, y } => { s.hl.move_cursor(x, y) }
+        .PadDown { button, x, y } => { s.hl.press(button, x, y, t) }
+        .PadUp { button, x, y } => { s.hl.release(button, x, y, t) }
+    }
+}

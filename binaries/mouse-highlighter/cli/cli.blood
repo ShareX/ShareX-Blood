@@ -1,0 +1,492 @@
+/// Command line and `--job` interface for `mouse-highlighter`.
+namespace mouse_highlighter.cli
+
+priv const HELP: str = "mouse-highlighter: ShareX Blood Mouse Highlighter\n\nUsage:\n  mouse-highlighter                          Open settings and live test pad window\n  mouse-highlighter --start                  Start global overlay (Windows and Linux X11 only)\n  mouse-highlighter render --out FILE [opts] Render a highlight frame as PNG\n  mouse-highlighter bounds [opts]            Print exact effect bounds rectangle\n  mouse-highlighter --job                    Read one JSON request on stdin, write JSON on stdout\n  mouse-highlighter --version                Print 'mouse-highlighter 0.1.0 contract 1'\n\nOptions:\n  --mode ripple|circle                       Highlight mode (default: ripple)\n  --button primary|secondary|middle          Button to highlight (default: primary)\n  --x N, --y N                               Press coordinates (default: 100, 100)\n  --time MS                                  Elapsed ms since press (default: 250)\n  --release MS                               Release timestamp in ms\n  --crosshairs                               Enable release crosshairs in ripple mode\n  --radius N                                 Circle radius 5..500 (default: 20)\n  --ripple-size N                            Ripple size 10..300 (default: 60)\n  --ripple-intensity F                       Ripple intensity 0.15..1.35 (default: 0.7)\n  --ripple-duration N                        Ripple duration 60..2000 (default: 500)\n  -h, --help                                 Show this help\n  -V, --version                              Print the version line\n\nExit codes: 0 done, 1 failed or unsupported platform, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct RenderRequest {
+    pub out: str = ""
+    pub opts: mouse_highlighter.core.Options = mouse_highlighter.core.Options {}
+    pub button: mouse_highlighter.core.Button = .Primary
+    pub x: i32 = 100i32
+    pub y: i32 = 100i32
+    pub time_ms: f64 = 250.0
+    pub release_ms: Option<f64> = .None
+    pub screen_w: i32 = 400i32
+    pub screen_h: i32 = 400i32
+}
+
+pub struct BoundsRequest {
+    pub opts: mouse_highlighter.core.Options = mouse_highlighter.core.Options {}
+    pub x: i32 = 100i32
+    pub y: i32 = 100i32
+    pub screen_w: i32 = 1920i32
+    pub screen_h: i32 = 1080i32
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { job: bool }
+    StartOverlay
+    Render { request: RenderRequest, job: bool }
+    Bounds { request: BoundsRequest, job: bool }
+    Validate { opts: mouse_highlighter.core.Options }
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("mouse-highlighter ${mouse_highlighter.VERSION} contract ${mouse_highlighter.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { job: false }) }
+    match args[0u64] {
+        "--start" => {
+            if args.len() != 1u64 { return .Err("unexpected arguments after --start") }
+            .Ok(.StartOverlay)
+        }
+        "render" => parse_render(args)
+        "bounds" => parse_bounds(args)
+        _ => .Err("unknown command '${args[0u64]}' (try --help)")
+    }
+}
+
+priv fn parse_mode(s: str) -> Result<mouse_highlighter.core.Mode, str> {
+    match s {
+        "ripple" | "Ripple" => .Ok(.Ripple)
+        "circle" | "Circle" => .Ok(.Circle)
+        _ => .Err("mode must be ripple or circle")
+    }
+}
+
+priv fn parse_button(s: str) -> Result<mouse_highlighter.core.Button, str> {
+    match s {
+        "primary" | "Primary" | "left" => .Ok(.Primary)
+        "secondary" | "Secondary" | "right" => .Ok(.Secondary)
+        "middle" | "Middle" => .Ok(.Middle)
+        _ => .Err("button must be primary, secondary, or middle")
+    }
+}
+
+priv fn parse_i32_arg(s: str, name: str) -> Result<i32, str> {
+    let v = try { std.num.parse_i64(s)? } catch { _ => return .Err("invalid integer for $name") }
+    if v < -1_000_000i64 || v > 1_000_000i64 { return .Err("$name out of range") }
+    .Ok(v.to_i32())
+}
+
+priv fn parse_f64_arg(s: str, name: str) -> Result<f64, str> {
+    let v = try { std.num.parse_f64(s)? } catch { _ => return .Err("invalid number for $name") }
+    if !std.f64.is_finite(v) { return .Err("$name must be a finite number") }
+    .Ok(v)
+}
+
+priv fn parse_render(args: [str]) -> Result<Next, str> {
+    let r = RenderRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--crosshairs" {
+            r.opts.show_primary_release_crosshairs = true
+            r.opts.show_secondary_release_crosshairs = true
+            r.opts.show_middle_release_crosshairs = true
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= args.len() { return .Err("missing value for $a") }
+        let val = args[i + 1u64]
+        match a {
+            "--out" => { r.out = val.clone() }
+            "--mode" => { r.opts.mode = match parse_mode(val) { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--button" => { r.button = match parse_button(val) { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--x" => { r.x = match parse_i32_arg(val, "--x") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--y" => { r.y = match parse_i32_arg(val, "--y") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--time" => { r.time_ms = match parse_f64_arg(val, "--time") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--release" => { r.release_ms = .Some(match parse_f64_arg(val, "--release") { .Ok(v) => v, .Err(e) => return .Err(e) }) }
+            "--radius" => { r.opts.radius = match parse_i32_arg(val, "--radius") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--ripple-size" => { r.opts.ripple_size = match parse_i32_arg(val, "--ripple-size") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--ripple-intensity" => { r.opts.ripple_intensity = match parse_f64_arg(val, "--ripple-intensity") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--ripple-duration" => { r.opts.ripple_duration = match parse_i32_arg(val, "--ripple-duration") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            _ => return .Err("unknown option '$a'")
+        }
+        i += 2u64
+    }
+    if r.out == "" { return .Err("render requires --out FILE") }
+    r.opts.validate()
+    .Ok(.Render { request: move r, job: false })
+}
+
+priv fn parse_bounds(args: [str]) -> Result<Next, str> {
+    let r = BoundsRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if i + 1u64 >= args.len() { return .Err("missing value for $a") }
+        let val = args[i + 1u64]
+        match a {
+            "--mode" => { r.opts.mode = match parse_mode(val) { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--x" => { r.x = match parse_i32_arg(val, "--x") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--y" => { r.y = match parse_i32_arg(val, "--y") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--radius" => { r.opts.radius = match parse_i32_arg(val, "--radius") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            "--ripple-size" => { r.opts.ripple_size = match parse_i32_arg(val, "--ripple-size") { .Ok(v) => v, .Err(e) => return .Err(e) } }
+            _ => return .Err("unknown option '$a'")
+        }
+        i += 2u64
+    }
+    r.opts.validate()
+    .Ok(.Bounds { request: move r, job: false })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Output")
+    output: Option<str> = .None
+    @std.Json(rename: "Mode")
+    mode: Option<str> = .None
+    @std.Json(rename: "Button")
+    button: Option<str> = .None
+    @std.Json(rename: "X")
+    x: Option<i32> = .None
+    @std.Json(rename: "Y")
+    y: Option<i32> = .None
+    @std.Json(rename: "Time")
+    time: Option<f64> = .None
+    @std.Json(rename: "Release")
+    release: Option<f64> = .None
+    @std.Json(rename: "Crosshairs")
+    crosshairs: bool = false
+    @std.Json(rename: "ScreenWidth")
+    screen_w: Option<i32> = .None
+    @std.Json(rename: "ScreenHeight")
+    screen_h: Option<i32> = .None
+    @std.Json(rename: "Radius")
+    radius: Option<i32> = .None
+    @std.Json(rename: "FadeDelay")
+    fade_delay: Option<i32> = .None
+    @std.Json(rename: "FadeDuration")
+    fade_duration: Option<i32> = .None
+    @std.Json(rename: "RippleSize")
+    ripple_size: Option<i32> = .None
+    @std.Json(rename: "RippleIntensity")
+    ripple_intensity: Option<f64> = .None
+    @std.Json(rename: "RippleDuration")
+    ripple_duration: Option<i32> = .None
+    @std.Json(rename: "FollowCursorWhileHeld")
+    follow: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct JobErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct JobErrorReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = mouse_highlighter.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = false
+    @std.Json(rename: "Error")
+    error: JobErrorBody
+}
+
+@derive(std.Json)
+priv struct BoundsReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = mouse_highlighter.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "EffectBounds"
+    @std.Json(rename: "X")
+    x: i32
+    @std.Json(rename: "Y")
+    y: i32
+    @std.Json(rename: "Width")
+    w: i32
+    @std.Json(rename: "Height")
+    h: i32
+}
+
+@derive(std.Json)
+priv struct RenderReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = mouse_highlighter.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Render"
+    @std.Json(rename: "Output")
+    output: str
+    @std.Json(rename: "Width")
+    w: u32
+    @std.Json(rename: "Height")
+    h: u32
+}
+
+@derive(std.Json)
+priv struct ValidateReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = mouse_highlighter.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "ValidateOptions"
+    @std.Json(rename: "Mode")
+    mode: str
+    @std.Json(rename: "Radius")
+    radius: i32
+    @std.Json(rename: "FadeDelay")
+    fade_delay: i32
+    @std.Json(rename: "FadeDuration")
+    fade_duration: i32
+    @std.Json(rename: "RippleSize")
+    ripple_size: i32
+    @std.Json(rename: "RippleIntensity")
+    ripple_intensity: f64
+    @std.Json(rename: "RippleDuration")
+    ripple_duration: i32
+    @std.Json(rename: "FollowCursorWhileHeld")
+    follow: bool
+}
+
+@derive(std.Json)
+priv struct OpenReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = mouse_highlighter.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Open"
+}
+
+priv fn options_from_job(req: JobRequest) -> Result<mouse_highlighter.core.Options, (str, str)> {
+    let o = mouse_highlighter.core.Options {}
+    if req.mode is .Some(m) {
+        o.mode = match parse_mode(m) { .Ok(v) => v, .Err(e) => return .Err(("bad-request", e)) }
+    }
+    if req.radius is .Some(v) { o.radius = v }
+    if req.fade_delay is .Some(v) { o.fade_delay = v }
+    if req.fade_duration is .Some(v) { o.fade_duration = v }
+    if req.ripple_size is .Some(v) { o.ripple_size = v }
+    if req.ripple_intensity is .Some(v) { o.ripple_intensity = v }
+    if req.ripple_duration is .Some(v) { o.ripple_duration = v }
+    if req.follow is .Some(v) { o.follow_cursor_while_held = v }
+    if req.crosshairs {
+        o.show_primary_release_crosshairs = true
+        o.show_secondary_release_crosshairs = true
+        o.show_middle_release_crosshairs = true
+    }
+    o.validate()
+    .Ok(move o)
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/') { return true }
+    false
+}
+
+priv fn in_coord_range(v: i32) -> bool {
+    v >= -1_000_000i32 && v <= 1_000_000i32
+}
+
+priv fn in_screen_range(v: i32) -> bool {
+    v >= 1i32 && v <= 16_384i32
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let req = try { std.json.decode<JobRequest>(text)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "Invalid JSON job request"))
+    }
+    if req.contract != mouse_highlighter.CONTRACT {
+        return .Err(("unsupported-contract", "Unsupported contract version ${req.contract}; expected ${mouse_highlighter.CONTRACT}"))
+    }
+    match req.action {
+        "ValidateOptions" => {
+            let opts = match move options_from_job(req) { .Ok(o) => move o, .Err(e) => return .Err(e) }
+            .Ok(.Validate { opts: move opts })
+        }
+        "EffectBounds" => {
+            let x = req.x ?? 100i32
+            let y = req.y ?? 100i32
+            let sw = req.screen_w ?? 1920i32
+            let sh = req.screen_h ?? 1080i32
+            if !in_coord_range(x) || !in_coord_range(y) { return .Err(("bad-request", "Coordinates out of range (-1000000..1000000)")) }
+            if !in_screen_range(sw) || !in_screen_range(sh) { return .Err(("bad-request", "ScreenWidth/ScreenHeight must be 1..16384")) }
+            let opts = match move options_from_job(req) { .Ok(o) => move o, .Err(e) => return .Err(e) }
+            .Ok(.Bounds {
+                request: BoundsRequest {
+                    opts: move opts
+                    x
+                    y
+                    screen_w: sw
+                    screen_h: sh
+                }
+                job: true
+            })
+        }
+        "Render" => {
+            let .Some(out) = req.output else { return .Err(("bad-request", "Render requires Output")) }
+            if !is_abs_path(out) { return .Err(("bad-request", "Output must be an absolute path")) }
+            let x = req.x ?? 100i32
+            let y = req.y ?? 100i32
+            let sw = req.screen_w ?? 400i32
+            let sh = req.screen_h ?? 400i32
+            let t_ms = req.time ?? 250.0
+            if !in_coord_range(x) || !in_coord_range(y) { return .Err(("bad-request", "Coordinates out of range (-1000000..1000000)")) }
+            if !in_screen_range(sw) || !in_screen_range(sh) { return .Err(("bad-request", "ScreenWidth/ScreenHeight must be 1..16384")) }
+            if !std.f64.is_finite(t_ms) { return .Err(("bad-request", "Time must be a finite number")) }
+            if req.release is .Some(rt) && !std.f64.is_finite(rt) { return .Err(("bad-request", "Release must be a finite number")) }
+            let btn: mouse_highlighter.core.Button = match req.button {
+                .Some(b) => match parse_button(b) { .Ok(v) => v, .Err(e) => return .Err(("bad-request", e)) }
+                .None => .Primary
+            }
+            let opts = match move options_from_job(req) { .Ok(o) => move o, .Err(e) => return .Err(e) }
+            .Ok(.Render {
+                request: RenderRequest {
+                    out: out.clone()
+                    opts: move opts
+                    button: btn
+                    x
+                    y
+                    time_ms: t_ms
+                    release_ms: req.release
+                    screen_w: sw
+                    screen_h: sh
+                }
+                job: true
+            })
+        }
+        "Open" => .Ok(.Window { job: true })
+        _ => .Err(("bad-request", "Unknown action '${req.action}'"))
+    }
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "Could not read stdin: ${kind}") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST {
+            return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request exceeds 64 KiB limit") }
+        }
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request is not valid UTF-8") }
+    }
+    match move parse_job_json(text) {
+        .Ok(next) => next
+        .Err((code, msg)) => .Exit { code: failed(true, EXIT_USAGE, code, msg) }
+    }
+}
+
+pub fn cmd_start() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if !wayland.is_empty() {
+        return failed(false, EXIT_FAILED, "unsupported-platform", "Global Mouse Highlighter overlay is Windows and Linux X11 only (Wayland restricts global pointer hooks). Run 'mouse-highlighter' with no arguments for settings and the live test pad.")
+    }
+    failed(false, EXIT_FAILED, "unsupported-platform", "Global overlay requires an X11 or Windows display session.")
+}
+
+pub fn cmd_bounds(req: BoundsRequest, job: bool) -> u8 needs { std.sys.Stdio } {
+    let h = mouse_highlighter.core.highlighter_new(req.opts.clone_opts(), req.x, req.y)
+    h.press(.Primary, req.x, req.y, 0.0)
+    let screen = mouse_highlighter.core.Rect { x: 0i32, y: 0i32, w: req.screen_w, h: req.screen_h }
+    let .Some(b) = h.effect_bounds(screen) else {
+        return failed(job, EXIT_FAILED, "bad-request", "Highlight lies outside the screen")
+    }
+    if job {
+        write_out("${std.json.encode<BoundsReply>(BoundsReply { x: b.x, y: b.y, w: b.w, h: b.h })}\n")
+    } else {
+        write_out("${b.x},${b.y} ${b.w}x${b.h}\n")
+    }
+}
+
+pub fn cmd_render(req: RenderRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let h = mouse_highlighter.core.highlighter_new(req.opts.clone_opts(), req.x, req.y)
+    h.press(req.button, req.x, req.y, 0.0)
+    if req.release_ms is .Some(rt) { h.release(req.button, req.x, req.y, rt) }
+    let screen = mouse_highlighter.core.Rect { x: 0i32, y: 0i32, w: req.screen_w, h: req.screen_h }
+    let bounds = h.effect_bounds(screen) ?? mouse_highlighter.core.Rect { x: 0i32, y: 0i32, w: 64i32, h: 64i32 }
+    let img = h.render_rgba(bounds, req.time_ms, mouse_highlighter.core.Rgba {})
+    let png = match move (try image.png_encode(img)) {
+        .Ok(bytes) => move bytes
+        .Err(_) => return failed(job, EXIT_FAILED, "io-error", "Could not encode PNG")
+    }
+    try { std.sys.Fs.write(req.out, png)? } catch {
+        std.sys.IoError { kind, .. } => return failed(job, EXIT_FAILED, "io-error", "Could not write '${req.out}': ${kind}")
+    }
+    if job {
+        write_out("${std.json.encode<RenderReply>(RenderReply { output: req.out.clone(), w: img.w, h: img.h })}\n")
+    } else {
+        write_out("${req.out}\n")
+    }
+}
+
+pub fn cmd_validate(opts: mouse_highlighter.core.Options) -> u8 needs { std.sys.Stdio } {
+    let reply = ValidateReply {
+        mode: if opts.mode is .Circle { "Circle" } else { "Ripple" }
+        radius: opts.radius
+        fade_delay: opts.fade_delay
+        fade_duration: opts.fade_duration
+        ripple_size: opts.ripple_size
+        ripple_intensity: opts.ripple_intensity
+        ripple_duration: opts.ripple_duration
+        follow: opts.follow_cursor_while_held
+    }
+    write_out("${std.json.encode<ValidateReply>(reply)}\n")
+}
+
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenReply>(OpenReply {})}\n")
+}
+
+pub fn failed(job: bool, exit_code: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let reply = JobErrorReply { error: JobErrorBody { code: code.clone(), message: message.clone() } }
+        let _ = write_out("${std.json.encode<JobErrorReply>(reply)}\n")
+    } else {
+        std.sys.Stdio.eprintln("mouse-highlighter: $message")
+    }
+    exit_code
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mouse-highlighter: $why")
+    EXIT_USAGE
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())) {
+        .Ok(_) => 0u8
+        .Err(_) => EXIT_FAILED
+    }
+}

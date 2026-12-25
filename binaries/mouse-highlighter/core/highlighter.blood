@@ -1,0 +1,492 @@
+/// Core engine for `mouse-highlighter`: exact ShareX Canary parity for `sharex-tools/src/mouse_highlighter.rs`
+/// (Options validation, press/release/move/reset/tick lifecycle, 64-highlight cap, effect_bounds, and RGBA rendering
+/// with antialiased circles, ripple rings, Gaussian glow and release crosshairs).
+namespace mouse_highlighter.core
+
+pub const GLOW_SIGMA: f64 = 3.0
+pub const MAX_HIGHLIGHTS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Circle
+    Ripple
+}
+
+@derive(Copy, Eq, Show)
+pub enum Button {
+    Primary
+    Secondary
+    Middle
+}
+
+pub fn Button.index(b: Button) -> u64 {
+    match b {
+        .Primary => 0u64
+        .Secondary => 1u64
+        .Middle => 2u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8 = 0u8
+    pub g: u8 = 0u8
+    pub b: u8 = 0u8
+    pub a: u8 = 0u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0i32 || r.h <= 0i32 }
+
+priv fn clamp_to_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { -2147483648i32 }
+    else if v > 2147483647i64 { 2147483647i32 }
+    else { v.to_i32() }
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x = if a.x > b.x { a.x } else { b.x }
+    let y = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x.to_i64() + a.w.to_i64()
+    let br = b.x.to_i64() + b.w.to_i64()
+    let r = if ar < br { ar } else { br }
+    let ab = a.y.to_i64() + a.h.to_i64()
+    let bb = b.y.to_i64() + b.h.to_i64()
+    let bt = if ab < bb { ab } else { bb }
+    if r <= x.to_i64() || bt <= y.to_i64() {
+        Rect {}
+    } else {
+        Rect { x, y, w: clamp_to_i32(r - x.to_i64()), h: clamp_to_i32(bt - y.to_i64()) }
+    }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let x = if a.x < b.x { a.x } else { b.x }
+    let y = if a.y < b.y { a.y } else { b.y }
+    let ar = a.x.to_i64() + a.w.to_i64()
+    let br = b.x.to_i64() + b.w.to_i64()
+    let r = if ar > br { ar } else { br }
+    let ab = a.y.to_i64() + a.h.to_i64()
+    let bb = b.y.to_i64() + b.h.to_i64()
+    let bt = if ab > bb { ab } else { bb }
+    Rect { x, y, w: clamp_to_i32(r - x.to_i64()), h: clamp_to_i32(bt - y.to_i64()) }
+}
+
+pub fn rect_around(cx: i32, cy: i32, radius: i32) -> Rect {
+    let r = radius.to_i64()
+    Rect {
+        x: clamp_to_i32(cx.to_i64() - r)
+        y: clamp_to_i32(cy.to_i64() - r)
+        w: clamp_to_i32(r * 2i64 + 1i64)
+        h: clamp_to_i32(r * 2i64 + 1i64)
+    }
+}
+
+pub struct Options {
+    pub mode: Mode = .Ripple
+    pub highlight_primary_clicks: bool = true
+    pub primary_color: Rgba = Rgba { r: 54u8, g: 169u8, b: 225u8, a: 166u8 }
+    pub show_primary_release_crosshairs: bool = false
+    pub highlight_secondary_clicks: bool = true
+    pub secondary_color: Rgba = Rgba { r: 89u8, g: 184u8, b: 106u8, a: 166u8 }
+    pub show_secondary_release_crosshairs: bool = false
+    pub highlight_middle_clicks: bool = true
+    pub middle_color: Rgba = Rgba { r: 242u8, g: 193u8, b: 78u8, a: 166u8 }
+    pub show_middle_release_crosshairs: bool = false
+    pub always_color: Rgba = Rgba { r: 255u8, g: 255u8, b: 255u8, a: 0u8 }
+    pub radius: i32 = 20i32
+    pub fade_delay: i32 = 500i32
+    pub fade_duration: i32 = 250i32
+    pub ripple_size: i32 = 60i32
+    pub ripple_intensity: f64 = 0.7
+    pub ripple_duration: i32 = 500i32
+    pub follow_cursor_while_held: bool = true
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+pub fn Options.validate(mut o: Options) {
+    o.radius = clamp_i32(o.radius, 5i32, 500i32)
+    o.fade_delay = clamp_i32(o.fade_delay, 0i32, 10_000i32)
+    o.fade_duration = clamp_i32(o.fade_duration, 0i32, 10_000i32)
+    o.ripple_size = clamp_i32(o.ripple_size, 10i32, 300i32)
+    o.ripple_intensity = if o.ripple_intensity == o.ripple_intensity && o.ripple_intensity > -1e300 && o.ripple_intensity < 1e300 {
+        clamp_f64(o.ripple_intensity, 0.15, 1.35)
+    } else {
+        0.7
+    }
+    o.ripple_duration = clamp_i32(o.ripple_duration, 60i32, 2000i32)
+}
+
+pub fn Options.clone_opts(o: Options) -> Options {
+    Options {
+        mode: o.mode
+        highlight_primary_clicks: o.highlight_primary_clicks
+        primary_color: o.primary_color
+        show_primary_release_crosshairs: o.show_primary_release_crosshairs
+        highlight_secondary_clicks: o.highlight_secondary_clicks
+        secondary_color: o.secondary_color
+        show_secondary_release_crosshairs: o.show_secondary_release_crosshairs
+        highlight_middle_clicks: o.highlight_middle_clicks
+        middle_color: o.middle_color
+        show_middle_release_crosshairs: o.show_middle_release_crosshairs
+        always_color: o.always_color
+        radius: o.radius
+        fade_delay: o.fade_delay
+        fade_duration: o.fade_duration
+        ripple_size: o.ripple_size
+        ripple_intensity: o.ripple_intensity
+        ripple_duration: o.ripple_duration
+        follow_cursor_while_held: o.follow_cursor_while_held
+    }
+}
+
+pub fn Options.is_button_enabled(o: Options, button: Button) -> bool {
+    match button {
+        .Primary => o.highlight_primary_clicks
+        .Secondary => o.highlight_secondary_clicks
+        .Middle => o.highlight_middle_clicks
+    }
+}
+
+pub fn Options.color(o: Options, button: Button) -> Rgba {
+    match button {
+        .Primary => o.primary_color
+        .Secondary => o.secondary_color
+        .Middle => o.middle_color
+    }
+}
+
+pub fn Options.show_release_crosshairs(o: Options, button: Button) -> bool {
+    match button {
+        .Primary => o.highlight_primary_clicks && o.show_primary_release_crosshairs
+        .Secondary => o.highlight_secondary_clicks && o.show_secondary_release_crosshairs
+        .Middle => o.highlight_middle_clicks && o.show_middle_release_crosshairs
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    pub id: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub button: Button = .Primary
+    pub started: f64 = 0.0
+    pub released: Option<f64> = .None
+    pub crosshairs: bool = false
+}
+
+pub struct Highlighter {
+    pub options: Options = Options {}
+    pub cursor_x: i32 = 0i32
+    pub cursor_y: i32 = 0i32
+    pub highlights: Vec<Highlight> = Vec.new()
+    pub held_primary: Option<u64> = .None
+    pub held_secondary: Option<u64> = .None
+    pub held_middle: Option<u64> = .None
+    pub next_id: u64 = 0u64
+}
+
+pub fn highlighter_new(move options: Options, cx: i32, cy: i32) -> Highlighter {
+    let opts = move options
+    opts.validate()
+    Highlighter { options: move opts, cursor_x: cx, cursor_y: cy }
+}
+
+pub fn Highlighter.update_options(mut h: Highlighter, move options: Options) {
+    let opts = move options
+    opts.validate()
+    h.options = move opts
+    h.highlights.clear()
+    h.held_primary = .None
+    h.held_secondary = .None
+    h.held_middle = .None
+}
+
+priv fn Highlighter.held_id(h: Highlighter, b: Button) -> Option<u64> {
+    match b {
+        .Primary => h.held_primary
+        .Secondary => h.held_secondary
+        .Middle => h.held_middle
+    }
+}
+
+priv fn Highlighter.set_held_id(mut h: Highlighter, b: Button, v: Option<u64>) {
+    match b {
+        .Primary => { h.held_primary = v }
+        .Secondary => { h.held_secondary = v }
+        .Middle => { h.held_middle = v }
+    }
+}
+
+pub fn Highlighter.move_cursor(mut h: Highlighter, x: i32, y: i32) {
+    h.cursor_x = x
+    h.cursor_y = y
+    if !(h.options.mode is .Ripple) || h.options.follow_cursor_while_held {
+        for i in 0..h.highlights.len() {
+            let id = h.highlights[i].id
+            let is_held = h.held_primary == .Some(id) || h.held_secondary == .Some(id) || h.held_middle == .Some(id)
+            if is_held {
+                h.highlights[i].x = x
+                h.highlights[i].y = y
+            }
+        }
+    }
+}
+
+pub fn Highlighter.press(mut h: Highlighter, button: Button, x: i32, y: i32, time: f64) {
+    if !h.options.is_button_enabled(button) { return }
+    if h.held_id(button) is .Some(prev_id) {
+        for i in 0..h.highlights.len() {
+            if h.highlights[i].id == prev_id {
+                h.highlights[i].released = .Some(time)
+                break
+            }
+        }
+    }
+    let id = h.next_id
+    h.next_id += 1u64
+    h.highlights.push(Highlight { id, x, y, button, started: time, released: .None, crosshairs: false })
+    h.set_held_id(button, .Some(id))
+}
+
+pub fn Highlighter.release(mut h: Highlighter, button: Button, x: i32, y: i32, time: f64) {
+    let .Some(held_id) = h.held_id(button) else { return }
+    for i in 0..h.highlights.len() {
+        if h.highlights[i].id == held_id {
+            h.highlights[i].released = .Some(time)
+            break
+        }
+    }
+    h.set_held_id(button, .None)
+    if h.options.mode is .Ripple && h.options.show_release_crosshairs(button) {
+        let id = h.next_id
+        h.next_id += 1u64
+        h.highlights.push(Highlight { id, x, y, button, started: time, released: .Some(time), crosshairs: true })
+    }
+}
+
+pub fn Highlighter.tick(mut h: Highlighter, time: f64) {
+    let life = if h.options.mode is .Ripple {
+        h.options.ripple_duration.to_f64()
+    } else {
+        (h.options.fade_delay + h.options.fade_duration).to_f64()
+    }
+    let kept: Vec<Highlight> = Vec.with_capacity(h.highlights.len())
+    for item in h.highlights {
+        let alive = match item.released {
+            .None => true
+            .Some(r) => time - r < life
+        }
+        if alive { kept.push(item) }
+    }
+    h.highlights = move kept
+    while h.highlights.len() > MAX_HIGHLIGHTS {
+        let drop_idx: Option<u64> = .None
+        for i in 0..h.highlights.len() {
+            if h.highlights[i].released is .Some(_) {
+                drop_idx = .Some(i)
+                break
+            }
+        }
+        match drop_idx {
+            .Some(idx) => { let _ = try h.highlights.remove(idx) }
+            .None => break
+        }
+    }
+}
+
+pub fn Highlighter.effect_bounds(h: Highlighter, screen: Rect) -> Option<Rect> {
+    let bounds = Rect {}
+    if h.options.mode is .Circle && h.options.always_color.a > 0u8 {
+        bounds = rect_around(h.cursor_x, h.cursor_y, h.options.radius + 2i32).intersect(screen)
+    }
+    for item in h.highlights {
+        if h.options.color(item.button).a == 0u8 { continue }
+        let r = if h.options.mode is .Ripple { h.options.ripple_size / 2i32 + 12i32 } else { h.options.radius + 2i32 }
+        let effect = rect_around(item.x, item.y, r).intersect(screen)
+        if !effect.is_empty() {
+            bounds = if bounds.is_empty() { effect } else { bounds.union(effect) }
+        }
+    }
+    bounds = bounds.intersect(screen)
+    if bounds.is_empty() { .None } else { .Some(bounds) }
+}
+
+priv fn round_ties_even(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    let f = std.f64.floor(clamp_f64(v, -2147483648.0, 2147483646.0))
+    let diff = v - f
+    let n = f.to_i64().to_i32()
+    if diff < 0.5 { n } else if diff > 0.5 { n + 1i32 } else if (n % 2i32) == 0i32 { n } else { n + 1i32 }
+}
+
+pub fn fade_opacity(item: Highlight, o: Options, time: f64) -> f64 {
+    let .Some(released) = item.released else { return 1.0 }
+    let age = time - released - o.fade_delay.to_f64()
+    if age < 0.0 { return 1.0 }
+    if o.fade_duration == 0i32 { 0.0 } else { clamp_f64(1.0 - age / o.fade_duration.to_f64(), 0.0, 1.0) }
+}
+
+priv fn blend_over(mut rgba: [u8], idx: u64, c: Rgba, alpha_f: f64) {
+    let sa = clamp_f64(alpha_f, 0.0, 1.0)
+    if sa <= 0.0001 { return }
+    let dr = rgba[idx].to_f64() / 255.0
+    let dg = rgba[idx + 1u64].to_f64() / 255.0
+    let db = rgba[idx + 2u64].to_f64() / 255.0
+    let da = rgba[idx + 3u64].to_f64() / 255.0
+    let sr = c.r.to_f64() / 255.0
+    let sg = c.g.to_f64() / 255.0
+    let sb = c.b.to_f64() / 255.0
+    let oa = sa + da * (1.0 - sa)
+    if oa <= 0.0001 { return }
+    let or = (sr * sa + dr * da * (1.0 - sa)) / oa
+    let og = (sg * sa + dg * da * (1.0 - sa)) / oa
+    let ob = (sb * sa + db * da * (1.0 - sa)) / oa
+    rgba[idx] = clamp_i32(round_ties_even(or * 255.0), 0i32, 255i32).to_u8()
+    rgba[idx + 1u64] = clamp_i32(round_ties_even(og * 255.0), 0i32, 255i32).to_u8()
+    rgba[idx + 2u64] = clamp_i32(round_ties_even(ob * 255.0), 0i32, 255i32).to_u8()
+    rgba[idx + 3u64] = clamp_i32(round_ties_even(oa * 255.0), 0i32, 255i32).to_u8()
+}
+
+priv fn draw_circle(mut rgba: [u8], bw: u64, bh: u64, bx: i32, by: i32, cx: f64, cy: f64, radius: f64, c: Rgba, opacity: f64) {
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(radius) || !std.f64.is_finite(opacity) { return }
+    let eff_a = clamp_f64(c.a.to_f64() * opacity / 255.0, 0.0, 1.0)
+    if eff_a <= 0.0001 || radius <= 0.0 { return }
+    let min_x = clamp_i32(clamp_to_i32(std.f64.floor(cx - radius - 1.5).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let max_x = clamp_i32(clamp_to_i32(std.f64.ceil(cx + radius + 1.5).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let min_y = clamp_i32(clamp_to_i32(std.f64.floor(cy - radius - 1.5).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    let max_y = clamp_i32(clamp_to_i32(std.f64.ceil(cy + radius + 1.5).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    for py in min_y..max_y {
+        let dy = (by + py).to_f64() + 0.5 - cy
+        for px in min_x..max_x {
+            let dx = (bx + px).to_f64() + 0.5 - cx
+            let dist = std.f64.hypot(dx, dy)
+            let cov = clamp_f64(radius + 0.5 - dist, 0.0, 1.0)
+            if cov > 0.0 {
+                let idx = (py.to_u64() * bw + px.to_u64()) * 4u64
+                blend_over(mut rgba, idx, c, eff_a * cov)
+            }
+        }
+    }
+}
+
+priv fn draw_glow_and_ring(mut rgba: [u8], bw: u64, bh: u64, bx: i32, by: i32, cx: f64, cy: f64, radius: f64, stroke_w: f64, c: Rgba, opacity: f64) {
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(radius) || !std.f64.is_finite(stroke_w) || !std.f64.is_finite(opacity) { return }
+    let base_a = clamp_f64(c.a.to_f64() * opacity / 255.0, 0.0, 1.0)
+    if base_a <= 0.0001 || radius <= 0.0 { return }
+    let reach = radius + GLOW_SIGMA * 3.0 + stroke_w + 2.0
+    let min_x = clamp_i32(clamp_to_i32(std.f64.floor(cx - reach).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let max_x = clamp_i32(clamp_to_i32(std.f64.ceil(cx + reach).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let min_y = clamp_i32(clamp_to_i32(std.f64.floor(cy - reach).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    let max_y = clamp_i32(clamp_to_i32(std.f64.ceil(cy + reach).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    let half_s = stroke_w / 2.0
+    for py in min_y..max_y {
+        let dy = (by + py).to_f64() + 0.5 - cy
+        for px in min_x..max_x {
+            let dx = (bx + px).to_f64() + 0.5 - cx
+            let dist = std.f64.hypot(dx, dy)
+            let idx = (py.to_u64() * bw + px.to_u64()) * 4u64
+            // Soft Gaussian-like glow inside and around the circle (30% of ring alpha, sigma=3).
+            let glow_cov = if dist <= radius {
+                1.0
+            } else {
+                let d = dist - radius
+                std.f64.exp(0.0 - (d * d) / (2.0 * GLOW_SIGMA * GLOW_SIGMA))
+            }
+            if glow_cov > 0.004 {
+                blend_over(mut rgba, idx, c, base_a * 0.3 * glow_cov)
+            }
+            // Crisp antialiased ripple ring stroke
+            let ring_dist = std.f64.abs(dist - radius)
+            let ring_cov = clamp_f64(half_s + 0.5 - ring_dist, 0.0, 1.0)
+            if ring_cov > 0.0 {
+                blend_over(mut rgba, idx, c, base_a * ring_cov)
+            }
+        }
+    }
+}
+
+priv fn draw_crosshairs(mut rgba: [u8], bw: u64, bh: u64, bx: i32, by: i32, cx: f64, cy: f64, radius: f64, stroke_w: f64, c: Rgba, opacity: f64) {
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(radius) || !std.f64.is_finite(stroke_w) || !std.f64.is_finite(opacity) { return }
+    let base_a = clamp_f64(c.a.to_f64() * opacity / 255.0, 0.0, 1.0)
+    if base_a <= 0.0001 || radius <= 0.0 { return }
+    let gap = radius * 0.4
+    let half_s = stroke_w / 2.0
+    let reach = radius + half_s + 2.0
+    let min_x = clamp_i32(clamp_to_i32(std.f64.floor(cx - reach).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let max_x = clamp_i32(clamp_to_i32(std.f64.ceil(cx + reach).to_i64() - bx.to_i64()), 0i32, bw.to_i32())
+    let min_y = clamp_i32(clamp_to_i32(std.f64.floor(cy - reach).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    let max_y = clamp_i32(clamp_to_i32(std.f64.ceil(cy + reach).to_i64() - by.to_i64()), 0i32, bh.to_i32())
+    for py in min_y..max_y {
+        let dy = std.f64.abs((by + py).to_f64() + 0.5 - cy)
+        for px in min_x..max_x {
+            let dx = std.f64.abs((bx + px).to_f64() + 0.5 - cx)
+            let h_arm = if dx >= gap && dx <= radius { clamp_f64(half_s + 0.5 - dy, 0.0, 1.0) } else { 0.0 }
+            let v_arm = if dy >= gap && dy <= radius { clamp_f64(half_s + 0.5 - dx, 0.0, 1.0) } else { 0.0 }
+            let cov = if h_arm > v_arm { h_arm } else { v_arm }
+            if cov > 0.0 {
+                let idx = (py.to_u64() * bw + px.to_u64()) * 4u64
+                blend_over(mut rgba, idx, c, base_a * cov)
+            }
+        }
+    }
+}
+
+/// Renders all active highlights inside `bounds` at `time` ms into an RGBA8 buffer.
+pub fn Highlighter.render_rgba(h: Highlighter, bounds: Rect, time: f64, bg: Rgba) -> image.Image {
+    let w = if bounds.w > 0i32 { bounds.w.to_u32() } else { 1u32 }
+    let h_px = if bounds.h > 0i32 { bounds.h.to_u32() } else { 1u32 }
+    let count = w.to_u64() * h_px.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4u64)
+    for _ in 0..count {
+        rgba.push(bg.r)
+        rgba.push(bg.g)
+        rgba.push(bg.b)
+        rgba.push(bg.a)
+    }
+    let bw = w.to_u64()
+    let bh = h_px.to_u64()
+    if h.options.mode is .Circle && h.options.always_color.a > 0u8 {
+        draw_circle(mut rgba.slice_mut(0u64, rgba.len()), bw, bh, bounds.x, bounds.y, h.cursor_x.to_f64(), h.cursor_y.to_f64(), h.options.radius.to_f64(), h.options.always_color, 1.0)
+    }
+    for item in h.highlights {
+        let color = h.options.color(item.button)
+        if color.a == 0u8 { continue }
+        let cx = item.x.to_f64()
+        let cy = item.y.to_f64()
+        if h.options.mode is .Circle {
+            let op = fade_opacity(item, h.options, time)
+            draw_circle(mut rgba.slice_mut(0u64, rgba.len()), bw, bh, bounds.x, bounds.y, cx, cy, h.options.radius.to_f64(), color, op)
+        } else {
+            let dur = h.options.ripple_duration.to_f64()
+            let progress = clamp_f64((time - item.started) / dur, 0.0, 1.0)
+            let fade = match item.released {
+                .None => 1.0
+                .Some(r) => 1.0 - clamp_f64((time - r) / dur, 0.0, 1.0)
+            }
+            let radius = (h.options.ripple_size.to_f64() / 2.0) * (0.35 + 0.65 * progress)
+            let stroke_w = 3.0 * h.options.ripple_intensity
+            let op = fade * h.options.ripple_intensity
+            if item.crosshairs {
+                draw_crosshairs(mut rgba.slice_mut(0u64, rgba.len()), bw, bh, bounds.x, bounds.y, cx, cy, radius, stroke_w, color, op)
+            } else {
+                draw_glow_and_ring(mut rgba.slice_mut(0u64, rgba.len()), bw, bh, bounds.x, bounds.y, cx, cy, radius, stroke_w, color, op)
+            }
+        }
+    }
+    image.Image { w, h: h_px, pixels: move rgba }
+}
