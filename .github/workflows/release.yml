@@ -1,7 +1,7 @@
 name: Release
 
 # Builds, verifies, and stages the combined ShareX Blood release across Linux, Windows, and macOS.
-# All verification, staging, manifest, and release-note logic lives in the Blood package tools/release.
+# All build-all, verification, staging, manifest, and release-note logic lives in tools/release (release-packager).
 # Manual runs default to dry_run: true so artifacts can be inspected without publishing a GitHub Release.
 on:
   push:
@@ -25,6 +25,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  WGPU_VERSION: "v29.0.1.1"
 
 jobs:
   prepare:
@@ -50,7 +54,6 @@ jobs:
             version="0.1.0"
             is_tag="false"
           fi
-          # Keep Blood pre-alpha releases on the prerelease channel until 1.0.0.
           if [[ "$version" == 0.* || "$version" == *-* ]]; then
             channel="prerelease"
           else
@@ -72,34 +75,58 @@ jobs:
     name: Linux (${{ matrix.arch }})
     needs: prepare
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'linux'
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        arch: [x64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
-      # Plug in Blood toolchain provisioning here (pinned ShareX/blood fork commit in package.lock).
-      # Expected secrets/vars when automated builds land:
-      #   BLOOD_TOOLCHAIN_URL / BLOOD_TOOLCHAIN_SHA256 (or self-hosted runner with blood preinstalled)
-      #   LINUX_GPG_KEY / LINUX_GPG_PASSPHRASE / LINUX_GPG_KEY_ID (optional RPM signing)
-      - name: Verify and stage Linux combined bundle
+      - name: Install Linux UI libraries, wgpu-native, and Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang pkg-config libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libpng-dev unzip
+
+          mkdir -p "$RUNNER_TEMP/wgpu"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp "$RUNNER_TEMP/wgpu/include/webgpu/"* /usr/local/include/webgpu/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+
+          cat > "$RUNNER_TEMP/wgpu-cc" << 'EOF'
+          #!/bin/sh
+          exec clang -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,'$ORIGIN' "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/wgpu-cc"
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-cc" >> "$GITHUB_ENV"
+
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build, verify, and stage Linux combined bundle
+        shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
-          RELEASE_PACKAGER: ${{ env.RELEASE_PACKAGER || 'release-packager' }}
-          BINS_DIR: ${{ env.BINS_DIR || 'dist/linux' }}
         run: |
-          if ! command -v "$RELEASE_PACKAGER" >/dev/null 2>&1; then
-            echo "Blood toolchain and prebuilt release-packager are not provisioned on this runner yet." >&2
-            exit 1
-          fi
-          "$RELEASE_PACKAGER" verify --dir "$BINS_DIR" --version "$VERSION" --os linux --repo-root .
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood --db .blood/store-release-packager build release_packager.main -o "$RUNNER_TEMP/release-packager"
+          "$RUNNER_TEMP/release-packager" build-all --out dist/linux --repo-root .
+          cp /usr/local/lib/libwgpu_native.so dist/linux/libwgpu_native.so
+          "$RUNNER_TEMP/release-packager" verify --dir dist/linux --version "$VERSION" --os linux --repo-root .
           mkdir -p "$RUNNER_TEMP/package"
-          "$RELEASE_PACKAGER" stage-linux --dir "$BINS_DIR" --version "$VERSION" --arch "$ARCH" --out "$RUNNER_TEMP/package" --repo-root .
+          "$RUNNER_TEMP/release-packager" stage-linux --dir dist/linux --version "$VERSION" --arch "$ARCH" --out "$RUNNER_TEMP/package" --repo-root .
+          ls -lh "$RUNNER_TEMP/package"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -107,9 +134,6 @@ jobs:
           name: ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.deb
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.rpm
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.AppImage
           if-no-files-found: error
 
   windows:
@@ -120,33 +144,53 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        arch: [x64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
-      # Plug in Blood toolchain provisioning and Windows code signing here:
-      #   AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID
-      #   SIGNING_ENDPOINT / SIGNING_ACCOUNT_NAME / CERTIFICATE_PROFILE_NAME
-      # Ensure Inno Setup 6 (ISCC.exe) is installed on the runner before stage-windows.
-      - name: Verify and stage Windows combined bundle
+      - name: Install Blood and verify Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bloodDir = Join-Path $env:RUNNER_TEMP "blood"
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $bloodDir -Force
+          $bloodExe = Get-ChildItem -Path $bloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in archive" }
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after Inno Setup install" }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build, verify, and stage Windows combined bundle
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
-          RELEASE_PACKAGER: ${{ env.RELEASE_PACKAGER || 'release-packager.exe' }}
-          BINS_DIR: ${{ env.BINS_DIR || 'dist\windows' }}
         run: |
-          if (-not (Get-Command $env:RELEASE_PACKAGER -ErrorAction SilentlyContinue)) {
-            throw "Blood toolchain and prebuilt release-packager.exe are not provisioned on this runner yet."
-          }
-          & $env:RELEASE_PACKAGER verify --dir $env:BINS_DIR --version $env:VERSION --os windows --repo-root .
+          $ErrorActionPreference = "Stop"
+          blood --version
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rp = Join-Path $env:RUNNER_TEMP "release-packager.exe"
+          blood --db .blood/store-release-packager build release_packager.main -o $rp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $rp build-all --out dist\windows --repo-root .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $rp verify --dir dist\windows --version $env:VERSION --os windows --repo-root .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = Join-Path $env:RUNNER_TEMP "package"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          & $env:RELEASE_PACKAGER stage-windows --dir $env:BINS_DIR --version $env:VERSION --arch $env:ARCH --out $out --repo-root .
+          & $rp stage-windows --dir dist\windows --version $env:VERSION --arch $env:ARCH --out $out --iscc $env:ISCC_PATH --repo-root .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem $out
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -161,11 +205,6 @@ jobs:
     name: macOS (${{ matrix.arch }})
     needs: prepare
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'macos'
-    # Apple Silicon runner hosts both builds because upstream Blood v0.0.22 ships only macos-arm64.
-    # macos-x64 cross-compiles cleanly from macos-latest via Apple clang + MacOSX SDK (`blood build --target macos-x64`).
-    # Unlike ShareX Canary, Intel macOS builds without Microsoft's missing Intel ONNX NuGet package because
-    # pkg/onnx loads libonnxruntime.dylib dynamically at runtime via dlopen; OCR and Background Remover
-    # simply report missing libonnxruntime.dylib unless the user supplies one.
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -174,38 +213,41 @@ jobs:
           - arch: arm64
             target: macos-arm64
             cross: false
-          - arch: x64
-            target: macos-x64
-            cross: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
-      # Plug in Blood toolchain provisioning and Apple signing/notarization secrets here:
-      #   MACOS_CERTIFICATE / MACOS_CERTIFICATE_PASSWORD / MACOS_SIGN_IDENTITY
-      #   MACOS_NOTARY_KEY / MACOS_NOTARY_KEY_ID / MACOS_NOTARY_ISSUER
-      # Build step should target ${{ matrix.target }} (`blood build --target macos-x64` for Intel).
-      - name: Verify and stage macOS combined bundle
+      - name: Install Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build, verify, and stage macOS combined bundle
+        shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
           CROSS: ${{ matrix.cross }}
-          RELEASE_PACKAGER: ${{ env.RELEASE_PACKAGER || 'release-packager' }}
-          BINS_DIR: ${{ env.BINS_DIR || format('dist/macos-{0}', matrix.arch) }}
         run: |
-          if ! command -v "$RELEASE_PACKAGER" >/dev/null 2>&1; then
-            echo "Blood toolchain and prebuilt release-packager are not provisioned on this runner yet." >&2
-            exit 1
-          fi
-          verify_args=(verify --dir "$BINS_DIR" --version "$VERSION" --os macos --arch "$ARCH" --repo-root .)
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood --db .blood/store-release-packager build release_packager.main -o "$RUNNER_TEMP/release-packager"
+          bins_dir="dist/macos-${ARCH}"
+          "$RUNNER_TEMP/release-packager" build-all --out "$bins_dir" --repo-root .
+          verify_args=(verify --dir "$bins_dir" --version "$VERSION" --os macos --arch "$ARCH" --repo-root .)
           if [[ "$CROSS" == "true" ]]; then
-            # Verify Mach-O x86_64 via lipo -archs without requiring Rosetta 2 on the arm64 runner.
             verify_args+=(--cross)
           fi
-          "$RELEASE_PACKAGER" "${verify_args[@]}"
+          "$RUNNER_TEMP/release-packager" "${verify_args[@]}"
           mkdir -p "$RUNNER_TEMP/package"
-          "$RELEASE_PACKAGER" stage-macos --dir "$BINS_DIR" --version "$VERSION" --arch "$ARCH" --out "$RUNNER_TEMP/package" --repo-root .
+          "$RUNNER_TEMP/release-packager" stage-macos --dir "$bins_dir" --version "$VERSION" --arch "$ARCH" --out "$RUNNER_TEMP/package" --repo-root .
+          ls -lh "$RUNNER_TEMP/package"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -234,6 +276,19 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Install Blood and build release-packager
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          blood pkg fetch
+          blood --db .blood/store-release-packager build release_packager.main -o "$RUNNER_TEMP/release-packager"
+
       - name: Download combined release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -242,20 +297,17 @@ jobs:
           merge-multiple: true
 
       - name: Build sharex-release.json and RELEASE_BODY.md
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_PACKAGER: ${{ env.RELEASE_PACKAGER || 'release-packager' }}
         run: |
-          if ! command -v "$RELEASE_PACKAGER" >/dev/null 2>&1; then
-            echo "Blood toolchain and prebuilt release-packager are not provisioned on this runner yet." >&2
-            exit 1
-          fi
+          set -euo pipefail
           others="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.tag_name != env.RELEASE_TAG) | .id' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
           seq=$((others + 1))
-          "$RELEASE_PACKAGER" manifest \
+          "$RUNNER_TEMP/release-packager" manifest \
             --dir Output \
             --version "$VERSION" \
             --seq "$seq" \
@@ -263,7 +315,18 @@ jobs:
             --out Output/sharex-release.json \
             --changelog CHANGELOG.md \
             --body-out RELEASE_BODY.md
+          ls -lh Output/
+          cat RELEASE_BODY.md
           cat RELEASE_BODY.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload manifest and release body
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ShareX-${{ needs.prepare.outputs.version }}-manifest
+          path: |
+            Output/sharex-release.json
+            RELEASE_BODY.md
+          if-no-files-found: error
 
       - name: Dry-run summary
         if: needs.prepare.outputs.should_publish != 'true'
