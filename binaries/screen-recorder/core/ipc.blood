@@ -1,5 +1,6 @@
 /// How a second start reaches the program that is already there: every recording and every window
 /// listens on `record-<pid>-<time>.sock` or `window-<pid>-<time>.sock` in a private folder.
+/// Windows has no such sockets in Blood yet, so there a mailbox of files does the same (`pkg/instance`).
 namespace screen_recorder.core
 
 priv const DIR_MODE: u32 = 0o700u32
@@ -8,12 +9,14 @@ priv const BACKLOG: i32 = 8i32
 priv const MAX_LINE: u64 = 4096u64
 priv const IO_TIMEOUT_NS: u64 = 500_000_000u64
 priv const ANSWER_TIMEOUT_NS: u64 = 1_000_000_000u64
+priv const MAILBOX_WAIT_MS: u64 = 200u64
 priv const FILE_TYPE_MASK: u16 = 0o170000u16
 priv const TYPE_DIR: u16 = 0o040000u16
 priv const OTHER_BITS: u16 = 0o077u16
 
 pub struct Listener {
-    pub socket: std.os.Fd,
+    socket: Option<std.os.Fd>,
+    mailbox: Option<instance.Mailbox>,
     pub path: str,
 }
 
@@ -21,7 +24,7 @@ pub struct Listener {
 /// Falls back when the candidate path would exceed the POSIX `sun_path` limit (108 bytes).
 pub fn runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
     if std.os.windows() {
-        return .Err("not supported on Windows yet")
+        return instance.mailbox_dir("record")
     }
     let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
     let max_dir = 70u64
@@ -38,6 +41,8 @@ pub fn runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
 
 pub fn ensure_runtime_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let dir = runtime_dir()?
+    // The settings folder of a user is private on Windows, and the mailbox makes its own folder in it.
+    if std.os.windows() { return .Ok(dir) }
     let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
     try {
         std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
@@ -73,7 +78,16 @@ pub fn unique_socket_path(dir: str, prefix: str) -> str needs { std.sys.Clock, s
     std.path.join(dir, "$prefix-$pid-$now.sock")
 }
 
-pub fn listen_at(path: str) -> Result<Listener, str> needs { std.sys.Fs, std.os.Libc } {
+pub fn listen_at(path: str) -> Result<Listener, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if std.os.windows() {
+        let dir = host_path.parent(path) ?? ""
+        let name = host_path.file_name(path) ?? ""
+        let mailbox = match move instance.mailbox_open(dir, name[0u64..name.find("-") ?? name.len()].clone()) {
+            .Ok(m) => move m
+            .Err(why) => return .Err(why)
+        }
+        return .Ok(Listener { socket: .None, mailbox: .Some(mailbox), path: path.clone() })
+    }
     if std.sys.Fs.exists(path) ?? false {
         let _ = try std.sys.Fs.remove(path)
     }
@@ -85,24 +99,47 @@ pub fn listen_at(path: str) -> Result<Listener, str> needs { std.sys.Fs, std.os.
             let _ = try std.sys.Fs.remove(path)
             return .Err(e.message())
         }
-        .Ok(Listener { socket, path: path.clone() })
+        .Ok(Listener { socket: .Some(socket), mailbox: .None, path: path.clone() })
     } catch {
         std.os.Errno { code } => .Err((std.os.Errno { code }).message())
     }
 }
 
-pub fn Listener.fd(l: Listener) -> i32 { l.socket.borrow().raw_fd() }
+/// The socket for `ui.Window.watch_fd`; -1, which it ignores, for a mailbox.
+pub fn Listener.fd(l: Listener) -> i32 {
+    match l.socket {
+        .Some(s) => s.borrow().raw_fd()
+        .None => -1i32
+    }
+}
+
+/// How long a window may wait for its next event. Nothing wakes it for a command in a mailbox.
+pub fn Listener.longest_wait_ms(l: Listener, wanted: u64) -> u64 {
+    if l.mailbox is .None { wanted } else { std.num.min<u64>(wanted, MAILBOX_WAIT_MS) }
+}
 
 pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.os.Libc } {
-    let Listener { socket, path } = l
-    let _ = try std.sys.Fs.remove(path)
-    std.os.close_quiet(move socket)
+    let Listener { socket, mailbox, path } = l
+    if move mailbox is .Some(m) { m.close() }
+    if move socket is .Some(s) {
+        let _ = try std.sys.Fs.remove(path)
+        std.os.close_quiet(move s)
+    }
+}
+
+priv fn known(command: str) -> bool {
+    command == "STOP" || command == "PAUSE" || command == "RESTART" || command == "ABORT" || command == "START" || command == "SHOW" || command == "OPTIONS"
 }
 
 /// Accepts one connection from the same user, reads one command line, answers, and returns the command.
-pub fn Listener.serve_command(l: Listener) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+pub fn Listener.serve_command(l: Listener) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if l.mailbox is .Some(m) {
+        let command = m.take() ?? return .None
+        return if known(command) { .Some(command) } else { .None }
+    }
+    let .Some(socket) = l.socket else { return .None }
     let mine = std.os.current_euid() ?? return .None
-    let conn = try { std.os.unix_accept(l.socket)? } catch {
+    let conn = try { std.os.unix_accept(socket)? } catch {
         std.os.Errno { .. } => return .None
     }
     // Without this a silent local client blocks recv() forever and freezes the window or recording.
@@ -123,11 +160,7 @@ pub fn Listener.serve_command(l: Listener) -> Option<str> needs { std.sys.Clock,
     let deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
     let cmd = read_line_deadline(conn, deadline) ?? ""
     let trimmed = cmd.trim()
-    let reply = if trimmed == "STOP" || trimmed == "PAUSE" || trimmed == "RESTART" || trimmed == "ABORT" || trimmed == "START" || trimmed == "SHOW" || trimmed == "OPTIONS" {
-        "OK\n"
-    } else {
-        "ERR unknown\n"
-    }
+    let reply = if known(trimmed) { "OK\n" } else { "ERR unknown\n" }
     let bytes = std.bytes.of_str(reply)
     let _ = write_all_deadline(conn, bytes.view_of(), deadline)
     std.os.close_quiet(move conn)
@@ -161,11 +194,12 @@ priv fn dir_is_private(dir: str) -> bool needs { std.os.Libc } {
 /// the sockets of programs that ended without cleaning up. Returns how many took the command.
 pub fn tell(kind: str, command: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let .Ok(dir) = runtime_dir() else { return 0u64 }
-    if !dir_is_private(dir) { return 0u64 }
+    if !std.os.windows() && !dir_is_private(dir) { return 0u64 }
     tell_in(dir, kind, command, ANSWER_TIMEOUT_NS)
 }
 
 pub fn tell_in(dir: str, kind: str, command: str, timeout_ns: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if std.os.windows() { return instance.mailbox_tell(dir, kind, command, timeout_ns) }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
     let told = 0u64
     for i in 0..entries.len() {

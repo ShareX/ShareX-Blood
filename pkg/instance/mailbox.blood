@@ -1,0 +1,139 @@
+/// Short commands between programs of one user, as files. For Windows, where Blood has no local
+/// sockets yet: a program that listens holds `<kind>-<pid>-<time>.lock` in a folder of its user, and a
+/// command is a file `<kind>-<pid>-<time>.<time>.request` that the listener takes away. A command file
+/// that disappears is the answer "taken". The same code runs on every system, so it is tested on all.
+namespace instance
+
+priv const LOCK_END: str = ".lock"
+/// A command is one short line; a longer file is junk.
+priv const MAX_COMMAND: u64 = 4096u64
+priv const OPEN_TRIES: u64 = 5u64
+
+/// Says that a program listens, for as long as it is open.
+pub struct Mailbox {
+    lock: std.os.Fd
+    dir: str
+    /// Name of the lock file without its end.
+    stem: str
+}
+
+/// The folder for `name` on Windows. It is inside the user's own settings, which others cannot open.
+pub fn mailbox_dir(name: str) -> Result<str, str> needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) if is_absolute_path(v) => .Ok(path_join(v, "sharex-blood/$name")),
+        _ => .Err("cannot find the local settings folder (LOCALAPPDATA)"),
+    }
+}
+
+/// Starts to listen for commands to `kind` in `dir`.
+pub fn mailbox_open(dir: str, kind: str) -> Result<Mailbox, str> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind: why, .. } => return .Err("cannot make the folder $dir: $why"),
+    }
+    let why: str = ""
+    for i in 0..OPEN_TRIES {
+        let stem: str = "$kind-${std.os.current_pid()}-${std.sys.Clock.now()}$i"
+        try {
+            let lock: std.os.Fd = std.os.lock_file(path_join(dir, "$stem$LOCK_END"))?
+            return .Ok(Mailbox { lock, dir: dir.clone(), stem })
+        } catch {
+            // A sender that looks for listeners held the new file for a moment.
+            std.os.Errno { code } => why = (std.os.Errno { code }).message(),
+        }
+    }
+    .Err("cannot listen in $dir: $why")
+}
+
+/// Where others reach this mailbox: the argument of `mailbox_send`.
+pub fn Mailbox.address(m: Mailbox) -> str { path_join(m.dir, m.stem) }
+
+priv fn letters(dir: str, stem: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list_lossless(dir)?.entries } catch { std.sys.IoError { .. } => return [] }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name.starts_with("$stem.") && name.ends_with(REQUEST_END) { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+/// Takes the oldest waiting command, never waiting. A file that cannot be removed is not taken, so
+/// nothing runs twice.
+pub fn Mailbox.take(m: Mailbox) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = letters(m.dir, m.stem)
+    for i in 0..names.len() {
+        let path: str = path_join(m.dir, names[i])
+        let text: str = try {
+            if std.sys.Fs.stat(path)?.len > MAX_COMMAND {
+                ""
+            } else {
+                let bytes: Vec<u8> = std.sys.Fs.read(path)?
+                std.bytes.to_str(bytes.view_of()) ?? ""
+            }
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !remove_file(path) { continue }
+        let line: str = text.trim().clone()
+        if !line.is_empty() { return .Some(line) }
+    }
+    .None
+}
+
+/// Stops listening. Commands that still wait stay: their senders must not take them for done.
+pub fn Mailbox.close(move m: Mailbox) needs { std.sys.Fs, std.os.Libc } {
+    let Mailbox { lock, dir, stem } = m
+    // Windows removes no open file, so the lock goes first.
+    std.os.close_quiet(move lock)
+    let _ = remove_file(path_join(dir, "$stem$LOCK_END"))
+}
+
+/// Whether a program listens at `address`. What an ended program left behind is removed.
+priv fn is_live(dir: str, stem: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let path: str = path_join(dir, "$stem$LOCK_END")
+    if !path_exists_following_links(path) { return false }
+    try {
+        std.os.close_quiet(std.os.lock_file(path)?)
+    } catch {
+        std.os.Errno { code } => return code == std.os.EAGAIN,
+    }
+    let _ = remove_file(path)
+    let names: Vec<str> = letters(dir, stem)
+    for i in 0..names.len() { let _ = remove_file(path_join(dir, names[i])) }
+    false
+}
+
+/// Leaves `command` for the program at `address` and waits until it takes it.
+/// False when it did not, and then it never will.
+pub fn mailbox_send(address: str, command: str, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let dir: str = path_parent(address) ?? return false
+    let stem: str = host_path.file_name(address) ?? return false
+    if !is_live(dir, stem) { return false }
+    let start: u64 = std.sys.Clock.now()
+    let path: str = path_join(dir, "$stem.$start-${std.os.current_pid()}$REQUEST_END")
+    let bytes: Vec<u8> = std.bytes.of_str(command)
+    if (try std.os.save_atomic(path, bytes.view_of())) is .Err(_) { return false }
+    let deadline: u64 = add_sat(start, timeout_ns)
+    while path_exists_following_links(path) {
+        // Taken in this moment after all when there is nothing left to remove.
+        if std.sys.Clock.now() >= deadline { return !remove_file(path) && !path_exists_following_links(path) }
+        std.sys.Clock.sleep(std.time.Duration { ns: FOLDER_STEP_NS })
+    }
+    true
+}
+
+/// Sends `command` to every live program that listens as `kind` in `dir`. Returns how many took it.
+pub fn mailbox_tell(dir: str, kind: str, command: str, timeout_ns: u64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let entries = try { std.sys.Fs.list_lossless(dir)?.entries } catch { std.sys.IoError { .. } => return 0u64 }
+    let told: u64 = 0u64
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if !name.starts_with("$kind-") || !name.ends_with(LOCK_END) { continue }
+        let stem: str = name[0u64..name.len() - LOCK_END.len()].clone()
+        if mailbox_send(path_join(dir, stem), command, timeout_ns) { told += 1u64 }
+    }
+    told
+}

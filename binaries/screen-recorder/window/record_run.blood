@@ -52,9 +52,11 @@ pub fn run_record(r: screen_recorder.cli.RecordRequest) -> Result<screen_recorde
         }
         screen_recorder.core.remember_area(area)
     } else if !displays.is_empty() { home = .Some(displays[0u64]) }
+    let pixels = area.pixels()
+    if std.os.windows() && home is .Some(d) { pixels = d.pixels(area) }
     let ext = screen_recorder.core.output_extension(opts)
     let output = if r.output.is_empty() { screen_recorder.core.default_file(ext) } else { r.output.clone() }
-    let w = screen_recorder.core.Work { ffmpeg_bin, opts: move opts, area, output }
+    let w = screen_recorder.core.Work { ffmpeg_bin, opts: move opts, area, pixels, output }
     // Read here: the threads of the recording may not look at the environment.
     let socket = if screen_recorder.core.keeps_track(w.opts) { screen_recorder.core.hypr_socket_path() ?? "" } else { "" }
     let tracks = pointer.folder()
@@ -62,7 +64,7 @@ pub fn run_record(r: screen_recorder.cli.RecordRequest) -> Result<screen_recorde
 }
 
 /// The place on the desktop that `target` means.
-priv fn find_area(target: screen_recorder.cli.Target, displays: [screen_recorder.core.Display], listener: screen_recorder.core.Listener) -> Result<screen_recorder.core.Area, (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn find_area(target: screen_recorder.cli.Target, displays: [screen_recorder.core.Display], listener: screen_recorder.core.Listener) -> Result<screen_recorder.core.Area, (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.ScreenHost } {
     match target {
         .Area { area } => .Ok(area)
         .Pick => pick(listener)
@@ -70,9 +72,9 @@ priv fn find_area(target: screen_recorder.cli.Target, displays: [screen_recorder
             .Some(a) => .Ok(a)
             .None => .Err(("no-target", "No area was recorded before"))
         }
-        .ActiveWindow => match screen_recorder.core.read_active_window() {
+        .ActiveWindow => match active_window() {
             .Some(a) => .Ok(a)
-            .None => .Err(("no-target", "The active window could not be found. This works on Hyprland only"))
+            .None => .Err(("no-target", "The active window could not be found. This works on Windows and Hyprland only"))
         }
         .Display { index } => {
             if displays.is_empty() { return .Err(("open-failed", "The displays could not be read. Give the area with --area")) }
@@ -80,6 +82,12 @@ priv fn find_area(target: screen_recorder.cli.Target, displays: [screen_recorder
             .Ok(displays[index.to_u64()].area)
         }
     }
+}
+
+priv fn active_window() -> Option<screen_recorder.core.Area> needs { std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost } {
+    if !std.os.windows() { return screen_recorder.core.read_active_window() }
+    let w = ui.front_window() ?? return .None
+    screen_recorder.core.area_of(w.x, w.y, w.w, w.h)
 }
 
 @derive(std.Json)
@@ -178,7 +186,7 @@ pub fn sibling(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
 
 /// The displays are known only to a window, so this opens one that is never drawn.
 priv fn read_displays() -> Vec<screen_recorder.core.Display> needs { ui.WindowHost, ui.WaylandHost } {
-    let out: Vec<screen_recorder.core.Display> = []
+    let frames: Vec<screen_recorder.core.Frame> = []
     let mode: ui.SurfaceMode = .FloatingPanel { focus: .NonActivating }
     let win = ui.Window.open_layer(8.0, 8.0, "ShareX - Screen recorder", .Dark, mode, ui.WaylandOptions { layer: .Some(.Background), keyboard: .None, top: .Some(0i32), left: .Some(0i32) })
     let h = win.host_handle()
@@ -190,12 +198,11 @@ priv fn read_displays() -> Vec<screen_recorder.core.Display> needs { ui.WindowHo
         let got = ui.WindowHost.displays(h, mut raw.slice_mut(0u64, count))
         for i in 0..got {
             let f = raw[i].frame_rect()
-            let .Some(area) = screen_recorder.core.area_of(f.x.to_f64(), f.y.to_f64(), f.w.to_f64(), f.h.to_f64()) else { continue }
-            out.push(screen_recorder.core.Display { index: i.to_u32(), area })
+            frames.push(screen_recorder.core.Frame { x: f.x.to_f64(), y: f.y.to_f64(), w: f.w.to_f64(), h: f.h.to_f64(), scale: raw[i].scale.to_f64() })
         }
     }
     win.close()
-    out
+    screen_recorder.core.displays_of(frames.view_of(), std.os.windows())
 }
 
 priv fn open_at(place: screen_recorder.core.Area, on: screen_recorder.core.Display, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
@@ -204,7 +211,21 @@ priv fn open_at(place: screen_recorder.core.Area, on: screen_recorder.core.Displ
     let win = ui.Window.open_layer(place.w.to_f32(), place.h.to_f32(), "ShareX - Screen recorder", .Dark, mode, ui.WaylandOptions {
         layer: .Some(.Overlay), top: .Some(y), left: .Some(x), exclusive_zone: -1i32, keyboard: .None, output: .Some(on.index),
     })
-    if win.is_open() { let _ = win.set_panel_origin(x.to_f32(), y.to_f32()) }
+    if !win.is_open() { return win }
+    if !std.os.windows() {
+        let _ = win.set_panel_origin(x.to_f32(), y.to_f32())
+        return win
+    }
+    // Windows counts from the corner of the whole desktop, in points of the display the window is on.
+    // The second time puts it right when the first one moved it to a display of another scale.
+    let (px, py) = on.pixel(place.x, place.y)
+    for _ in 0u64..2u64 {
+        let scale: f32 = 1.0
+        if win.window_display() is .Some(d) && d.scale > 0.0 { scale = d.scale }
+        let _ = win.set_panel_origin(px.to_f32() / scale, py.to_f32() / scale)
+    }
+    // The frame and the buttons are never in the film.
+    let _ = win.set_screen_share_private(true)
     win
 }
 

@@ -4,6 +4,37 @@ namespace release_packager
 priv const EXEC_MODE: u32 = 493u32 // 0o755
 priv const CMD_TIMEOUT_NS: u64 = 120_000_000_000u64
 
+/// The bridge in `win_resources.c`. Wire it at the root.
+pub shareable extern service WinRes {
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn put(exe: [u8], res: [u8]) -> u32 = "sharex_win_put_resources";
+}
+
+/// Gives a finished Windows program its icon, name, version and manifest from `binaries/<tool>/app.rc`. Blood has no
+/// setting for a program's own resources, so they go in after the build.
+priv fn add_windows_resources(tool: str, exe: str, repo: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, WinRes }
+{
+    let res = "$exe.res"
+    let rc_args: Vec<str> = [
+        "/FO", res.clone(), "/I", std.path.join(repo, "docs/assets"), std.path.join(repo, "binaries/$tool/app.rc"),
+    ]
+    let made: Result<str, str> = match run_cmd("llvm-rc", rc_args.clone(), "") {
+        .Ok(out) => .Ok(out)
+        .Err(_) => run_cmd("C:\\Program Files\\LLVM\\bin\\llvm-rc.exe", move rc_args, "")
+    }
+    if made is .Err(m) { return .Err("could not compile the resources of $tool: $m") }
+    let bytes = try {
+        std.sys.Fs.read(res)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not read '$res': ${kind.message()}")
+    }
+    remove_file_quiet(res)
+    let code = WinRes.put(std.bytes.of_str(exe).view_of(), bytes.view_of())
+    if code != 0u32 { return .Err("could not put the icon into '$exe' (Windows error $code)") }
+    .Ok(())
+}
+
 priv fn ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(path)?
@@ -232,6 +263,14 @@ pub fn cmd_verify(args: VerifyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                 .Err(m) => errs.push("$tool ($flag): $m")
             }
         }
+        if args.os_name == "windows" {
+            match try std.sys.Fs.read(bin_path) {
+                .Ok(data) => {
+                    if check_windows_resources(tool, data.view_of()) is .Err(m) { errs.push(m) }
+                }
+                .Err(std.sys.IoError { kind, .. }) => errs.push("could not read '$bin_path': ${kind.message()}")
+            }
+        }
         if args.os_name == "linux" {
             match run_cmd("readelf", ["-d", bin_path.clone()], "") {
                 .Ok(r_out) => {
@@ -256,6 +295,10 @@ pub fn cmd_verify(args: VerifyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                 .Err(m) => errs.push("$tool (arch check): $m")
             }
         }
+    }
+
+    if args.os_name == "windows" && !is_regular_file(std.path.join(args.dir, "ffmpeg.exe")) {
+        errs.push("missing 'ffmpeg.exe' in '${args.dir}'")
     }
 
     if !args.repo_root.is_empty() {
@@ -596,6 +639,8 @@ priv fn stage_windows_inner(args: StageWindowsArgs) -> Result<Vec<str>, str> nee
     if !is_regular_file(onnx_src) {
         return .Err("missing required onnxruntime.dll at '$onnx_src'")
     }
+    // The recorder, Video Editor, Video Tools and Audio Editor run ffmpeg.exe
+    copy_regular(std.path.join(args.dir, "ffmpeg.exe"), std.path.join(stage_dir, "ffmpeg.exe"), false)?
     copy_library_licenses(args.dir, stage_lic)?
     let entries = try {
         std.sys.Fs.list(args.dir)?
@@ -840,7 +885,7 @@ pub fn cmd_manifest(args: ManifestArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     }
 }
 
-priv fn build_all_inner(args: BuildAllArgs) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn build_all_inner(args: BuildAllArgs) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, WinRes } {
     ensure_dir(args.out_dir)?
     let abs_out = resolve_abs(args.out_dir)?
     let abs_repo = resolve_abs(args.repo_root)?
@@ -882,12 +927,19 @@ priv fn build_all_inner(args: BuildAllArgs) -> Result<u64, str> needs { std.sys.
             }
             std.sys.IoError { kind, .. } => return .Err("failed to invoke '${args.blood_bin}' for $tool: ${kind.message()}")
         }
+        if os_name == "windows" {
+            if std.os.windows() {
+                add_windows_resources(tool, out_file, abs_repo)?
+            } else {
+                print_line("note: $tool has no icon, only a build on Windows can add it")
+            }
+        }
         print_line("built [${i + 1u64}/${bins.len()}] $tool -> $out_file")
     }
     .Ok(bins.len())
 }
 
-pub fn cmd_build_all(args: BuildAllArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn cmd_build_all(args: BuildAllArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, WinRes } {
     match build_all_inner(args) {
         .Ok(n) => {
             print_line("build-all ok: $n binaries built into ${args.out_dir}")

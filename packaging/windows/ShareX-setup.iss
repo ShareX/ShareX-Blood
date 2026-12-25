@@ -115,6 +115,7 @@ Source: "{#MyAppReleaseDirectory}\uploader.exe"; DestDir: {app}\bin; Flags: igno
 Source: "{#MyAppReleaseDirectory}\video-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\video-tools.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\window-tools.exe"; DestDir: {app}\bin; Flags: ignoreversion
+Source: "{#MyAppReleaseDirectory}\ffmpeg.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MyAppIconSource}"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppRootDirectory}\LICENSE.txt"; DestDir: {app}; Flags: ignoreversion

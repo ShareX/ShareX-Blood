@@ -8,7 +8,7 @@ Reference: ShareX Canary (`crates/sharex-record/src/{ffmpeg,clock,lib}.rs`, `cra
 
 - **The window** never records itself. It starts `screen-recorder --job` for every recording, hides while that runs, and shows the result. A recording that crashes takes no window with it.
 - **The recording process** shows the strip with the buttons, reads the screen on a second thread and feeds FFmpeg.
-- **FFmpeg** is its own process, found on `PATH`. Without it the answer is `missing-tool`.
+- **FFmpeg** is its own process, found through `contracts/ffmpeg.md`: beside the program on Windows, else on `PATH`. Without it the answer is `missing-tool`.
 - **Picking an area** is done by the `capture` program next to this one (`--job`, action `PickRegion`).
 
 A running recording listens on a private Unix socket (folder `0700`, socket `0600`, other users refused). `--stop`, `--pause`, `--restart` and `--abort` go there. Only one recording runs at a time.
@@ -37,7 +37,7 @@ What to record, one of:
 | `--area X,Y,W,H` | A place on the desktop in logical points |
 | `--pick` | Choose the area on the screen |
 | `--last` | The area of the last recording |
-| `--active-window` | The window with the focus. Only on Hyprland |
+| `--active-window` | The window with the focus. On Windows and Hyprland |
 
 How:
 
@@ -102,7 +102,7 @@ Clicks are not in the track: Hyprland does not tell a program about buttons that
 | Dual-source audio mixer (system audio + microphone mixing) | Canary / Issue #1 | Not implemented |
 | Webcam PiP overlay | Issue #1 | Not implemented |
 | Pointer log (`.pointer.json` for Video Editor) | Canary / Issue #1 | Done on Hyprland (position only; clicks unavailable on Hyprland); not yet implemented on Windows/macOS/X11 |
-| Single-instance window/options IPC (`SHOW`, `OPTIONS`) and recording control IPC (`--stop`/`--pause`/`--restart`/`--abort`) | Canary | Done (Unix sockets; Windows named-pipe IPC not yet implemented) |
+| Single-instance window/options IPC (`SHOW`, `OPTIONS`) and recording control IPC (`--stop`/`--pause`/`--restart`/`--abort`) | Canary | Done (Unix sockets; a private folder of command files on Windows, `pkg/instance/mailbox.blood`) |
 
 ## Different from Canary
 

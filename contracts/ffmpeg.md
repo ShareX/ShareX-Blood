@@ -12,7 +12,7 @@ Every local-file FFmpeg invocation prepends `-protocol_whitelist file,pipe` befo
 
 | Item | Purpose |
 |---|---|
-| `find_ffmpeg()` | Resolves FFmpeg path (`$SHAREX_FFMPEG`, standard system paths, or `"ffmpeg"`) |
+| `find_ffmpeg()` | Resolves FFmpeg path (`$SHAREX_FFMPEG`, the file beside the program, standard system paths, or `"ffmpeg"`) |
 | `safe_path_arg(path)` | Prefixes relative paths starting with `-` with `./` to prevent FFmpeg flag injection |
 | `push_local_input(args, input)` | Appends `-protocol_whitelist file,pipe -i <safe_path_arg(input)>` |
 | `parse_clock(s)` | Parses finite `hh:mm:ss[.ff]` into seconds |

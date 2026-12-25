@@ -76,7 +76,7 @@ bind by hand in the desktop's settings.
 | `PrintScreen`, `ActiveWindow`, `CustomWindow`, `ActiveMonitor`, `RectangleRegion`, `RectangleTransparent`, `CustomRegion`, `LastRegion` | `capture --job` |
 | `AutoCapture`, `StartAutoCapture` | `capture --auto` |
 | `ScrollingCapture` | `scrolling-capture` |
-| `ScreenRecorder*` / `ScreenRecorderGIF*` | `screen-recorder` (`--gif` for GIF modes) |
+| `ScreenRecorder*` / `ScreenRecorderGIF*` | `screen-recorder record` with `--pick`, `--active-window` or `--last` (and `--gif` for GIF modes), or `--stop`, `--pause`, `--abort`. A toast names the saved file or the error |
 | `PinToScreen*` | `pin-to-screen` (`--clipboard`, `--close-all`) |
 | `FileUpload`, `FolderUpload`, `ClipboardUpload*`, `UploadText`, `UploadURL`, `DragDropUpload` | `uploader` (img.fish & Amazon S3) |
 | Remote storage browser (via Tools Hub) | `remote-browser` (Amazon S3) |
