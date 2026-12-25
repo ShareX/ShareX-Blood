@@ -1,0 +1,230 @@
+/// The multi-line editor as a control that any window can use, and what it does with input.
+namespace text_box
+
+pub enum Event {
+    /// `narrow` and `wide` are measured advances of one- and two-column characters.
+    Click { x: f32, y: f32, narrow: f32, wide: f32, extend: bool }
+    Drag { x: f32, y: f32, narrow: f32, wide: f32 }
+    Release
+    Focus { on: bool }
+    Text { text: str }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Scroll { delta: i64 }
+}
+
+/// What an event did: whether the text changed, and what went wrong with the clipboard, if anything.
+pub struct Outcome { pub changed: bool = false, pub error: str = "" }
+
+pub fn MultiLineEditor.handle(mut e: MultiLineEditor, move ev: Event, host_handle: u64) -> Outcome needs { ui.WindowHost } {
+    match move ev {
+        .Click { x, y, narrow, wide, extend } => {
+            e.point_at(x, y, narrow, wide, extend)
+            e.dragging = true
+        }
+        .Drag { x, y, narrow, wide } => if e.dragging {
+            e.point_at(x, y, narrow, wide, true)
+            e.ensure_caret_visible(e.rows)
+        }
+        .Release => e.dragging = false
+        .Focus { on } => e.focused = on
+        .Text { text } => { e.insert_text(text); return Outcome { changed: true } }
+        .Key { key, mods } => return e.key(key, mods, host_handle)
+        .Scroll { delta } => e.scroll_by(delta, e.rows)
+    }
+    Outcome {}
+}
+
+priv fn MultiLineEditor.key(mut e: MultiLineEditor, key: ui.KeyIn, mods: ui.Mods, host_handle: u64) -> Outcome needs { ui.WindowHost } {
+    let changed = false
+    let error = ""
+    if mods.cmd {
+        match key {
+            .Char { ch } if ch == 'z' && !mods.shift => changed = e.undo()
+            .Char { ch } if ch == 'y' || ch == 'Z' || ch == 'z' => changed = e.redo()
+            .Char { ch } if ch == 'a' => e.select_all()
+            .Char { ch } if ch == 'c' => {
+                let txt = if e.has_selection() {
+                    e.selected_text()
+                } else {
+                    e.value
+                }
+                if txt.len > 0u64 && !ui.engine.host_clipboard_write(host_handle, txt) {
+                    error = "Could not copy text to clipboard."
+                }
+            }
+            .Char { ch } if ch == 'x' => {
+                if e.has_selection() {
+                    let txt = e.selected_text()
+                    if ui.engine.host_clipboard_write(host_handle, txt) {
+                        e.backspace()
+                        changed = true
+                    } else {
+                        error = "Could not cut text to clipboard."
+                    }
+                }
+            }
+            .Char { ch } if ch == 'v' => {
+                if ui.engine.host_clipboard_read(host_handle) is .Some(txt) {
+                    e.insert_text(txt)
+                    changed = true
+                }
+            }
+            .Home => e.move_doc_home(mods.shift)
+            .End => e.move_doc_end(mods.shift)
+            _ => ()
+        }
+    } else {
+        let extend = mods.shift
+        match key {
+            .Enter => { e.insert_newline(); changed = true }
+            .Space => { e.insert_text(" "); changed = true }
+            .Backspace => { e.backspace(); changed = true }
+            .Delete => { e.delete_forward(); changed = true }
+            .Left => e.move_left(extend)
+            .Right => e.move_right(extend)
+            .Up => e.move_up(extend)
+            .Down => e.move_down(extend)
+            .Home => e.move_home(extend)
+            .End => e.move_end(extend)
+            _ => ()
+        }
+    }
+    Outcome { changed, error }
+}
+
+priv fn scroll_bar<Msg>(mut v: ui.View<Msg>, key: str, scroll: u64, total: u64, visible: u64, height_pt: f32, pal: blood_sheet.Palette) {
+    if total <= visible || total == 0u64 { return }
+    let track_st = v.style(ui.Style { bg: .Some(pal.s1), corners: .Sharp })
+    let thumb_st = v.style(ui.Style { bg: .Some(pal.rule_strong), radius: 2.0 })
+    let top_pct = ui.clamp01(scroll.to_f32() / total.to_f32())
+    let len_pct = std.num.max<f32>(0.08, ui.clamp01(visible.to_f32() / total.to_f32()))
+    let thumb_h = std.num.min<f32>(height_pt, std.num.max<f32>(18.0, len_pct * height_pt))
+    let max_top = std.num.max<f32>(0.0, height_pt - thumb_h)
+    let top_h = std.num.min<f32>(max_top, top_pct * height_pt)
+    v.col(key, ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: height_pt }, style: track_st }, |mut v| {
+        v.decorative()
+        if top_h > 0.5 {
+            v.spacer("top", .Fill, .Fixed { pt: top_h })
+        }
+        v.rect("thumb", ui.Box { w: .Fill, h: .Fixed { pt: thumb_h }, style: thumb_st })
+        if top_h + thumb_h < height_pt - 0.5 {
+            v.space()
+        }
+    })
+}
+
+/// The editor as a control: `label` is for screen readers, `hint` shows while it is empty.
+pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, ed: MultiLineEditor, label: str, hint: str, pal: blood_sheet.Palette, send: |move Event| -> Msg) {
+    let spans = ed.lines()
+    let total = spans.len()
+    let first = clamp_scroll(ed.scroll_line, total, ed.rows)
+    let end = std.num.min<u64>(total, first + ed.rows)
+    let sel_lo = ed.sel_start()
+    let sel_hi = ed.sel_end()
+    let caret_row = ed.caret_line_index()
+    let box_h = ed.rows.to_f32() * LINE_H + PAD_Y * 2.0
+
+    let frame_st = v.style(ui.Style {
+        bg: .Some(pal.s1)
+        border_w: if ed.focused { 1.5 } else { 1.0 }
+        border: .Some(if ed.focused { pal.red } else { pal.rule_strong })
+        radius: 3.0
+        pad: ui.Insets.xy(PAD_X, PAD_Y)
+    })
+    let mono = blood_sheet.mono_font(11.5)
+    let narrow = v.measure_text("0000000000", mono) / 10.0
+    let wide = v.measure_text("\u{6F22}\u{6F22}\u{6F22}\u{6F22}", mono) / 4.0
+    let text_st = v.style(ui.Style { font: blood_sheet.mono_font(11.5), color: .Some(pal.ink) })
+    let ph_st = v.style(ui.Style { font: blood_sheet.ui_font(11.5, ui.FACE_REGULAR), color: .Some(pal.faint) })
+    let caret_st = v.style(ui.Style { bg: .Some(pal.red), corners: .Sharp })
+    let sel_st = v.style(ui.Style { bg: .Some(pal.burgundy_2), corners: .Sharp })
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: box_h }, style: frame_st }, |mut v| {
+        v.describe(0u8, label)
+        v.col("content_lines", ui.Box.fill(), |mut v| {
+            if ed.value.len == 0u64 {
+                v.row("ph_row", ui.Box { w: .Fill, h: .Fixed { pt: LINE_H }, align: .Center }, |mut v| {
+                    if ed.focused {
+                        v.rect("caret_empty", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 13.0 }, style: caret_st })
+                        v.spacer("cg", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+                    }
+                    v.text("placeholder", hint, ph_st)
+                })
+            } else {
+                for ix in first..end {
+                    let sp = spans[ix]
+                    let caret_here = ed.focused && ix == caret_row
+                    // Cut the row where the selection starts and ends and where the caret stands.
+                    let lo = std.num.max<u64>(sp.start, std.num.min<u64>(sel_lo, sp.display_end))
+                    let hi = std.num.max<u64>(sp.start, std.num.min<u64>(sel_hi, sp.display_end))
+                    let at = std.num.max<u64>(sp.start, std.num.min<u64>(ed.caret, sp.display_end))
+                    let cuts: Vec<u64> = Vec.new()
+                    cuts.push(sp.start)
+                    cuts.push(lo)
+                    cuts.push(if caret_here { at } else { lo })
+                    cuts.push(hi)
+                    cuts.push(sp.display_end)
+                    cuts.sort()
+                    // A selected line break shows as a short mark after the last character.
+                    let break_selected = sp.next_start > sp.display_end && sel_lo <= sp.display_end && sel_hi > sp.display_end
+                    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: LINE_H }, align: .Center }, |mut v| {
+                        for n in 0..5u64 {
+                            let from = cuts[n]
+                            if caret_here && from == at && (n == 0u64 || cuts[n - 1u64] != at) {
+                                v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 13.0 }, style: caret_st })
+                            }
+                            if n == 4u64 { continue }
+                            let to = cuts[n + 1u64]
+                            if to <= from { continue }
+                            let part = ed.value[from..to]
+                            if from >= lo && to <= hi {
+                                v.row("sel$n", ui.Box { w: .Hug, h: .Fill, align: .Center, style: sel_st }, |mut v| {
+                                    v.text("s", part, text_st)
+                                })
+                            } else {
+                                v.text("t$n", part, text_st)
+                            }
+                        }
+                        if break_selected {
+                            v.rect("nl", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: sel_st })
+                        }
+                    })
+                }
+            }
+        })
+        scroll_bar(mut v, "ed_bar", first, total, ed.rows, ed.rows.to_f32() * LINE_H, pal)
+    })
+    let dragging = ed.dragging
+    v.on_input(|move ev| match ev.kind {
+        .Down { button: .Left, .. } => .Send(send(Event.Click { x: ev.x, y: ev.y, narrow, wide, extend: ev.mods.shift }))
+        .Move => if dragging { .Send(send(Event.Drag { x: ev.x, y: ev.y, narrow, wide })) } else { .Pass }
+        .Up { button: .Left } => .Send(send(Event.Release))
+        .Cancel => .Send(send(Event.Release))
+        .Wheel { dy, .. } => {
+            let lines_d = blood_sheet.wheel_rows(dy)
+            if lines_d == 0i64 { .Pass } else { .Send(send(Event.Scroll { delta: lines_d })) }
+        }
+        .Focus => .Send(send(Event.Focus { on: true }))
+        .Blur => .Send(send(Event.Focus { on: false }))
+        .Text { text } => .Send(send(Event.Text { text: text.clone() }))
+        .Key { key, .. } => {
+            if ev.mods.cmd {
+                match key {
+                    .Char { ch } if ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'z' || ch == 'Z' || ch == 'y' => {
+                        .Send(send(Event.Key { key, mods: ev.mods }))
+                    }
+                    .Home | .End => .Send(send(Event.Key { key, mods: ev.mods }))
+                    _ => .Pass
+                }
+            } else {
+                match key {
+                    .Enter | .Space | .Backspace | .Delete | .Left | .Right | .Up | .Down | .Home | .End => {
+                        .Send(send(Event.Key { key, mods: ev.mods }))
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+        _ => .Pass
+    })
+}
