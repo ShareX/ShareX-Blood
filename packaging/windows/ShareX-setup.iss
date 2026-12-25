@@ -18,7 +18,7 @@
   #define MyAppReleaseDirectory MyAppRootDirectory + "\target\dist"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppFileName "sharex.exe"
 #define MyAppPublisher "ShareX Team"
