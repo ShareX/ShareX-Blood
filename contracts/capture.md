@@ -68,19 +68,19 @@ Without `--out`, a capture is saved as `ShareX/Screenshots/%Y-%m/%Y%m%dT%H%M_` p
 | `Alt`+arrows (`Alt+Shift`+arrows) | Resize the region from its top left corner by 1 or 10 pixels |
 | `Tab`, middle click | Next shape |
 | Wheel, `Ctrl`+wheel, `Alt`+wheel | Size of the magnifier; how many pixels it shows; background dim strength (5% per notch, 0 to 100%) |
-| `W`, `M`, `S`, `R`, `H` | Windows, magnifier, several regions, ruler marks, hide the bar |
+| `W`, `M`, `S`, `R`, `X`, `H` | Windows, magnifier, several regions, ruler marks, screen-wide crosshair, hide the bar |
 | `Ctrl+Z` | Undo the last pre-capture annotation |
 | `Delete`, `Backspace` | Drops the running drag, else the active region |
 | Right click | Drops the running drag, else the region under the pointer, else the capture |
 | `Escape` | Cancels |
 
-Shapes, windows, magnifier, several regions, ruler marks, region mode (`Normal`, `Transparent`, `Light`), full screen, clear, capture, cancel, toolbar move buttons (`< v ^ >`), and pre-capture annotation tools (`Select`, `Rect`, `Oval`, `Line`, `Arrow`, `Pen`, `Step`, `Blur`, `Pixel`, `HiLite`, `Erase`, `Undo`, `Clr`) are also buttons on the bar at the top, so nothing is hidden behind a key or a right click. The bar sits 32 pt below the top edge by default and moves freely within display bounds.
+Shapes, windows, magnifier, several regions, ruler marks, screen-wide crosshair (`Cross`), region mode (`Normal`, `Transparent`, `Light`), full screen, clear, capture, cancel, toolbar move buttons (`< v ^ >`), and pre-capture annotation tools (`Select`, `Rect`, `Oval`, `Line`, `Arrow`, `Pen`, `Step`, `Blur`, `Pixel`, `HiLite`, `Erase`, `Undo`, `Clr`) are also buttons on the bar at the top, so nothing is hidden behind a key or a right click. The bar sits 32 pt below the top edge by default and moves freely within display bounds.
 
 ## Canary parity
 
 - Rectangle, ellipse and freehand regions; both corner pixels belong to a rectangle (a drag from 100 to 300 is 201 pixels).
 - A drag has to be 4 pixels long on both axes to select; up to 6 pixels on both axes counts as a click.
-- Quick capture, several regions in one picture, window detection, position and color text, magnifier (150 px showing 15 pixels at first, same wheel steps), lines across the whole screen: same options, same defaults, and the same names in the settings file.
+- Quick capture, several regions in one picture, window detection, position and color text, magnifier (150 px showing 15 pixels at first, same wheel steps), screen-wide crosshair (`ShowScreenCrosshair`, enabled by default and extending across aligned displays): same options and names in the settings file.
 - Full screen joins all displays with transparent gaps.
 - Active monitor checks the pointer first, then the focused monitor, then falls back to display 0.
 - Active window captures the whole window on Hyprland and Windows (including overhang onto another monitor) and fails when there is none.
