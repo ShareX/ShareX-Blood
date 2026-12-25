@@ -1,6 +1,6 @@
-# sharex: the main program (milestone 1)
+# sharex: the main multi-process shell
 
-This milestone is global hotkeys that start the capture tool and the other finished tools.
+The main orchestrator for ShareX Blood's 35-binary multi-process architecture: global hotkeys, After-Capture pipeline, single-instance trigger receiver, and direct launcher for every standalone ShareX Blood tool.
 Behaviour reference: ShareX Canary.
 
 ## Modes
@@ -19,7 +19,8 @@ use.
 
 ## Settings folder
 
-`$XDG_DATA_HOME/sharex-blood/sharex` (else `~/.local/share/sharex-blood/sharex`). The folder also
+`$XDG_DATA_HOME/sharex-blood/sharex` (else `~/.local/share/sharex-blood/sharex`); on Windows
+`%LOCALAPPDATA%\sharex-blood\sharex`. The folder also
 names the single-instance channel (`pkg/instance`), so this program and ShareX never talk to each
 other. ShareX's own folder is never read or written.
 
@@ -52,31 +53,62 @@ provider (`lua` or classic) comes from `j/status`.
   looks at such keys afresh.
 - "Disable/Enable hotkeys" keeps its own binding while the others are off.
 
+## Keys on Windows
+
+- Keys are registered with `RegisterHotKey` on the program's own window, also while it is hidden, and
+  released when the program ends. At most 64.
+- A key that another program holds is never taken over: it stays theirs and shows
+  "in use by another program". Windows does not tell which program that is.
+- Keys are released while a key is being recorded, and on switch-off, except "Disable/Enable hotkeys".
+- `--hotkey`, a second start and `--job` reach the running program through small files in
+  `%LOCALAPPDATA%\sharex-blood\ipc`, looked at every 200 ms. A lock file there tells whether the
+  program runs. Requests that nobody takes are removed after two seconds and never run later.
+- `--job` `List` shows `not-registered` for every bound key: only the running program knows.
+- Tools are found with `.exe` added.
+
 On other desktops the window says that hotkeys are not supported there yet and shows the command to
 bind by hand in the desktop's settings.
 
-## Tasks
+## Tasks (all 35-binary multi-process routing)
 
-| Task | What runs |
+| Task group | Standalone binary started |
 | --- | --- |
-| PrintScreen, ActiveWindow, CustomWindow, ActiveMonitor, RectangleRegion, CustomRegion, LastRegion | `capture --job` |
-| ColorPicker, QRCode, HashCheck, Metadata, IndexFolder, OpenHistory, ClipboardViewer, MonitorTest, NetworkMonitor | the tool's own window |
-| OpenMainWindow, DisableHotkeys, OpenScreenshotsFolder, ExitShareX | this program |
-| everything else | "not built yet"; kept, shown dimmed, never bound |
+| `PrintScreen`, `ActiveWindow`, `CustomWindow`, `ActiveMonitor`, `RectangleRegion`, `RectangleTransparent`, `CustomRegion`, `LastRegion` | `capture --job` |
+| `AutoCapture`, `StartAutoCapture` | `capture --auto` |
+| `ScrollingCapture` | `scrolling-capture` |
+| `ScreenRecorder*` / `ScreenRecorderGIF*` | `screen-recorder` (`--gif` for GIF modes) |
+| `PinToScreen*` | `pin-to-screen` (`--clipboard`, `--close-all`) |
+| `FileUpload`, `FolderUpload`, `ClipboardUpload*`, `UploadText`, `UploadURL`, `DragDropUpload` | `uploader` (img.fish & Amazon S3) |
+| Remote storage browser (via Tools Hub) | `remote-browser` (Amazon S3) |
+| `ImageEditor`, `ImageBeautifier` | `image-editor` |
+| `PhotoEditor` | `photo-editor` |
+| `VideoEditor`, `VideoTrimmer` | `video-editor` |
+| `AudioEditor` | `audio-editor` |
+| `ImageEffects`, `ImageViewer`, `BackgroundRemover`, `ImageComparer` | `image-effects`, `image-viewer`, `background-remover`, `image-comparer` |
+| `IconConverter`, `ImageCombiner`, `ImageSplitter`, `ImageResizer`, `ImageConverter`, `ImageWatermark`, `ImageThumbnailer` | `image-tools` |
+| `VideoConverter`, `VideoThumbnailer`, `AnimatedGifTrimmer` | `video-tools`, `gif-tools` |
+| `AnalyzeImage`, `OCR`, `QRCode*`, `HashCheck`, `Metadata`, `StripMetadata`, `IndexFolder` | `analyze-image`, `ocr --region`, `qr-code` (`--scan-screen`, `--scan-region`), `hash-checker`, `metadata`, `folder-indexer` |
+| `OpenHistory`, `OpenImageHistory` | `history` |
+| `ColorPicker`, `ScreenColorPicker`, `Ruler`, `ClassicRuler`, `MouseHighlighter`, `ClipboardViewer`, `BorderlessWindow`, `ActiveWindow*`, `InspectWindow`, `NetworkMonitor`, `MonitorTest` | `color-picker`, `ruler`, `mouse-highlighter`, `clipboard-viewer`, `window-tools`, `network-monitor`, `monitor-test` |
+| `OpenMainWindow`, `DisableHotkeys`, `OpenScreenshotsFolder`, `ExitShareX` | handled in-process by `sharex` |
+| `PixelEditor` (retired in Canary/GPUI), `ShortenURL` (outside img.fish + S3 scope), unknown future jobs | kept in `HotkeysConfig.json`, never bound |
+
+After-Capture pipeline switches (`AfterCaptureOpenEditor`, `AfterCaptureUpload` in `state.json`) automatically chain `image-editor <file>` and/or `uploader --start <file>` (uploads at once and copies the link) when a capture finishes. A file path that starts with a dash is never passed on. The **Tools & Pipeline** tab launches any of the 31 interactive standalone binaries with one click.
 
 Tools are looked for next to `sharex` itself, then in the tools folder set in the window, and are
 started directly, never through a shell. A capture request is
 `{ "Contract": 1, "Action": A }`, with `A` one of `Region`, `FullScreen`, `ActiveMonitor`,
 `ActiveWindow`, `CustomWindow`, `CustomRegion`, `LastRegion`; the answer is the one in
-`capture.md`. While a capture runs, further capture keys are ignored. A desktop notification
-(`notify-send`) shows the file name or the error; a cancelled capture shows nothing.
+`capture.md`. While a capture runs, further capture keys are ignored and the window says so. A desktop notification
+(`notify-send`) shows the file name or the error; a cancelled capture shows nothing. On Windows only
+the window's status line says it.
 
 Screenshots folder: `ShareX/Screenshots` in the documents folder, the capture tool's default.
 
 ## Defaults
 
 Canary's: Ctrl+Print region, Print whole screen, Alt+Print active window, Shift+Print screen
-recording, Ctrl+Shift+Print GIF recording. The two recorder entries are kept and not bound.
+recording, Ctrl+Shift+Print GIF recording. All five are bound; the two recorder entries start `screen-recorder`.
 
 ## Job mode
 
@@ -112,6 +144,6 @@ state per key, and the settings file.
 
 ## Not here yet
 
-Tray icon, uploads, workflows with their own settings, after-capture tasks, task settings editing,
-every task marked "not built yet", hotkeys outside Hyprland (needs desktop portal shortcuts, X11
-key grabs, or Windows `RegisterHotKey` in the Blood fork), and raising an already visible window.
+Tray icon, per-workflow custom task settings editing, hotkeys outside Hyprland and Windows
+(needs desktop portal shortcuts or X11 key grabs), desktop notifications on Windows, and raising an
+already visible window.

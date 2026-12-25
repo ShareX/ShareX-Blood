@@ -33,8 +33,10 @@ versioned CLI and `--job` stdin JSON contract for multi-process orchestration.
 | [Color Picker](#color-picker) | [`binaries/color-picker`](binaries/color-picker) | [`contracts/color-picker.md`](contracts/color-picker.md) | Screen color picking with a magnifier, OKLCH, contrast fixes and palettes |
 | [Clipboard Viewer](#clipboard-viewer) | [`binaries/clipboard-viewer`](binaries/clipboard-viewer) | [`contracts/clipboard-viewer.md`](contracts/clipboard-viewer.md) | Every clipboard format as text, image, file list or hex, with save and live refresh |
 | Capture (first milestone) | [`binaries/capture`](binaries/capture) | [`contracts/capture.md`](contracts/capture.md) | Region capture on a frozen screen: rectangle, ellipse, freehand, window snapping and magnifier |
+| [Scrolling Capture](#scrolling-capture) | [`binaries/scrolling-capture`](binaries/scrolling-capture) | [`contracts/scrolling-capture.md`](contracts/scrolling-capture.md) | Scrolls an area and joins it into one long picture |
 | [ShareX Launcher](#sharex-launcher) | [`binaries/sharex-launcher`](binaries/sharex-launcher) | [`contracts/sharex-launcher.md`](contracts/sharex-launcher.md) | Checks, starts, updates and rolls back ShareX (no window) |
 | [ShareX Trigger](#sharex-trigger) | [`binaries/sharex-trigger`](binaries/sharex-trigger) | [`contracts/sharex-trigger.md`](contracts/sharex-trigger.md) | Sends a capture job, task, workflow or file to a running ShareX (no window) |
+| [ShareX Native Messaging Host](#sharex-native-messaging-host) | [`binaries/sharex-native-messaging-host`](binaries/sharex-native-messaging-host) | [`contracts/sharex-native-messaging-host.md`](contracts/sharex-native-messaging-host.md) | Takes images and links from the browser extension to ShareX (no window) |
 
 ### Folder Indexer
 
@@ -114,6 +116,14 @@ plain text or selected lines, and refreshes when the clipboard changes.
 
 ![Clipboard Viewer in Dark theme showing a text preview with wrapped lines](docs/assets/screenshots/clipboard-viewer.png)
 
+### Scrolling Capture
+
+Pick an area, and it scrolls the page to the end and joins everything into one
+long picture. A frame shows what is captured and a Stop button keeps what is
+there so far. Works with the mouse wheel, the Down key or Page Down. For now it
+runs on Hyprland, Sway and similar Linux desktops, and picking an area needs
+`capture` next to it.
+
 ### ShareX Launcher
 
 The small program that starts ShareX. It checks the installed version's SHA-256
@@ -130,6 +140,14 @@ It passes the job, task, workflow or file to the ShareX that is already running,
 waits for the answer and exits with a matching code. It has no window and never
 starts ShareX. On Windows it stops with an error, because Blood cannot reach
 ShareX's channel there yet.
+
+### ShareX Native Messaging Host
+
+What the ShareX browser extension talks to. It receives one message from Chrome,
+Chromium, Brave, Edge or Firefox, saves it in a file only you can read, and
+starts ShareX with it. `--register chrome` tells the browser where the program
+is, `--unregister chrome` removes that again. It has no window. Registering does
+not work on Windows yet, and Blood's own `sharex` cannot take these messages yet.
 
 ## The goal
 

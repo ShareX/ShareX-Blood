@@ -8,6 +8,10 @@ const DEFAULT_H: f32 = 660.0
 const MIN_W: f32 = 860.0
 const MIN_H: f32 = 540.0
 priv const POLL_NS: i64 = 100_000_000i64
+/// How often a later start's request is looked for where it is a file (Windows).
+priv const REQUEST_NS: i64 = 200_000_000i64
+/// Windows allows hotkey numbers up to 0xBFFF; ours start again before that.
+priv const LAST_KEY_NUMBER: u32 = 0x8000u32
 
 /// What `main` hands over.
 pub struct Start {
@@ -37,6 +41,11 @@ pub struct Runtime {
     pub capture: Vec<std.sys.IoChild> = []
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
+    /// Windows only: the window has to give its keys back and, when wanted, register them again.
+    pub keys_dirty: bool = false
+    pub keys_wanted: bool = false
+    /// Every registration gets a new number, so a late press never runs another row's task.
+    pub key_number: u32 = 0u32
     pub visible: bool = true
     pub quit: bool = false
 }
@@ -79,9 +88,12 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
     let state: State = State {
         config
         disabled: options.disabled
-        hypr: hypr is .Some(_)
+        after_capture_editor: options.after_capture_editor
+        after_capture_upload: options.after_capture_upload
+        can_bind: hypr is .Some(_) || std.os.windows()
         problem
         program: sharex.host.own_path() ?? "sharex"
+        folder: folder.clone()
     }
     state.tools_folder.set(options.tools_folder.clone())
     state.status = options.problem.clone()
@@ -116,7 +128,14 @@ priv fn save(mut rt: Runtime) needs { std.sys.Fs, std.os.Libc } {
 }
 
 priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
-    let options: sharex.host.Options = sharex.host.Options { disabled: rt.state.disabled, tools_folder: rt.state.tools_folder.value.clone(), raw: rt.options_raw.clone(), problem: rt.options_problem.clone() }
+    let options: sharex.host.Options = sharex.host.Options {
+        disabled: rt.state.disabled
+        tools_folder: rt.state.tools_folder.value.clone()
+        after_capture_editor: rt.state.after_capture_editor
+        after_capture_upload: rt.state.after_capture_upload
+        raw: rt.options_raw.clone()
+        problem: rt.options_problem.clone()
+    }
     if sharex.host.save_options(rt.folder, options) is .Err(e) {
         rt.state.status = "Could not save: $e"
         return false
@@ -126,6 +145,12 @@ priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
 
 /// Makes the desktop's bindings match the list.
 priv fn rebind(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
+    if std.os.windows() {
+        // A key belongs to the window; `apply_keys` does it in the event loop.
+        rt.keys_wanted = true
+        rt.keys_dirty = true
+        return
+    }
     match rt.hypr {
         .Some(dir) => {
             match sharex.host.bind_all(dir, rt.state.config.entries, rt.state.program, rt.folder, rt.channel, rt.state.disabled, rt.held) {
@@ -144,6 +169,32 @@ priv fn rebind(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
     }
 }
 
+/// Registers the keys with Windows for the open window, after giving back the ones it has.
+priv fn apply_keys(mut rt: Runtime, mut sh: ui.Window) needs { ui.WindowHost } {
+    rt.keys_dirty = false
+    for i in 0..rt.state.held_keys.len() { let _ = sh.unregister_hotkey(rt.state.held_keys[i].number) }
+    rt.state.held_keys = []
+    if !rt.keys_wanted { return }
+    let none: Vec<sharex.core.Bind> = []
+    let steps: Vec<sharex.core.Step> = sharex.core.plan(rt.state.config.entries, none, "", rt.state.disabled)
+    let states: Vec<sharex.core.State> = []
+    for i in 0..steps.len() {
+        if steps[i].chord is .None {
+            states.push(steps[i].state.clone())
+            continue
+        }
+        rt.key_number = if rt.key_number >= LAST_KEY_NUMBER { 1u32 } else { rt.key_number + 1u32 }
+        let key: sharex.core.Hotkey = rt.state.config.entries[i].key
+        if sh.register_hotkey(rt.key_number, key.code, key_mods(key)) {
+            rt.state.held_keys.push(HeldKey { number: rt.key_number, id: rt.state.config.entries[i].id.clone() })
+            states.push(.Registered)
+        } else {
+            states.push(.Failed { reason: "in use by another program" })
+        }
+    }
+    rt.state.states = states
+}
+
 /// The states when nothing can be bound: `wanted` replaces "registered".
 priv fn unbound(s: State, wanted: sharex.core.State) -> Vec<sharex.core.State> {
     let none: Vec<sharex.core.Bind> = []
@@ -157,6 +208,8 @@ priv fn unbound(s: State, wanted: sharex.core.State) -> Vec<sharex.core.State> {
 }
 
 priv fn unbind_all(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
+    rt.keys_wanted = false
+    rt.keys_dirty = std.os.windows()
     if rt.hypr is .Some(dir) {
         if sharex.host.remove_ours(dir, rt.channel) is .Err(message) { rt.state.status = message.clone() }
     }
@@ -164,7 +217,7 @@ priv fn unbind_all(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
 
 priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
     unbind_all(mut rt)
-    let Runtime { state, folder, channel, listener, hypr, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, capture, children, visible, quit } = rt
+    let Runtime { state, folder, channel, listener, hypr, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, capture, children, keys_dirty: _, keys_wanted: _, key_number: _, visible, quit } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
@@ -209,7 +262,10 @@ priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.
     let folder: str = rt.state.tools_folder.value.clone()
     match sharex.core.work(job) {
         .Capture { action } => {
-            if rt.capture.len() > 0u64 { return }
+            if rt.capture.len() > 0u64 {
+                rt.state.status = "$name: another capture is still running."
+                return
+            }
             let program: str = match sharex.host.find_tool("capture", folder) {
                 .Some(p) => p.clone(),
                 .None => {
@@ -222,14 +278,8 @@ priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.
                 .Err(message) => tell(mut rt, name, message),
             }
         },
-        .Tool { program } => {
-            match sharex.host.find_tool(program, folder) {
-                .Some(path) => {
-                    let args: [str; 0] = []
-                    if !keep(mut rt, sharex.host.spawn_tool(path, args)) { tell(mut rt, name, rt.state.status.clone()) }
-                },
-                .None => tell(mut rt, name, "$program was not found"),
-            }
+        .Tool { program, arg } => {
+            launch_tool_by_name(mut rt, name, program, arg)
         },
         .OpenMainWindow => rt.visible = true,
         .DisableHotkeys => {
@@ -249,7 +299,7 @@ priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.
 }
 
 /// Collects ended programs and reports a finished capture.
-priv fn poll(mut rt: Runtime) needs { std.sys.Process } {
+priv fn poll(mut rt: Runtime) needs { std.sys.Fs, std.sys.Process } {
     let old: Vec<std.sys.IoChild> = std.mem.replace(mut rt.children, [])
     for child in move old {
         if !ended(mut child) { rt.children.push(move child) } else { sharex.host.let_go(move child) }
@@ -263,7 +313,24 @@ priv fn poll(mut rt: Runtime) needs { std.sys.Process } {
     }
 }
 
-priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { std.sys.Process } {
+priv fn launch_tool_by_name(mut rt: Runtime, label: str, program: str, arg: str) needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = []
+    if arg.len() > 0u64 { args.push(arg.clone()) }
+    launch_tool_with(mut rt, label, program, args)
+}
+
+priv fn launch_tool_with(mut rt: Runtime, label: str, program: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let folder: str = rt.state.tools_folder.value.clone()
+    match sharex.host.find_tool(program, folder) {
+        .Some(path) => {
+            let ok = keep(mut rt, sharex.host.spawn_tool(path, args.view_of()))
+            if !ok { tell(mut rt, label, rt.state.status.clone()) }
+        },
+        .None => tell(mut rt, label, "$program was not found"),
+    }
+}
+
+priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process } {
         if ended(mut child) {
             let result: sharex.core.CaptureResult = sharex.host.read_answer(mut child)
             sharex.host.let_go(move child)
@@ -274,6 +341,15 @@ priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { st
                         tell(mut rt, "Screenshot saved", shown)
                     } else {
                         tell(mut rt, "Screenshot", if copied { "copied to the clipboard" } else { "taken" })
+                    }
+                    // A path that starts with a dash would be read as an option by the next tool.
+                    if file.len() > 0u64 && !file.starts_with("-") {
+                        if rt.state.after_capture_editor {
+                            launch_tool_by_name(mut rt, "Image Editor", "image-editor", file.clone())
+                        }
+                        if rt.state.after_capture_upload {
+                            launch_tool_with(mut rt, "Uploader", "uploader", ["--start", file.clone()])
+                        }
                     }
                 },
                 .Cancelled => {},
@@ -292,21 +368,26 @@ priv fn ended(mut child: std.sys.IoChild) -> bool {
     }
 }
 
-/// One request from a later start.
-priv fn serve(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
-    let request: instance.Request = rt.listener.serve_one() ?? return
+/// A hotkey was pressed. Only ids in the list do anything.
+priv fn run_hotkey(mut rt: Runtime, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    if sharex.core.index_of(rt.state.config.entries, id) is .Some(i) {
+        let job: str = rt.state.config.entries[i].job.clone()
+        if !rt.state.disabled || job == "DisableHotkeys" { run_job(mut rt, job) }
+    }
+}
+
+/// One request from a later start. `false` when there was none.
+priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let request: instance.Request = rt.listener.serve_one() ?? return false
     let args: Vec<str> = request.args.clone()
     if args.len() == 2u64 && args[0u64] == "--hotkey" {
-        // Only ids in the list do anything.
-        if sharex.core.index_of(rt.state.config.entries, args[1u64]) is .Some(i) {
-            let job: str = rt.state.config.entries[i].job.clone()
-            if !rt.state.disabled || job == "DisableHotkeys" { run_job(mut rt, job) }
-        }
+        run_hotkey(mut rt, args[1u64])
     } else if args.len() == 2u64 && args[0u64] == "--task" {
         run_job(mut rt, args[1u64])
     } else if args.len() == 1u64 && args[0u64] == "--show" {
         rt.visible = true
     }
+    true
 }
 
 priv fn import(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
@@ -349,9 +430,11 @@ priv fn stop_recording(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
     rebind(mut rt)
 }
 
-priv fn handle(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+/// `false` when nothing happened, so nothing has to be drawn again.
+priv fn handle(mut rt: Runtime, move msg: Msg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
     match msg {
-        .Request => serve(mut rt),
+        .Request => return serve(mut rt),
+        .KeyPressed { id } => run_hotkey(mut rt, id),
         .Desktop => {
             if rt.events is .Some(fd) {
                 let seen: sharex.host.Events = sharex.host.read_events(fd, mut rt.event_rest)
@@ -368,6 +451,16 @@ priv fn handle(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, 
             stop_recording(mut rt)
         },
         .Exit => rt.quit = true,
+        .ShowTab { tools } => { rt.state.show_tools = tools },
+        .LaunchTool { program, arg } => launch_tool_by_name(mut rt, program.clone(), program, arg),
+        .ToggleAfterEditor => {
+            rt.state.after_capture_editor = !rt.state.after_capture_editor
+            let _ = save_state(mut rt)
+        },
+        .ToggleAfterUpload => {
+            rt.state.after_capture_upload = !rt.state.after_capture_upload
+            let _ = save_state(mut rt)
+        },
         .ToggleEnabled => run_job(mut rt, "DisableHotkeys"),
         .RecordStart => {
             rt.state.recording = true
@@ -402,6 +495,7 @@ priv fn handle(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, 
             if fx.rebind { rebind(mut rt) }
         },
     }
+    true
 }
 
 priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -416,7 +510,10 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     sh.window_with(ui.app.MAIN, TITLE, spec)
     sh.on_close(.Closed)
-    sh.fd(rt.listener.fd(), .Request)
+    match rt.listener.fd() {
+        .Some(fd) => sh.fd(fd, .Request),
+        .None => sh.every("requests", std.time.Duration { ns: REQUEST_NS }, .Request),
+    }
     if rt.events is .Some(fd) { sh.fd(fd.borrow().raw_fd(), .Desktop) }
     if rt.capture.len() > 0u64 || rt.children.len() > 0u64 {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
@@ -444,6 +541,14 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 return 1u8
             }
             opened = true
+        }
+        if rt.keys_dirty && r.find_slot(ui.app.MAIN) is .Some(slot) {
+            let leased = r.take_slot(slot)
+            if move leased is .Some(lw) {
+                apply_keys(mut rt, mut lw.sh)
+                r.restore_slot(slot, move lw)
+            }
+            r.invalidate_all()
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -481,9 +586,9 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    handle(mut rt, move msg)
+                    let changed = handle(mut rt, move msg)
                     pump = r.end_on_any(slot, move sink)
-                    r.invalidate_all()
+                    if changed { r.invalidate_all() }
                 }
                 .ShellChange { slot, info } => {
                     r.sh.begin_change_probe(r.slot_id(slot), info)
@@ -495,4 +600,9 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         clean = true
     }
     0u8
+}
+
+/// The toolkit names the Windows Ctrl key `cmd`, the Win key `ctrl` and Alt `opt`, as `recorded` does.
+pub fn key_mods(key: sharex.core.Hotkey) -> ui.Mods {
+    ui.Mods { cmd: key.ctrl, shift: key.shift, opt: key.alt, ctrl: key.win }
 }
