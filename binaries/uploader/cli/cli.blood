@@ -95,6 +95,7 @@ priv fn cmd_upload(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let data = std.sys.Fs.read(file) catch { _ => return fail_out(as_json, EXIT_FAILED, "io-error", "Could not read file: $file") }
     let fname = upload.local_file_name(file)
     let r = run_upload(cfg, chosen, data.view_of(), fname)
+    record_upload_history_to(history_db_path(personal), file, fname, false, chosen, r)
     finish_upload(as_json, "UploadFile", chosen, r)
 }
 
@@ -130,6 +131,7 @@ priv fn cmd_text(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let chosen = match normalize_dest(dest, cfg.destination) { .Ok(d) => d, .Err(e) => return fail_out(as_json, EXIT_USAGE, "bad-request", e) }
     let data = std.bytes.of_str(text)
     let r = run_upload(cfg, chosen, data.view_of(), fname)
+    record_upload_history_to(history_db_path(personal), "", fname, true, chosen, r)
     finish_upload(as_json, "UploadText", chosen, r)
 }
 
@@ -189,6 +191,53 @@ pub fn run_upload(cfg: upload.UploadersConfig, dest: str, data: [u8], file_name:
         upload.s3_upload(cfg.amazon_s3, data, file_name)
     } else {
         upload.imgfish_upload(cfg.img_fish, data, file_name)
+    }
+}
+
+/// Resolves the `History.db` path for an upload: inside `personal_override` when explicitly
+/// supplied (e.g. isolated CLI/tests), otherwise ShareX's default `History.db`.
+pub fn history_db_path(personal_override: str) -> str needs { std.sys.Env } {
+    let trimmed = personal_override.trim()
+    if trimmed.is_empty() {
+        history.default_db_path()
+    } else if trimmed.ends_with("/") || trimmed.ends_with("\\") {
+        "${trimmed}History.db"
+    } else {
+        "$trimmed/History.db"
+    }
+}
+
+/// Best-effort recording of a successful upload into `History.db`. Never fails an already
+/// completed upload if the history database is locked or unwritable.
+pub fn record_upload_history_to(db_path: str, file_path: str, file_name: str, is_text: bool, dest: str, r: view upload.UploadResult) needs { std.sys.Fs, std.sys.Clock } {
+    if !r.is_success || r.url.trim().is_empty() || db_path.is_empty() { return }
+    let parent = history.folder_of(db_path)
+    if parent.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let host = if dest == "AmazonS3" {
+        "Amazon S3"
+    } else if dest == "ImgFish" {
+        "img.fish"
+    } else {
+        dest.clone()
+    }
+    let item = history.HistoryItem {
+        file_name: file_name.clone()
+        file_path: if is_text { "" } else { file_path.clone() }
+        date_time: history.now_dotnet_local()
+        kind: history.infer_history_type(file_name, is_text)
+        host
+        url: r.url.clone()
+        deletion_url: r.deletion_url.clone()
+    }
+    let opened = try history.open_rw(db_path)
+    match move opened {
+        .Ok(h) => {
+            let _ = try history.record_upload(mut h, item)
+            history.close(move h)
+        }
+        .Err(_) => ()
     }
 }
 
@@ -274,6 +323,7 @@ pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env,
         }
         let fname = upload.local_file_name(file)
         let r = run_upload(cfg, chosen, data.view_of(), fname)
+        record_upload_history_to(history_db_path(personal), file, fname, false, chosen, r)
         return job_upload_reply("UploadFile", chosen, r)
     }
     if action == "UploadText" {
@@ -287,6 +337,7 @@ pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env,
         }
         let data = std.bytes.of_str(text)
         let r = run_upload(cfg, chosen, data.view_of(), use_name)
+        record_upload_history_to(history_db_path(personal), "", use_name, true, chosen, r)
         return job_upload_reply("UploadText", chosen, r)
     }
     (EXIT_USAGE, job_err("bad-request", "Unknown Action '$action'."))

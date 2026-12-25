@@ -17,7 +17,7 @@ Uses Blood's own `pkg/http` and `pkg/tls` (TLS 1.3; both `img.fish` and `s3.amaz
 
 | Command | What it does |
 | --- | --- |
-| `uploader [FILE] [--start]` | Opens the Blood Sheet window (optional file queued for upload). `--start` uploads the file as soon as the window is open. After every successful upload the window copies the link to the clipboard. |
+| `uploader [FILE] [--start]` | Opens the Blood Sheet window (optional file queued for upload). `--start` uploads the file as soon as the window is open. After every successful upload the window copies the link to the clipboard and records the upload in `History.db` (updating a matching un-uploaded capture row or appending a new row). |
 | `uploader upload FILE [options]` | Uploads `FILE` to the selected destination (`--dest imgfish\|s3`, `--json`, `--personal-folder DIR`). |
 | `uploader text TEXT [options]` | Uploads UTF-8 text as `--name NAME` (default `paste.txt`). |
 | `uploader delete-s3 KEY [options]` | Deletes an S3 object key using the configured S3 settings. |

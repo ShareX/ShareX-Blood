@@ -22,14 +22,35 @@ priv fn map_err(e: bsqlite.Error) -> Error {
     }
 }
 
-/// Default ShareX `History.db` path (`$HOME/Documents/ShareX/History.db`).
-pub fn default_db_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.len() == 0u64 {
-        "History.db"
+/// Pure resolver behind `default_db_path`.
+pub fn default_db_path_for(is_windows: bool, userprofile: str, xdg_docs: str, home: str) -> str {
+    if is_windows {
+        let base = if userprofile.len() > 0u64 { userprofile } else { home }
+        if base.len() == 0u64 {
+            "History.db"
+        } else {
+            "$base/Documents/ShareX/History.db"
+        }
     } else {
-        "$home/Documents/ShareX/History.db"
+        if xdg_docs.starts_with("/") {
+            "$xdg_docs/ShareX/History.db"
+        } else if home.len() == 0u64 {
+            "History.db"
+        } else {
+            "$home/Documents/ShareX/History.db"
+        }
     }
+}
+
+/// Default ShareX `History.db` path (`%USERPROFILE%/Documents/ShareX/History.db` on Windows,
+/// `$XDG_DOCUMENTS_DIR/ShareX/History.db` or `$HOME/Documents/ShareX/History.db` on Unix).
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    default_db_path_for(
+        std.os.windows(),
+        std.sys.Env.var("USERPROFILE") ?? "",
+        std.sys.Env.var("XDG_DOCUMENTS_DIR") ?? "",
+        std.sys.Env.var("HOME") ?? "",
+    )
 }
 
 /// Opens an existing `History.db` strictly read-only. Never migrates, vacuums, or rewrites it.
@@ -348,6 +369,103 @@ pub fn edit_many(mut h: HistoryDb, items: [HistoryItem]) needs { std.sys.Fs } fa
 pub fn edit_item(mut h: HistoryDb, item: view HistoryItem) needs { std.sys.Fs } fails { Error } {
     let list: Vec<HistoryItem> = [clone_item(item)]
     edit_many(mut h, list.view_of())?
+}
+
+/// Compares two file paths treating `/` and `\` as identical (and case-insensitively when `ignore_case`).
+pub fn same_history_path(a: str, b: str, ignore_case: bool) -> bool {
+    let al = trim_trailing_seps(a)
+    let bl = trim_trailing_seps(b)
+    if al != bl { return false }
+    for i in 0..al {
+        if norm_path_byte(a.byte(i), ignore_case) != norm_path_byte(b.byte(i), ignore_case) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_seps(s: str) -> u64 {
+    let n = s.len()
+    while n > 1u64 {
+        let b = s.byte(n - 1u64)
+        if b == '/' || b == '\\' { n = n - 1u64 } else { break }
+    }
+    n
+}
+
+priv fn norm_path_byte(b: u8, ignore_case: bool) -> u8 {
+    if b == '\\' { return '/' }
+    if ignore_case && b >= 'A' && b <= 'Z' { return b + 32u8 }
+    b
+}
+
+/// Records an upload in `History`: updates the most recent matching un-uploaded local row for
+/// `item.file_path` (avoiding duplicate capture+upload rows), or inserts a new row otherwise.
+pub fn record_upload(mut h: HistoryDb, item: view HistoryItem) -> HistoryItem needs { std.sys.Fs } fails { Error } {
+    if h.readonly { fail Error.Unsupported }
+    let began = try { let _ = h.db.exec("BEGIN IMMEDIATE")? }
+    match began { .Ok(_) => (), .Err(e) => fail map_err(e) }
+    let ran = try {
+        let matched: Option<HistoryItem> = .None
+        if item.file_path.len() > 0u64 {
+            let leaf = if item.file_name.len() > 0u64 { item.file_name.clone() } else { file_name_of(item.file_path) }
+            let qp: Vec<bsqlite.OwnedVal> = [opt_text(leaf)]
+            let rows = h.db.query_params(
+                "SELECT $HISTORY_COLUMNS FROM History WHERE FileName = ? ORDER BY Id DESC LIMIT 20",
+                qp.view_of(),
+            )?
+            let ignore_case = std.os.windows()
+            for i in 0..rows.len() {
+                let row = read_item_row(rows, i)
+                if row.url.trim().len() == 0u64 && same_history_path(row.file_path, item.file_path, ignore_case) {
+                    matched = .Some(move row)
+                    break
+                }
+            }
+        }
+        let saved = match move matched {
+            .Some(existing) => {
+                let updated = clone_item(existing)
+                if item.host.len() > 0u64 { updated.host = item.host.clone() }
+                if item.url.len() > 0u64 { updated.url = item.url.clone() }
+                if item.thumbnail_url.len() > 0u64 { updated.thumbnail_url = item.thumbnail_url.clone() }
+                if item.deletion_url.len() > 0u64 { updated.deletion_url = item.deletion_url.clone() }
+                if item.shortened_url.len() > 0u64 { updated.shortened_url = item.shortened_url.clone() }
+                let up: Vec<bsqlite.OwnedVal> = [
+                    opt_text(updated.host),
+                    opt_text(updated.url),
+                    opt_text(updated.thumbnail_url),
+                    opt_text(updated.deletion_url),
+                    opt_text(updated.shortened_url),
+                    bsqlite.OwnedVal.Int(updated.id),
+                ]
+                let _ = h.db.exec_params(
+                    "UPDATE History SET Host = ?, URL = ?, ThumbnailURL = ?, DeletionURL = ?, ShortenedURL = ? WHERE Id = ?",
+                    up.view_of(),
+                )?
+                updated
+            }
+            .None => {
+                let inserted = clone_item(item)
+                let v = item_values(inserted)
+                let _ = h.db.exec_params(
+                    "INSERT INTO History (FileName, FilePath, DateTime, Type, Host, URL, ThumbnailURL, DeletionURL, ShortenedURL, Tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    v.view_of(),
+                )?
+                inserted.id = h.db.last_insert_rowid()
+                inserted
+            }
+        }
+        let _ = h.db.exec("COMMIT")?
+        saved
+    }
+    match ran {
+        .Ok(saved) => saved
+        .Err(e) => {
+            let _ = try h.db.exec("ROLLBACK")
+            fail map_err(e)
+        }
+    }
 }
 
 pub fn toggle_favorite(mut h: HistoryDb, id: i64) -> Option<bool> needs { std.sys.Fs } fails { Error } {

@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_history_datetime_id ON History (DateTime DESC, Id
 
 ## Settings persistence
 
-History stores its settings atomically in its own JSON file, `HistorySettings.json`, located beside `History.db` in the ShareX folder (`$HOME/Documents/ShareX/HistorySettings.json` by default). It never writes into `ApplicationConfig.json`.
+History stores its settings atomically in its own JSON file, `HistorySettings.json`, located beside `History.db` in the ShareX folder (`%USERPROFILE%/Documents/ShareX/HistorySettings.json` on Windows, `$XDG_DOCUMENTS_DIR/ShareX/HistorySettings.json` or `$HOME/Documents/ShareX/HistorySettings.json` on Unix by default). It never writes into `ApplicationConfig.json`.
 
 - Top-level keys: `HistorySettings`, `ImageHistorySettings`, `TaskViewMode` (`ListView` by default, or `ThumbnailView`), plus any unknown keys preserved verbatim.
 - `HistorySettings` uses Canary's exact PascalCase keys: `RememberWindowState`, `WindowState` (`Location`, `Size`, `IsMaximized`), `SplitterDistance`, `RememberSearchText`, `SearchText`, `Favorites`, `HistoryListWidth`, `PreviewBelowList`, `HistoryListHeight`, `Columns` (array of `{ Name, Visible, Width }`), and preserves unknown keys verbatim (including inside `WindowState` and `Columns`).
@@ -132,7 +132,7 @@ History stores its settings atomically in its own JSON file, `HistorySettings.js
 
 | Argument | Meaning |
 |---|---|
-| `--db PATH` | Path to `History.db` (default: `$HOME/Documents/ShareX/History.db`) |
+| `--db PATH` | Path to `History.db` (default: `%USERPROFILE%/Documents/ShareX/History.db` on Windows; `$XDG_DOCUMENTS_DIR/ShareX/History.db` or `$HOME/Documents/ShareX/History.db` on Unix) |
 | `--tab NAME` | Initial window tab: `history` (default) or `stats`. `images` still works for old shortcuts: it opens History as Grid + preview with the Images filter |
 | `--view NAME` | Initial History view: `list`, `grid`, or `grid-preview` (default: last used) |
 | `--theme MODE` | Initial window theme: `dark` (default) or `light` |
@@ -185,7 +185,7 @@ History stores its settings atomically in its own JSON file, `HistorySettings.js
 ```
 
 - `Contract` is required and must be `1`. Unknown fields are rejected.
-- `Db` is optional (defaults to `$HOME/Documents/ShareX/History.db`).
+- `Db` is optional (defaults to the ShareX personal folder `History.db`).
 - `Action` is required:
   - `list` / `search`: returns `{ Total, Items }` with optional `Search`, `Media`, `FavoritesOnly`, `UploadedOnly`, `Type`, `Host`, `Url`, `FromDate`, `ToDate`, `HideMissingFiles`, `Limit`, `Offset`.
   - `get`: returns `{ Item }` (or `null`) for `Id`.

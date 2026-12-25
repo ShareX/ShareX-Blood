@@ -10,11 +10,12 @@ pub fn open_window(q: uploader.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.
     let s = State { config, personal, damaged: !warning.is_empty(), file: q.file.clone(), start: q.start }
     s.sync_fields_from_config()
     if !warning.is_empty() { s.wrong(warning) }
+    let history_db = uploader.cli.history_db_path(q.personal)
     let asks = std.sync.Channel.unbounded<Ask>()
     let news = std.sync.Channel.unbounded<News>()
     let code = 0u8
     scope {
-        let worker = fork { run_worker(asks, news) }
+        let worker = fork { run_worker(asks, news, history_db) }
         code = run_loop(mut s, asks, news)
         asks.close()
         let _ = worker.join_ok()
@@ -24,7 +25,7 @@ pub fn open_window(q: uploader.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.
     code
 }
 
-priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, history_db: str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         loop {
             let ask = asks.recv() catch { std.sync.ChannelClosed {} => break }
@@ -36,18 +37,17 @@ priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) ne
                 let _ = news.try_send(.Deleted { id: ask.id, key: ask.delete_key, error: err })
                 continue
             }
-            let res = if ask.is_text {
+            let (fname, res) = if ask.is_text {
                 let bytes = std.bytes.of_str(ask.text)
-                uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), "paste.txt")
+                ("paste.txt", uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), "paste.txt"))
             } else {
+                let name = upload.local_file_name(ask.file)
                 match (try std.sys.Fs.read(ask.file)) {
-                    .Ok(bytes) => {
-                        let fname = upload.local_file_name(ask.file)
-                        uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), fname)
-                    }
-                    .Err(_) => upload.UploadResult { errors: ["Could not read file: ${ask.file}"] }
+                    .Ok(bytes) => (name, uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), name))
+                    .Err(_) => (name, upload.UploadResult { errors: ["Could not read file: ${ask.file}"] })
                 }
             }
+            uploader.cli.record_upload_history_to(history_db, if ask.is_text { "" } else { ask.file }, fname, ask.is_text, ask.dest, res)
             let _ = news.try_send(.Uploaded { id: ask.id, dest: ask.dest, result: res })
         }
     }
