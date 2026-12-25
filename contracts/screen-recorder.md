@@ -76,7 +76,7 @@ How:
 | `Open` | `Tab` (`Record` or `Options`) |
 | `Stop`, `Pause`, `Restart`, `Abort` | |
 
-`Record` answers `{"Contract":1,"Ok":true,"Action":"Record","Output":…,"Frames":…,"Bytes":…,"Duration":…,"Warning":…}`. `Warning` says why a recording ended early while its file is good.
+`Record` answers `{"Contract":1,"Ok":true,"Action":"Record","Output":…,"Frames":…,"Bytes":…,"Duration":…,"Warning":…}`. `Warning` says why a recording ended early while its file is good. `Duration` is the length of the film: when FFmpeg reads the screen itself, it comes from FFmpeg's own report, so the moment it needs to start does not count.
 
 An error is `{"Contract":1,"Ok":false,"Error":{"Code":…,"Message":…}}` with one of `bad-request`, `unsupported-contract`, `busy`, `not-running`, `no-target`, `pick-failed`, `cancelled`, `missing-tool`, `capture-failed`, `ffmpeg-failed`, `io-error`, `open-failed`.
 
@@ -114,4 +114,4 @@ Clicks are not in the track: Hyprland does not tell a program about buttons that
 
 ## Checked
 
-Live on Hyprland, one 3840 x 2160 display: 30 pictures a second at full size (117 of 120 pictures different in 4 s), areas, last area, active window, H.264, H.265, VP9, Xvid, GIF, WebP, APNG, two passes, own command, sound with and without picture, pause, restart, stop and abort. Not tested live: Windows, macOS, X11, hardware codecs, several displays.
+Live on Hyprland, one 3840 x 2160 display: 30 pictures a second at full size (117 of 120 pictures different in 4 s), areas, last area, active window, H.264, H.265, VP9, Xvid, GIF, WebP, APNG, two passes, own command, sound with and without picture, pause, restart, stop and abort. Live on Windows 11 (the x64 program on an ARM64 laptop, one 1920 x 1080 display): an area as H.264 and as GIF, from the command line and through the window with a picked area, a clip paused halfway and continued. Not tested live: macOS, X11 desktops, hardware codecs, several displays.

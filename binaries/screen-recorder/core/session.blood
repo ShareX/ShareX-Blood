@@ -222,13 +222,18 @@ priv fn run_ffmpeg(bin: str, args: Vec<str>, c: Control) -> Result<(), (str, str
 }
 
 /// Starts FFmpeg quietly, so whatever it writes is the reason of a failure.
-priv fn start(bin: str, args: Vec<str>) -> Result<std.sys.IoChild, (str, str)> needs { std.sys.Process } {
+/// With `reports` it also says on its output how much film there is, for `film_ns`.
+priv fn start(bin: str, args: Vec<str>, reports: bool) -> Result<std.sys.IoChild, (str, str)> needs { std.sys.Process } {
     let cmd = std.sys.command(bin)
     let all: Vec<str> = ["-hide_banner", "-loglevel", "error", "-nostats"]
+    if reports {
+        all.push("-progress")
+        all.push("pipe:1")
+    }
     for a in args { all.push(a.clone()) }
     cmd.args = move all
     // Its own group: Ctrl+C must reach this program only, which then ends the file properly.
-    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: if reports { .Capture } else { .Null }, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
         .Ok(child) => .Ok(move child)
         .Err(std.sys.IoError { kind: .NotFound, .. }) => .Err(("missing-tool", "FFmpeg was not found ($bin)"))
         .Err(e) => .Err(("ffmpeg-failed", "Could not start FFmpeg: ${e.kind}"))
@@ -242,12 +247,41 @@ priv fn listen(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, ns: u64) {
     if said.len() < ERROR_MAX { said.push_bytes(chunk.view_of()) }
 }
 
+/// Takes the reports FFmpeg wrote so far and keeps the newest length of the film in `film`.
+priv fn listen_film(mut child: std.sys.IoChild, mut rest: str, mut film: Option<u64>) {
+    let chunk = std.bytes.Bytes.new()
+    let _ = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, 1_000_000u64)
+    if chunk.is_empty() { return }
+    rest = "$rest${std.text.from_utf8_lossy(chunk.view_of())}"
+    if film_ns(rest) is .Some(ns) { film = .Some(ns) }
+    // Only a line that is not whole yet is still needed.
+    let last = ""
+    for line in rest.split("\n") { last = line.clone() }
+    rest = last
+}
+
+/// The length of the film in the newest whole `out_time_us=` line of FFmpeg's reports.
+pub fn film_ns(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let before: Option<str> = .None
+    for line in text.split("\n") {
+        // The line before this one ended with a line break, so it is whole.
+        if before is .Some(b) && b.trim().starts_with("out_time_us=") {
+            let us: Option<u64> = try std.num.parse_u64(b.trim().strip_prefix("out_time_us=") ?? "")
+            if us is .Some(us) { found = .Some(us * 1_000u64) }
+        }
+        before = .Some(line.clone())
+    }
+    found
+}
+
 /// Waits until FFmpeg has ended; empty when it says that all went well.
-priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, c: Control) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, c: Control, mut rest: str, mut film: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } {
     let until = std.sys.Clock.now() + FINISH_NS
     let exit: Option<std.sys.Exit> = .None
     while !on(c.abort) && std.sys.Clock.now() < until {
         listen(mut child, mut said, 1_000_000u64)
+        listen_film(mut child, mut rest, mut film)
         match (try std.sys.IoChild.wait_within(mut child, NAP_NS)) {
             .Ok(.Some(e)) => {
                 exit = .Some(e)
@@ -258,6 +292,7 @@ priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, c: Contro
         }
     }
     listen(mut child, mut said, 1_000_000u64)
+    listen_film(mut child, mut rest, mut film)
     std.sys.IoChild.abort(move child)
     if exit is .Some(.Code { code: 0u8 }) { return "" }
     last_line(std.text.from_utf8_lossy(said.view_of()))
@@ -276,17 +311,22 @@ priv fn grab_part(bin: str, o: RecorderOptions, pixels: PixelRect, file: str, lo
         .Ok(a) => a
         .Err(e) => return Part { end: .Lost { code: "bad-request", why: e }, frames: 0u64, ns: 0u64 }
     }
-    let child = match move start(bin, args) {
+    let child = match move start(bin, args, true) {
         .Ok(ch) => move ch
         .Err((code, why)) => return Part { end: .Lost { code, why }, frames: 0u64, ns: 0u64 }
     }
     let said = std.bytes.Bytes.new()
+    let rest = ""
+    let film: Option<u64> = .None
+    let most = if o.duration_s > 0.0 { (o.duration_s * SECOND_NS.to_f64()).to_u64() } else { 0u64 }
     let began = std.sys.Clock.now()
     let stopped = false
     loop {
         listen(mut child, mut said, 1_000_000u64)
+        listen_film(mut child, mut rest, mut film)
         if !((try std.sys.IoChild.wait_within(mut child, NAP_NS)) is .Ok(.None)) { break }
         let ns = std.sys.Clock.now() - began
+        if most > 0u64 { ns = std.num.min<u64>(ns, most) }
         show(c, before_ns + ns, frames_before + (if has_video(o) { frames_in(ns, o.fps) } else { 0u64 }))
         if told(c) {
             stopped = true
@@ -302,7 +342,9 @@ priv fn grab_part(bin: str, o: RecorderOptions, pixels: PixelRect, file: str, lo
         let _ = try std.sys.IoChild.write_all(mut child, b"q")
         std.sys.IoChild.close_stdin(mut child)
     }
-    let why = finish(move child, mut said, c)
+    let why = finish(move child, mut said, c, mut rest, mut film)
+    // FFmpeg needs a moment before its first picture, so its own count is the length, not our clock.
+    if film is .Some(f) { ns = f } else if most > 0u64 { ns = std.num.min<u64>(ns, most) }
     let frames = if has_video(o) { frames_in(ns, o.fps) } else { 0u64 }
     let end: End = if stopped { .Told } else if why.is_empty() { .Finished } else { .Lost { code: "ffmpeg-failed", why } }
     Part { end, frames, ns }
@@ -330,7 +372,7 @@ priv fn feed_part(bin: str, o: RecorderOptions, area: Area, file: str, lossless:
         .Ok(a) => a
         .Err(e) => return Part { end: .Lost { code: "bad-request", why: e }, frames: 0u64, ns: 0u64 }
     }
-    let child = match move start(bin, args) {
+    let child = match move start(bin, args, false) {
         .Ok(ch) => move ch
         .Err((code, why)) => return Part { end: .Lost { code, why }, frames: 0u64, ns: 0u64 }
     }
@@ -398,7 +440,9 @@ priv fn feed_part(bin: str, o: RecorderOptions, area: Area, file: str, lossless:
         return Part { end: .Told, frames: 0u64, ns: 0u64 }
     }
     std.sys.IoChild.close_stdin(mut child)
-    let why = finish(move child, mut said, c)
+    let rest = ""
+    let film: Option<u64> = .None
+    let why = finish(move child, mut said, c, mut rest, mut film)
     // FFmpeg took no more pictures: its own answer says whether it was done or broke.
     if closed { end = if why.is_empty() { .Finished } else { .Lost { code: "ffmpeg-failed", why } } }
     else if !why.is_empty() && !(end is .Lost { .. }) { end = .Lost { code: "ffmpeg-failed", why } }
