@@ -48,8 +48,8 @@ Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job requ
 
 ## Intentional differences from Canary
 
-- Decoding and lossy/FLAC encoding shell out to `ffmpeg` through `pkg/ffmpeg` with `-protocol_whitelist file,pipe` rather than linking libav in-process; WAV 16/24/float writing is native pure Blood.
-- Playback and recording use system audio tools (`ffplay`/`pw-play`/`aplay` and `ffmpeg`) on Linux so the binary requires no extra C audio library; headless CLI and `--job` runs never require an audio device.
+- Decoding and lossy/FLAC encoding shell out to `ffmpeg` through `pkg/ffmpeg` with `-protocol_whitelist file,pipe` rather than linking libav in-process; a missing FFmpeg is set up first (`contracts/ffmpeg.md`); WAV 16/24/float writing is native pure Blood.
+- Playback and recording use system audio tools (`ffplay`/`pw-play`/`aplay` and `ffmpeg`) on Linux so the binary requires no extra C audio library; `ffplay` is the one beside the FFmpeg in use; headless CLI and `--job` runs never require an audio device.
 - Speed and pitch use a built-in overlap-add time stretch and a windowed-sinc resampler instead of Rubber Band. Large changes on dense music can sound rougher than Canary with Rubber Band.
 - Noise reduction lowers sound below a measured quiet floor over time. Canary removes noise per frequency band, so steady hiss under speech is reduced less here.
 - Clips move, trim and join with buttons at the playhead; they cannot be dragged on the timeline yet.

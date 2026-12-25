@@ -1,5 +1,5 @@
-/// Private Unix socket registry for multi-process pins (`--close-all`) and parent readiness.
-/// Each pin listens on `pin-<pid>-<nonce>.sock` inside a mode-0700 directory owned by this user.
+/// Private IPC registry for multi-process pins (`--close-all`) and parent readiness.
+/// Uses mode-0700 Unix sockets on POSIX and file mailboxes (`pkg/instance`) on Windows.
 namespace pin_to_screen.core
 
 priv const DIR_MODE: u32 = 0o700u32
@@ -10,20 +10,22 @@ priv const IO_TIMEOUT_NS: u64 = 500_000_000u64
 /// A pin busy with a large picture answers late, not never.
 priv const CLOSE_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const READY_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const MAILBOX_WAIT_MS: u64 = 200u64
 priv const FILE_TYPE_MASK: u16 = 0o170000u16
 priv const TYPE_DIR: u16 = 0o040000u16
 priv const OTHER_BITS: u16 = 0o077u16
 
 pub struct PinListener {
-    pub socket: std.os.Fd,
+    socket: Option<std.os.Fd>,
+    mailbox: Option<instance.Mailbox>,
     pub path: str,
 }
 
-/// Private runtime directory for pin control and readiness sockets.
+/// Private runtime directory for pin control and readiness IPC.
 /// Falls back when the candidate path would exceed the POSIX `sun_path` limit (108 bytes).
 pub fn runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
     if std.os.windows() {
-        return .Err("multi-process pin IPC is not yet supported on Windows")
+        return instance.mailbox_dir("pin")
     }
     let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
     let max_dir = 70u64
@@ -40,6 +42,14 @@ pub fn runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
 
 pub fn ensure_runtime_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let dir = runtime_dir()?
+    if std.os.windows() {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            return .Ok(dir)
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot create runtime dir: $kind")
+        }
+    }
     let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
     try {
         std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
@@ -72,10 +82,21 @@ pub fn ensure_runtime_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env,
 pub fn unique_socket_path(dir: str, prefix: str) -> str needs { std.sys.Clock, std.sys.Process } {
     let pid = std.sys.Process.pid()
     let now = std.sys.Clock.now()
-    std.path.join(dir, "$prefix-$pid-$now.sock")
+    host_path.join(dir, "$prefix-$pid-$now.sock")
 }
 
-pub fn listen_at(path: str) -> Result<PinListener, str> needs { std.sys.Fs, std.os.Libc } {
+pub fn listen_at(path: str) -> Result<PinListener, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if std.os.windows() {
+        let dir = host_path.parent(path) ?? ""
+        let name = host_path.file_name(path) ?? ""
+        let kind = name[0u64..(name.find("-") ?? name.len())].clone()
+        let mailbox = match move instance.mailbox_open(dir, kind) {
+            .Ok(m) => move m
+            .Err(why) => return .Err(why)
+        }
+        let addr = mailbox.address()
+        return .Ok(PinListener { socket: .None, mailbox: .Some(mailbox), path: addr })
+    }
     if std.sys.Fs.exists(path) ?? false {
         let _ = try std.sys.Fs.remove(path)
     }
@@ -87,24 +108,41 @@ pub fn listen_at(path: str) -> Result<PinListener, str> needs { std.sys.Fs, std.
             let _ = try std.sys.Fs.remove(path)
             return .Err(e.message())
         }
-        .Ok(PinListener { socket, path: path.clone() })
+        .Ok(PinListener { socket: .Some(socket), mailbox: .None, path: path.clone() })
     } catch {
         std.os.Errno { code } => .Err((std.os.Errno { code }).message())
     }
 }
 
-pub fn PinListener.fd(l: PinListener) -> i32 { l.socket.borrow().raw_fd() }
+pub fn PinListener.fd(l: PinListener) -> i32 {
+    match l.socket {
+        .Some(s) => s.borrow().raw_fd()
+        .None => -1i32
+    }
+}
+
+/// Bounds event-loop waits when using a Windows file mailbox (no fd wake).
+pub fn PinListener.longest_wait_ms(l: PinListener, wanted: u64) -> u64 {
+    if l.mailbox is .None { wanted } else { std.num.min<u64>(wanted, MAILBOX_WAIT_MS) }
+}
 
 pub fn PinListener.close(move l: PinListener) needs { std.sys.Fs, std.os.Libc } {
-    let PinListener { socket, path } = l
-    let _ = try std.sys.Fs.remove(path)
-    std.os.close_quiet(move socket)
+    let PinListener { socket, mailbox, path } = l
+    if move socket is .Some(s) {
+        let _ = try std.sys.Fs.remove(path)
+        std.os.close_quiet(move s)
+    }
+    if move mailbox is .Some(m) { m.close() }
 }
 
 /// Accepts one connection from the same user, reads one command line, answers, and returns the command.
-pub fn PinListener.serve_command(l: PinListener) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+pub fn PinListener.serve_command(l: PinListener) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if l.mailbox is .Some(m) {
+        return m.take()
+    }
+    let .Some(sock) = l.socket else { return .None }
     let mine = std.os.current_euid() ?? return .None
-    let conn = try { std.os.unix_accept(l.socket)? } catch {
+    let conn = try { std.os.unix_accept(sock)? } catch {
         std.os.Errno { .. } => return .None
     }
     // Without this a client that sends nothing would stop the pin for good: the read must end.
@@ -136,14 +174,27 @@ pub fn PinListener.serve_command(l: PinListener) -> Option<str> needs { std.sys.
     if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
 }
 
-/// Waits for one readiness line (`OK ...` or `ERR ...`) from the pin `worker` on a listener socket.
+/// Waits for one readiness line (`OK ...` or `ERR ...`) from the pin `worker` on a listener.
 /// Fails at once with `(error code, message)` when the worker ends without sending one.
-pub fn accept_ready_line(l: PinListener, mut worker: std.sys.IoChild) -> Result<str, (str, str)> needs { std.sys.Clock, std.os.Libc } {
-    let mine = std.os.current_euid() ?? return .Err(("io-error", "cannot determine user id"))
+pub fn accept_ready_line(l: PinListener, mut worker: std.sys.IoChild) -> Result<str, (str, str)> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let deadline = std.sys.Clock.now() + READY_TIMEOUT_NS
+    if l.mailbox is .Some(m) {
+        let ended = false
+        while std.sys.Clock.now() < deadline {
+            if m.take() is .Some(line) {
+                return .Ok(line.trim().clone())
+            }
+            if ended { return .Err(("spawn-failed", "the pin stopped before its window opened")) }
+            ended = (try worker.try_wait()) is .Ok(.Some(_))
+            if !ended { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 }) }
+        }
+        return .Err(("timeout", "timed out waiting for pin window to appear"))
+    }
+    let .Some(sock) = l.socket else { return .Err(("io-error", "pin listener is closed")) }
+    let mine = std.os.current_euid() ?? return .Err(("io-error", "cannot determine user id"))
     let ended = false
     while std.sys.Clock.now() < deadline {
-        let conn = try { std.os.unix_accept(l.socket)? } catch {
+        let conn = try { std.os.unix_accept(sock)? } catch {
             std.os.Errno { code } if code == std.os.EAGAIN => {
                 if ended { return .Err(("spawn-failed", "the pin stopped before its window opened")) }
                 // It may have sent its line just before it ended, so look at the socket once more.
@@ -182,7 +233,10 @@ pub fn accept_ready_line(l: PinListener, mut worker: std.sys.IoChild) -> Result<
 }
 
 /// Connects to `sock_path`, sends `line` + `\n`, and returns the reply line.
-pub fn send_line(sock_path: str, line: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Clock, std.os.Libc } {
+pub fn send_line(sock_path: str, line: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if std.os.windows() {
+        return if instance.mailbox_send(sock_path, line, timeout_ns) { .Ok("OK") } else { .Err("no reply from mailbox") }
+    }
     let fd = try { std.os.unix_connect_nonblocking(sock_path)? } catch {
         std.os.Errno { code } => return .Err((std.os.Errno { code }).message())
     }
@@ -220,6 +274,9 @@ pub fn close_all_pins() -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.E
     let dir = runtime_dir()?
     if !(std.sys.Fs.exists(dir) ?? false) {
         return .Ok((0u64, 0u64))
+    }
+    if std.os.windows() {
+        return .Ok((instance.mailbox_tell(dir, "pin", "CLOSE", CLOSE_TIMEOUT_NS), 0u64))
     }
     let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
     let st = try { std.os.lstat(dir)? } catch {

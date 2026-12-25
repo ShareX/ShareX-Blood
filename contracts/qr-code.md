@@ -5,6 +5,9 @@
 | Started with | What it does |
 |---|---|
 | No arguments | Opens its standalone Blood Sheet window |
+| `--scan-screen` | Opens the window and immediately scans the full screen |
+| `--scan-region` | Opens the window and picks a screen region to scan |
+| `--scan-file FILE` | Opens the window and immediately scans image `FILE` |
 | `--job` | Reads one JSON request on stdin, writes one JSON response on stdout |
 | `--version` | Prints `qr-code 0.1.0 contract 1` |
 | `generate ...` | Generates a QR code from text and writes PNG/JPEG/BMP/SVG (to `--output FILE` or stdout) |
@@ -32,7 +35,7 @@ Reference: `ShareX/ShareX-Canary` (`develop` commit `57405976191d4c0016de985d4dc
 | Window `Scan screen` | Full desktop capture | Done (`ui.read_screen`, Blood fork patch 10; says so when the desktop cannot be captured) |
 | Window `Scan region...` | Interactive region capture | Done (frozen picture over each display; drag to pick, Escape cancels) |
 | Window `Copy image` | Copy rendered QR image to clipboard | Done (PNG, Blood fork patches 5 and 11) |
-| Window `Upload` | Upload rendered QR image | Missing (disabled with plain reason; `uploader` not built yet) |
+| Window `Upload` | Upload rendered QR image | Done (saves PNG to temp file and launches `uploader FILE --start` detached) |
 | Window `Copy text` / `Paste text` | Copy or paste UTF-8 text via `pkg/ui` clipboard | New convenience on top of Canary |
 | Window `Dark` / `Light` theme | Blood Sheet Obsidian / Parchment palettes | New (matches `docs/theme.md`) |
 

@@ -111,6 +111,9 @@ pub struct State {
     pub theme: blood_sheet.ThemeMode = .Dark
     pub inspector: Inspector = .Clip
     pub ffmpeg_path: str = "ffmpeg"
+    pub ffmpeg_state: ffmpeg.Readiness = .Ready
+    /// The file that waits for FFmpeg to be set up.
+    pub late_file: str = ""
     pub project: audio_editor.core.Project = audio_editor.core.Project {}
     pub sources: Vec<audio_editor.core.SourceAudio> = []
     pub rendered: audio_editor.core.AudioBuf = audio_editor.core.AudioBuf {}
@@ -170,10 +173,12 @@ pub fn open_window(req: audio_editor.cli.WindowRequest) -> u8 needs { std.sys.En
         status: if !warn.is_empty() { warn.clone() } else { "Ready." }
         error: !warn.is_empty()
     }
+    let setup = ffmpeg.SetupChild.start_if_missing(mut s.ffmpeg_state)
     if !req.file.is_empty() {
         load_into_state(mut s, req.file)
         s.undo_stack.clear()
     }
+    if setup.running() { s.status = ffmpeg.SETUP_STARTS.clone(); s.error = false }
 
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -186,6 +191,7 @@ pub fn open_window(req: audio_editor.cli.WindowRequest) -> u8 needs { std.sys.En
         if !clean { r.abort_turn() }
         close_opt_child(move play_child)
         close_opt_child(move rec_child)
+        setup.stop()
     }
 
     while !r.should_exit() {
@@ -203,6 +209,18 @@ pub fn open_window(req: audio_editor.cli.WindowRequest) -> u8 needs { std.sys.En
                 }
             }
             .None => {}
+        }
+
+        let news = setup.step(mut s.ffmpeg_state)
+        if news != .Quiet {
+            s.status = news.text()
+            s.error = news is .Failed { .. }
+            if news is .Ready { path } {
+                s.ffmpeg_path = path.clone()
+                let late = std.mem.replace(mut s.late_file, "")
+                if !late.is_empty() { load_into_state(mut s, late) }
+            }
+            r.invalidate(.Main)
         }
 
         r.sh.clear()
@@ -230,7 +248,7 @@ pub fn open_window(req: audio_editor.cli.WindowRequest) -> u8 needs { std.sys.En
                 r.invalidate(.Main)
             }
         }
-        r.set_idle_wait_ms(if s.playing || s.recording { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.playing || s.recording || setup.running() { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -383,7 +401,20 @@ priv fn put_effects(mut s: State, move list: Vec<audio_editor.core.Effect>) {
     recompute_mix(mut s)
 }
 
+/// Whether FFmpeg can be used now. If not, the status line says why.
+priv fn has_ffmpeg(mut s: State) -> bool {
+    let .Some(why) = s.ffmpeg_state.refusal() else { return true }
+    s.status = why
+    s.error = false
+    false
+}
+
 priv fn load_into_state(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !has_ffmpeg(mut s) {
+        s.late_file = path.clone()
+        s.status = "${host_path.file_name(path) ?? path} opens as soon as FFmpeg is ready."
+        return
+    }
     if path.ends_with(".sxae") {
         match move audio_editor.core.load_project_file(path) {
             .Ok(p) => {
@@ -547,7 +578,7 @@ priv fn handle_msg(
             let wav = audio_editor.core.encode_wav(s.rendered, .Bits16, false)
             match (try std.sys.Fs.write(tmp, wav)) {
                 .Ok(()) => {
-                    let cmd = std.sys.command("ffplay")
+                    let cmd = std.sys.command(ffmpeg.find_ffplay(s.ffmpeg_path))
                     cmd.args = ["-nodisp", "-autoexit", "-loglevel", "quiet", ffmpeg.safe_path_arg(tmp)]
                     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
                     match move (try std.sys.spawn_io(cmd, opts)) {
@@ -573,6 +604,7 @@ priv fn handle_msg(
                 if !rec_file.is_empty() { load_into_state(mut s, rec_file) }
                 return
             }
+            if !has_ffmpeg(mut s) { return }
             let dir = audio_editor.core.settings_dir()
             match (try std.sys.Fs.make_dir_all(dir)) { .Ok(_) | .Err(_) => {} }
             let out_f = host_path.join(dir, "recording.wav")
@@ -1020,6 +1052,7 @@ priv fn handle_msg(
         .ToggleMono => { s.export.mono = !s.export.mono; persist_prefs(s) }
         .ToggleExportSelection => { s.export_selection = !s.export_selection }
         .StartExport => {
+            if !has_ffmpeg(mut s) { return }
             let ext = s.export.format.extension()
             let ask = ui.desktop.SaveFileOptions {
                 title: .Some("Export audio")

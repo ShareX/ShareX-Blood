@@ -45,6 +45,19 @@ pub struct Start {
     pub background: bool
 }
 
+/// One background `uploader --job` run together with the file and after-upload rules that started it.
+priv struct InFlightUpload {
+    child: std.sys.IoChild
+    file: str
+    policy: sharex.core.AfterUpload
+}
+
+/// One running `screen-recorder --job` together with the hotkey entry that started it.
+priv struct InFlightRecording {
+    child: std.sys.IoChild
+    entry: Option<sharex.core.Entry>
+}
+
 pub struct Runtime {
     pub state: State
     pub folder: str
@@ -72,13 +85,16 @@ pub struct Runtime {
     /// The capture that runs now, plus the hotkey entry that started it (for per-hotkey overrides).
     pub capture: Vec<std.sys.IoChild> = []
     pub active_capture_entry: Option<sharex.core.Entry> = .None
-    /// Background `uploader --job` runs started by After-Capture Upload, plus active After-Upload policy.
-    pub uploads: Vec<std.sys.IoChild> = []
-    pub active_upload_policy: sharex.core.AfterUpload = sharex.core.AfterUpload {}
+    /// Background `uploader --job` runs started by After-Capture Upload.
+    priv uploads: Vec<InFlightUpload> = []
     /// Recordings that run now; each tells where its file is when it ends.
-    pub recordings: Vec<std.sys.IoChild> = []
+    priv recordings: Vec<InFlightRecording> = []
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
+    /// The setup of FFmpeg, when this computer has none.
+    pub ffmpeg_setup: ffmpeg.SetupChild
+    /// The setup really downloads something, so its end is worth a message.
+    pub ffmpeg_loads: bool = false
     /// Window-bound hotkeys (Windows RegisterHotKey or Linux X11 xcb_grab_key) need re-registration.
     pub keys_dirty: bool = false
     pub keys_wanted: bool = false
@@ -95,9 +111,35 @@ pub fn run(move start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     log_msg(mut rt, "INFO", "ShareX Blood ${sharex.VERSION} started (blood=${sharex.core.BLOOD_VERSION}, folder=${rt.folder})")
     if rt.state.show_tray { open_tray(mut rt) }
     seed_watch_folders(mut rt)
+    start_ffmpeg_setup(mut rt)
     let code = event_loop(mut rt)
     close_runtime(move rt)
     code
+}
+
+/// Recording, conversion and the editors need FFmpeg. When this computer has none, a tool that knows
+/// how to download it does so in the background.
+priv fn start_ffmpeg_setup(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ffmpeg.installed() is .Some(_) { return }
+    let .Some(tool) = sharex.host.find_tool("screen-recorder", rt.state.tools_folder.value) else { return }
+    std.mem.replace(mut rt.ffmpeg_setup, ffmpeg.SetupChild.start(tool)).stop()
+}
+
+priv fn poll_ffmpeg_setup(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+    let news = rt.ffmpeg_setup.poll()
+    match news {
+        .Quiet => {},
+        .Percent { .. } => {
+            if !rt.ffmpeg_loads {
+                rt.ffmpeg_loads = true
+                show_toast(mut rt, ToastSpec { title: "Setting up FFmpeg", body: "Recording and video tools need it. It is downloaded only once." })
+            }
+            rt.state.status = news.text()
+        },
+        // The tool can also find a copy beside itself. Then there is nothing to tell.
+        .Ready { .. } => if rt.ffmpeg_loads { show_toast(mut rt, ToastSpec { title: "FFmpeg is ready", body: "Recording and video tools can be used now." }) },
+        .Failed { message } => show_toast(mut rt, ToastSpec { title: "FFmpeg is missing", body: message.clone(), is_error: true }),
+    }
 }
 
 priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
@@ -179,6 +221,7 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
         }
     }
     let rt: Runtime = Runtime {
+        ffmpeg_setup: ffmpeg.SetupChild.none()
         state, folder, channel, listener, hypr, events, visible: !background,
         options_raw: options.raw.clone(), options_problem: options.problem.clone(),
     }
@@ -373,7 +416,7 @@ priv fn poll_watch_folders(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.
                 log_msg(mut rt, "INFO", "Watch folder triggered: $final_path")
                 let ac = global_after_capture(rt.state)
                 let au = global_after_upload(rt.state)
-                run_after_capture_file(mut rt, final_path, shown, ac, au)
+                run_after_capture_file(mut rt, final_path, shown, ac, au, true)
                 changed = true
             }
         }
@@ -562,13 +605,20 @@ priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.s
     log_msg(mut rt, "INFO", "ShareX Blood shutting down")
     close_tray(mut rt)
     unbind_all(mut rt)
-    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, active_upload_policy: _, recordings, children, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
+    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, recordings, children, ffmpeg_setup, ffmpeg_loads: _, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
-    detach_all(move uploads)
-    detach_all(move recordings)
+    for u in move uploads {
+        let InFlightUpload { child, file: _, policy: _ } = move u
+        sharex.host.let_go(move child)
+    }
+    for rec in move recordings {
+        let InFlightRecording { child, entry: _ } = move rec
+        sharex.host.let_go(move child)
+    }
     detach_all(move children)
+    ffmpeg_setup.stop()
 }
 
 priv fn close_events(move events: Option<std.os.Fd>) needs { std.os.Libc } {
@@ -714,7 +764,7 @@ priv fn run_job(mut rt: Runtime, job: str, entry: Option<sharex.core.Entry>) nee
                 .Err(message) => show_toast(mut rt, ToastSpec { title: name.clone(), body: message, is_error: true }),
             }
         },
-        .Tool { program, arg } if program == "screen-recorder" && arg.starts_with("record ") => start_recording(mut rt, name, arg),
+        .Tool { program, arg } if program == "screen-recorder" && arg.starts_with("record ") => start_recording(mut rt, name, arg, entry),
         .Tool { program, arg } => launch_tool_with(mut rt, name, program, sharex.core.tool_args(arg)),
         .OpenMainWindow => {
             rt.visible = true
@@ -755,6 +805,7 @@ priv fn run_job(mut rt: Runtime, job: str, entry: Option<sharex.core.Entry>) nee
 }
 
 priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
+    poll_ffmpeg_setup(mut rt)
     let old: Vec<std.sys.IoChild> = std.mem.replace(mut rt.children, [])
     for child in move old {
         if !ended(mut child) { rt.children.push(move child) } else { sharex.host.let_go(move child) }
@@ -766,21 +817,27 @@ priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, 
             std.NotFound { .. } => rt.state.status = "No capture is running.",
         }
     }
-    let filming: Vec<std.sys.IoChild> = std.mem.replace(mut rt.recordings, [])
-    for child in move filming {
-        if ended(mut child) { finish_recording(mut rt, move child) } else { rt.recordings.push(move child) }
-    }
-    let pending: Vec<std.sys.IoChild> = std.mem.replace(mut rt.uploads, [])
-    for child in move pending {
+    let filming: Vec<InFlightRecording> = std.mem.replace(mut rt.recordings, [])
+    for rec in move filming {
+        let InFlightRecording { child, entry } = move rec
         if ended(mut child) {
-            finish_upload(mut rt, move child, win_handle)
+            finish_recording(mut rt, move child, entry, win_handle)
         } else {
-            rt.uploads.push(move child)
+            rt.recordings.push(InFlightRecording { child: move child, entry: entry.clone() })
+        }
+    }
+    let pending: Vec<InFlightUpload> = std.mem.replace(mut rt.uploads, [])
+    for u in move pending {
+        let InFlightUpload { child, file, policy } = move u
+        if ended(mut child) {
+            finish_upload(mut rt, move child, file, policy, win_handle)
+        } else {
+            rt.uploads.push(InFlightUpload { child: move child, file, policy })
         }
     }
 }
 
-priv fn start_recording(mut rt: Runtime, label: str, arg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+priv fn start_recording(mut rt: Runtime, label: str, arg: str, entry: Option<sharex.core.Entry>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
     let folder: str = rt.state.tools_folder.value.clone()
     let .Some(path) = sharex.host.find_tool("screen-recorder", folder) else {
         show_toast(mut rt, ToastSpec { title: label.clone(), body: "screen-recorder was not found", is_error: true })
@@ -788,22 +845,36 @@ priv fn start_recording(mut rt: Runtime, label: str, arg: str) needs { std.sys.F
     }
     match move sharex.host.start_recording(path, arg) {
         .Ok(child) => {
-            rt.recordings.push(move child)
+            rt.recordings.push(InFlightRecording { child: move child, entry: entry.clone() })
             rt.state.status = "Started $label."
         },
         .Err(message) => show_toast(mut rt, ToastSpec { title: label.clone(), body: message, is_error: true }),
     }
 }
 
-priv fn finish_recording(mut rt: Runtime, move child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+priv fn finish_recording(mut rt: Runtime, move child: std.sys.IoChild, entry: Option<sharex.core.Entry>, win_handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
+    let global_ac = global_after_capture(rt.state)
+    let global_au = global_after_upload(rt.state)
+    let ac = match entry {
+        .Some(e) => sharex.core.effective_after_capture(global_ac, e.use_default_after_capture, e.after_capture),
+        .None => global_ac,
+    }
+    let au = match entry {
+        .Some(e) => sharex.core.effective_after_upload(global_au, e.use_default_after_upload, e.after_upload),
+        .None => global_au,
+    }
     match sharex.host.read_record_answer(move child) {
         .Saved { file, warning } => {
-            rt.state.quick_menu_file = file.clone()
+            let shown: str = instance.path_file_name(file) ?? file.clone()
             let title: str = if warning.len() > 0u64 { "Recording saved ($warning)" } else { "Recording saved" }
-            show_toast(mut rt, ToastSpec { title, body: file.clone(), file_path: file.clone() })
+            show_toast(mut rt, ToastSpec { title, body: shown.clone(), file_path: file.clone(), allow_toast: ac.show_toast })
+            if ac.copy_file_path && file.len() > 0u64 {
+                let _ = sharex.host.copy_text(win_handle, file)
+            }
+            run_after_capture_file(mut rt, file, shown, ac, au, false)
         },
         .Quiet => {},
-        .Failed { message } => show_toast(mut rt, ToastSpec { title: "Recording failed", body: message, is_error: true }),
+        .Failed { message } => show_toast(mut rt, ToastSpec { title: "Recording failed", body: message, is_error: true, allow_toast: ac.show_toast }),
     }
 }
 
@@ -840,17 +911,15 @@ priv fn start_background_upload(mut rt: Runtime, file: str, shown: str, policy: 
     }
     match move sharex.host.start_upload(program, file) {
         .Ok(child) => {
-            rt.uploads.push(move child)
-            rt.active_upload_policy = policy
-            rt.state.status = if shown.len() > 0u64 { "Uploading $shown..." } else { "Uploading screenshot..." }
+            rt.uploads.push(InFlightUpload { child: move child, file: file.clone(), policy })
+            rt.state.status = if shown.len() > 0u64 { "Uploading $shown..." } else { "Uploading file..." }
             log_msg(mut rt, "INFO", "Started silent background upload for $file")
         },
         .Err(message) => show_toast(mut rt, ToastSpec { title: "Upload failed", body: message, file_path: file.clone(), is_error: true, allow_toast: policy.show_toast }),
     }
 }
 
-priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
-    let policy = rt.active_upload_policy
+priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, file: str, policy: sharex.core.AfterUpload, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
     match sharex.host.read_upload_answer(move child) {
         .Uploaded { url, destination } => {
             let place: str = if destination == "AmazonS3" {
@@ -871,18 +940,18 @@ priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: 
                 title: "Uploaded to $place$copied_note"
                 body: url.clone()
                 url: url.clone()
-                file_path: rt.state.quick_menu_file.clone()
+                file_path: file.clone()
                 allow_toast: policy.show_toast
             })
             if policy.open_url {
                 let _ = keep(mut rt, sharex.host.open_url(url))
             }
         },
-        .Failed { message } => show_toast(mut rt, ToastSpec { title: "Upload failed", body: message, is_error: true, allow_toast: policy.show_toast }),
+        .Failed { message } => show_toast(mut rt, ToastSpec { title: "Upload failed", body: message, file_path: file.clone(), is_error: true, allow_toast: policy.show_toast }),
     }
 }
 
-priv fn run_after_capture_file(mut rt: Runtime, file: str, shown: str, ac: sharex.core.AfterCapture, au: sharex.core.AfterUpload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+priv fn run_after_capture_file(mut rt: Runtime, file: str, shown: str, ac: sharex.core.AfterCapture, au: sharex.core.AfterUpload, is_image: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
     rt.state.quick_menu_file = file.clone()
     if file.len() > 0u64 && !file.starts_with("-") {
         if ac.show_quick_task_menu {
@@ -890,7 +959,7 @@ priv fn run_after_capture_file(mut rt: Runtime, file: str, shown: str, ac: share
             rt.visible = true
             rt.raise_pending = true
         }
-        if ac.open_in_image_editor {
+        if is_image && ac.open_in_image_editor {
             launch_tool_by_name(mut rt, "Image Editor", "image-editor", file)
         }
         if ac.upload_image_to_host {
@@ -924,7 +993,7 @@ priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild, win_handle
                 if ac.copy_file_path && file.len() > 0u64 {
                     let _ = sharex.host.copy_text(win_handle, file)
                 }
-                run_after_capture_file(mut rt, file, shown, ac, au)
+                run_after_capture_file(mut rt, file, shown, ac, au, true)
             },
             .Cancelled => {
                 log_msg(mut rt, "INFO", "Capture cancelled")
@@ -1109,6 +1178,10 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
                 },
                 "history" => launch_tool_by_name(mut rt, "History", "history", ""),
                 "open-folder" => run_job(mut rt, "OpenScreenshotsFolder", .None),
+                "pin-to-screen" => {
+                    let pin_args: Vec<str> = if safe_arg.len() > 0u64 { ["--file", safe_arg] } else { [] }
+                    launch_tool_with(mut rt, sharex.core.hub_tool_label("pin-to-screen"), "pin-to-screen", pin_args)
+                },
                 tool => launch_tool_by_name(mut rt, sharex.core.hub_tool_label(tool), tool, safe_arg),
             }
         },
@@ -1344,7 +1417,7 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         .None => sh.every("requests", std.time.Duration { ns: REQUEST_NS }, .Request),
     }
     if rt.events is .Some(fd) { sh.fd(fd.borrow().raw_fd(), .Desktop) }
-    if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.recordings.len() > 0u64 || rt.children.len() > 0u64 {
+    if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.recordings.len() > 0u64 || rt.children.len() > 0u64 || rt.ffmpeg_setup.running() {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
     }
     if rt.tray is .Some(_) || rt.portal_keys is .Some(_) || rt.state.toast.visible {

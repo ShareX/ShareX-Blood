@@ -4,6 +4,8 @@ namespace screen_recorder.window
 pub const TITLE: str = "ShareX - Screen recorder"
 priv const EV_ASKED: u32 = 0x4301u32
 priv const IDLE_WAIT_MS: u64 = 60_000u64
+/// How often the window looks at the setup of FFmpeg.
+priv const SETUP_WAIT_MS: u64 = 100u64
 priv const CHILD_WAIT_NS: u64 = 40_000_000u64
 /// The compositor needs a moment to take the hidden window off the picture.
 priv const HIDE_WAIT_NS: i64 = 250_000_000i64
@@ -39,7 +41,10 @@ pub fn run_window(r: screen_recorder.cli.WindowRequest) -> u8 needs { std.sys.Fs
     let win = ui.Window.open(s.w, s.h, TITLE, blood_sheet.host_theme(s.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !win.is_open() { return screen_recorder.cli.failed(r.job, screen_recorder.cli.EXIT_FAILED, "open-failed", "The window could not be opened") }
     if r.job { screen_recorder.cli.opened() }
-    event_loop(mut s, mut win, listener)
+    let setup = ffmpeg.SetupChild.start_if_missing(mut s.ffmpeg_state)
+    if setup.running() { say(mut s, ffmpeg.SETUP_STARTS, false) }
+    event_loop(mut s, mut win, mut setup, listener)
+    setup.stop()
     store(mut s)
     if win.is_open() { win.close() }
     0u8
@@ -56,13 +61,15 @@ priv fn serve(mut s: State, mut win: ui.Window, listener: screen_recorder.core.L
     }
 }
 
-priv fn event_loop(mut s: State, mut win: ui.Window, listener: screen_recorder.core.Listener) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.RaiseHost, ui.desktop.Host } {
+priv fn event_loop(mut s: State, mut win: ui.Window, mut setup: ffmpeg.SetupChild, listener: screen_recorder.core.Listener) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.RaiseHost, ui.desktop.Host } {
     let watch = win.watch_fd(listener.fd(), EV_ASKED)
     let scene = ui.Scene.new<Msg>(s.w, s.h)
     let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
     for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
     let quit = false
     while !quit && win.is_open() {
+        let news = setup.step(mut s.ffmpeg_state)
+        if news != .Quiet { say(mut s, news.text(), news is .Failed { .. }) }
         if s.wanted {
             s.wanted = false
             record_once(mut s, mut win, listener, mut evs)
@@ -83,7 +90,7 @@ priv fn event_loop(mut s: State, mut win: ui.Window, listener: screen_recorder.c
         let moving = show(s, mut win, mut scene) || s.place is .Some(_)
         // The desktop knows the window again only once it was drawn.
         put_back(mut s)
-        let n = win.poll(if moving { 16u64 } else { listener.longest_wait_ms(IDLE_WAIT_MS) }, mut evs.slice_mut(0u64, EVENTS))
+        let n = win.poll(if moving { 16u64 } else if setup.running() || s.ffmpeg_state == .Wanted { SETUP_WAIT_MS } else { listener.longest_wait_ms(IDLE_WAIT_MS) }, mut evs.slice_mut(0u64, EVENTS))
         if watch is .None { serve(mut s, mut win, listener) }
         for i in 0..n {
             let ev = evs[i]
@@ -132,7 +139,9 @@ priv fn handle(mut s: State, mut win: ui.Window, move msg: Msg) needs { std.sys.
     let typing = false
     match move msg {
         .Start => {
-            if wrong_number(s) is .Some(why) { say(mut s, why, true) } else { s.wanted = true }
+            if wrong_number(s) is .Some(why) { say(mut s, why, true) }
+            else if s.ffmpeg_state.refusal() is .Some(why) { say(mut s, why, false) }
+            else { s.wanted = true }
         }
         .Tab { options } => s.options_tab = options
         .Theme { mode } => {

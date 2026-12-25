@@ -4,6 +4,8 @@
 
 Reference: ShareX Canary (`crates/sharex-tools/src/video_converter.rs`, `video_thumbnailer.rs`, `crates/sharex-nsh-app/src/tool_video_gif.rs`).
 
+A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`); `ffmpeg-missing` means that this failed.
+
 ## Started with
 
 | Started with | What it does |

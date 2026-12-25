@@ -12,7 +12,7 @@ priv struct Runtime {
     pending_quit: bool = false
 }
 
-pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+pub fn run(personal: std.path.OsPath, scan: qr_code.cli.StartScan) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let claimed: Option<std.os.Fd> = try {
         claim_window(personal)?
     } catch {
@@ -22,7 +22,7 @@ pub fn run(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, std
         }
         std.sys.IoError { .. } => .None
     }
-    let code = run_with_host(personal)
+    let code = run_with_host(personal, scan)
     if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     code
 }
@@ -46,10 +46,18 @@ priv fn claim_window(personal: std.path.OsPath) -> Option<std.os.Fd> needs { std
     .Some(move fd)
 }
 
-priv fn run_with_host(personal: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+priv fn run_with_host(personal: std.path.OsPath, scan: qr_code.cli.StartScan) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let settings = qr_code.qr.load_settings(personal)
     let home = home_dir()
-    let rt = Runtime { state: initial_state(personal, settings, home) }
+    let st = initial_state(personal, settings, home)
+    st.has_uploader = find_sibling_uploader() is .Some(_)
+    match scan {
+        .None => {}
+        .Screen => st.capture = .WantScreen
+        .Region => st.capture = .WantRegion
+        .File { path } => scan_file_into_state(mut st, path)
+    }
+    let rt = Runtime { state: move st }
 
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -319,7 +327,78 @@ priv fn declare_window(state: State, mut sh: ui.app.Shell<Win, Msg>) {
     }
 }
 
-priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+priv fn find_sibling_uploader() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let name = if std.os.windows() { "uploader.exe" } else { "uploader" }
+    if (try std.sys.Process.self_path()) is .Ok(me) {
+        if (try host_path.parent(me)) is .Ok(dir) && !dir.is_empty() {
+            let direct = host_path.join(dir, name)
+            if std.sys.Fs.exists(direct) ?? false { return .Some(direct) }
+            let in_bin = host_path.join(host_path.join(dir, "bin"), name)
+            if std.sys.Fs.exists(in_bin) ?? false { return .Some(in_bin) }
+        }
+    }
+    .None
+}
+
+/// Saves the generated QR PNG into a temporary file and starts `uploader FILE --start` detached.
+priv fn upload_image(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(s.matrix is .Some(_)) { return }
+    let .Some(exe) = find_sibling_uploader() else {
+        s.status_is_error = true
+        s.status = "uploader binary not found beside qr-code."
+        return
+    }
+    let png: Option<Vec<u8>> = try {
+        let (_, img) = qr_code.qr.generate(s.content_editor.value, effective_preview_size(s))?
+        .Some(qr_code.qr.encode_image_bytes(img, .Png)?)
+    } catch {
+        f => {
+            s.status_is_error = true
+            s.status = qr_code.qr.fault_message(f)
+            .None
+        }
+    }
+    let .Some(bytes) = move png else { return }
+    let tmp_dir = if std.os.windows() {
+        std.sys.Env.var("TEMP") ?? "C:\\Windows\\Temp"
+    } else {
+        let env_tmp = std.sys.Env.var("TMPDIR") ?? ""
+        if env_tmp.starts_with("/") { env_tmp } else { "/tmp" }
+    }
+    let out_path = host_path.join(tmp_dir, "sharex-qr-${std.sys.Process.pid()}.png")
+    if (try qr_code.qr.save_bytes(std.path.OsPath.from_str(out_path), bytes.view_of())) is .Err(f) {
+        s.status_is_error = true
+        s.status = qr_code.qr.fault_message(f)
+        return
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args.push(out_path)
+    cmd.args.push("--start")
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let started: Result<(), str> = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+            std.sys.IoChild.abort(move kept)
+            .Err("Could not detach uploader.")
+        } else {
+            .Ok(())
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("Could not start uploader: $kind")
+    }
+    match started {
+        .Ok(()) => {
+            s.status_is_error = false
+            s.status = "Started upload in Uploader."
+        }
+        .Err(why) => {
+            s.status_is_error = true
+            s.status = why
+        }
+    }
+}
+
+priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     match move msg {
         .Noop => ()
         .ToggleTheme { mode } => rt.state.theme = mode
@@ -365,6 +444,7 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg, host_handle: u64, mut _cmds: 
             }
         }
         .CopyImage => copy_image(mut rt.state),
+        .UploadImage => upload_image(mut rt.state),
         .SizeChanged { change } => {
             let _ = rt.state.size_field.apply_change(change)
             if parse_size(rt.state.size_field.value.trim()) is .Some(n) {

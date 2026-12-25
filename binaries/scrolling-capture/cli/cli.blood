@@ -363,13 +363,15 @@ pub fn stop(job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
 }
 
 /// Saves and copies a finished capture and prints the answer.
-pub fn deliver(r: CaptureRequest, o: Outcome) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn deliver(r: CaptureRequest, o: Outcome) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
     let .Some(png) = scrolling_capture.core.encode(o.shot) else { return failed(r.job, EXIT_FAILED, "encode-failed", "The picture could not be made into a PNG file") }
     let path = r.out ?? scrolling_capture.core.default_file()
     if path == "-" {
         if (try std.sys.Stdio.write_out_or_broken_pipe(png.view_of())) is .Err(e) { return failed(false, EXIT_FAILED, "io-error", "Could not write to stdout: ${e.kind}") }
     } else if (try scrolling_capture.core.write_file(path, png.view_of())) is .Err(e) {
         return failed(r.job, EXIT_FAILED, "io-error", "Could not save '$path': ${e.kind}")
+    } else {
+        record_scrolling_history(path)
     }
     if r.copy {
         let problem = copy_png(png.view_of())
@@ -389,28 +391,69 @@ pub fn deliver(r: CaptureRequest, o: Outcome) -> u8 needs { std.sys.Fs, std.sys.
     if path == "-" { 0u8 } else { write_out("$path\n") }
 }
 
-/// Hands the picture to `wl-copy`, which keeps offering it after this program has ended.
-/// Returns what went wrong, or nothing.
-pub fn copy_png(png: [u8]) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("wl-copy")
-    cmd.args.push("--type")
-    cmd.args.push("image/png")
+priv fn record_scrolling_history(file_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if file_path.is_empty() || file_path == "-" { return }
+    let db_path = history.default_db_path()
+    if db_path.is_empty() { return }
+    let parent = history.folder_of(db_path)
+    if parent.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let name = host_path.file_name(file_path) ?? file_path.clone()
+    let item = history.HistoryItem {
+        file_name: name.clone(),
+        file_path: file_path.clone(),
+        date_time: history.now_dotnet_local(),
+        kind: "Image",
+    }
+    if move (try history.open_rw(db_path)) is .Ok(db) {
+        let items: Vec<history.HistoryItem> = [move item]
+        let _ = try history.append_items(mut db, move items)
+        history.close(move db)
+    }
+}
+
+priv fn run_clip_tool(tool: str, args: [str], png: [u8]) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.command(tool)
+    for a in args { cmd.args.push(a.clone()) }
     std.sys.timeout(mut cmd, COPY_LIMIT_NS)
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
         if (try std.sys.IoChild.write_all(mut child, png)) is .Err(e) {
             std.sys.IoChild.abort(move child)
-            return "The picture could not be copied: ${e.kind}"
+            return ("The picture could not be copied: ${e.kind}", false)
         }
         std.sys.IoChild.close_stdin(mut child)
         match std.sys.IoChild.wait(move child)? {
-            .Code { code: 0u8 } => ""
-            _ => "wl-copy could not copy the picture"
+            .Code { code: 0u8 } => ("", false)
+            _ => ("$tool could not copy the picture", false)
         }
     } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => "wl-copy did not answer in time"
-        std.sys.IoError { kind: .NotFound, .. } => "Copying needs wl-copy (package wl-clipboard)"
-        std.sys.IoError { kind, .. } => "The picture could not be copied: $kind"
+        std.sys.IoError { kind: .TimedOut, .. } => ("$tool did not answer in time", false)
+        std.sys.IoError { kind: .NotFound, .. } => ("Copying needs $tool", true)
+        std.sys.IoError { kind, .. } => ("The picture could not be copied: $kind", false)
+    }
+}
+
+/// Copies the PNG to the clipboard: natively via `ui.desktop` on Windows/macOS, `wl-copy` on Wayland,
+/// or `xclip` (`-t image/png`) on X11 desktops.
+pub fn copy_png(png: [u8]) -> str needs { std.sys.Env, std.sys.Process, ui.desktop.Host } {
+    if std.os.windows() || std.os.macos() {
+        return match (try ui.desktop.clipboard_write_png(png)) {
+            .Ok(_) => ""
+            .Err(_) => "The picture could not be copied to the clipboard"
+        }
+    }
+    let wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if !wl.is_empty() {
+        let (err, missing) = run_clip_tool("wl-copy", ["--type", "image/png"], png)
+        if !missing { return err }
+    }
+    let (err, missing) = run_clip_tool("xclip", ["-selection", "clipboard", "-t", "image/png"], png)
+    if !missing { return err }
+    match (try ui.desktop.clipboard_write_png(png)) {
+        .Ok(_) => ""
+        .Err(_) => if !wl.is_empty() { "Copying needs wl-copy (package wl-clipboard)" } else { "Copying needs xclip" }
     }
 }
 

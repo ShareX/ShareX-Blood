@@ -27,6 +27,7 @@ pub struct State {
     pub theme: blood_sheet.ThemeMode = .Dark
     pub thumbnailer: bool = false
     pub ffmpeg_bin: str = "ffmpeg"
+    pub ffmpeg_state: ffmpeg.Readiness = .Ready
     pub input_file: str = ""
     pub probe_summary: str = ""
     pub codec: video_tools.core.Codec = .X264
@@ -145,6 +146,9 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
     }
     if !req.file.is_empty() { set_input(mut s, req.file) }
 
+    let setup = ffmpeg.SetupChild.start_if_missing(mut s.ffmpeg_state)
+    if setup.running() { s.note = ffmpeg.SETUP_STARTS.clone() }
+
     let asks = std.sync.Channel.unbounded<WorkAsk>()
     let replies = std.sync.Channel.unbounded<WorkReply>()
     let stop = std.sync.Atomic.new(false)
@@ -153,11 +157,12 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
 
     scope {
         let worker = fork { worker_loop(asks, replies, stop, pct) }
-        exit_code = run_loop(mut s, req.job, asks, replies, stop, pct)
+        exit_code = run_loop(mut s, mut setup, req.job, asks, replies, stop, pct)
         stop.store(true, std.sync.Ordering.Relaxed)
         let _ = asks.try_send(.Quit)
         let _ = worker.join_ok()
     }
+    setup.stop()
     asks.release()
     replies.release()
     persist(s)
@@ -166,6 +171,7 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
 
 priv fn run_loop(
     mut s: State,
+    mut setup: ffmpeg.SetupChild,
     job: bool,
     asks: std.sync.Channel<WorkAsk>,
     replies: std.sync.Channel<WorkReply>,
@@ -202,6 +208,16 @@ priv fn run_loop(
                 r.invalidate(.Main)
             }
         }
+        let news = setup.step(mut s.ffmpeg_state)
+        if news != .Quiet {
+            if news is .Ready { path } {
+                s.ffmpeg_bin = path.clone()
+                if !s.input_file.is_empty() { set_input(mut s, s.input_file.clone()) }
+            }
+            s.note = news.text()
+            s.note_bad = news is .Failed { .. }
+            r.invalidate(.Main)
+        }
         r.sh.clear()
         declare_windows(s, mut r.sh)
         r.reconcile_windows()
@@ -213,7 +229,7 @@ priv fn run_loop(
             if job { video_tools.cli.opened() }
             opened = true
         }
-        r.set_idle_wait_ms(if s.busy { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.busy || setup.running() { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -377,6 +393,7 @@ priv fn handle_msg(
         }
         .StartConvert => {
             if s.busy || s.input_file.is_empty() { return }
+            if s.ffmpeg_state.refusal() is .Some(why) { s.note = why; s.note_bad = false; return }
             let ext = s.codec.extension()
             let folder: Option<str> = match (try host_path.parent(s.input_file)) { .Ok(p) => .Some(p), .Err(_) => .None }
             let ask = ui.desktop.SaveFileOptions {
@@ -410,6 +427,7 @@ priv fn handle_msg(
         }
         .StartThumbnails => {
             if s.busy || s.input_file.is_empty() { return }
+            if s.ffmpeg_state.refusal() is .Some(why) { s.note = why; s.note_bad = false; return }
             let opts = video_tools.core.ThumbOptions {
                 count: s.thumb_count
                 columns: s.thumb_columns

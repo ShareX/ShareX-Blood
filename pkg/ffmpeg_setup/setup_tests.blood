@@ -1,0 +1,96 @@
+/// Tests for `pkg/ffmpeg_setup`: the build table, file places, archive reading and the download.
+namespace ffmpeg_setup
+
+test "every supported system and processor has a build with a full checksum" {
+    let systems: Vec<System> = [.Windows, .Linux, .MacOs]
+    let cpus: Vec<std.os.CpuArch> = [.X86_64, .Aarch64]
+    for s in systems {
+        for c in cpus {
+            let list = archives_for(s, c)
+            assert list.len() >= 1u64
+            for i in 0u64..list.len() {
+                assert list[i].url.starts_with("https://")
+                assert list[i].sha256.len() == 64u64
+                assert list[i].size > 20_000_000u64
+            }
+        }
+    }
+}
+
+test "only the needed files are placed, by name and never outside the folder" {
+    assert place(.Windows, "ff/bin/ffmpeg.exe") == .Some(("bin", "ffmpeg.exe"))
+    assert place(.Windows, "ff/bin/avcodec-62.dll") == .Some(("bin", "avcodec-62.dll"))
+    assert place(.Windows, "ff/bin/ffprobe.exe") == .None
+    assert place(.Windows, "ff/lib/avcodec.lib") == .None
+    assert place(.Linux, "ff/bin/ffplay") == .Some(("bin", "ffplay"))
+    assert place(.Linux, "ff/lib/libavutil.so.60.8.100") == .Some(("lib", "libavutil.so.60"))
+    assert place(.Linux, "ff/lib/libavutil.so") == .None
+    assert place(.Linux, "ff/lib/pkgconfig/libavutil.pc") == .None
+    assert place(.Linux, "ff/LICENSE.txt") == .Some(("", "LICENSE.txt"))
+    assert place(.MacOs, "ffmpeg") == .Some(("bin", "ffmpeg"))
+    assert place(.MacOs, "__MACOSX/._ffmpeg") == .None
+    assert place(.Linux, "ff/bin/..") == .None
+    assert place(.Windows, "ff/bin/..\\..\\evil.exe") == .None
+    assert place(.Windows, "ff/bin/c:evil.exe") == .None
+}
+
+priv fn sample(size: u64, sha256: str) -> Archive {
+    Archive { url: "https://example.com/ff.zip", size, sha256: sha256.clone(), packing: .Zip }
+}
+
+test "a download with the right checksum is kept and a changed one is thrown away" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/ff.zip" }, 206u16, std.bytes.of_str("abc"))
+        let good = fetch(sample(3u64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), .Person, 0u64, 3u64)
+        assert good is .Ok(data) && data.len() == 3u64
+        let bad = fetch(sample(3u64, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"), .Person, 0u64, 3u64)
+        assert bad is .Err(why) && why.contains("checksum")
+    }
+}
+
+test "a redirect to an address that is not secure is refused" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "http://example.com/other.zip") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/ff.zip" }, 302u16, move headers, []))
+        assert fetch_part("https://example.com/ff.zip", 0u64, 3u64) is .Problem { message } && message.contains("not secure")
+    }
+}
+
+test "a secure redirect is followed and its address is kept" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://files.example.com/other.zip") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/ff.zip" }, 302u16, move headers, []))
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/other.zip" }, 206u16, std.bytes.of_str("abc"))
+        assert fetch_part("https://example.com/ff.zip", 0u64, 3u64) is .Part { at, .. } && at == "https://files.example.com/other.zip"
+        assert fetch_part("https://example.com/ff.zip", 0u64, 4u64) is .Problem { .. }
+    }
+}
+
+test "a damaged archive is an error and not a crash" {
+    let junk = std.bytes.of_str("not an archive")
+    assert unpack(.Windows, .Zip, junk.view_of()) is .Err(_)
+    assert unpack(.Linux, .TarXz, junk.view_of()) is .Err(_)
+    assert unpack_tar(.Linux, junk.view_of()) is .Err(_)
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str(text).view_of())
+    b
+}
+
+test "only the exact option alone starts the setup" {
+    let flag: Vec<std.bytes.Bytes> = [bytes_of("--setup-ffmpeg")]
+    assert asked(flag.view_of())
+    let more: Vec<std.bytes.Bytes> = [bytes_of("--setup-ffmpeg"), bytes_of("x")]
+    assert !asked(more.view_of())
+    let none: Vec<std.bytes.Bytes> = []
+    assert !asked(none.view_of())
+}
+
+test "a failed download is told in short words" {
+    std.test.assert_eq("reason", reason("GET https://example.com/a/b.zip: connect: 192.0.2.1:443: Network is unreachable"), "Network is unreachable")
+    std.test.assert_eq("plain", reason("timed out"), "timed out")
+}

@@ -8,7 +8,7 @@ Reference: ShareX Canary commit `09326ec4872f3ad53250a39ade933405d2e6ea6a` (`cra
 
 - **The window** draws, plays and edits. Small pictures, loudness and FFmpeg's questions are answered on other threads.
 - **An export** is a second `video-editor --job` with FFmpeg below it. Cancel, or closing the window, ends both and leaves no file.
-- **FFmpeg** and **FFprobe** are the ones of the system, or the program that `SHAREX_FFMPEG` names.
+- **FFmpeg** is found, or downloaded when this computer has none, through `contracts/ffmpeg.md`. The window opens at once; a waiting file opens when FFmpeg is ready.
 
 ## Started with
 
@@ -80,4 +80,4 @@ Every request has `Contract: 1` and an `Action`. Unknown fields are refused. Fil
 | `Export` | `File`, `Output`, `Keep`, `Format`, `Quality`, `Height`, `Fps`, `Hardware`, `Progress` |
 | `Frame` | `File`, `Output`, `At` |
 
-An error is `{"Contract":1,"Ok":false,"Error":{"Code":…,"Message":…}}` with one of `bad-request`, `unsupported-contract`, `bad-file`, `export-failed`, `cancelled`, `io-error`.
+An error is `{"Contract":1,"Ok":false,"Error":{"Code":…,"Message":…}}` with one of `bad-request`, `unsupported-contract`, `bad-file`, `export-failed`, `cancelled`, `io-error`, `missing-tool` (FFmpeg is missing and could not be set up).

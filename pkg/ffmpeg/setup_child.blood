@@ -1,0 +1,172 @@
+/// The setup of a missing FFmpeg as another process, so a window stays usable while it downloads.
+/// The process is the same program with `--setup-ffmpeg` (`pkg/ffmpeg_setup`), one line per message.
+namespace ffmpeg
+
+pub const SETUP_FLAG: str = "--setup-ffmpeg"
+pub const SETUP_PERCENT: str = "percent "
+pub const SETUP_READY: str = "ready "
+pub const SETUP_FAILED: str = "failed "
+
+@derive(Eq, Show)
+pub enum SetupNews {
+    /// Nothing new.
+    Quiet
+    Percent { percent: u32 }
+    Ready { path: str }
+    Failed { message: str }
+}
+
+/// A running setup. It ends with `Ready` or `Failed`, once; after that there is only `Quiet`.
+pub struct SetupChild {
+    /// The process, or nothing after it ended.
+    priv child: Vec<std.sys.IoChild> = []
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// No setup: nothing runs and there is never news.
+pub fn SetupChild.none() -> SetupChild { SetupChild {} }
+
+/// Starts `program --setup-ffmpeg`.
+pub fn SetupChild.start(program: str) -> SetupChild needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args.push(SETUP_FLAG.clone())
+    let child: Vec<std.sys.IoChild> = []
+    try {
+        child.push(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?)
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    SetupChild { child: move child }
+}
+
+/// Whether a window can use FFmpeg now.
+@derive(Copy, Eq, Show)
+pub enum Readiness {
+    Ready
+    Working
+    /// The setup failed. The next use of FFmpeg asks for another try.
+    Missing
+    /// Another try was asked for.
+    Wanted
+}
+
+/// For an action that needs FFmpeg: `.None` to go on, else the sentence to show in its place.
+/// After a failed setup this asks for another one, which `SetupChild.step` starts.
+pub fn Readiness.refusal(mut r: Readiness) -> Option<str> {
+    match r {
+        .Ready => .None
+        .Working | .Wanted => .Some("FFmpeg is still being set up. Try again in a moment.")
+        .Missing => {
+            r = .Wanted
+            .Some("Setting up FFmpeg again...")
+        }
+    }
+}
+
+/// Starts the setup when this computer has no FFmpeg. With FFmpeg there is no process, and the
+/// readiness is `Ready`.
+pub fn SetupChild.start_if_missing(mut state: Readiness) -> SetupChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if installed() is .Some(_) {
+        state = .Ready
+        return SetupChild {}
+    }
+    state = .Working
+    SetupChild.start_self()
+}
+
+priv fn SetupChild.start_self() -> SetupChild needs { std.sys.Process } {
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return SetupChild {} }
+    SetupChild.start(me)
+}
+
+/// One turn of a window's loop: starts a wanted setup, reads its news and keeps `state` right.
+pub fn SetupChild.step(mut s: SetupChild, mut state: Readiness) -> SetupNews needs { std.sys.Process } {
+    if state == .Ready || state == .Missing { return .Quiet }
+    if state == .Wanted {
+        SetupChild.stop(std.mem.replace(mut s, SetupChild.start_self()))
+        state = .Working
+    }
+    if !s.running() {
+        state = .Missing
+        return .Failed { message: "FFmpeg is missing and its setup could not start." }
+    }
+    let news = s.poll()
+    match news {
+        .Ready { .. } => state = .Ready
+        .Failed { .. } => state = .Missing
+        _ => {}
+    }
+    news
+}
+
+/// The sentence for a window's status line. Empty when nothing changed.
+pub fn SetupNews.text(n: SetupNews) -> str {
+    match n {
+        .Quiet => ""
+        .Percent { percent } => if percent >= 100u32 { "Setting up FFmpeg..." } else { "Downloading FFmpeg, needed only once... ${percent}%" }
+        .Ready { .. } => "FFmpeg is ready."
+        .Failed { message } => message.clone()
+    }
+}
+
+/// What a window shows until the first news arrive.
+pub const SETUP_STARTS: str = "FFmpeg is not on this computer. Downloading it, needed only once..."
+
+pub fn SetupChild.running(s: SetupChild) -> bool { s.child.len() > 0u64 }
+
+/// Reads what the setup said since the last call, without waiting. The newest message wins.
+pub fn SetupChild.poll(mut s: SetupChild) -> SetupNews needs { std.sys.Process } {
+    let child = try { s.child.pop()? } catch { std.NotFound { .. } => return .Quiet }
+    let ended = false
+    loop {
+        let got = try { child.read_stdout_within(mut s.text, 0u64)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => break
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { ended = true; break }
+    }
+    let (news, used) = read_news(s.text.view_of())
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    rest.push_bytes(s.text.view_of()[used..s.text.len()])
+    s.text = move rest
+    match news {
+        .Ready { .. } | .Failed { .. } => { child.abort(); return news }
+        _ => {}
+    }
+    if ended {
+        child.abort()
+        return .Failed { message: "FFmpeg could not be set up. ShareX tries again next time." }
+    }
+    s.child.push(move child)
+    news
+}
+
+/// Ends a running setup. What it had downloaded is thrown away.
+pub fn SetupChild.stop(move s: SetupChild) needs { std.sys.Process } {
+    let SetupChild { child: list, .. } = move s
+    for child in move list { child.abort() }
+}
+
+/// The newest message in the complete lines of `text`, and how many bytes those lines take.
+pub fn read_news(text: [u8]) -> (SetupNews, u64) {
+    let news: SetupNews = .Quiet
+    let start = 0u64
+    for i in 0u64..text.len() {
+        if text[i] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(text[start..i]).trim()
+        start = i + 1u64
+        if after(line, SETUP_READY) is .Some(path) { news = .Ready { path } }
+        if after(line, SETUP_FAILED) is .Some(message) { news = .Failed { message } }
+        if after(line, SETUP_PERCENT) is .Some(number) {
+            let value = try { std.num.parse_u64(number)? } catch { _ => continue }
+            news = .Percent { percent: if value > 100u64 { 100u32 } else { value.to_u32() } }
+        }
+    }
+    (news, start)
+}
+
+priv fn after(line: str, word: str) -> Option<str> {
+    if !line.starts_with(word) { return .None }
+    let rest: view str = line[word.len()..line.len()]
+    .Some(rest.to_owned())
+}

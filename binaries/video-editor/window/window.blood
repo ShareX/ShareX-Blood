@@ -45,7 +45,14 @@ pub fn open_window(q: video_editor.cli.WindowRequest) -> u8 needs { std.sys.Env,
         .Err(why) => return video_editor.cli.failed(q.job, video_editor.cli.EXIT_FAILED, "io-error", why)
     }
     defer video_editor.core.remove_dir(s.dir)
+    let setup = ffmpeg.SetupChild.start_if_missing(mut s.ff_state)
+    if s.ff_state != .Ready && ffmpeg.own_folder() is .Some(folder) {
+        // The workers below keep the path they get, so they get the one that the setup fills.
+        s.ff = ffmpeg.program_in(host_path.join(folder, ffmpeg.OWN_VERSION), "ffmpeg")
+    }
+    s.ffplay = ffmpeg.find_ffplay(s.ff)
     if !q.file.is_empty() { s.load(q.file) }
+    if setup.running() { s.say(ffmpeg.SETUP_STARTS) }
 
     let stills = std.sync.Channel.unbounded<StillAsk>()
     let still = std.sync.Channel.unbounded<Still>()
@@ -71,7 +78,7 @@ pub fn open_window(q: video_editor.cli.WindowRequest) -> u8 needs { std.sys.Env,
         let two = fork { play_loop(ff, play_dir, plays, moving, want) }
         let three = fork { thumb_loop(ff, thumbs, small, over) }
         let four = fork { level_loop(ff, sounds, loud, over) }
-        code = run_loop(mut s, q.job, stills, still, plays, moving, thumbs, small, sounds, loud, want)
+        code = run_loop(mut s, mut setup, q.job, stills, still, plays, moving, thumbs, small, sounds, loud, want)
         over.store(true, std.sync.Ordering.Relaxed)
         want.store(0u64, std.sync.Ordering.Relaxed)
         // Nothing waits for a reader any more.
@@ -85,6 +92,7 @@ pub fn open_window(q: video_editor.cli.WindowRequest) -> u8 needs { std.sys.Env,
         let _ = three.join_ok()
         let _ = four.join_ok()
     }
+    setup.stop()
     stills.release()
     still.release()
     plays.release()
@@ -104,6 +112,7 @@ priv fn State.persist(s: State) needs { std.sys.Env, std.sys.Fs } {
 
 priv fn run_loop(
     mut s: State,
+    mut setup: ffmpeg.SetupChild,
     job: bool,
     stills: std.sync.Channel<StillAsk>,
     still: std.sync.Channel<Still>,
@@ -142,9 +151,10 @@ priv fn run_loop(
             news = s.still_tick(handle, stills, still) || news
             news = s.thumb_tick(handle, thumbs, small, sounds, loud) || news
             news = s.job_tick(mut kids) || news
+            news = s.setup_tick(mut setup) || news
             if news { s.settle(); r.invalidate(.Main) }
         }
-        r.set_idle_wait_ms(if s.running { 6u64 } else if s.making != 0u64 { 12u64 } else if !(s.drag is .None) || s.percent is .Some(_) || s.playing { 40u64 } else { 120u64 })
+        r.set_idle_wait_ms(if s.running { 6u64 } else if s.making != 0u64 { 12u64 } else if !(s.drag is .None) || s.percent is .Some(_) || s.playing || setup.running() { 40u64 } else { 120u64 })
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -203,6 +213,32 @@ priv fn State.resized(mut s: State, w: f64, h: f64) {
     s.win_h = h
     s.keep_view()
     if s.preview_size(1.0) != before { s.rev += 1u64 }
+}
+
+/// Follows the setup of FFmpeg, and opens the files that waited for it.
+priv fn State.setup_tick(mut s: State, mut setup: ffmpeg.SetupChild) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let news = setup.step(mut s.ff_state)
+    if news == .Quiet { return false }
+    if news is .Failed { message } { s.wrong(message); return true }
+    s.say(news.text())
+    if news is .Ready { path } {
+        s.ff = path.clone()
+        s.ffplay = ffmpeg.find_ffplay(path)
+        let files = std.mem.replace(mut s.late, [])
+        if files.is_empty() { return true }
+        if s.late_open { s.load(files[0u64]) } else { s.take(files) }
+    }
+    true
+}
+
+/// Keeps `files` for later while FFmpeg is not there, and says so.
+priv fn State.wait_for_ffmpeg(mut s: State, files: [str], open: bool) -> bool {
+    if s.ff_state.refusal() is .None { return false }
+    s.late = []
+    for f in files { s.late.push(f.clone()) }
+    s.late_open = open
+    s.say("The file opens as soon as FFmpeg is ready.")
+    true
 }
 
 /// Asks for the picture at the playhead, and shows the one that came.
@@ -323,7 +359,7 @@ priv fn State.sound_tick(mut s: State, mut kids: Kids, now: i64) needs { std.sys
         let ready = match (try std.sys.Fs.stat(s.play.file)) { .Ok(x) => x.len, .Err(_) => 0u64 }
         let made = kids.mix_over()
         if ready >= SOUND_AHEAD || (made && ready > 44u64) {
-            s.play.mixed = kids.start_player(s.ff, s.play.file, s.volume)
+            s.play.mixed = kids.start_player(s.ffplay, s.play.file, s.volume)
             s.play.started = now
             if s.play.mixed { return }
         } else if !made && now - s.play.started < 6i64 * SECOND { return }
@@ -393,6 +429,7 @@ pub fn size_text(bytes: u64) -> str {
 
 /// Opens a file in place of the project.
 priv fn State.load(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if s.wait_for_ffmpeg([path.clone()], true) { return }
     let p = match move video_editor.cli.open_input(s.ff, path) { .Ok(p) => move p, .Err(why) => { s.wrong("${host_path.file_name(path) ?? path}: $why"); return } }
     p.find_tracks(s.pointer_dir)
     s.begin(move p)
@@ -470,6 +507,7 @@ priv fn State.take(mut s: State, paths: [str]) needs { std.sys.Fs, std.sys.Proce
         s.leave(.Open)
         return
     }
+    if s.wait_for_ffmpeg(paths, false) { return }
     let before = s.project.clone()
     let empty = s.project.is_empty()
     let added = 0u64
@@ -550,15 +588,26 @@ priv fn State.start_export(mut s: State, frame: bool) needs { std.sys.Fs, ui.des
     s.say(if frame { "Saving the picture." } else { "Exporting." })
 }
 
-/// Shows a file in the program that the desktop uses for it.
+/// Shows a file in the program that the desktop uses for it, detached so the window never freezes.
 priv fn show_file(path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") { return false }
+    let target = if std.os.windows() { path.replace("/", "\\") } else { path.clone() }
     let cmd = std.sys.command(if std.os.windows() { "explorer.exe" } else if std.os.macos() { "open" } else { "xdg-open" })
-    cmd.args.push(path.clone())
+    cmd.args.push(target)
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
-        let quick: Option<Option<std.sys.Exit>> = try std.sys.IoChild.wait_within(mut child, 300_000_000u64)
-        std.sys.IoChild.close(move child)?
-        std.os.windows() || !(quick is .Some(.Some(.Code { code })) && code != 0u8)
+        let finished = try { std.sys.IoChild.wait_within(mut child, 300_000_000u64)? is .Some(_) } catch { std.sys.IoError { .. } => false }
+        if finished {
+            let exit = std.sys.IoChild.close_exit(move child)?
+            return std.os.windows() || (exit is .Code { code: 0u8 })
+        }
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true
+            .Err(std.sys.IoDetachError { child: kept, error: _ }) => {
+                std.sys.IoChild.abort(move kept)
+                false
+            }
+        }
     } catch { std.sys.IoError { .. } => false }
 }
 

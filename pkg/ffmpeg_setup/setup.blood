@@ -1,0 +1,192 @@
+/// Finds FFmpeg, and downloads and installs it for this user when the computer has none.
+/// The copy goes to ShareX's own data folder. Nothing else on the computer changes, and no
+/// administrator rights are needed.
+namespace ffmpeg_setup
+
+priv const EXECUTABLE: u32 = 493u32
+priv const LOCK_STEP_NS: i64 = 300_000_000i64
+priv const LOCK_STEPS: u32 = 4_000u32
+priv const START_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const RENAME_TRIES: u32 = 20u32
+priv const FOLDER_TRIES: u32 = 9u32
+
+/// Where progress goes. `Person` writes short lines on stderr. `Program` writes `ffmpeg.SetupChild`'s
+/// lines on stdout.
+@derive(Copy, Eq, Show)
+pub enum Report { Person, Program }
+
+/// The path of FFmpeg, after installing it if it is missing. `.Err` is a sentence for the user.
+pub fn ensure(report: Report) -> Result<str, str> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if ffmpeg.installed() is .Some(path) { return .Ok(path) }
+    match install(report) {
+        .Ok(path) => .Ok(path)
+        .Err(why) => .Err("FFmpeg could not be set up: $why. ShareX tries again on the next use.")
+    }
+}
+
+/// For a command that needs FFmpeg: installs it when it is missing. The answer is what went wrong.
+pub fn prepare() -> Option<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    if ffmpeg.installed() is .Some(_) { return .None }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        match ensure(.Person) {
+            .Ok(_) => .None
+            .Err(message) => .Some(message)
+        }
+    }
+}
+
+/// Whether the program was started only to set up FFmpeg.
+pub fn asked(args: [std.bytes.Bytes]) -> bool {
+    args.len() == 1u64 && std.text.from_utf8_lossy(args[0u64].view_of()) == ffmpeg.SETUP_FLAG
+}
+
+/// `--setup-ffmpeg`: one run for a window or for ShareX, which reads the lines on stdout.
+pub fn run_child() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        match ensure(.Program) {
+            .Ok(path) => { say_out("${ffmpeg.SETUP_READY}$path"); 0u8 }
+            .Err(message) => { say_out("${ffmpeg.SETUP_FAILED}$message"); 1u8 }
+        }
+    }
+}
+
+pub fn Report.percent(r: Report, done: u64, total: u64) needs { std.sys.Stdio } {
+    if r == .Program && total > 0u64 { say_out("${ffmpeg.SETUP_PERCENT}${done * 100u64 / total}") }
+}
+
+priv fn say_out(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$line\n")
+    std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn this_system() -> System {
+    if std.os.windows() { .Windows } else if std.os.macos() { .MacOs } else { .Linux }
+}
+
+priv fn install(report: Report) -> Result<str, str> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let system = this_system()
+    let archives = archives_for(system, std.os.host_cpu())
+    let .Some(home) = ffmpeg.own_folder() else { return .Err("this user has no data folder") }
+    try { std.sys.Fs.make_dir_all(home)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("$home could not be made (${kind.message()})")
+    }
+    // One download at a time. The system frees the lock when a program ends in any way.
+    let lock = try { std.sys.Fs.open(host_path.join(home, "setup.lock"), .ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("$home cannot be written (${kind.message()})")
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    if !take_lock(lock) { return .Err("another ShareX program is still setting it up") }
+    if ffmpeg.installed() is .Some(path) { return .Ok(path) }
+
+    let total = total_size(archives.view_of())
+    if report == .Person {
+        std.sys.Stdio.eprintln("FFmpeg is not on this computer. Downloading it (${total / 1_000_000u64} MB, only this once)...")
+    }
+    let fresh = free_folder(home)
+    let result = install_into(system, archives.view_of(), home, fresh, report, total)
+    std.sys.Fs.remove_tree(fresh) ?? ()
+    if result is .Ok(_) && report == .Person { std.sys.Stdio.eprintln("FFmpeg is ready.") }
+    result
+}
+
+/// An unused folder name for the new files. Older ones are thrown away; Windows can keep the files of
+/// a failed try busy for minutes, and then the next name is taken.
+priv fn free_folder(home: str) -> str needs { std.sys.Fs } {
+    let free = ""
+    for i in 1u32..=FOLDER_TRIES {
+        let folder = host_path.join(home, "new$i")
+        std.sys.Fs.remove_tree(folder) ?? ()
+        if free.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { free = move folder }
+    }
+    if free.is_empty() { host_path.join(home, "new") } else { free }
+}
+
+priv fn take_lock(lock: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0u32..LOCK_STEPS {
+        let busy = try {
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true
+            // A file system without locks must not keep FFmpeg away.
+            std.sys.IoError { .. } => false
+        }
+        if !busy { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOCK_STEP_NS })
+    }
+    false
+}
+
+priv fn install_into(system: System, archives: [Archive], home: str, fresh: str, report: Report, total: u64) -> Result<str, str> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done = 0u64
+    let source = "FFmpeg ${ffmpeg.OWN_VERSION}, downloaded by ShareX from:\n"
+    for i in 0u64..archives.len() {
+        let data = match move fetch(archives[i], report, done, total) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        done += archives[i].size
+        source.push("${archives[i].url}\nSHA-256 ${archives[i].sha256}\n")
+        let files = match move unpack(system, archives[i].packing, data.view_of()) {
+            .Ok(f) => f
+            .Err(e) => return .Err(e)
+        }
+        if write_files(fresh, files.view_of()) is .Some(problem) { return .Err(problem) }
+    }
+    source.push("\nFFmpeg is a separate program under the GNU General Public License, version 3: https://ffmpeg.org/legal.html\n")
+    try { std.sys.Fs.write(host_path.join(fresh, "SOURCE.txt"), std.bytes.of_str(source))? } catch {
+        std.sys.IoError { kind, .. } => return .Err("the files could not be saved (${kind.message()})")
+    }
+    let place = host_path.join(home, ffmpeg.OWN_VERSION)
+    std.sys.Fs.remove_tree(place) ?? ()
+    // The move comes before the first start: Windows keeps files that ran busy for a while, and a
+    // folder with busy files cannot be moved.
+    if !move_folder(fresh, place) { return .Err("the files could not be moved to $place") }
+    let program = ffmpeg.program_in(place, "ffmpeg")
+    if !starts(program) {
+        // Without the program itself the folder does not count as an FFmpeg any more.
+        std.sys.Fs.remove(program) ?? ()
+        std.sys.Fs.remove_tree(place) ?? ()
+        return .Err("the downloaded FFmpeg does not start on this computer")
+    }
+    .Ok(program)
+}
+
+priv fn write_files(fresh: str, files: [Unpacked]) -> Option<str> needs { std.sys.Fs } {
+    try {
+        for i in 0u64..files.len() {
+            let folder = if files[i].folder.is_empty() { fresh.clone() } else { host_path.join(fresh, files[i].folder) }
+            std.sys.Fs.make_dir_all(folder)?
+            let path = std.path.OsPath.from_str(host_path.join(folder, files[i].name))
+            let fd = std.sys.Fs.open_mode_os(path, .CreateNew, EXECUTABLE)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, files[i].bytes.view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("the files could not be saved (${kind.message()})")
+    }
+}
+
+priv fn starts(program: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["-hide_banner", "-version"]
+    cmd.timeout_ns = START_TIMEOUT_NS
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout.starts_with("ffmpeg version")
+    } catch {
+        _ => false
+    }
+}
+
+/// A virus scanner on Windows can hold a new program open for a moment, so a refusal is tried again.
+priv fn move_folder(from: str, to: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0u32..RENAME_TRIES {
+        let moved = try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+        if moved { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000i64 })
+    }
+    false
+}

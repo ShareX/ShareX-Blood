@@ -88,10 +88,18 @@ pub fn self_exe_dir() -> str needs { std.sys.Process } {
     }
 }
 
+pub fn sibling_filename(name: str, is_windows: bool) -> str {
+    if is_windows { "$name.exe" } else { name.clone() }
+}
+
 pub fn find_sibling(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
     if dir.len() == 0u64 { return .None }
-    let full = host_path.join(dir, name)
-    if history.is_regular_file(full) { .Some(full) } else { .None }
+    let file = sibling_filename(name, std.os.windows())
+    let direct = host_path.join(dir, file)
+    if history.is_regular_file(direct) { return .Some(direct) }
+    let in_bin = host_path.join(host_path.join(dir, "bin"), file)
+    if history.is_regular_file(in_bin) { return .Some(in_bin) }
+    .None
 }
 
 pub fn probe_handoffs(exe_dir: str) -> [bool; 10] needs { std.sys.Fs } {
@@ -109,10 +117,19 @@ pub fn handoff_disabled_reason(h: Handoff, present: bool, file_ok: bool) -> str 
     ""
 }
 
+pub fn handoff_args(h: Handoff, file_path: str) -> Vec<str> {
+    match h {
+        .UploadFile => [file_path.clone(), "--start"]
+        .PinToScreen => ["--file", file_path.clone()]
+        _ => [file_path.clone()]
+    }
+}
+
 priv fn platform_opener() -> Option<str> {
     match std.os.target() {
         .Linux => .Some("xdg-open")
         .MacOs => .Some("open")
+        .Windows => .Some("explorer.exe")
         _ => .None
     }
 }
@@ -121,6 +138,10 @@ priv fn platform_opener() -> Option<str> {
 /// Waits up to 300 ms to catch immediate start failures; otherwise leaves the child running detached.
 /// Returns `""` on success or a human-readable error message.
 pub fn spawn_detached(program: str, args: [str], fail_label: str) -> str needs { std.sys.Process } {
+    spawn_detached_inner(program, args, fail_label, false)
+}
+
+priv fn spawn_detached_inner(program: str, args: [str], fail_label: str, ignore_win_exit: bool) -> str needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for i in 0..args.len() {
         cmd.args.push(args[i].clone())
@@ -135,13 +156,13 @@ pub fn spawn_detached(program: str, args: [str], fail_label: str) -> str needs {
     }
     try {
         let child = std.sys.spawn_io(cmd, opts)?
-        hand_over(move child, fail_label)
+        hand_over(move child, fail_label, ignore_win_exit)
     } catch {
         std.sys.IoError { kind, .. } => "Could not start $program: $kind",
     }
 }
 
-priv fn hand_over(move child: std.sys.IoChild, fail_label: str) -> str needs { std.sys.Process } {
+priv fn hand_over(move child: std.sys.IoChild, fail_label: str, ignore_win_exit: bool) -> str needs { std.sys.Process } {
     let finished: bool = try {
         std.sys.IoChild.wait_within(mut child, 300_000_000u64)? is .Some(_)
     } catch {
@@ -151,7 +172,7 @@ priv fn hand_over(move child: std.sys.IoChild, fail_label: str) -> str needs { s
         return try {
             match std.sys.IoChild.close_exit(move child)? {
                 .Code { code: 0u8 } => "",
-                _ => fail_label.clone(),
+                _ => if ignore_win_exit && std.os.windows() { "" } else { fail_label.clone() },
             }
         } catch {
             std.sys.IoError { .. } => fail_label.clone(),
@@ -168,11 +189,15 @@ priv fn hand_over(move child: std.sys.IoChild, fail_label: str) -> str needs { s
 
 /// Opens a local file or directory path with the desktop's opener, detached.
 pub fn open_local_path(path: str, label: str) -> str needs { std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") {
+        return "Invalid path for $label."
+    }
     let .Some(opener) = platform_opener() else {
         return "Opening $label is not supported on this platform."
     }
-    let args: Vec<str> = [path.clone()]
-    spawn_detached(opener, args.view_of(), "No program could open $label.")
+    let target = if std.os.windows() { path.replace("/", "\\") } else { path.clone() }
+    let args: Vec<str> = [target]
+    spawn_detached_inner(opener, args.view_of(), "No program could open $label.", true)
 }
 
 /// Opens a URL only if it uses `http://` or `https://` with a valid host, detached.
@@ -185,18 +210,21 @@ pub fn open_http_url(url: str) -> str needs { std.sys.Process } {
         return "Opening URLs is not supported on this platform."
     }
     let args: Vec<str> = [trimmed]
-    spawn_detached(opener, args.view_of(), "No program could open the URL.")
+    spawn_detached_inner(opener, args.view_of(), "No program could open the URL.", true)
 }
 
 /// Launches a sibling ShareX Blood tool detached, returning `""` on success or an error message.
 pub fn launch_handoff(exe_dir: str, h: Handoff, file_path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    if file_path.is_empty() || file_path.starts_with("-") {
+        return .Err("Invalid file path for ${handoff_label(h)}")
+    }
     if !handoff_accepts(h, file_path) {
         return .Err("File missing or unsupported for ${handoff_label(h)}")
     }
     let .Some(bin) = find_sibling(exe_dir, handoff_binary(h)) else {
         return .Err("${handoff_binary(h)} not built yet")
     }
-    let args: Vec<str> = [file_path.clone()]
+    let args = handoff_args(h, file_path)
     let err = spawn_detached(bin, args.view_of(), "Could not launch ${handoff_binary(h)}.")
     if err.len() == 0u64 { .Ok(true) } else { .Err(err) }
 }

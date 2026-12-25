@@ -17,6 +17,9 @@ Behaviour reference: ShareX Canary.
 bindings, so that a binding reaches the program that made it). Exit codes: 0 done, 1 failed, 2 bad
 use.
 
+When the computer has no FFmpeg, the start downloads and sets it up in the background and says so at
+the beginning and at the end (`contracts/ffmpeg.md`).
+
 ## Settings folder
 
 `$XDG_DATA_HOME/sharex-blood/sharex` (else `~/.local/share/sharex-blood/sharex`); on Windows

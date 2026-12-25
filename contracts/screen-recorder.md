@@ -8,7 +8,7 @@ Reference: ShareX Canary (`crates/sharex-record/src/{ffmpeg,clock,lib}.rs`, `cra
 
 - **The window** never records itself. It starts `screen-recorder --job` for every recording, hides while that runs, and shows the result. A recording that crashes takes no window with it.
 - **The recording process** shows the strip with the buttons, reads the screen on a second thread and feeds FFmpeg.
-- **FFmpeg** is its own process, found through `contracts/ffmpeg.md`: beside the program on Windows, else on `PATH`. Without it the answer is `missing-tool`.
+- **FFmpeg** is its own process, found through `contracts/ffmpeg.md`: beside the program on Windows, else on the system, else ShareX's own download, which is set up at once when there is none. When that fails the answer is `missing-tool`.
 - **Picking an area** is done by the `capture` program next to this one (`--job`, action `PickRegion`).
 
 A running recording listens on a private Unix socket (folder `0700`, socket `0600`, other users refused). `--stop`, `--pause`, `--restart` and `--abort` go there. Only one recording runs at a time.
