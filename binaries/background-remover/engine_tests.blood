@@ -1,0 +1,83 @@
+namespace background_remover.tests
+
+priv fn shape(dims: Vec<i64>) -> (u64, u64, bool) {
+    let s = background_remover.engine.input_shape(dims.view_of())
+    (s.w, s.h, s.channels_last)
+}
+
+priv fn mask(dims: Vec<i64>) -> (i64, i64) { background_remover.engine.output_size(dims.view_of()) }
+
+test "input and output shapes follow the model" {
+    assert shape([1i64, 3i64, 320i64, 480i64]) == (480u64, 320u64, false)
+    assert shape([1i64, 512i64, 640i64, 3i64]) == (640u64, 512u64, true)
+    assert shape([-1i64, 3i64, -1i64, -1i64]) == (1024u64, 1024u64, false)
+    assert shape([1i64, 3i64]) == (1024u64, 1024u64, false)
+    assert mask([1i64, 1i64, 320i64, 480i64]) == (480i64, 320i64)
+    assert mask([1i64, 320i64, 480i64, 1i64]) == (480i64, 320i64)
+    assert mask([320i64, 480i64]) == (480i64, 320i64)
+    assert mask([7i64]) == (1i64, 1i64)
+}
+
+test "the mask is stretched and logits go through a sigmoid" {
+    assert background_remover.engine.mask_alpha([0.25f32, 0.5f32, 0.75f32], 3u64) == [0u8, 128u8, 255u8]
+    assert background_remover.engine.mask_alpha([-4.0f32, 0.0f32, 4.0f32], 3u64) == [0u8, 128u8, 255u8]
+    assert background_remover.engine.mask_alpha([0.3f32, 0.3f32], 2u64) == [0u8, 0u8]
+}
+
+test "a half mask halves alpha and keeps colour" {
+    let img = image.Image { w: 2u32, h: 1u32, pixels: [200u8, 100u8, 50u8, 255u8, 10u8, 20u8, 30u8, 255u8] }
+    let out = background_remover.engine.apply_mask(img, [128u8, 0u8], 2u64, 1u64)
+    assert out.pixels[3] == 128u8 && out.pixels[7] == 0u8
+    assert out.pixels[0] >= 199u8 && out.pixels[0] <= 201u8
+}
+
+test "sizes, names and settings" {
+    assert background_remover.engine.file_size(512u64) == "512 B"
+    assert background_remover.engine.file_size(1024u64) == "1 KB"
+    assert background_remover.engine.file_size(1536u64) == "1.5 KB"
+    assert background_remover.engine.file_size(176000000u64) == "167.8 MB"
+    assert background_remover.engine.file_size(3298534883328u64) == "3072 GB"
+    assert background_remover.engine.beside("/a/b.c.jpg") == "/a/b.c_nobg.png"
+    assert background_remover.engine.with_extension("/a.b/c") == "/a.b/c.png"
+    assert background_remover.engine.with_extension("c.WEBP") == "c.WEBP"
+    let s = background_remover.engine.settings_of("{\"Device\":\"GPU\",\"Model\":null}")
+    assert s is .Some(got) && got.device is .Gpu && got.model == "" && got.dark
+    assert background_remover.engine.settings_of("[") is .None
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn same_as(model: str, want: str) needs { std.sys.Fs, onnx.OnnxSys, std.sys.Env } fails { imaging.Error, background_remover.engine.Failure } {
+    let source = imaging.load("fixtures/background-remover/source.png", imaging.Options {})?
+    let expected = imaging.load("fixtures/background-remover/$want", imaging.Options {})?
+    let e = background_remover.engine.new_engine(variable("SHAREX_ONNX_LIB"))
+    let out = e.remove(source, "fixtures/background-remover/$model", .Cpu)
+    e.close()
+    match move out { .Ok(done) => { assert done.picture.pixels == expected.pixels }, .Err(why) => fail why }
+}
+
+/// Needs ONNX Runtime; see `fixtures/background-remover/README.md`.
+test "cuts out the fixture as Canary does" {
+    provide { onnx.OnnxSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        if variable("SHAREX_ONNX_LIB") != "" {
+            same_as("first.onnx", "first.png")?
+            same_as("last.onnx", "last.png")?
+        }
+    }
+}
+
+test "regression: bare model resolves under PersonalFolder and beside handles trailing-slash UTF-8" {
+    assert background_remover.engine.beside("/tmp/é/") == "/tmp/é_nobg.png"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = try { std.r#test.TempDir.with_prefix("sxb-bg-res-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let mdir = background_remover.engine.models_folder(td.path())
+        let made = try { std.sys.Fs.make_dir_all(mdir)?; true } catch { std.sys.IoError { .. } => false }
+        assert made
+        let mfile = std.path.join(mdir, "u2net.onnx")
+        let wrote = try { std.sys.write_text(mfile, "dummy")?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let resolved = background_remover.engine.resolve_model_path("u2net.onnx", td.path())
+        let _ = try td.close()
+        std.test.assert_eq("resolved", resolved, mfile)
+    }
+}

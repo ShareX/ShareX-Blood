@@ -1,0 +1,113 @@
+/// The command line: `--version`, `--job`, `remove`, `models`, or a window.
+namespace background_remover.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+pub struct WindowRequest { pub file: str = "", pub personal: str = "" }
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { ask: WindowRequest }
+}
+
+/// One removal, for `remove` and `--job` alike. Without a model it is the first one in the models folder.
+pub struct RemoveRequest {
+    pub file: str = ""
+    pub model: str = ""
+    pub device: background_remover.engine.Device = .Auto
+    pub to: str = ""
+    pub personal: str = ""
+}
+
+pub struct Answer { pub saved: str, pub device: str, pub model: str }
+
+priv const HELP: str = "background-remover: cuts the subject out of a picture with an ONNX model, on this computer\n\nUsage:\n  background-remover [FILE]                  Open the window, with FILE\n  background-remover remove FILE [options]   Remove the background and save the picture\n  background-remover models                  List the models in the models folder\n  background-remover --job                   Read one JSON request on stdin, answer on stdout\n  background-remover --version               Print the version\n\nOptions of remove:\n  --model FILE               The .onnx file (default: the first in the models folder)\n  --device Auto|GPU|CPU      Where it runs (default: Auto)\n  --out FILE                 A .png or .webp file (default: NAME_nobg.png beside the picture)\n\nOptions of all:\n  --personal-folder DIR      ShareX's folder, with Models/BackgroundRemover in it\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, onnx.OnnxSys } {
+    let args: Vec<str> = Vec.new()
+    for a in raw {
+        if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("a name that is not UTF-8 can't be used") } }
+        args.push(std.text.from_utf8_lossy(a.view_of()))
+    }
+    let first = if args.is_empty() { "" } else { "${args[0]}" }
+    let alone = args.len() == 1u64
+    if first == "--version" || first == "-V" { return .Exit { code: if alone { say("background-remover ${background_remover.VERSION} contract ${background_remover.CONTRACT}\n") } else { refuse("--version takes nothing else") } } }
+    if first == "--help" || first == "-h" { return .Exit { code: say(HELP) } }
+    if first == "--job" { return .Exit { code: if alone { job() } else { refuse("--job takes its request on stdin") } } }
+    let remove = first == "remove"
+    let models = first == "models"
+    let q = RemoveRequest {}
+    let i = if remove || models { 1u64 } else { 0u64 }
+    let plain = false
+    while i < args.len() {
+        let a = "${args[i]}"
+        i += 1u64
+        if !plain && a == "--" { plain = true; continue }
+        if !plain && (a == "--personal-folder" || (remove && (a == "--model" || a == "--device" || a == "--out"))) {
+            if i >= args.len() || args[i].is_empty() { return .Exit { code: refuse("$a needs a value") } }
+            let value = "${args[i]}"
+            i += 1u64
+            if a == "--personal-folder" { q.personal = value }
+            else if a == "--model" { q.model = value }
+            else if a == "--out" { q.to = value }
+            else if background_remover.engine.device_of(value) is .Some(d) { q.device = d }
+            else { return .Exit { code: refuse("--device is Auto, GPU or CPU") } }
+            continue
+        }
+        if !plain && a.starts_with("-") { return .Exit { code: refuse("unknown option $a (see --help)") } }
+        if models || a.is_empty() || !q.file.is_empty() { return .Exit { code: refuse("one picture file at a time (see --help)") } }
+        q.file = a
+    }
+    if models { return .Exit { code: list(q.personal) } }
+    if !remove { return .Window { ask: WindowRequest { file: q.file.clone(), personal: q.personal.clone() } } }
+    if q.file.is_empty() { return .Exit { code: refuse("remove needs a picture file") } }
+    match move remove_file(q) {
+        .Ok(done) => .Exit { code: say("${done.saved}\n") }
+        .Err(why) => {
+            std.sys.Stdio.eprintln("background-remover: ${why.message}")
+            .Exit { code: EXIT_FAILED }
+        }
+    }
+}
+
+priv fn list(personal: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let folder = background_remover.engine.models_folder(background_remover.engine.personal_folder(personal))
+    let found = try { background_remover.engine.list_models(folder)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("background-remover: the models folder could not be read")
+        return EXIT_FAILED
+    } }
+    let out = ""
+    for m in found { out = "$out${m.label()}\n" }
+    say(out)
+}
+
+/// Loads, cuts out and saves one picture.
+pub fn remove_file(q: RemoveRequest) -> Result<Answer, background_remover.engine.Failure> needs { std.sys.Fs, std.sys.Env, std.sys.Process, onnx.OnnxSys } {
+    let picture = match move background_remover.engine.load_picture(q.file) { .Ok(p) => p, .Err(why) => return .Err(background_remover.engine.Failure { code: "bad-file", message: why }) }
+    let model = background_remover.engine.resolve_model_path(q.model, q.personal)
+    if model.is_empty() {
+        let found = try { background_remover.engine.list_models(background_remover.engine.models_folder(background_remover.engine.personal_folder(q.personal)))? } catch { std.sys.IoError { .. } => Vec.new() }
+        if found.is_empty() { return .Err(background_remover.engine.Failure { code: "model-missing", message: "There is no .onnx model in the models folder." }) }
+        model = found[0].path.clone()
+    }
+    let e = background_remover.engine.new_engine(background_remover.engine.library_path())
+    let out = e.remove(picture, model, q.device)
+    e.close()
+    match move out {
+        .Ok(done) => match move background_remover.engine.save_picture(done.picture, if q.to.is_empty() { background_remover.engine.beside(q.file) } else { q.to }) {
+            .Ok(saved) => .Ok(Answer { saved, device: done.device.clone(), model })
+            .Err(why) => .Err(background_remover.engine.Failure { code: "io-error", message: why })
+        }
+        .Err(why) => .Err(why)
+    }
+}
+
+pub fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) { .Ok(_) => 0u8, .Err(_) => EXIT_FAILED }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("background-remover: $why")
+    EXIT_USAGE
+}

@@ -1,0 +1,84 @@
+/// Runs a model over a picture. One session is kept, for the last model file as it is on disk.
+namespace background_remover.engine
+
+/// The largest model input that is prepared, in pixels.
+priv const MAX_INPUT: u64 = 67108864u64
+
+@derive(Copy, Eq)
+pub enum Device { Auto, Gpu, Cpu }
+
+pub fn Device.name(d: Device) -> str { match d { .Auto => "Auto", .Gpu => "GPU", .Cpu => "CPU" } }
+
+pub fn device_of(name: str) -> Option<Device> {
+    if name == "Auto" { .Some(.Auto) } else if name == "GPU" { .Some(.Gpu) } else if name == "CPU" { .Some(.Cpu) } else { .None }
+}
+
+/// What went wrong: `code` is for `--job`.
+pub struct Failure { pub code: str, pub message: str }
+
+pub struct Removal { pub picture: image.Image, pub device: str }
+
+pub struct Engine {
+    pub library: str
+    priv loaded: bool = false
+    priv session: Option<onnx.Session> = .None
+    priv key: str = ""
+}
+
+pub fn new_engine(library: str) -> Engine { Engine { library: "$library" } }
+
+pub fn Engine.close(mut e: Engine) needs { onnx.OnnxSys } {
+    if e.session is .Some(s) { onnx.close(s) }
+    e.session = .None
+    e.key = ""
+}
+
+priv fn failure(code: str, message: str) -> Failure { Failure { code: "$code", message: "$message" } }
+
+pub fn Engine.remove(mut e: Engine, img: image.Image, model: str, device: Device) -> Result<Removal, Failure> needs { std.sys.Fs, onnx.OnnxSys } {
+    if img.w == 0u32 || img.h == 0u32 { return .Err(failure("bad-file", "Selected image is empty.")) }
+    let key = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(model))?
+        if !(st.kind is .File) { return .Err(failure("model-missing", "The background removal model file is missing.")) }
+        "$model ${st.len} ${st.modified.ns} ${device.name()}"
+    } catch { std.sys.IoError { .. } => return .Err(failure("model-missing", "The background removal model file is missing.")) }
+    if device is .Gpu {
+        e.close()
+        return .Err(failure("no-gpu", "DirectML is not available on this system."))
+    }
+    try {
+        if !e.loaded {
+            onnx.load(e.library)?
+            e.loaded = true
+        }
+        if e.key != key {
+            e.close()
+            e.session = .Some(onnx.open(model)?)
+            e.key = key
+        }
+        let session = e.session ?? onnx.open(model)?
+        run_model(session, img, device)?
+    } catch {
+        onnx.Error.Missing { .. } => .Err(failure("library-missing", "ONNX Runtime is not beside the program."))
+        onnx.Error.NotFloats => .Err(failure("engine-failed", "The ONNX model did not return a usable output tensor."))
+        why => .Err(failure("engine-failed", onnx.message(why)))
+    }
+}
+
+priv fn run_model(session: onnx.Session, img: image.Image, device: Device) -> Result<Removal, Failure> needs { onnx.OnnxSys } fails { onnx.Error } {
+    let shape = input_shape(onnx.input_shape(session)?.view_of())
+    if shape.w > MAX_INPUT || shape.h > MAX_INPUT || shape.w * shape.h > MAX_INPUT {
+        return .Err(failure("engine-failed", "The ONNX model asks for an input of ${shape.w} x ${shape.h} pixels, more than this app can prepare."))
+    }
+    let values = input_tensor(img, shape)
+    let w = shape.w.to_i64()
+    let h = shape.h.to_i64()
+    let dims: [i64; 4] = if shape.channels_last { [1i64, h, w, 3i64] } else { [1i64, 3i64, h, w] }
+    let out = onnx.run(session, values, dims)?
+    let (mw, mh) = output_size(out.shape.view_of())
+    if mw <= 0i64 || mh <= 0i64 { return .Err(failure("engine-failed", "The ONNX model returned an invalid mask size.")) }
+    let have = out.values.len()
+    if mw.to_u64() > have || mh.to_u64() > have || mw.to_u64() > have / mh.to_u64() { return .Err(failure("engine-failed", "The ONNX model returned an incomplete mask.")) }
+    let mask = mask_alpha(out.values, mw.to_u64() * mh.to_u64())
+    .Ok(Removal { picture: apply_mask(img, mask, mw.to_u64(), mh.to_u64()), device: if device is .Auto { "CPU (GPU unavailable)" } else { "CPU" } })
+}

@@ -1,0 +1,181 @@
+/// The pixel work around the model, the same steps as ShareX's: premultiplied colours, Catmull-Rom without smaller
+/// copies, rounded to whole bytes.
+namespace background_remover.engine
+
+pub struct Shape { pub w: u64, pub h: u64, pub channels_last: bool }
+
+/// The size and channel order that the model asks for: 1024 x 1024, channels first, unless it says otherwise.
+pub fn input_shape(dims: [i64]) -> Shape {
+    let out = Shape { w: 1024u64, h: 1024u64, channels_last: false }
+    if dims.len != 4u64 { return out }
+    out.channels_last = dims[1] != 3i64 && dims[3] == 3i64
+    let (h, w) = if out.channels_last { (dims[1], dims[2]) } else { (dims[2], dims[3]) }
+    if h > 0i64 { out.h = h.to_u64() }
+    if w > 0i64 { out.w = w.to_u64() }
+    out
+}
+
+/// Width and height of the mask in what the model gave.
+pub fn output_size(dims: [i64]) -> (i64, i64) {
+    let n = dims.len
+    if n >= 4u64 && dims[n - 1] == 1i64 && dims[n - 3] > 1i64 { return (dims[n - 2], dims[n - 3]) }
+    if n >= 2u64 { (dims[n - 1], dims[n - 2]) } else { (1i64, 1i64) }
+}
+
+/// Where a target pixel looks along one axis: the first of four source pixels (the edge repeats) and their weights.
+@derive(Copy)
+priv struct Taps { at: [u64; 4], w: [f32; 4] }
+
+priv fn axis_taps(from: u64, to: u64) -> Vec<Taps> {
+    let scale = from.to_f32() / to.to_f32()
+    let last = from.to_i64() - 1i64
+    let out: Vec<Taps> = Vec.with_capacity(to)
+    for i in 0..to {
+        let p = (i.to_f32() + 0.5) * scale - 0.5
+        let f = std.f32.floor(p)
+        let (a, b, c, d) = onnx.catmull_rom_weights(p - f)
+        let first = f.to_i64() - 1i64
+        let t = Taps { at: [0u64, 0u64, 0u64, 0u64], w: [a, b, c, d] }
+        for k in 0..4u64 { t.at[k] = std.num.clamp<i64>(first + k.to_i64(), 0i64, last).to_u64() }
+        out.push(t)
+    }
+    out
+}
+
+priv fn premultiplied(c: u8, a: u8) -> f32 { std.f32.round(c.to_f32() * (a.to_f32() / 255.0)) }
+
+/// The picture at the model's size as its input: red, green and blue without the alpha, less the mean, over the deviation.
+pub fn input_tensor(img: image.Image, shape: Shape) -> Vec<f32> {
+    let premul = scaled(img, shape.w, shape.h)
+    let mean: [f32; 3] = [0.485, 0.456, 0.406]
+    let dev: [f32; 3] = [0.229, 0.224, 0.225]
+    let count = shape.w * shape.h
+    let out: Vec<f32> = Vec.filled(count * 3, 0.0f32)
+    for i in 0..count {
+        let a = premul[i * 4 + 3]
+        let k = if a > 0.0 && a < 255.0 { 255.0 / a } else { 1.0 }
+        for c in 0..3u64 {
+            let v = (std.num.min<f32>(premul[i * 4 + c] * k, 255.0) / 255.0 - mean[c]) / dev[c]
+            out[if shape.channels_last { i * 3 + c } else { c * count + i }] = v
+        }
+    }
+    out
+}
+
+/// The picture premultiplied, `w` x `h`, four floats a pixel that are whole numbers.
+priv fn scaled(img: image.Image, w: u64, h: u64) -> Vec<f32> {
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    if sw == w && sh == h {
+        let out: Vec<f32> = Vec.with_capacity(w * h * 4)
+        for i in 0..w * h {
+            let a = img.pixels[i * 4 + 3]
+            for c in 0..3u64 { out.push(premultiplied(img.pixels[i * 4 + c], a)) }
+            out.push(a.to_f32())
+        }
+        return out
+    }
+    let columns = axis_taps(sw, w)
+    let rows = axis_taps(sh, h)
+    let wide: Vec<f32> = Vec.with_capacity(w * sh * 4)
+    let line: Vec<f32> = Vec.filled(sw * 4, 0.0f32)
+    for y in 0..sh {
+        let from = y * sw * 4
+        for x in 0..sw {
+            let a = img.pixels[from + x * 4 + 3]
+            for c in 0..3u64 { line[x * 4 + c] = premultiplied(img.pixels[from + x * 4 + c], a) }
+            line[x * 4 + 3] = a.to_f32()
+        }
+        for x in 0..w {
+            let t = columns[x]
+            for c in 0..4u64 {
+                wide.push(0.0 + line[t.at[0] * 4 + c] * t.w[0] + line[t.at[1] * 4 + c] * t.w[1] + line[t.at[2] * 4 + c] * t.w[2] + line[t.at[3] * 4 + c] * t.w[3])
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h * 4, 0.0f32)
+    let stride = w * 4
+    for y in 0..h {
+        let t = rows[y]
+        for x in 0..w {
+            let px: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for c in 0..4u64 {
+                let at = x * 4 + c
+                px[c] = 0.0 + wide[t.at[0] * stride + at] * t.w[0] + wide[t.at[1] * stride + at] * t.w[1] + wide[t.at[2] * stride + at] * t.w[2] + wide[t.at[3] * stride + at] * t.w[3]
+            }
+            let a = std.f32.clamp(std.f32.round(px[3]), 0.0, 255.0)
+            let to = (y * w + x) * 4
+            for c in 0..3u64 { out[to + c] = std.f32.clamp(std.f32.round(px[c]), 0.0, a) }
+            out[to + 3] = a
+        }
+    }
+    out
+}
+
+priv fn low_high(values: Vec<f32>, count: u64) -> (f32, f32) {
+    let low = std.f32.MAX
+    let high = 0.0f32 - std.f32.MAX
+    for i in 0..count {
+        let v = values[i]
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    (low, high)
+}
+
+/// The first `count` values stretched to 0..255, after a sigmoid when there are values below 0.
+pub fn mask_alpha(values: Vec<f32>, count: u64) -> Vec<u8> {
+    let (low, high) = low_high(values, count)
+    let own: Vec<f32> = Vec.with_capacity(count)
+    let bend = low < 0.0
+    for i in 0..count { own.push(if bend { 1.0 / (1.0 + std.f32.exp(0.0 - values[i])) } else { values[i] }) }
+    if bend {
+        let (l, h) = low_high(own, count)
+        low = l
+        high = h
+    }
+    let gap = high - low
+    let range = if gap > 0.000001 { gap } else { 0.000001 }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for v in own {
+        let k = (v - low) / range
+        out.push(if k > 0.0 { std.f32.round_ties_even(std.num.min<f32>(k, 1.0) * 255.0).to_u8() } else { 0u8 })
+    }
+    out
+}
+
+/// The picture with every pixel keeping the mask's share of itself. The mask is `mw` x `mh` and scaled to the picture.
+pub fn apply_mask(img: image.Image, mask: Vec<u8>, mw: u64, mh: u64) -> image.Image {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let same = mw == w && mh == h
+    let columns = axis_taps(mw, w)
+    let rows = axis_taps(mh, h)
+    let wide: Vec<f32> = Vec.with_capacity(if same { 0u64 } else { w * mh })
+    if !same {
+        for y in 0..mh {
+            let from = y * mw
+            for x in 0..w {
+                let t = columns[x]
+                wide.push(0.0 + mask[from + t.at[0]].to_f32() * t.w[0] + mask[from + t.at[1]].to_f32() * t.w[1] + mask[from + t.at[2]].to_f32() * t.w[2] + mask[from + t.at[3]].to_f32() * t.w[3])
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(w * h * 4)
+    for y in 0..h {
+        let t = rows[y]
+        for x in 0..w {
+            let m = if same { mask[y * w + x].to_f32() } else {
+                std.f32.clamp(std.f32.round(0.0 + wide[t.at[0] * w + x] * t.w[0] + wide[t.at[1] * w + x] * t.w[1] + wide[t.at[2] * w + x] * t.w[2] + wide[t.at[3] * w + x] * t.w[3]), 0.0, 255.0)
+            }
+            let k = m / 255.0
+            let i = (y * w + x) * 4
+            let sa = img.pixels[i + 3]
+            let a = std.f32.round(sa.to_f32() * k)
+            if a <= 0.0 { continue }
+            for c in 0..3u64 { out[i + c] = std.f32.clamp(std.f32.round(std.f32.round(premultiplied(img.pixels[i + c], sa) * k) * 255.0 / a), 0.0, 255.0).to_u8() }
+            out[i + 3] = a.to_u8()
+        }
+    }
+    image.Image { w: img.w, h: img.h, pixels: out }
+}

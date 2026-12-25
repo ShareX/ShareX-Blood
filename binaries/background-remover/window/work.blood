@@ -1,0 +1,77 @@
+/// The worker: it owns the pictures and the model, so that the window never waits.
+namespace background_remover.window
+
+/// Largest side of the pictures that the window shows.
+priv const SHOWN_SIDE: u32 = 1600u32
+
+pub enum Ask {
+    Load { id: u64, file: str }
+    Remove { id: u64, model: str, device: background_remover.engine.Device }
+    Save { id: u64, to: str }
+}
+
+pub enum News {
+    Loaded { id: u64, shown: image.Image, w: u32, h: u32 }
+    Removed { id: u64, shown: image.Image, ms: u64, device: str }
+    Saved { id: u64, to: str }
+    Failed { id: u64, why: str }
+}
+
+/// A smaller copy on a checkerboard, so that clear parts are seen.
+pub fn preview(img: image.Image) -> image.Image {
+    let small = try { imaging.thumbnail(img, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(img) }
+    let w = small.w.to_u64()
+    for y in 0..small.h.to_u64() {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let a = small.pixels[i + 3].to_u32()
+            if a == 255u32 { continue }
+            let under = if (x / 10 + y / 10) % 2 == 0 { 220u32 } else { 180u32 }
+            for c in 0..3u64 { small.pixels[i + c] = ((small.pixels[i + c].to_u32() * a + under * (255u32 - a) + 127u32) / 255u32).to_u8() }
+            small.pixels[i + 3] = 255u8
+        }
+    }
+    small
+}
+
+pub fn work(library: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, onnx.OnnxSys } {
+    let engine = background_remover.engine.new_engine(library)
+    let source: Option<image.Image> = .None
+    let result: Option<image.Image> = .None
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
+        match move ask {
+            .Load { id, file } => match move background_remover.engine.load_picture(file) {
+                .Ok(p) => {
+                    let _ = news.try_send(.Loaded { id, shown: preview(p), w: p.w, h: p.h })
+                    source = .Some(move p)
+                    result = .None
+                }
+                .Err(why) => { let _ = news.try_send(.Failed { id, why }) }
+            }
+            .Remove { id, model, device } => if source is .Some(p) {
+                let began = std.sys.Clock.now()
+                match move engine.remove(p, model, device) {
+                    .Ok(done) => {
+                        let ms = (std.sys.Clock.now() - began) / 1_000_000u64
+                        let _ = news.try_send(.Removed { id, shown: preview(done.picture), ms, device: done.device.clone() })
+                        let background_remover.engine.Removal { picture, .. } = move done
+                        result = .Some(move picture)
+                    }
+                    .Err(why) => { let _ = news.try_send(.Failed { id, why: why.message.clone() }) }
+                }
+            } else {
+                let _ = news.try_send(.Failed { id, why: "No image is loaded." })
+            }
+            .Save { id, to } => if result is .Some(p) {
+                match move background_remover.engine.save_picture(p, to) {
+                    .Ok(saved) => { let _ = news.try_send(.Saved { id, to: saved }) }
+                    .Err(why) => { let _ = news.try_send(.Failed { id, why }) }
+                }
+            } else {
+                let _ = news.try_send(.Failed { id, why: "No result image to save." })
+            }
+        }
+    }
+    engine.close()
+}

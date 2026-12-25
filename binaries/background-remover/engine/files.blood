@@ -1,0 +1,130 @@
+/// Folders, settings, and pictures in and out.
+namespace background_remover.engine
+
+pub const SETTINGS_FILE: str = "BackgroundRemover.json"
+pub const WINDOW_LOCK_FILE: str = "BackgroundRemover.window.lock"
+priv const MAX_SETTINGS: u64 = 65536u64
+
+pub struct Settings { pub device: Device = .Auto, pub model: str = "", pub dark: bool = true }
+
+@derive(std.Json)
+priv struct Saved {
+    @std.Json(rename: "Device") device: Option<str> = .None
+    @std.Json(rename: "Model") model: Option<str> = .None
+    @std.Json(rename: "Dark") dark: Option<bool> = .None
+}
+
+pub fn settings_of(text: str) -> Option<Settings> {
+    let saved: Saved = try { std.json.decode<Saved>(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(Settings { device: device_of(saved.device ?? "") ?? .Auto, model: saved.model.clone() ?? "", dark: saved.dark ?? true })
+}
+
+pub fn settings_text(s: Settings) -> str {
+    let text = std.json.encode<Saved>(Saved { device: .Some(s.device.name()), model: .Some(s.model.clone()), dark: .Some(s.dark) })
+    "$text\n"
+}
+
+/// The settings and a warning: a file that is there but can't be read is left alone, and nothing is saved over it.
+pub fn load_settings(personal: str) -> (Settings, str) needs { std.sys.Fs } {
+    let path = std.path.join(personal, SETTINGS_FILE)
+    let broken = "The settings in $SETTINGS_FILE can't be read, so they are not used and not changed."
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (Settings {}, "")
+        std.sys.IoError { .. } => return (Settings {}, broken)
+    }
+    if !(st.kind is .File) || st.len > MAX_SETTINGS { return (Settings {}, broken) }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return (Settings {}, broken) }
+    match move settings_of(text) { .Some(s) => (s, ""), .None => (Settings {}, broken) }
+}
+
+pub fn save_settings(personal: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(personal)?
+    std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(std.path.join(personal, SETTINGS_FILE)), std.bytes.of_str(settings_text(s)).view_of())?
+}
+
+/// ShareX's personal folder: the one asked for, the one in `PersonalPath.cfg`, or `Documents/ShareX`.
+pub fn personal_folder(chosen: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !chosen.is_empty() { return "$chosen" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "." }
+    let base = "$home/Documents/ShareX"
+    let text = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$base/PersonalPath.cfg"))?
+        if st.kind is .File && st.len <= 4096u64 { std.sys.Fs.read_text("$base/PersonalPath.cfg")? } else { "" }
+    } catch { _ => "" }
+    let named = "${std.text.trim(text)}"
+    if named.is_empty() { base } else { named }
+}
+
+pub fn models_folder(personal: str) -> str { std.path.join(std.path.join(personal, "Models"), "BackgroundRemover") }
+
+/// Resolves a bare model filename (no `/` or `\`) inside `Models/BackgroundRemover` under `personal`.
+pub fn resolve_model_path(model: str, personal: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if model.is_empty() || model.contains("/") || model.contains("\\") { return model.clone() }
+    let in_models = std.path.join(models_folder(personal_folder(personal)), model)
+    let there = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(in_models))?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if there { return in_models }
+    let local = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(model))?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if local { return model.clone() }
+    in_models
+}
+
+/// ONNX Runtime beside the program, unless `SHAREX_ONNX_LIB` names another one.
+pub fn library_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let named = std.sys.Env.var("SHAREX_ONNX_LIB") ?? ""
+    if !named.is_empty() { return named }
+    let real = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let folder = if real.is_empty() { "." } else { try { std.path.parent(real)? } catch { std.NotFound { .. } => "." } }
+    std.path.join(folder, onnx.library_name())
+}
+
+/// A picture file, or what is wrong with it.
+pub fn load_picture(path: str) -> Result<image.Image, str> needs { std.sys.Fs } {
+    let name = "${std.path.file_name(path) ?? path}"
+    let there = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !there { return .Err("$name is not there, or is not a file.") }
+    try { .Ok(imaging.load(path, imaging.Options {})?) } catch {
+        imaging.Error.TooLarge { .. } => .Err("$name is too large.")
+        imaging.Error.Io => .Err("$name could not be read.")
+        _ => .Err("$name is not a picture, or is damaged.")
+    }
+}
+
+/// Where Save puts the result: `<name>_nobg.png` beside the picture.
+pub fn beside(picture: str) -> str {
+    let end = picture.len
+    while end > 0u64 && (picture.byte(end - 1u64) == '/' || picture.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    let clean: view str = picture[0u64..end]
+    let slash = 0u64
+    let has_slash = false
+    for i in 0u64..clean.len {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' {
+            slash = i
+            has_slash = true
+        }
+    }
+    let folder = if has_slash { "${clean[0u64..slash + 1u64]}" } else { "" }
+    let name = if has_slash { "${clean[slash + 1u64..clean.len]}" } else { "$clean" }
+    let dot: Option<u64> = try { .Some(name.rfind(".")?) } catch { std.NotFound { .. } => .None }
+    match dot { .Some(at) if at > 0u64 => "$folder${name[0u64..at]}_nobg.png", _ => "$folder${name}_nobg.png" }
+}
+
+/// The name with `.png` when it has no extension.
+pub fn with_extension(path: str) -> str {
+    let name = "${std.path.file_name(path) ?? path}"
+    let dot: Option<u64> = try { .Some(name.rfind(".")?) } catch { std.NotFound { .. } => .None }
+    match dot { .Some(at) if at > 0u64 => if at + 1u64 == name.len { "${path}png" } else { "$path" }, _ => "$path.png" }
+}
+
+/// Saves as WebP for a `.webp` name and as PNG for every other. Returns the name used.
+pub fn save_picture(img: image.Image, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let to = with_extension(path)
+    let format: imaging.Format = if std.text.lower(to).ends_with(".webp") { .WebpLossless } else { .Png }
+    try { imaging.save(to, img, format)?; .Ok("$to") } catch {
+        imaging.Error.TooLarge { .. } => .Err("The picture is too large for this format.")
+        _ => .Err("The picture could not be saved to $to.")
+    }
+}
