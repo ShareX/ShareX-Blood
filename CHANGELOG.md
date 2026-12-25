@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.2.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.0) - 2026-12-25 {#v0.2.0}
+## [ShareX 0.2.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.1) - 2026-12-25 {#v0.2.1}
 
 First full multi-platform installer and binary bundle release of **ShareX Blood** — shipping all **37 standalone binaries** with bundled **ONNX Runtime** across all six targets (**Windows `x64`/`arm64`**, **Linux `x64`/`arm64`**, and **macOS `arm64`/`x64`**), complete with Inno Setup Windows installers, portable archives, macOS disk images, and `sharex-release.json`.
 
@@ -25,6 +25,7 @@ First full multi-platform installer and binary bundle release of **ShareX Blood*
 
 ### Fixed
 
+- **Windows bundled ONNX Runtime discovery:** Fixed `background-remover` and `ocr` failing to locate `onnxruntime.dll` (and `Models`) beside the executable on Windows when `self_path()` contains backslash separators.
 - **Windows `History.db` & upload recording:** Fixed `USERPROFILE` resolution for `History.db` on Windows and ensured completed uploads are recorded in history.
 - **Cross-platform CI builds:** Fixed Windows `arm64` C builds, resolved Clang `intrin.h` inline-asm failure in `desktop_win.c`, switched Linux CI to `clang-19` for C23 `#embed` shader support, and added `libx11-dev` for `window-tools`.
 
