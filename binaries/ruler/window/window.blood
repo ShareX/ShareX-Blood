@@ -1,0 +1,610 @@
+/// Window runner for `ruler`: hosts the standalone Blood Sheet window and full-display screen overlays.
+namespace ruler.window
+
+pub const TITLE: str = "ShareX - Ruler"
+priv const DEFAULT_W: f32 = 960.0
+priv const DEFAULT_H: f32 = 680.0
+priv const MIN_W: f32 = 740.0
+priv const MIN_H: f32 = 540.0
+priv const HIDE_WAIT_NS: i64 = 120_000_000i64
+priv const BADGE_TTL_NS: u64 = 1_400_000_000u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Main
+    Cover { index: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Idle
+    Hiding
+    Overlay
+}
+
+pub struct DisplayCover {
+    pub origin_px_x: i32 = 0i32
+    pub origin_px_y: i32 = 0i32
+    pub width_pt: f64 = 0.0
+    pub height_pt: f64 = 0.0
+    pub pixel_w: u64 = 0u64
+    pub pixel_h: u64 = 0u64
+    pub rgba: Vec<u8> = Vec.new()
+    pub tex: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct State {
+    pub w: f32 = DEFAULT_W
+    pub h: f32 = DEFAULT_H
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub stage: Stage = .Idle
+    pub screen_only: bool = false
+    pub ruler: ruler.core.Ruler = ruler.core.Ruler {}
+    pub canvas_w: u32 = 0u32
+    pub canvas_h: u32 = 0u32
+    pub canvas_rgba: Vec<u8> = Vec.new()
+    pub canvas_tex: ui.ImageId = ui.ImageId.none()
+    pub canvas_dirty: bool = true
+    pub overlay_ruler: ruler.core.Ruler = ruler.core.Ruler {}
+    pub overlay_displays: Vec<DisplayCover> = Vec.new()
+    pub active_display: u64 = 0u64
+    pub status_badge: Option<str> = .None
+    pub badge_until_ns: u64 = 0u64
+    pub note: str = "Ready."
+    pub note_bad: bool = false
+    pub settings_file: str = ""
+    pub settings_broken: bool = false
+}
+
+@derive(Copy)
+pub enum Msg {
+    Resize { w: f32, h: f32 }
+    Theme { mode: blood_sheet.ThemeMode }
+    SetMode { classic: bool }
+    SetAxis { axis: ruler.core.Axis }
+    ToggleAxis
+    StepTolerance { delta: i32 }
+    StartOverlay
+    CloseOverlay
+    OpenFile
+    CopyLast
+    CopyIndex { index: u64 }
+    RemoveLast
+    RemoveIndex { index: u64 }
+    Clear
+    Nudge { dx: i32, dy: i32 }
+    Move { p: ruler.core.Point }
+    OverlayMove { display: u64, p: ruler.core.Point }
+    LeftDown { p: ruler.core.Point }
+    LeftUp { p: ruler.core.Point }
+    MiddleDown { p: ruler.core.Point }
+    RightUp { p: ruler.core.Point, in_overlay: bool }
+    CancelPress
+    Wheel { p: ruler.core.Point, delta: i32 }
+}
+
+priv fn load_default_canvas(mut s: State) {
+    let (w, h, raw) = ruler.core.default_canvas_rgba()
+    let screen = ruler.core.screen_from_rgba(ruler.core.Point {}, w, h, raw.view_of())
+    let classic = s.ruler.classic
+    let axis = s.ruler.axis
+    let tol = s.ruler.tolerance_percentage
+    s.ruler = ruler.core.ruler_new(move screen)
+    s.ruler.classic = classic
+    s.ruler.axis = axis
+    s.ruler.tolerance_percentage = tol
+    s.canvas_w = w
+    s.canvas_h = h
+    s.canvas_rgba = move raw
+    s.canvas_dirty = true
+}
+
+priv fn load_image_file(mut s: State, path: str) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.note = "Could not open '${path}': ${kind}"
+            s.note_bad = true
+            return
+        }
+    }
+    let img = match move (try imaging.decode(raw.view_of(), imaging.Options {})) {
+        .Ok(decoded) => move decoded
+        .Err(_) => {
+            s.note = "Could not decode image '${path}'"
+            s.note_bad = true
+            return
+        }
+    }
+    let screen = ruler.core.screen_from_rgba(ruler.core.Point {}, img.w, img.h, img.pixels.view_of())
+    let classic = s.ruler.classic
+    let axis = s.ruler.axis
+    let tol = s.ruler.tolerance_percentage
+    s.ruler = ruler.core.ruler_new(move screen)
+    s.ruler.classic = classic
+    s.ruler.axis = axis
+    s.ruler.tolerance_percentage = tol
+    s.canvas_w = img.w
+    s.canvas_h = img.h
+    s.canvas_rgba = move img.pixels
+    s.canvas_dirty = true
+    s.note = "Loaded ${img.w} × ${img.h} px"
+    s.note_bad = false
+}
+
+priv fn capture_overlay(mut s: State) -> bool needs { ui.ScreenHost } {
+    match move ui.read_screen() {
+        .Ok { displays } => {
+            if displays.is_empty() {
+                s.note = "No display was found"
+                s.note_bad = true
+                return false
+            }
+            let covers: Vec<DisplayCover> = Vec.with_capacity(displays.len())
+            let min_x = 0i32
+            let min_y = 0i32
+            let max_r = 0i32
+            let max_b = 0i32
+            let first = true
+            for d in move displays {
+                let pw = d.pixel_w.to_u64()
+                let ph = d.pixel_h.to_u64()
+                if pw == 0u64 || ph == 0u64 || !(d.width_pt > 0.0) || !(d.height_pt > 0.0) || d.rgba.len() < pw * ph * 4u64 {
+                    continue
+                }
+                let sx = pw.to_f64() / d.width_pt
+                let sy = ph.to_f64() / d.height_pt
+                let ox = std.f64.floor(d.origin_x.to_f64() * sx + 0.5).to_i32()
+                let oy = std.f64.floor(d.origin_y.to_f64() * sy + 0.5).to_i32()
+                let r = ox + pw.to_i32()
+                let b = oy + ph.to_i32()
+                if first {
+                    min_x = ox
+                    min_y = oy
+                    max_r = r
+                    max_b = b
+                    first = false
+                } else {
+                    if ox < min_x { min_x = ox }
+                    if oy < min_y { min_y = oy }
+                    if r > max_r { max_r = r }
+                    if b > max_b { max_b = b }
+                }
+                covers.push(DisplayCover {
+                    origin_px_x: ox
+                    origin_px_y: oy
+                    width_pt: d.width_pt
+                    height_pt: d.height_pt
+                    pixel_w: pw
+                    pixel_h: ph
+                    rgba: move d.rgba
+                })
+            }
+            if covers.is_empty() {
+                s.note = "Could not read a valid screen picture"
+                s.note_bad = true
+                return false
+            }
+            let total_w = (max_r - min_x).to_u64()
+            let total_h = (max_b - min_y).to_u64()
+            if total_w == 0u64 || total_h == 0u64 || total_w * total_h > 64_000_000u64 {
+                s.note = "Desktop pixel buffer exceeds 64 MP limit"
+                s.note_bad = true
+                return false
+            }
+            let composite: Vec<u32> = Vec.with_capacity(total_w * total_h)
+            for _ in 0..(total_w * total_h) { composite.push(0u32) }
+            for i in 0..covers.len() {
+                let c = covers[i]
+                let dx = (c.origin_px_x - min_x).to_u64()
+                let dy = (c.origin_px_y - min_y).to_u64()
+                for row in 0..c.pixel_h {
+                    let src_row = row * c.pixel_w * 4u64
+                    let dst_row = (dy + row) * total_w + dx
+                    for col in 0..c.pixel_w {
+                        let at = src_row + col * 4u64
+                        let rgb = (c.rgba[at].to_u32() << 16u32) | (c.rgba[at + 1u64].to_u32() << 8u32) | c.rgba[at + 2u64].to_u32()
+                        composite[dst_row + col] = rgb
+                    }
+                }
+            }
+            let screen = ruler.core.ScreenPixels {
+                bounds: ruler.core.Rect { x: min_x, y: min_y, w: total_w.to_i32(), h: total_h.to_i32() }
+                pixels: move composite
+            }
+            s.overlay_ruler = ruler.core.ruler_new(move screen)
+            s.overlay_ruler.classic = s.ruler.classic
+            s.overlay_ruler.axis = s.ruler.axis
+            s.overlay_ruler.tolerance_percentage = s.ruler.tolerance_percentage
+            s.overlay_displays = move covers
+            s.active_display = 0u64
+            s.stage = .Overlay
+            true
+        }
+        .Cancelled => {
+            s.note = "Screen capture cancelled"
+            s.note_bad = false
+            false
+        }
+        .Denied => {
+            s.note = "Screen capture permission was denied"
+            s.note_bad = true
+            false
+        }
+        .Unsupported => {
+            s.note = "Screen capture is not supported on this desktop"
+            s.note_bad = true
+            false
+        }
+        .Unavailable { reason } => {
+            s.note = "Could not read the screen: ${reason}"
+            s.note_bad = true
+            false
+        }
+    }
+}
+
+pub fn run_window(req: ruler.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let s = State {
+        screen_only: req.screen
+        settings_file: ruler.core.settings_path()
+    }
+    match ruler.core.load_settings(s.settings_file) {
+        .Ok(saved) => {
+            s.theme = if saved.theme == "Light" { .Light } else { .Dark }
+            s.ruler.classic = saved.classic
+            s.ruler.axis = if saved.axis == "Vertical" { .Vertical } else { .Horizontal }
+            s.ruler.tolerance_percentage = saved.tolerance
+        }
+        .Err(msg) => {
+            s.settings_broken = true
+            s.note = msg
+            s.note_bad = true
+        }
+    }
+    if req.classic { s.ruler.classic = true }
+    load_default_canvas(mut s)
+    if req.file != "" { load_image_file(mut s, req.file) }
+
+    if req.screen {
+        if !capture_overlay(mut s) {
+            return ruler.cli.failed(req.job, ruler.cli.EXIT_FAILED, "screen-unavailable", s.note)
+        }
+    }
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        if s.screen_only && !(s.stage is .Overlay) { break }
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            let ready = if s.screen_only { r.is_open(.Cover { index: 0u32 }) } else { r.is_open(.Main) }
+            if !ready {
+                clean = true
+                return ruler.cli.failed(req.job, ruler.cli.EXIT_FAILED, "open-failed", "The ruler window could not be opened")
+            }
+            if req.job { ruler.cli.opened() }
+            opened = true
+        }
+        if s.stage is .Hiding {
+            std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
+            s.stage = .Idle
+            if !capture_overlay(mut s) {
+                r.invalidate(.Main)
+            }
+            clean = true
+            continue
+        }
+        if s.status_badge is .Some(_) {
+            let now = std.sys.Clock.now()
+            if now >= s.badge_until_ns {
+                s.status_badge = .None
+                if s.stage is .Overlay {
+                    for i in 0..s.overlay_displays.len() { r.invalidate(.Cover { index: i.to_u32() }) }
+                } else {
+                    r.invalidate(.Main)
+                }
+            } else {
+                r.set_idle_wait_ms(100u64)
+            }
+        } else {
+            r.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        persist(s)
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        match lw.id {
+                            .Main => {
+                                sync_main_texture(mut s, lw.sh.host_handle())
+                                draw_main(s, mut lw.session.scene.draft)
+                            }
+                            .Cover { index } => {
+                                let i = index.to_u64()
+                                sync_cover_texture(mut s, i, lw.sh.host_handle())
+                                draw_cover(s, i, mut lw.session.scene.draft)
+                            }
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = if s.stage is .Overlay { r.window_handle(.Cover { index: s.active_display.to_u32() }) } else { r.window_handle(.Main) }
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, handle, move msg)
+                    if s.stage is .Hiding { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    persist(s)
+    0u8
+}
+
+priv fn persist(s: State) needs { std.sys.Fs } {
+    if s.settings_broken || s.settings_file == "" { return }
+    let saved = ruler.core.SavedSettings {
+        theme: if s.theme is .Light { "Light" } else { "Dark" }
+        classic: s.ruler.classic
+        axis: if s.ruler.axis is .Vertical { "Vertical" } else { "Horizontal" }
+        tolerance: s.ruler.tolerance_percentage
+    }
+    let _ = ruler.core.save_settings(s.settings_file, saved)
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    if !s.screen_only {
+        sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+                min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+                visible: s.stage is .Idle
+            }
+            theme: blood_sheet.host_theme(s.theme)
+            capacity: 4096u64
+        })
+        sh.on_change(|info| .Resize { w: info.w, h: info.h })
+    }
+    if !(s.stage is .Overlay) { return }
+    for i in 0..s.overlay_displays.len() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "ShareX - Screen Ruler", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } }
+            theme: blood_sheet.host_theme(.Dark)
+            capacity: 2048u64
+            cover: .Some(index)
+        })
+        sh.on_close(.CloseOverlay)
+    }
+}
+
+priv fn sync_main_texture(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || !s.canvas_dirty || s.canvas_w == 0u32 || s.canvas_h == 0u32 { return }
+    s.canvas_tex = ui.ImageId {
+        raw: ui.WindowHost.image(handle, s.canvas_tex.raw.to_u64(), s.canvas_rgba.view_of(), s.canvas_w.to_u64(), s.canvas_h.to_u64()).to_u32()
+    }
+    s.canvas_dirty = false
+}
+
+priv fn sync_cover_texture(mut s: State, index: u64, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || index >= s.overlay_displays.len() { return }
+    if !s.overlay_displays[index].tex.is_none() { return }
+    let d = s.overlay_displays[index]
+    s.overlay_displays[index].tex = ui.ImageId {
+        raw: ui.WindowHost.image(handle, 0u64, d.rgba.view_of(), d.pixel_w, d.pixel_h).to_u32()
+    }
+}
+
+priv fn hit_test_in(r: ruler.core.Ruler, p: ruler.core.Point, container: ruler.core.RectF, scale: f64) -> Option<u64> {
+    let eff_scale = if scale > 0.0 { scale } else { 1.0 }
+    let inv = 1.0 / eff_scale
+    let n = r.measurements.len()
+    let k = 0u64
+    while k < n {
+        let i = n - 1u64 - k
+        let m = r.measurements[i]
+        let txt = m.text()
+        let lw = std.num.max<f64>(46.0, txt.len().to_f64() * 7.6 + 2.0 * ruler.core.LABEL_HORIZONTAL_PADDING)
+        let lh = 24.0
+        let lbl = ruler.core.measurement_label_bounds(m, lw * inv, lh * inv, container, inv)
+        let hb = ruler.core.hit_bounds(m, lbl, inv)
+        if hb.contains(p.x.to_f64(), p.y.to_f64()) { return .Some(i) }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn copy_text_now(mut s: State, handle: u64, text: str) needs { ui.WindowHost } {
+    if handle != 0u64 && ui.engine.host_clipboard_write(handle, text) {
+        s.note = "Copied: ${text}"
+        s.note_bad = false
+    } else {
+        s.note = "Could not copy to clipboard"
+        s.note_bad = true
+    }
+}
+
+priv fn handle_msg(mut s: State, handle: u64, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let in_ov = s.stage is .Overlay
+    match move msg {
+        .Resize { w, h } => {
+            s.w = w
+            s.h = h
+        }
+        .Theme { mode } => { s.theme = mode }
+        .SetMode { classic } => {
+            s.ruler.classic = classic
+            s.overlay_ruler.classic = classic
+            if classic {
+                s.ruler.hover = .None
+                s.overlay_ruler.hover = .None
+            }
+        }
+        .SetAxis { axis } => {
+            if in_ov { s.overlay_ruler.set_axis(axis) } else { s.ruler.set_axis(axis) }
+        }
+        .ToggleAxis => {
+            if in_ov { s.overlay_ruler.toggle_axis() } else { s.ruler.toggle_axis() }
+        }
+        .StepTolerance { delta } => {
+            let p = if in_ov { s.overlay_ruler.pointer ?? ruler.core.Point {} } else { s.ruler.pointer ?? ruler.core.Point {} }
+            if in_ov {
+                s.overlay_ruler.wheel(p, delta)
+                s.ruler.tolerance_percentage = s.overlay_ruler.tolerance_percentage
+            } else {
+                s.ruler.wheel(p, delta)
+            }
+            s.status_badge = .Some("Tolerance: ${if in_ov { s.overlay_ruler.tolerance_percentage } else { s.ruler.tolerance_percentage }}%")
+            s.badge_until_ns = std.sys.Clock.now() + BADGE_TTL_NS
+        }
+        .StartOverlay => {
+            if s.stage is .Idle { s.stage = .Hiding }
+        }
+        .CloseOverlay => {
+            if s.stage is .Overlay {
+                // Bring overlay measurements back into the main window list if not screen-only.
+                if !s.screen_only && !s.overlay_displays.is_empty() {
+                    let pick = if s.active_display < s.overlay_displays.len() { s.active_display } else { 0u64 }
+                    let chosen = s.overlay_displays[pick]
+                    let screen = ruler.core.screen_from_rgba(ruler.core.Point {}, chosen.pixel_w.to_u32(), chosen.pixel_h.to_u32(), chosen.rgba.view_of())
+                    let kept = s.overlay_ruler.measurements
+                    s.ruler = ruler.core.ruler_new(move screen)
+                    s.ruler.classic = s.overlay_ruler.classic
+                    s.ruler.axis = s.overlay_ruler.axis
+                    s.ruler.tolerance_percentage = s.overlay_ruler.tolerance_percentage
+                    for m in kept {
+                        s.ruler.measurements.push(ruler.core.Measurement {
+                            kind: m.kind
+                            bounds: m.bounds.offset(0i32 - chosen.origin_px_x, 0i32 - chosen.origin_px_y)
+                            axis: m.axis
+                            sample: ruler.core.Point { x: m.sample.x - chosen.origin_px_x, y: m.sample.y - chosen.origin_px_y }
+                            source: m.source.offset(0i32 - chosen.origin_px_x, 0i32 - chosen.origin_px_y)
+                        })
+                    }
+                    s.canvas_w = chosen.pixel_w.to_u32()
+                    s.canvas_h = chosen.pixel_h.to_u32()
+                    s.canvas_rgba = chosen.rgba.clone()
+                    s.canvas_dirty = true
+                    s.note = "Screen capture loaded (${s.ruler.measurements.len()} measurements)"
+                    s.note_bad = false
+                }
+                s.overlay_displays = Vec.new()
+                s.stage = .Idle
+            }
+        }
+        .OpenFile => {
+            let kinds: Vec<str> = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico"]
+            match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open image to measure"), allowed_extensions: move kinds })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { load_image_file(mut s, paths[0u64]) }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    s.note = "Could not open file dialog"
+                    s.note_bad = true
+                }
+            }
+        }
+        .CopyLast => {
+            let txt = if in_ov { s.overlay_ruler.measurement_text() } else { s.ruler.measurement_text() }
+            if txt is .Some(t) { copy_text_now(mut s, handle, t) }
+        }
+        .CopyIndex { index } => {
+            if index < s.ruler.measurements.len() { copy_text_now(mut s, handle, s.ruler.measurements[index].text()) }
+        }
+        .RemoveLast => {
+            if in_ov {
+                if !s.overlay_ruler.measurements.is_empty() { s.overlay_ruler.remove(s.overlay_ruler.measurements.len() - 1u64) }
+            } else if !s.ruler.measurements.is_empty() {
+                s.ruler.remove(s.ruler.measurements.len() - 1u64)
+            }
+        }
+        .RemoveIndex { index } => { s.ruler.remove(index) }
+        .Clear => {
+            if in_ov { s.overlay_ruler.clear() } else { s.ruler.clear() }
+        }
+        .Nudge { dx, dy } => {
+            if in_ov { s.overlay_ruler.nudge(dx, dy) } else { s.ruler.nudge(dx, dy) }
+        }
+        .Move { p } => {
+            let _ = s.ruler.pointer_moved(p)
+        }
+        .OverlayMove { display, p } => {
+            s.active_display = display
+            let _ = s.overlay_ruler.pointer_moved(p)
+        }
+        .LeftDown { p } => {
+            if in_ov { s.overlay_ruler.left_down(p) } else { s.ruler.left_down(p) }
+        }
+        .LeftUp { p } => {
+            if in_ov { s.overlay_ruler.left_up(p) } else { s.ruler.left_up(p) }
+        }
+        .MiddleDown { p } => {
+            if in_ov { s.overlay_ruler.middle_down(p) } else { s.ruler.middle_down(p) }
+        }
+        .RightUp { p, in_overlay } => {
+            if in_overlay {
+                let c = ruler.core.rect_f_of(s.overlay_ruler.screen.bounds)
+                let scale: f64 = if s.active_display < s.overlay_displays.len() {
+                    let d = s.overlay_displays[s.active_display]
+                    if d.pixel_w > 0u64 { d.width_pt / d.pixel_w.to_f64() } else { 1.0 }
+                } else { 1.0 }
+                match hit_test_in(s.overlay_ruler, p, c, scale) {
+                    .Some(idx) => s.overlay_ruler.remove(idx)
+                    .None => handle_msg(mut s, handle, .CloseOverlay)
+                }
+            } else {
+                let c = ruler.core.rect_f_of(s.ruler.screen.bounds)
+                let (_, _, _, _, scale) = canvas_fit(s)
+                if hit_test_in(s.ruler, p, c, scale) is .Some(idx) { s.ruler.remove(idx) }
+            }
+        }
+        .CancelPress => {
+            if in_ov { s.overlay_ruler.cancel_press() } else { s.ruler.cancel_press() }
+        }
+        .Wheel { p, delta } => {
+            if in_ov {
+                s.overlay_ruler.wheel(p, delta)
+                s.ruler.tolerance_percentage = s.overlay_ruler.tolerance_percentage
+                s.status_badge = .Some("Tolerance: ${s.overlay_ruler.tolerance_percentage}%")
+            } else {
+                s.ruler.wheel(p, delta)
+                s.status_badge = .Some("Tolerance: ${s.ruler.tolerance_percentage}%")
+            }
+            s.badge_until_ns = std.sys.Clock.now() + BADGE_TTL_NS
+        }
+    }
+}

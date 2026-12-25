@@ -1,0 +1,762 @@
+/// Core measurement engine for `ruler`: exact parity with ShareX Canary `sharex-tools/src/ruler.rs`
+/// (color runs, content bounds snapping, round-ties-even tolerance, nudge, label placement and hit testing)
+/// plus Classic Ruler free two-point measurements and sample calibration canvas.
+namespace ruler.core
+
+pub const DRAG_THRESHOLD: i32 = 4i32
+pub const MINIMUM_LINE_LENGTH: i32 = 2i32
+pub const MAXIMUM_COLOR_TOLERANCE: i32 = 255i32
+
+pub const END_CAP_SIZE: f64 = 10.0
+pub const RECTANGLE_CROSS_SIZE: f64 = 20.0
+pub const LABEL_FONT_SIZE: f64 = 13.0
+pub const LABEL_HORIZONTAL_PADDING: f64 = 10.0
+pub const LABEL_VERTICAL_PADDING: f64 = 5.0
+pub const HIT_TEST_PADDING: f64 = 6.0
+pub const LABEL_MARGIN: f64 = 6.0
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_to_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { -2147483648i32 }
+    else if v > 2147483647i64 { 2147483647i32 }
+    else { v.to_i32() }
+}
+
+pub fn abs_i32(v: i32) -> i32 {
+    let v64 = v.to_i64()
+    clamp_to_i32(if v64 < 0i64 { 0i64 - v64 } else { v64 })
+}
+
+pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Rounds halves to the even integer, matching .NET `Math.Round` and Rust `f64::round_ties_even`.
+pub fn round_ties_even(v: f64) -> i32 {
+    let f = std.f64.floor(v)
+    let diff = v - f
+    let n = f.to_i32()
+    if diff < 0.5 {
+        n
+    } else if diff > 0.5 {
+        n + 1i32
+    } else {
+        if (n % 2i32) == 0i32 { n } else { n + 1i32 }
+    }
+}
+
+/// A desktop pixel.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// A rectangle in desktop pixels: `right` and `bottom` are exclusive.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+pub fn rect_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        x: left
+        y: top
+        w: clamp_to_i32(right.to_i64() - left.to_i64())
+        h: clamp_to_i32(bottom.to_i64() - top.to_i64())
+    }
+}
+
+pub fn rect_spanning(a: Point, b: Point) -> Rect {
+    let dx = b.x.to_i64() - a.x.to_i64()
+    let dy = b.y.to_i64() - a.y.to_i64()
+    let adx = if dx < 0i64 { 0i64 - dx } else { dx }
+    let ady = if dy < 0i64 { 0i64 - dy } else { dy }
+    Rect {
+        x: min_i32(a.x, b.x)
+        y: min_i32(a.y, b.y)
+        w: clamp_to_i32(adx + 1i64)
+        h: clamp_to_i32(ady + 1i64)
+    }
+}
+
+pub fn Rect.right(r: Rect) -> i32 { clamp_to_i32(r.x.to_i64() + r.w.to_i64()) }
+
+pub fn Rect.bottom(r: Rect) -> i32 { clamp_to_i32(r.y.to_i64() + r.h.to_i64()) }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0i32 || r.h <= 0i32 }
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    let px = p.x.to_i64()
+    let py = p.y.to_i64()
+    let rx = r.x.to_i64()
+    let ry = r.y.to_i64()
+    px >= rx && px < rx + r.w.to_i64() && py >= ry && py < ry + r.h.to_i64()
+}
+
+pub fn Rect.offset(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
+        x: clamp_to_i32(r.x.to_i64() + dx.to_i64())
+        y: clamp_to_i32(r.y.to_i64() + dy.to_i64())
+        w: r.w
+        h: r.h
+    }
+}
+
+/// A rectangle with fractional coordinates for label layout and hit testing.
+@derive(Copy, Eq, Show)
+pub struct RectF {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub fn rect_f_of(r: Rect) -> RectF {
+    RectF { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+}
+
+pub fn RectF.right(r: RectF) -> f64 { r.x + r.w }
+
+pub fn RectF.bottom(r: RectF) -> f64 { r.y + r.h }
+
+pub fn RectF.union(a: RectF, b: RectF) -> RectF {
+    let l = std.num.min<f64>(a.x, b.x)
+    let t = std.num.min<f64>(a.y, b.y)
+    let r = std.num.max<f64>(a.right(), b.right())
+    let bt = std.num.max<f64>(a.bottom(), b.bottom())
+    RectF { x: l, y: t, w: r - l, h: bt - t }
+}
+
+pub fn RectF.inflate(r: RectF, d: f64) -> RectF {
+    RectF { x: r.x - d, y: r.y - d, w: r.w + 2.0 * d, h: r.h + 2.0 * d }
+}
+
+pub fn RectF.contains(r: RectF, x: f64, y: f64) -> bool {
+    x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
+}
+
+/// Frozen pixels: one `0xRRGGBB` value per pixel, indexed from `bounds`.
+pub struct ScreenPixels {
+    pub bounds: Rect = Rect {}
+    pub pixels: Vec<u32> = Vec.new()
+}
+
+pub fn screen_from_rgba(origin: Point, width: u32, height: u32, rgba: [u8]) -> ScreenPixels {
+    let count = width.to_u64() * height.to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count && i * 4u64 + 3u64 < rgba.len() {
+        let base = i * 4u64
+        let rgb = (rgba[base].to_u32() << 16u32) | (rgba[base + 1u64].to_u32() << 8u32) | rgba[base + 2u64].to_u32()
+        pixels.push(rgb)
+        i += 1u64
+    }
+    ScreenPixels {
+        bounds: Rect { x: origin.x, y: origin.y, w: width.to_i32(), h: height.to_i32() }
+        pixels: move pixels
+    }
+}
+
+/// Built-in sample calibration canvas (matching Canary's standalone Ruler window grid + box).
+pub fn default_canvas_rgba() -> (u32, u32, Vec<u8>) {
+    let w = 720u32
+    let h = 420u32
+    let raw: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let grid = (x % 40u32 == 0u32) || (y % 40u32 == 0u32)
+            let box1 = x >= 120u32 && x < 360u32 && y >= 90u32 && y < 260u32
+            let box2 = x >= 440u32 && x < 620u32 && y >= 140u32 && y < 310u32
+            let (r, g, b) = if box1 {
+                (62u8, 120u8, 200u8)
+            } else if box2 {
+                (220u8, 48u8, 72u8)
+            } else if grid {
+                (60u8, 64u8, 72u8)
+            } else {
+                (30u8, 32u8, 38u8)
+            }
+            raw.push(r)
+            raw.push(g)
+            raw.push(b)
+            raw.push(255u8)
+        }
+    }
+    (w, h, move raw)
+}
+
+pub fn ScreenPixels.pixel(s: ScreenPixels, x: i32, y: i32) -> u32 {
+    let lx = (x - s.bounds.x).to_u64()
+    let ly = (y - s.bounds.y).to_u64()
+    s.pixels[lx + ly * s.bounds.w.to_u64()]
+}
+
+pub fn ScreenPixels.pixel_hex(s: ScreenPixels, p: Point) -> str {
+    if !s.bounds.contains(p) { return "" }
+    let c = s.pixel(p.x, p.y)
+    let r = (c >> 16u32) & 0xFFu32
+    let g = (c >> 8u32) & 0xFFu32
+    let b = c & 0xFFu32
+    "#${hex_byte(r.to_u8())}${hex_byte(g.to_u8())}${hex_byte(b.to_u8())}"
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0x0Fu8 {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "A"
+        11u8 => "B"
+        12u8 => "C"
+        13u8 => "D"
+        14u8 => "E"
+        _ => "F"
+    }
+}
+
+priv fn hex_byte(v: u8) -> str {
+    "${hex_nibble(v >> 4u8)}${hex_nibble(v)}"
+}
+
+/// `ColorsAreClose`: sum of RGB channel differences is at most `tolerance`.
+pub fn colors_are_close(a: u32, b: u32, tolerance: i32) -> bool {
+    let dr = abs_i32(((a >> 16u32) & 0xFFu32).to_i32() - ((b >> 16u32) & 0xFFu32).to_i32())
+    let dg = abs_i32(((a >> 8u32) & 0xFFu32).to_i32() - ((b >> 8u32) & 0xFFu32).to_i32())
+    let db = abs_i32((a & 0xFFu32).to_i32() - (b & 0xFFu32).to_i32())
+    dr + dg + db <= tolerance
+}
+
+/// `FindColorRun`: contiguous pixels on the row or column through `p` within `tolerance`.
+pub fn ScreenPixels.color_run(s: ScreenPixels, p: Point, horizontal: bool, tolerance: i32) -> Rect {
+    if !s.bounds.contains(p) { return Rect {} }
+    let reference = s.pixel(p.x, p.y)
+    let b = s.bounds
+    if horizontal {
+        let left = p.x
+        while left > b.x && colors_are_close(reference, s.pixel(left - 1i32, p.y), tolerance) {
+            left -= 1i32
+        }
+        let right = p.x + 1i32
+        while right < b.right() && colors_are_close(reference, s.pixel(right, p.y), tolerance) {
+            right += 1i32
+        }
+        Rect { x: left, y: p.y, w: right - left, h: 1i32 }
+    } else {
+        let top = p.y
+        while top > b.y && colors_are_close(reference, s.pixel(p.x, top - 1i32), tolerance) {
+            top -= 1i32
+        }
+        let bottom = p.y + 1i32
+        while bottom < b.bottom() && colors_are_close(reference, s.pixel(p.x, bottom), tolerance) {
+            bottom += 1i32
+        }
+        Rect { x: p.x, y: top, w: 1i32, h: bottom - top }
+    }
+}
+
+priv fn col_has_content(s: ScreenPixels, sel: Rect, bg: u32, x: i32, tolerance: i32) -> bool {
+    let y = sel.y
+    while y < sel.bottom() {
+        if !colors_are_close(bg, s.pixel(x, y), tolerance) { return true }
+        y += 1i32
+    }
+    false
+}
+
+priv fn row_has_content(s: ScreenPixels, sel: Rect, bg: u32, y: i32, tolerance: i32) -> bool {
+    let x = sel.x
+    while x < sel.right() {
+        if !colors_are_close(bg, s.pixel(x, y), tolerance) { return true }
+        x += 1i32
+    }
+    false
+}
+
+/// `FindContentBounds`: shrinks `selection` to content differing from top-left (left/top edges)
+/// and bottom-right (right/bottom edges). Returns clamped `selection` unchanged if empty of content.
+pub fn ScreenPixels.content_bounds(s: ScreenPixels, selection: Rect, tolerance: i32) -> Rect {
+    let sel = s.clamp(selection)
+    if sel.w <= 1i32 || sel.h <= 1i32 { return sel }
+    let top_left = s.pixel(sel.x, sel.y)
+    let bottom_right = s.pixel(sel.right() - 1i32, sel.bottom() - 1i32)
+
+    let left = sel.x
+    let found_left = false
+    while left < sel.right() {
+        if col_has_content(s, sel, top_left, left, tolerance) {
+            found_left = true
+            break
+        }
+        left += 1i32
+    }
+    if !found_left { return sel }
+
+    let top = sel.y
+    let found_top = false
+    while top < sel.bottom() {
+        if row_has_content(s, sel, top_left, top, tolerance) {
+            found_top = true
+            break
+        }
+        top += 1i32
+    }
+
+    let right = sel.right() - 1i32
+    let found_right = false
+    while right >= sel.x {
+        if col_has_content(s, sel, bottom_right, right, tolerance) {
+            found_right = true
+            break
+        }
+        right -= 1i32
+    }
+
+    let bottom = sel.bottom() - 1i32
+    let found_bottom = false
+    while bottom >= sel.y {
+        if row_has_content(s, sel, bottom_right, bottom, tolerance) {
+            found_bottom = true
+            break
+        }
+        bottom -= 1i32
+    }
+
+    if found_top && found_right && found_bottom && right >= left && bottom >= top {
+        rect_ltrb(left, top, right + 1i32, bottom + 1i32)
+    } else {
+        sel
+    }
+}
+
+pub fn ScreenPixels.clamp(s: ScreenPixels, r: Rect) -> Rect {
+    let b = s.bounds
+    let left = clamp_i32(r.x, b.x, b.right())
+    let top = clamp_i32(r.y, b.y, b.bottom())
+    let right = clamp_i32(r.right(), b.x, b.right())
+    let bottom = clamp_i32(r.bottom(), b.y, b.bottom())
+    rect_ltrb(min_i32(left, right), min_i32(top, bottom), max_i32(left, right), max_i32(top, bottom))
+}
+
+pub fn ScreenPixels.clamp_preserving_size(s: ScreenPixels, r: Rect) -> Rect {
+    let b = s.bounds
+    let w = min_i32(r.w, b.w)
+    let h = min_i32(r.h, b.h)
+    Rect {
+        x: clamp_i32(r.x, b.x, b.right() - w)
+        y: clamp_i32(r.y, b.y, b.bottom() - h)
+        w
+        h
+    }
+}
+
+pub fn ScreenPixels.clamp_point(s: ScreenPixels, p: Point) -> Point {
+    let b = s.bounds
+    if b.w <= 0i32 || b.h <= 0i32 { return Point {} }
+    Point {
+        x: clamp_i32(p.x, b.x, b.right() - 1i32)
+        y: clamp_i32(p.y, b.y, b.bottom() - 1i32)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    Horizontal
+    Vertical
+}
+
+pub fn Axis.toggled(a: Axis) -> Axis {
+    match a {
+        .Horizontal => .Vertical
+        .Vertical => .Horizontal
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MeasurementKind {
+    Line
+    Rectangle
+    Classic
+}
+
+/// A kept or hovered measurement.
+@derive(Copy, Eq, Show)
+pub struct Measurement {
+    pub kind: MeasurementKind = .Line
+    pub bounds: Rect = Rect {}
+    pub axis: Axis = .Horizontal
+    pub sample: Point = Point {}
+    pub source: Rect = Rect {}
+}
+
+/// Classic two-point measurement details.
+@derive(Copy, Eq, Show)
+pub struct ClassicInfo {
+    pub start: Point = Point {}
+    pub end: Point = Point {}
+    pub width: i32 = 1i32
+    pub height: i32 = 1i32
+    pub dx: i32 = 0i32
+    pub dy: i32 = 0i32
+    pub distance: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub perimeter: i32 = 4i32
+    pub area: i64 = 1i64
+}
+
+pub fn classic_info(start: Point, end: Point) -> ClassicInfo {
+    let dx64 = end.x.to_i64() - start.x.to_i64()
+    let dy64 = end.y.to_i64() - start.y.to_i64()
+    let adx = if dx64 < 0i64 { 0i64 - dx64 } else { dx64 }
+    let ady = if dy64 < 0i64 { 0i64 - dy64 } else { dy64 }
+    let w64 = adx + 1i64
+    let h64 = ady + 1i64
+    let dist = std.f64.hypot(dx64.to_f64(), dy64.to_f64())
+    let angle = if dx64 == 0i64 && dy64 == 0i64 { 0.0 } else { std.f64.atan2(dy64.to_f64(), dx64.to_f64()) * 180.0 / std.f64.PI }
+    let perim64 = 2i64 * (w64 + h64)
+    let area64 = if w64 > 0i64 && h64 > 9_223_372_036_854_775_807i64 / w64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        w64 * h64
+    }
+    ClassicInfo {
+        start
+        end
+        width: clamp_to_i32(w64)
+        height: clamp_to_i32(h64)
+        dx: clamp_to_i32(dx64)
+        dy: clamp_to_i32(dy64)
+        distance: dist
+        angle_deg: angle
+        perimeter: clamp_to_i32(perim64)
+        area: area64
+    }
+}
+
+/// Formats a floating number with `places` decimal digits (1 or 2).
+pub fn fmt_fixed(v: f64, places: u32) -> str {
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scale = if places == 1u32 { 10.0 } else { 100.0 }
+    let scaled = std.f64.floor(a * scale + 0.5).to_u64()
+    let div = if places == 1u32 { 10u64 } else { 100u64 }
+    let whole = scaled / div
+    let frac = scaled % div
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if places == 1u32 {
+        "${sign}${whole}.${frac}"
+    } else if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+pub fn ClassicInfo.text(c: ClassicInfo) -> str {
+    "${c.width} × ${c.height} px (${fmt_fixed(c.distance, 2u32)} px, ${fmt_fixed(c.angle_deg, 1u32)}°)"
+}
+
+/// Exact ShareX Canary `Measurement.text()`.
+pub fn Measurement.text(m: Measurement) -> str {
+    match m.kind {
+        .Rectangle => "${m.bounds.w} × ${m.bounds.h} px"
+        .Line => match m.axis {
+            .Horizontal => "${m.bounds.w} px"
+            .Vertical => "${m.bounds.h} px"
+        }
+        .Classic => {
+            let start = Point { x: m.source.x, y: m.source.y }
+            let end = m.sample
+            classic_info(start, end).text()
+        }
+    }
+}
+
+/// Line endpoints in desktop pixels: `((sx, sy), (ex, ey))`.
+pub fn Measurement.line_endpoints(m: Measurement) -> (Point, Point) {
+    match m.axis {
+        .Horizontal => (Point { x: m.bounds.x, y: m.sample.y }, Point { x: m.bounds.right(), y: m.sample.y })
+        .Vertical => (Point { x: m.sample.x, y: m.bounds.y }, Point { x: m.sample.x, y: m.bounds.bottom() })
+    }
+}
+
+/// Full Ruler state machine (`RulerOverlayControl`), supporting both Smart and Classic modes.
+pub struct Ruler {
+    pub screen: ScreenPixels = ScreenPixels {}
+    pub measurements: Vec<Measurement> = Vec.new()
+    pub axis: Axis = .Horizontal
+    pub classic: bool = false
+    pub tolerance_percentage: i32 = 0i32
+    pub pointer: Option<Point> = .None
+    pub press: Point = Point {}
+    pub drag: Rect = Rect {}
+    pub hover: Option<Measurement> = .None
+    pub left_pressed: bool = false
+    pub dragging: bool = false
+}
+
+pub fn ruler_new(move screen: ScreenPixels) -> Ruler {
+    Ruler { screen: move screen }
+}
+
+pub fn Ruler.color_tolerance(r: Ruler) -> i32 {
+    round_ties_even(r.tolerance_percentage.to_f64() * MAXIMUM_COLOR_TOLERANCE.to_f64() / 100.0)
+}
+
+pub fn Ruler.drag_selection(r: Ruler) -> Option<Rect> {
+    if r.dragging && !r.drag.is_empty() { .Some(r.drag) } else { .None }
+}
+
+pub fn Ruler.visible_hover(r: Ruler) -> Option<Measurement> {
+    if r.drag_selection() is .Some(_) { .None } else { r.hover }
+}
+
+pub fn Ruler.measurement_text(r: Ruler) -> Option<str> {
+    if r.measurements.is_empty() { return .None }
+    .Some(r.measurements[r.measurements.len() - 1u64].text())
+}
+
+pub fn Ruler.line_at(r: Ruler, p: Point, axis: Axis) -> Option<Measurement> {
+    if !r.screen.bounds.contains(p) { return .None }
+    let bounds = r.screen.color_run(p, axis is .Horizontal, r.color_tolerance())
+    let length = if axis is .Horizontal { bounds.w } else { bounds.h }
+    if length >= MINIMUM_LINE_LENGTH {
+        .Some(Measurement { kind: .Line, bounds, axis, sample: p, source: Rect {} })
+    } else {
+        .None
+    }
+}
+
+pub fn Ruler.left_down(mut r: Ruler, p: Point) {
+    r.pointer = .Some(p)
+    r.left_pressed = true
+    r.dragging = false
+    r.press = p
+    r.drag = Rect {}
+}
+
+pub fn Ruler.middle_down(mut r: Ruler, p: Point) {
+    r.pointer = .Some(p)
+    r.set_axis_at(r.axis.toggled(), .Some(p))
+}
+
+pub fn Ruler.pointer_moved(mut r: Ruler, p: Point) -> bool {
+    let moved = r.pointer != .Some(p)
+    r.pointer = .Some(p)
+    if r.left_pressed {
+        if r.classic || abs_i32(p.x - r.press.x) >= DRAG_THRESHOLD || abs_i32(p.y - r.press.y) >= DRAG_THRESHOLD {
+            r.dragging = true
+        }
+        if r.dragging {
+            r.drag = r.screen.clamp(rect_spanning(r.press, p))
+            return true
+        }
+        return false
+    }
+    if moved {
+        r.hover = if r.classic { .None } else { r.line_at(p, r.axis) }
+    }
+    moved
+}
+
+pub fn Ruler.left_up(mut r: Ruler, p: Point) {
+    if !r.left_pressed { return }
+    r.pointer = .Some(p)
+    if r.classic {
+        let clamped_end = r.screen.clamp_point(p)
+        let clamped_start = r.screen.clamp_point(r.press)
+        let bounds = r.screen.clamp(rect_spanning(clamped_start, clamped_end))
+        if !bounds.is_empty() {
+            r.measurements.push(Measurement {
+                kind: .Classic
+                bounds
+                axis: r.axis
+                sample: clamped_end
+                source: Rect { x: clamped_start.x, y: clamped_start.y, w: 0i32, h: 0i32 }
+            })
+        }
+    } else if r.dragging {
+        let source = r.screen.clamp(rect_spanning(r.press, p))
+        let snapped = r.screen.content_bounds(source, r.color_tolerance())
+        if !snapped.is_empty() {
+            r.measurements.push(Measurement { kind: .Rectangle, bounds: snapped, axis: r.axis, sample: p, source })
+        }
+    } else if r.line_at(p, r.axis) is .Some(line) {
+        r.measurements.push(line)
+    }
+    r.hover = .None
+    r.cancel_press()
+}
+
+pub fn Ruler.cancel_press(mut r: Ruler) {
+    r.drag = Rect {}
+    r.left_pressed = false
+    r.dragging = false
+}
+
+pub fn Ruler.wheel(mut r: Ruler, p: Point, direction: i32) {
+    if direction == 0i32 { return }
+    let step = if direction > 0i32 { 1i32 } else { -1i32 }
+    r.pointer = .Some(p)
+    r.tolerance_percentage = clamp_i32(r.tolerance_percentage + step, 0i32, 100i32)
+    r.hover = if r.classic { .None } else { r.line_at(p, r.axis) }
+}
+
+pub fn Ruler.remove(mut r: Ruler, index: u64) {
+    if index < r.measurements.len() {
+        let _ = try r.measurements.remove(index)
+    }
+}
+
+pub fn Ruler.clear(mut r: Ruler) {
+    r.measurements.clear()
+    if !r.classic && r.pointer is .Some(p) {
+        r.hover = r.line_at(p, r.axis)
+    }
+}
+
+pub fn Ruler.nudge(mut r: Ruler, dx: i32, dy: i32) {
+    if r.measurements.is_empty() { return }
+    let idx = r.measurements.len() - 1u64
+    let last = r.measurements[idx]
+    match last.kind {
+        .Line => {
+            let p = r.screen.clamp_point(Point { x: last.sample.x + dx, y: last.sample.y + dy })
+            if r.line_at(p, last.axis) is .Some(line) {
+                r.measurements[idx] = line
+            }
+        }
+        .Rectangle => {
+            let source = r.screen.clamp_preserving_size(last.source.offset(dx, dy))
+            let bounds = r.screen.content_bounds(source, r.color_tolerance())
+            r.measurements[idx] = Measurement { kind: .Rectangle, bounds, axis: last.axis, sample: last.sample, source }
+        }
+        .Classic => {
+            let start = r.screen.clamp_point(Point { x: last.source.x + dx, y: last.source.y + dy })
+            let end = r.screen.clamp_point(Point { x: last.sample.x + dx, y: last.sample.y + dy })
+            let bounds = r.screen.clamp(rect_spanning(start, end))
+            r.measurements[idx] = Measurement { kind: .Classic, bounds, axis: last.axis, sample: end, source: Rect { x: start.x, y: start.y, w: 0i32, h: 0i32 } }
+        }
+    }
+}
+
+pub fn Ruler.set_axis(mut r: Ruler, axis: Axis) {
+    r.set_axis_at(axis, .None)
+}
+
+pub fn Ruler.toggle_axis(mut r: Ruler) {
+    r.set_axis_at(r.axis.toggled(), .None)
+}
+
+priv fn Ruler.set_axis_at(mut r: Ruler, axis: Axis, p: Option<Point>) {
+    r.axis = axis
+    if r.classic {
+        r.hover = .None
+        return
+    }
+    let at: Option<Point> = match p {
+        .Some(pt) => .Some(pt)
+        .None => r.pointer
+    }
+    if at is .Some(pt) {
+        r.hover = r.line_at(pt, axis)
+    }
+}
+
+/// Label placement and hit testing (`sharex-tools/src/ruler.rs::layout`).
+pub fn keep_inside(r: RectF, container: RectF, margin: f64) -> RectF {
+    let min_x = container.x + margin
+    let max_x = std.num.max<f64>(min_x, container.right() - margin - r.w)
+    let min_y = container.y + margin
+    let max_y = std.num.max<f64>(min_y, container.bottom() - margin - r.h)
+    RectF { x: clamp_f64(r.x, min_x, max_x), y: clamp_f64(r.y, min_y, max_y), w: r.w, h: r.h }
+}
+
+pub fn label_bounds(size_w: f64, size_h: f64, cx: f64, cy: f64, container: RectF, scale: f64) -> RectF {
+    let capsule = RectF { x: cx - size_w / 2.0, y: cy - size_h / 2.0, w: size_w, h: size_h }
+    keep_inside(capsule, container, LABEL_MARGIN * scale)
+}
+
+pub fn line_label_center(m: Measurement, size_w: f64, size_h: f64, container: RectF, scale: f64) -> (f64, f64) {
+    let (a, b) = m.line_endpoints()
+    let (sx, sy, ex, ey) = (a.x.to_f64(), a.y.to_f64(), b.x.to_f64(), b.y.to_f64())
+    let cx = (sx + ex) / 2.0
+    let cy = (sy + ey) / 2.0
+    let (length, covered) = match m.axis {
+        .Horizontal => (std.f64.abs(ex - sx), size_w)
+        .Vertical => (std.f64.abs(ey - sy), size_h)
+    }
+    if length >= covered { return (cx, cy) }
+    let gap = 8.0 * scale
+    let limit = container.bottom() - LABEL_MARGIN * scale
+    let (below, above) = match m.axis {
+        .Horizontal => {
+            let offset = END_CAP_SIZE * scale / 2.0 + gap + size_h / 2.0
+            (cy + offset, cy - offset)
+        }
+        .Vertical => {
+            let offset = gap + size_h / 2.0
+            (std.num.max<f64>(sy, ey) + offset, std.num.min<f64>(sy, ey) - offset)
+        }
+    }
+    (cx, if below + size_h / 2.0 <= limit { below } else { above })
+}
+
+pub fn rectangle_label_center(m: Measurement, size_h: f64, container: RectF, scale: f64) -> (f64, f64) {
+    let r = rect_f_of(m.bounds)
+    let gap = 10.0 * scale
+    let y = if r.bottom() + gap + size_h <= container.bottom() {
+        r.bottom() + gap + size_h / 2.0
+    } else {
+        r.y - gap - size_h / 2.0
+    }
+    (r.x + r.w / 2.0, y)
+}
+
+pub fn measurement_label_bounds(m: Measurement, size_w: f64, size_h: f64, container: RectF, scale: f64) -> RectF {
+    let (cx, cy) = match m.kind {
+        .Line => line_label_center(m, size_w, size_h, container, scale)
+        .Rectangle | .Classic => rectangle_label_center(m, size_h, container, scale)
+    }
+    label_bounds(size_w, size_h, cx, cy, container, scale)
+}
+
+pub fn hit_bounds(m: Measurement, label: RectF, scale: f64) -> RectF {
+    let shape = match m.kind {
+        .Rectangle | .Classic => rect_f_of(m.bounds)
+        .Line => {
+            let (a, b) = m.line_endpoints()
+            let lx = std.num.min<f64>(a.x.to_f64(), b.x.to_f64())
+            let ly = std.num.min<f64>(a.y.to_f64(), b.y.to_f64())
+            RectF { x: lx, y: ly, w: std.f64.abs((b.x - a.x).to_f64()), h: std.f64.abs((b.y - a.y).to_f64()) }
+        }
+    }
+    shape.union(label).inflate(HIT_TEST_PADDING * scale)
+}
+
+pub fn status_label_center(px: f64, py: f64, size_w: f64, size_h: f64, container: RectF, scale: f64) -> (f64, f64) {
+    let offset = 16.0 * scale
+    let margin = LABEL_MARGIN * scale
+    let x = px + offset + size_w / 2.0
+    let y = py + offset + size_h / 2.0
+    if x + size_w / 2.0 > container.right() - margin { x = px - offset - size_w / 2.0 }
+    if y + size_h / 2.0 > container.bottom() - margin { y = py - offset - size_h / 2.0 }
+    (x, y)
+}

@@ -1,0 +1,506 @@
+/// Command line and `--job` interface for `ruler`.
+namespace ruler.cli
+
+priv const HELP: str = "ruler: ShareX Blood Screen Ruler and Classic Ruler\n\nUsage:\n  ruler                                    Open the Ruler window\n  ruler --screen                           Freeze all displays and start the Smart Screen Ruler overlay\n  ruler --classic                          Open the Ruler window in Classic mode\n  ruler --screen --classic                 Start the screen overlay in Classic mode\n  ruler FILE                               Open FILE in the Ruler window\n  ruler measure FILE --point X,Y [opts]    Measure a color run at (X, Y)\n  ruler snap FILE --rect X,Y,W,H [opts]    Snap a rectangle to its content\n  ruler distance X1,Y1 X2,Y2               Measure two-point distance, size and angle\n  ruler --job                              Read one JSON request on stdin, write JSON on stdout\n  ruler --version                          Print 'ruler 0.1.0 contract 1'\n\nOptions:\n  --axis horizontal|vertical               Color-run axis (default: horizontal)\n  --tolerance PCT                          Color tolerance 0..100 (default: 0)\n  -h, --help                               Show this help\n  -V, --version                            Print the version line\n\nExit codes: 0 done, 1 failed, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub screen: bool = false
+    pub classic: bool = false
+    pub file: str = ""
+    pub job: bool = false
+}
+
+pub struct MeasureLineRequest {
+    pub file: str = ""
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub axis: ruler.core.Axis = .Horizontal
+    pub tolerance: i32 = 0i32
+}
+
+pub struct SnapRectRequest {
+    pub file: str = ""
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+    pub tolerance: i32 = 0i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DistanceRequest {
+    pub x1: i32 = 0i32
+    pub y1: i32 = 0i32
+    pub x2: i32 = 0i32
+    pub y2: i32 = 0i32
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { request: WindowRequest }
+    MeasureLine { request: MeasureLineRequest, job: bool }
+    SnapRect { request: SnapRectRequest, job: bool }
+    Distance { request: DistanceRequest, job: bool }
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("ruler ${ruler.VERSION} contract ${ruler.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    match args[0u64] {
+        "measure" => parse_measure(args)
+        "snap" => parse_snap(args)
+        "distance" => parse_distance(args)
+        _ => parse_window(args)
+    }
+}
+
+priv fn parse_window(args: [str]) -> Result<Next, str> {
+    let r = WindowRequest {}
+    for a in args {
+        if a == "--screen" || a == "--overlay" {
+            r.screen = true
+        } else if a == "--classic" {
+            r.classic = true
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a' (try --help)")
+        } else if r.file == "" {
+            r.file = a.clone()
+        } else {
+            return .Err("expected at most one image file")
+        }
+    }
+    .Ok(.Window { request: move r })
+}
+
+priv fn parse_axis(s: str) -> Result<ruler.core.Axis, str> {
+    match s {
+        "horizontal" | "Horizontal" | "h" | "H" => .Ok(.Horizontal)
+        "vertical" | "Vertical" | "v" | "V" => .Ok(.Vertical)
+        _ => .Err("axis must be horizontal or vertical")
+    }
+}
+
+priv fn parse_tolerance(s: str) -> Result<i32, str> {
+    let v = try { std.num.parse_i64(s)? } catch { _ => return .Err("tolerance must be an integer 0..100") }
+    if v < 0i64 || v > 100i64 { return .Err("tolerance must be between 0 and 100") }
+    .Ok(v.to_i32())
+}
+
+priv fn parse_point(s: str) -> Result<ruler.core.Point, str> {
+    let parts = s.split(",")
+    if parts.len() != 2u64 { return .Err("expected X,Y coordinates") }
+    let x = try { std.num.parse_i64(parts[0u64].trim())? } catch { _ => return .Err("invalid X coordinate") }
+    let y = try { std.num.parse_i64(parts[1u64].trim())? } catch { _ => return .Err("invalid Y coordinate") }
+    if x < -1_000_000i64 || x > 1_000_000i64 || y < -1_000_000i64 || y > 1_000_000i64 {
+        return .Err("coordinate out of range")
+    }
+    .Ok(ruler.core.Point { x: x.to_i32(), y: y.to_i32() })
+}
+
+priv fn parse_rect_arg(s: str) -> Result<ruler.core.Rect, str> {
+    let parts = s.split(",")
+    if parts.len() != 4u64 { return .Err("expected X,Y,W,H rectangle") }
+    let x = try { std.num.parse_i64(parts[0u64].trim())? } catch { _ => return .Err("invalid X") }
+    let y = try { std.num.parse_i64(parts[1u64].trim())? } catch { _ => return .Err("invalid Y") }
+    let w = try { std.num.parse_i64(parts[2u64].trim())? } catch { _ => return .Err("invalid W") }
+    let h = try { std.num.parse_i64(parts[3u64].trim())? } catch { _ => return .Err("invalid H") }
+    if x < -1_000_000i64 || x > 1_000_000i64 || y < -1_000_000i64 || y > 1_000_000i64 {
+        return .Err("coordinate out of range")
+    }
+    if w <= 0i64 || h <= 0i64 || w > 65535i64 || h > 65535i64 { return .Err("width and height must be positive") }
+    .Ok(ruler.core.Rect { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() })
+}
+
+priv fn parse_measure(args: [str]) -> Result<Next, str> {
+    let r = MeasureLineRequest {}
+    let has_point = false
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--point" {
+            if i + 1u64 >= args.len() { return .Err("--point requires X,Y") }
+            let pt = match parse_point(args[i + 1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            r.x = pt.x
+            r.y = pt.y
+            has_point = true
+            i += 2u64
+        } else if a == "--axis" {
+            if i + 1u64 >= args.len() { return .Err("--axis requires horizontal or vertical") }
+            r.axis = match parse_axis(args[i + 1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--tolerance" {
+            if i + 1u64 >= args.len() { return .Err("--tolerance requires 0..100") }
+            r.tolerance = match parse_tolerance(args[i + 1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.file == "" {
+            r.file = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.file == "" { return .Err("measure requires an image FILE") }
+    if !has_point { return .Err("measure requires --point X,Y") }
+    .Ok(.MeasureLine { request: move r, job: false })
+}
+
+priv fn parse_snap(args: [str]) -> Result<Next, str> {
+    let r = SnapRectRequest {}
+    let has_rect = false
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--rect" {
+            if i + 1u64 >= args.len() { return .Err("--rect requires X,Y,W,H") }
+            let rc = match parse_rect_arg(args[i + 1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            r.x = rc.x
+            r.y = rc.y
+            r.w = rc.w
+            r.h = rc.h
+            has_rect = true
+            i += 2u64
+        } else if a == "--tolerance" {
+            if i + 1u64 >= args.len() { return .Err("--tolerance requires 0..100") }
+            r.tolerance = match parse_tolerance(args[i + 1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.file == "" {
+            r.file = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.file == "" { return .Err("snap requires an image FILE") }
+    if !has_rect { return .Err("snap requires --rect X,Y,W,H") }
+    .Ok(.SnapRect { request: move r, job: false })
+}
+
+priv fn parse_distance(args: [str]) -> Result<Next, str> {
+    if args.len() != 3u64 { return .Err("distance requires X1,Y1 X2,Y2") }
+    let a = match parse_point(args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let b = match parse_point(args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(.Distance { request: DistanceRequest { x1: a.x, y1: a.y, x2: b.x, y2: b.y }, job: false })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "File")
+    file: Option<str> = .None
+    @std.Json(rename: "X")
+    x: Option<i32> = .None
+    @std.Json(rename: "Y")
+    y: Option<i32> = .None
+    @std.Json(rename: "Width")
+    w: Option<i32> = .None
+    @std.Json(rename: "Height")
+    h: Option<i32> = .None
+    @std.Json(rename: "Axis")
+    axis: Option<str> = .None
+    @std.Json(rename: "Tolerance")
+    tolerance: Option<i32> = .None
+    @std.Json(rename: "X1")
+    x1: Option<i32> = .None
+    @std.Json(rename: "Y1")
+    y1: Option<i32> = .None
+    @std.Json(rename: "X2")
+    x2: Option<i32> = .None
+    @std.Json(rename: "Y2")
+    y2: Option<i32> = .None
+    @std.Json(rename: "Screen")
+    screen: bool = false
+    @std.Json(rename: "Classic")
+    classic: bool = false
+}
+
+@derive(std.Json)
+priv struct JobErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct JobErrorReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = ruler.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = false
+    @std.Json(rename: "Error")
+    error: JobErrorBody
+}
+
+@derive(std.Json)
+priv struct MeasureReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = ruler.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "X")
+    x: i32
+    @std.Json(rename: "Y")
+    y: i32
+    @std.Json(rename: "Width")
+    w: i32
+    @std.Json(rename: "Height")
+    h: i32
+    @std.Json(rename: "Text")
+    text: str
+    @std.Json(rename: "ColorTolerance")
+    color_tolerance: i32
+}
+
+@derive(std.Json)
+priv struct DistanceReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = ruler.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Distance"
+    @std.Json(rename: "Width")
+    w: i32
+    @std.Json(rename: "Height")
+    h: i32
+    @std.Json(rename: "DeltaX")
+    dx: i32
+    @std.Json(rename: "DeltaY")
+    dy: i32
+    @std.Json(rename: "Distance")
+    distance: f64
+    @std.Json(rename: "Angle")
+    angle: f64
+    @std.Json(rename: "Perimeter")
+    perimeter: i32
+    @std.Json(rename: "Area")
+    area: i64
+    @std.Json(rename: "Text")
+    text: str
+}
+
+@derive(std.Json)
+priv struct OpenReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = ruler.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Open"
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let req = try { std.json.decode<JobRequest>(text)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "Invalid JSON job request"))
+    }
+    if req.contract != ruler.CONTRACT {
+        return .Err(("unsupported-contract", "Unsupported contract version ${req.contract}; expected ${ruler.CONTRACT}"))
+    }
+    let tol = req.tolerance ?? 0i32
+    if tol < 0i32 || tol > 100i32 {
+        return .Err(("bad-request", "Tolerance must be between 0 and 100"))
+    }
+    match req.action {
+        "MeasureLine" => {
+            let .Some(file) = req.file else { return .Err(("bad-request", "MeasureLine requires File")) }
+            if !is_abs_path(file) { return .Err(("bad-request", "File must be an absolute path")) }
+            let .Some(x) = req.x else { return .Err(("bad-request", "MeasureLine requires X")) }
+            let .Some(y) = req.y else { return .Err(("bad-request", "MeasureLine requires Y")) }
+            if !in_coord_range(x) || !in_coord_range(y) { return .Err(("bad-request", "Coordinates out of range (-1000000..1000000)")) }
+            let axis: ruler.core.Axis = match req.axis {
+                .Some(a) => match parse_axis(a) { .Ok(v) => v, .Err(m) => return .Err(("bad-request", m)) }
+                .None => .Horizontal
+            }
+            .Ok(.MeasureLine { request: MeasureLineRequest { file, x, y, axis, tolerance: tol }, job: true })
+        }
+        "SnapRect" => {
+            let .Some(file) = req.file else { return .Err(("bad-request", "SnapRect requires File")) }
+            if !is_abs_path(file) { return .Err(("bad-request", "File must be an absolute path")) }
+            let .Some(x) = req.x else { return .Err(("bad-request", "SnapRect requires X")) }
+            let .Some(y) = req.y else { return .Err(("bad-request", "SnapRect requires Y")) }
+            let .Some(w) = req.w else { return .Err(("bad-request", "SnapRect requires Width")) }
+            let .Some(h) = req.h else { return .Err(("bad-request", "SnapRect requires Height")) }
+            if !in_coord_range(x) || !in_coord_range(y) { return .Err(("bad-request", "Coordinates out of range (-1000000..1000000)")) }
+            if w <= 0i32 || h <= 0i32 || w > 65535i32 || h > 65535i32 { return .Err(("bad-request", "Width and Height must be between 1 and 65535")) }
+            .Ok(.SnapRect { request: SnapRectRequest { file, x, y, w, h, tolerance: tol }, job: true })
+        }
+        "Distance" => {
+            let .Some(x1) = req.x1 else { return .Err(("bad-request", "Distance requires X1")) }
+            let .Some(y1) = req.y1 else { return .Err(("bad-request", "Distance requires Y1")) }
+            let .Some(x2) = req.x2 else { return .Err(("bad-request", "Distance requires X2")) }
+            let .Some(y2) = req.y2 else { return .Err(("bad-request", "Distance requires Y2")) }
+            if !in_coord_range(x1) || !in_coord_range(y1) || !in_coord_range(x2) || !in_coord_range(y2) {
+                return .Err(("bad-request", "Coordinates out of range (-1000000..1000000)"))
+            }
+            .Ok(.Distance { request: DistanceRequest { x1, y1, x2, y2 }, job: true })
+        }
+        "Open" => {
+            let file = req.file ?? ""
+            if file != "" && !is_abs_path(file) { return .Err(("bad-request", "File must be an absolute path")) }
+            .Ok(.Window { request: WindowRequest { screen: req.screen, classic: req.classic, file, job: true } })
+        }
+        _ => .Err(("bad-request", "Unknown action '${req.action}'"))
+    }
+}
+
+priv fn in_coord_range(v: i32) -> bool {
+    v >= -1_000_000i32 && v <= 1_000_000i32
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/') { return true }
+    false
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "Could not read stdin: ${kind}") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST {
+            return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request exceeds 64 KiB limit") }
+        }
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request is not valid UTF-8") }
+    }
+    match move parse_job_json(text) {
+        .Ok(next) => next
+        .Err((code, msg)) => .Exit { code: failed(true, EXIT_USAGE, code, msg) }
+    }
+}
+
+priv fn load_screen_file(path: str) -> Result<ruler.core.ScreenPixels, (str, str)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(("io-error", "Could not read '${path}': ${kind}"))
+    }
+    let img = try { imaging.decode(raw.view_of(), imaging.Options {})? } catch {
+        _ => return .Err(("invalid-image", "Could not decode image '${path}'"))
+    }
+    .Ok(ruler.core.screen_from_rgba(ruler.core.Point {}, img.w, img.h, img.pixels.view_of()))
+}
+
+pub fn measure_line(req: MeasureLineRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let screen = match move load_screen_file(req.file) {
+        .Ok(s) => move s
+        .Err((code, msg)) => return failed(job, EXIT_FAILED, code, msg)
+    }
+    let r = ruler.core.ruler_new(move screen)
+    r.tolerance_percentage = req.tolerance
+    let tol = r.color_tolerance()
+    let .Some(m) = r.line_at(ruler.core.Point { x: req.x, y: req.y }, req.axis) else {
+        return failed(job, EXIT_FAILED, "no-measurement", "No line of length >= 2 at (${req.x}, ${req.y})")
+    }
+    let txt = m.text()
+    if job {
+        let reply = MeasureReply { action: "MeasureLine", x: m.bounds.x, y: m.bounds.y, w: m.bounds.w, h: m.bounds.h, text: txt, color_tolerance: tol }
+        write_out("${std.json.encode<MeasureReply>(reply)}\n")
+    } else {
+        write_out("${txt} (${m.bounds.x},${m.bounds.y} ${m.bounds.w}x${m.bounds.h})\n")
+    }
+}
+
+pub fn snap_rect(req: SnapRectRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let screen = match move load_screen_file(req.file) {
+        .Ok(s) => move s
+        .Err((code, msg)) => return failed(job, EXIT_FAILED, code, msg)
+    }
+    let r = ruler.core.ruler_new(move screen)
+    r.tolerance_percentage = req.tolerance
+    let tol = r.color_tolerance()
+    let snapped = r.screen.content_bounds(ruler.core.Rect { x: req.x, y: req.y, w: req.w, h: req.h }, tol)
+    if snapped.is_empty() {
+        return failed(job, EXIT_FAILED, "no-measurement", "Selection is outside the image")
+    }
+    let m = ruler.core.Measurement { kind: .Rectangle, bounds: snapped, axis: .Horizontal, sample: ruler.core.Point {}, source: snapped }
+    let txt = m.text()
+    if job {
+        let reply = MeasureReply { action: "SnapRect", x: snapped.x, y: snapped.y, w: snapped.w, h: snapped.h, text: txt, color_tolerance: tol }
+        write_out("${std.json.encode<MeasureReply>(reply)}\n")
+    } else {
+        write_out("${txt} (${snapped.x},${snapped.y} ${snapped.w}x${snapped.h})\n")
+    }
+}
+
+pub fn distance(req: DistanceRequest, job: bool) -> u8 needs { std.sys.Stdio } {
+    let info = ruler.core.classic_info(ruler.core.Point { x: req.x1, y: req.y1 }, ruler.core.Point { x: req.x2, y: req.y2 })
+    let txt = info.text()
+    if job {
+        let reply = DistanceReply {
+            w: info.width
+            h: info.height
+            dx: info.dx
+            dy: info.dy
+            distance: info.distance
+            angle: info.angle_deg
+            perimeter: info.perimeter
+            area: info.area
+            text: txt
+        }
+        write_out("${std.json.encode<DistanceReply>(reply)}\n")
+    } else {
+        write_out("${txt}\n")
+    }
+}
+
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenReply>(OpenReply {})}\n")
+}
+
+pub fn failed(job: bool, exit_code: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let reply = JobErrorReply { error: JobErrorBody { code: code.clone(), message: message.clone() } }
+        let _ = write_out("${std.json.encode<JobErrorReply>(reply)}\n")
+    } else {
+        std.sys.Stdio.eprintln("ruler: $message")
+    }
+    exit_code
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ruler: $why")
+    EXIT_USAGE
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())) {
+        .Ok(_) => 0u8
+        .Err(_) => EXIT_FAILED
+    }
+}
