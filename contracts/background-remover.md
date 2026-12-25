@@ -17,7 +17,7 @@ lossless WebP.
 
 ## Files it needs
 
-- ONNX Runtime 1.24.4 beside the program: `libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`.
+- ONNX Runtime 1.24.4 (1.23.2 on Intel Macs) beside the program, included in the release packages: `libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`.
   `SHAREX_ONNX_LIB` names another one.
 - At least one `.onnx` model in `Models/BackgroundRemover` in the personal folder. The program downloads nothing: the
   window opens the guide page and the models folder.

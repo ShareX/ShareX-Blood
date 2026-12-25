@@ -25,7 +25,8 @@ typedef void *OnnxLib;
 #include <stdlib.h>
 #include <string.h>
 
-#define API_VERSION 24u
+// 1.23 is the last ONNX Runtime with an Intel Mac build. Every function used here is older than that.
+#define API_VERSION 23u
 #define SESSIONS 8u
 #define MAX_RANK 8u
 #define MAX_OUTPUT_ELEMENTS 67108864ULL

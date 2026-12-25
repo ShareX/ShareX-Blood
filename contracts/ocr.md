@@ -16,7 +16,7 @@ user opens a web service with the text.
 
 ## Files beside the program
 
-- ONNX Runtime 1.24.4: `libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`. `SHAREX_ONNX_LIB` names another one.
+- ONNX Runtime 1.24.4 (1.23.2 on Intel Macs), included in the release packages: `libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`. `SHAREX_ONNX_LIB` names another one.
 - `Models/PP-OCRv6_small_det` and `Models/PP-OCRv6_small_rec`, each with `inference.onnx` and `inference.yml`, the same
   files as in Canary. `SHAREX_OCR_MODELS` names another folder.
 
