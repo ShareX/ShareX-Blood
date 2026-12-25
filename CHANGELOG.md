@@ -2,6 +2,30 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## [ShareX 0.2.3](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.3) - 2026-12-25 {#v0.2.3}
+
+A Windows bug-fix release of **ShareX Blood**. Tools can find and open each other again, and folder paths no longer mix `\` and `/`. All **37 standalone binaries** ship together for Windows, Linux and macOS, on `x64` and `arm64`.
+
+### Fixed
+
+- **Windows tools find each other again:** Image Viewer, Image Editor, Toast, Screen Recorder, Scrolling Capture and About could not find the other tools installed beside them. About showed 0 of 37 tools installed, and buttons such as Edit and Pin to screen were unavailable.
+- **Consistent Windows paths:** Saved files, new History entries and settings folders now use only `\`. Entries already in your History keep the path they were saved with.
+- **Windows settings folder:** 13 tools kept their settings in whatever folder they were started from. They now use `%LOCALAPPDATA%\sharex-blood`.
+
+### Changed
+
+- **Some Windows settings may start fresh once:** Settings that those 13 tools saved in the old place are not moved. They are Audio Editor, Color Picker, GIF Tools, Image Editor, Image Effects, Image Viewer, Mouse Highlighter, Pin to Screen, Ruler, Screen Recorder, Scrolling Capture, Video Editor and Video Tools.
+
+### Known limits & platform notes
+
+- **Not on Windows yet:** Screen Recorder and Scrolling Capture open, but cannot capture on Windows.
+- **Not on macOS yet:** Screen capture is not supported.
+- **OCR needs extra files:** ONNX Runtime is included, but the text-reading models are not. The 0.2.2 notes wrongly said OCR worked without extra setup.
+- **What was tested:** The Windows fixes were tried on a Windows `arm64` PC. The other packages are built and checked automatically, but were not tried by hand for this release.
+- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.5`) is pre-alpha, and its TLS and crypto packages are unaudited. Do not treat this release as production-hardened.
+- **Upload destinations:** By project policy, only `img.fish` and Amazon S3 are built.
+- **Unsigned binaries:** The Windows and macOS downloads are not signed by a trusted publisher, so both systems may warn you.
+
 ## [ShareX 0.2.2](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.2) - 2026-12-25 {#v0.2.2}
 
 First full multi-platform installer and binary bundle release of **ShareX Blood** — shipping all **37 standalone binaries** with bundled **ONNX Runtime** across all six targets (**Windows `x64`/`arm64`**, **Linux `x64`/`arm64`**, and **macOS `arm64`/`x64`**), complete with Inno Setup Windows installers, portable archives, macOS disk images, and `sharex-release.json`.
