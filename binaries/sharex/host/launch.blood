@@ -164,9 +164,11 @@ priv fn copy_text_wl(text: str) -> bool needs { std.sys.Process } {
     }
 }
 
-/// A desktop notification through `notify-send`. A desktop without it shows none, nor does
-/// Windows yet; the status line in the window says the same.
-pub fn notify(title: str, body: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+/// Sends a desktop notification via Patch 28 `ui.notify_desktop` (native Windows 10/11
+/// `Shell_NotifyIconW` toast / Linux D-Bus `org.freedesktop.Notifications`), falling back to
+/// `notify-send` on Linux when D-Bus notification delivery returns false.
+pub fn notify(title: str, body: str) -> Option<std.sys.IoChild> needs { std.sys.Process, ui.NotifyHost } {
+    if ui.notify_desktop("ShareX", title, body) { return .None }
     if std.os.windows() { return .None }
     let args: [str; 4] = ["--app-name=ShareX", "--", title.clone(), body.clone()]
     match spawn_tool("notify-send", args) {
@@ -175,21 +177,103 @@ pub fn notify(title: str, body: str) -> Option<std.sys.IoChild> needs { std.sys.
     }
 }
 
+/// Validates a strict `http://` or `https://` URL before handing it to the OS browser launcher.
+pub fn validate_http_url(url: str) -> Result<str, str> {
+    let prefix_len: u64 = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return .Err("URL must start with http:// or https://")
+    }
+    if url.len() <= prefix_len { return .Err("URL missing host") }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '\\' || b == '"' || b == '\'' || b == '<' || b == '>' {
+            return .Err("URL contains invalid or unsafe characters")
+        }
+    }
+    // Host is the slice from prefix_len up to '/', '?', '#', or ':'
+    let host_end: u64 = url.len()
+    for i in prefix_len..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            host_end = i
+            break
+        }
+    }
+    if host_end <= prefix_len { return .Err("URL missing host") }
+    let first = url.byte(prefix_len)
+    if first == '.' || first == '-' || first == '@' { return .Err("URL host is invalid") }
+    .Ok(url.clone())
+}
+
+/// Validates an absolute local filesystem path (rejects flags, control bytes, relative paths, and leading `/` on Windows).
+pub fn validate_local_path_for(target: str, is_windows: bool) -> Result<str, str> {
+    if target.is_empty() || target.starts_with("-") { return .Err("invalid local path") }
+    for i in 0u64..target.len() {
+        let b = target.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err("path contains control characters") }
+    }
+    if is_windows {
+        if target.starts_with("/") || target.starts_with("\\") {
+            return .Err("Windows path must start with a drive letter")
+        }
+        if target.len() < 3u64 { return .Err("Windows path must be absolute") }
+        let d = target.byte(0u64)
+        let is_alpha = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+        let sep = target.byte(2u64)
+        if !is_alpha || target.byte(1u64) != ':' || (sep != '\\' && sep != '/') {
+            return .Err("Windows path must be drive-absolute (e.g. C:\\...)")
+        }
+        return .Ok(target.replace("/", "\\"))
+    }
+    if !target.starts_with("/") { return .Err("local path must be absolute") }
+    .Ok(target.clone())
+}
+
+/// Opens a strictly validated `http://` or `https://` URL without modifying slashes.
+pub fn open_url(url: str) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process } {
+    let valid = match validate_http_url(url) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    if std.os.windows() {
+        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("cannot find the Windows folder")
+        let args: [str; 1] = [valid]
+        return spawn_tool(instance.path_join(root, "explorer.exe"), args)
+    }
+    let args: [str; 1] = [valid]
+    spawn_tool("xdg-open", args)
+}
+
+/// Opens an absolute local folder or file in the system file manager / handler.
+pub fn open_local_path(target: str) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process } {
+    let valid = match validate_local_path_for(target, std.os.windows()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if std.os.windows() {
+        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("cannot find the Windows folder")
+        let args: [str; 1] = [valid]
+        return spawn_tool(instance.path_join(root, "explorer.exe"), args)
+    }
+    let args: [str; 1] = [valid]
+    spawn_tool("xdg-open", args)
+}
+
 /// Makes the screenshots folder and opens it in the file manager.
-pub fn open_screenshots() -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let documents: str = instance.documents_dir() ?? return .Err("cannot find the documents folder")
-    let folder: str = instance.path_join(documents, "ShareX/Screenshots")
+pub fn open_screenshots(custom_folder: str = "") -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let folder: str = if instance.is_absolute_path(custom_folder) {
+        custom_folder.clone()
+    } else {
+        let documents: str = instance.documents_dir() ?? return .Err("cannot find the documents folder")
+        instance.path_join(documents, "ShareX/Screenshots")
+    }
     try {
         std.sys.Fs.make_dir_all(folder)?
     } catch {
         std.sys.IoError { kind, .. } => return .Err("$kind"),
     }
-    if std.os.windows() {
-        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("cannot find the Windows folder")
-        // Explorer opens the Documents folder when a path has forward slashes.
-        let args: [str; 1] = [folder.replace("/", "\\")]
-        return spawn_tool(instance.path_join(root, "explorer.exe"), args)
-    }
-    let args: [str; 1] = [folder]
-    spawn_tool("xdg-open", args)
+    open_local_path(folder)
 }

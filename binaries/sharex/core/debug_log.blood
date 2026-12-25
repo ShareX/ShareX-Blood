@@ -1,0 +1,140 @@
+/// In-memory ring-buffered debug log + Canary-compatible `YYYY-MM-DD HH:MM:SS - message` formatting
+/// and `ShareX-Log-YYYY-MM.txt` monthly log naming.
+namespace sharex.core
+
+priv const MAX_LOG_LINES: u64 = 500u64
+
+pub struct LogLine {
+    pub stamp: str
+    pub level: str
+    pub message: str
+}
+
+pub struct DebugLog {
+    pub lines: Vec<LogLine> = []
+    pub file_path: str = ""
+}
+
+/// Civil date from Unix epoch seconds (Howard Hinnant's algorithm, UTC).
+pub fn unix_to_ymdhms(epoch_s: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = if epoch_s < 0i64 { 0i64 } else { epoch_s }
+    let days = secs / 86400i64
+    let rem = (secs % 86400i64).to_u32()
+    let hour = rem / 3600u32
+    let minute = (rem % 3600u32) / 60u32
+    let second = rem % 60u32
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64).to_u32()
+    let m = (if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }).to_u32()
+    let year = if m <= 2u32 { y + 1i64 } else { y }
+    (year, m, d, hour, minute, second)
+}
+
+priv fn pad2(n: u32) -> str {
+    if n < 10u32 { "0$n" } else { "$n" }
+}
+
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_timestamp(epoch_s: i64) -> str {
+    let (y, mo, d, h, mi, s) = unix_to_ymdhms(epoch_s)
+    "$y-${pad2(mo)}-${pad2(d)} ${pad2(h)}:${pad2(mi)}:${pad2(s)}"
+}
+
+/// Canary's monthly log filename: `ShareX-Log-YYYY-MM.txt`.
+pub fn log_file_name(epoch_s: i64) -> str {
+    let (y, mo, _, _, _, _) = unix_to_ymdhms(epoch_s)
+    "ShareX-Log-$y-${pad2(mo)}.txt"
+}
+
+/// Replaces CR/LF with spaces and strips URL query strings (`?...`) so log lines stay single-line
+/// and presigned URLs/tokens are not written to disk.
+pub fn sanitize_log_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_url = false
+    let skip_query = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '\r' || b == '\n' {
+            in_url = false
+            skip_query = false
+            out.push_byte(' ')
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ')' || b == '>' {
+            in_url = false
+            skip_query = false
+            out.push_byte(b)
+            continue
+        }
+        if !in_url && b == 'h' && (raw[i..raw.len()].starts_with("http://") || raw[i..raw.len()].starts_with("https://")) {
+            in_url = true
+        }
+        if in_url && b == '?' {
+            skip_query = true
+            continue
+        }
+        if skip_query { continue }
+        out.push_byte(b)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "log-sanitized" }
+}
+
+/// Formats one line in Canary's `Logger.MessageFormat`.
+pub fn format_log_line(epoch_s: i64, level: str, message: str) -> str {
+    let ts = format_timestamp(epoch_s)
+    let clean_lvl = sanitize_log_text(level)
+    let clean_msg = sanitize_log_text(message)
+    if clean_lvl == "INFO" || clean_lvl.is_empty() {
+        "$ts - $clean_msg\n"
+    } else {
+        "$ts - $clean_lvl: $clean_msg\n"
+    }
+}
+
+/// Appends an entry to the in-memory ring buffer and returns the formatted line for file append.
+pub fn DebugLog.push_line(mut log: DebugLog, epoch_s: i64, level: str, message: str) -> str {
+    let clean_lvl = sanitize_log_text(level)
+    let clean_msg = sanitize_log_text(message)
+    if log.lines.len() >= MAX_LOG_LINES {
+        let kept: Vec<LogLine> = []
+        let start = log.lines.len() - MAX_LOG_LINES + 1u64
+        for i in start..log.lines.len() {
+            kept.push(LogLine {
+                stamp: log.lines[i].stamp.clone()
+                level: log.lines[i].level.clone()
+                message: log.lines[i].message.clone()
+            })
+        }
+        log.lines = kept
+    }
+    log.lines.push(LogLine {
+        stamp: format_timestamp(epoch_s)
+        level: clean_lvl.clone()
+        message: clean_msg.clone()
+    })
+    format_log_line(epoch_s, clean_lvl, clean_msg)
+}
+
+/// Joins all retained log lines (optionally filtered by case-insensitive substring) for display or clipboard copy.
+pub fn DebugLog.render(log: DebugLog, filter: str) -> str {
+    let q = lower(trim_ascii(filter))
+    let out: str = ""
+    for i in 0u64..log.lines.len() {
+        let line = if log.lines[i].level == "INFO" || log.lines[i].level.is_empty() {
+            "${log.lines[i].stamp} - ${log.lines[i].message}"
+        } else {
+            "${log.lines[i].stamp} - ${log.lines[i].level}: ${log.lines[i].message}"
+        }
+        if q.is_empty() || lower(line).contains(q) {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}

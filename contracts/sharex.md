@@ -128,22 +128,69 @@ ExitShareX are sent to the running program. Failures are
 `{ "Contract": 1, "Ok": false, "Error": { "Code", "Message" } }` with `bad-request`,
 `unsupported-contract`, `not-running`, `not-built`, `no-tool` or `io-error`.
 
-## Parity with ShareX
+## Keys on X11 and other Wayland desktops
 
-Hotkey list with add, remove, duplicate, move up and down, reset to defaults, one switch for all
-hotkeys, setting a key by pressing it, task chosen by name from the same groups, registration
-state per key, and the settings file.
+- **X11:** Keys are grabbed on the root window via `xcb_grab_key` across CapsLock/NumLock masks
+  (Blood fork patch #29). Keys held by another program fail with `XCB_ACCESS` and are never stolen.
+- **Wayland outside Hyprland (GNOME, KDE, etc.):** Registers shortcuts through the D-Bus desktop
+  portal `org.freedesktop.portal.GlobalShortcuts` (`CreateSession` / `BindShortcuts` / `Activated`,
+  Blood fork patch #29).
+- **Manual fallback:** Only if none of Hyprland, Windows, X11, or the GlobalShortcuts portal is
+  available does the window show the manual CLI command to bind in the desktop's keyboard settings.
+
+## System Tray, Window Raise, and Notifications
+
+- **Tray icon & menu (Blood fork patch #26):** Linux registers `org.kde.StatusNotifierItem` and
+  `com.canonical.dbusmenu` over D-Bus; Windows uses `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`)
+  with a popup menu and `TaskbarCreated` recovery. Left-click raises the main window; the menu
+  offers Capture Region/Fullscreen/Window, Screen Recorder, Quick Task Menu, Actions Toolbar,
+  Hotkeys toggle, Auto-Upload toggle, Open Screenshots Folder, Open ShareX, and Exit ShareX.
+- **Raising an already visible window (Blood fork patch #27):** Launching `sharex` a second time,
+  triggering `OpenMainWindow`, or activating the tray icon shows and raises the window even when it
+  is already visible or minimized (Wayland `xdg-activation-v1`, X11 `_NET_ACTIVE_WINDOW` + stack
+  above, Windows `SW_RESTORE` + foreground focus).
+- **Toast notifications (Blood fork patch #28):** Uses `ui.notify_desktop` (native Windows 10/11
+  `Shell_NotifyIconW` `NIF_INFO` toast reusing the live tray icon, Linux D-Bus
+  `org.freedesktop.Notifications` with `notify-send` fallback) plus an actionable in-window Toast
+  banner card (Copy Link, Open File, Dismiss, configurable duration).
+
+## Shell Features (Canary Parity)
+
+- **Per-hotkey Task Settings editor:** Every hotkey row supports editing `Description`,
+  `UseDefaultAfterCaptureJob` + `AfterCaptureJob`, `UseDefaultAfterUploadJob` + `AfterUploadJob`,
+  and `OverrideScreenshotsFolder` + `ScreenshotsFolder` inside `HotkeysConfig.json` while keeping
+  every unknown Canary field intact.
+- **After-Capture & After-Upload pipeline:** Preserves silent background `uploader --job`
+  (`UploadFile`, img.fish & Amazon S3 only) with direct clipboard link copy (`6d95df1`), plus
+  Quick Task Menu trigger, Image Editor launch, Copy File Path, Open URL, and per-hotkey overrides.
+- **Quick Task Menu & Actions Toolbar:** Visible Quick Task Menu panel on the latest capture
+  (Upload, Image Editor, Photo Editor, Effects, OCR, Analyze, Pin, Copy Path, Open Folder) and
+  toggleable Actions Toolbar strip (`ToggleActionsToolbar` / `ToggleTrayMenu` hotkeys & tray).
+- **Watch Folders:** Persisted `WatchFolderList` with Canary wildcard filtering (`*`, `?`, `*.*`),
+  optional subdirectories, optional move-to-screenshots, and 2-poll size stability before feeding
+  new files into the After-Capture / silent upload pipeline.
+- **Debug Log:** Ring-buffered viewer (filter, copy, clear, open log file) appending timestamped
+  single-line entries (stripping CR/LF and URL query strings) to `Logs/ShareX-Log-YYYY-MM.txt`
+  inside the settings folder.
+- **Background A/B update UI (local feed only):** Inspects `slots.json` (`contracts/sharex-launcher.md`),
+  checks a local release folder's `sharex-release.json`, enforces `lstat` non-symlink checks, a
+  256 MiB payload size cap, pending-slot and `SHAREX_ACTIVE_SLOT` guards, verifies payload SHA-256,
+  stages into the inactive `slot_a`/`slot_b` with mode `0755` on POSIX without touching the active
+  slot, preserves `active_exe_rel_path`/`exe_rel_path`, and supports clearing pending slots. Never
+  downloads from or publishes to remote servers.
 
 ## Intentional differences
 
-- The window lists all hotkeys with their state; there is no separate settings dialog.
+- Settings, Hotkeys, Tools/Pipeline, Watch Folders, Debug Log, and Local A/B Update UI live in tabs
+  of the single Blood Sheet window rather than separate WinForms dialogs.
 - Keys that the window toolkit does not deliver (Print Screen, Pause, Scroll Lock, Insert, Menu,
   F13 to F24, number pad, media keys) are chosen from a list instead of pressed.
 - While a key is being recorded, our own bindings are removed so the press reaches the window.
 - A key another program holds is never taken over.
+- Upload destinations are restricted to `img.fish` and Amazon S3 by project policy.
 
 ## Not here yet
 
-Tray icon, per-workflow custom task settings editing, hotkeys outside Hyprland and Windows
-(needs desktop portal shortcuts or X11 key grabs), desktop notifications on Windows, and raising an
-already visible window.
+- Remote HTTP download / Authenticode signing verification in the A/B update UI (local-folder A/B
+  staging and SHA-256 verification are implemented; remote release downloads await signed release
+  infrastructure).

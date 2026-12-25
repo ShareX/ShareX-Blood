@@ -1,0 +1,235 @@
+/// Background A/B slot update engine for `sharex`, compatible with `contracts/sharex-launcher.md`
+/// (`slots.json`, `slot_a`, `slot_b`) and local release manifests (`sharex-release.json`).
+/// Never downloads from the internet or publishes anything real; operates strictly on local folders.
+namespace sharex.core
+
+pub struct PendingUpdateSlot {
+    pub slot: str
+    pub version: str
+    pub seq: u64
+    pub attempts: u32
+    pub max_attempts: u32
+    pub exe_sha256: str
+    pub exe_rel_path: str = ""
+}
+
+pub struct AbSlotState {
+    pub active: str = "A"
+    pub active_version: str = "0.1.0"
+    pub active_sha256: str = ""
+    pub active_exe_rel_path: str = ""
+    pub last_seq: u64 = 0u64
+    pub pending: Option<PendingUpdateSlot> = .None
+    pub failed_versions: Vec<str> = []
+}
+
+pub struct LocalManifest {
+    pub version: str
+    pub seq: u64
+    pub channel: str
+    pub file: str
+    pub sha256: str
+    pub notes: str
+}
+
+pub fn other_slot(slot: str) -> str {
+    if slot == "A" { "B" } else { "A" }
+}
+
+pub fn slot_dir_name(slot: str) -> str {
+    if slot == "B" { "slot_b" } else { "slot_a" }
+}
+
+/// Parses a `major.minor.patch` version into 3 integers for monotonic comparison.
+/// Guards against u64 overflow on hostile version strings.
+priv fn parse_semver(v: str) -> Option<(u64, u64, u64)> {
+    let clean = trim_ascii(v)
+    if clean.starts_with("v") || clean.starts_with("V") {
+        clean = clean[1u64..clean.len()].clone()
+    }
+    let parts: [u64; 3] = [0u64, 0u64, 0u64]
+    let idx: u64 = 0u64
+    let cur: u64 = 0u64
+    let has_digit = false
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if cur > (18446744073709551615u64 - d) / 10u64 { return .None }
+            cur = cur * 10u64 + d
+            has_digit = true
+        } else if b == '.' {
+            if !has_digit || idx >= 2u64 { return .None }
+            parts[idx] = cur
+            idx += 1u64
+            cur = 0u64
+            has_digit = false
+        } else if b == '-' || b == '+' {
+            break
+        } else {
+            return .None
+        }
+    }
+    if !has_digit || idx != 2u64 { return .None }
+    parts[2u64] = cur
+    .Some((parts[0u64], parts[1u64], parts[2u64]))
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current`.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    let .Some(a) = parse_semver(candidate) else { return false }
+    let .Some(b) = parse_semver(current) else { return false }
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// Validates a 64-char lowercase hex SHA-256 string.
+pub fn is_valid_sha256_hex(hex: str) -> bool {
+    if hex.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = hex.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses `slots.json` in `contracts/sharex-launcher.md` format.
+pub fn parse_ab_slots(text: str) -> Result<AbSlotState, str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("slots.json is not valid JSON"),
+    }
+    if !v.is_object() { return .Err("slots.json is not a JSON object") }
+    let active = json_str(v, "active") ?? "A"
+    if active != "A" && active != "B" { return .Err("active slot must be A or B") }
+    let active_version = json_str(v, "active_version") ?? "0.0.0"
+    let active_sha256 = json_str(v, "active_sha256") ?? ""
+    let active_exe_rel_path = json_str(v, "active_exe_rel_path") ?? ""
+    let last_seq = if v.get_view("last_seq") is .Some(s) { s.as_u64() ?? 0u64 } else { 0u64 }
+    let pending: Option<PendingUpdateSlot> = if v.get_view("pending") is .Some(pv) && pv.is_object() {
+        let ps = json_str(pv, "slot") ?? return .Err("pending slot missing")
+        if ps != "A" && ps != "B" { return .Err("pending slot must be A or B") }
+        if ps == active { return .Err("pending slot cannot match active slot") }
+        let ver = json_str(pv, "version") ?? ""
+        let seq = if pv.get_view("seq") is .Some(x) { x.as_u64() ?? 0u64 } else { 0u64 }
+        let att = if pv.get_view("attempts") is .Some(x) { (x.as_u64() ?? 0u64).to_u32() } else { 0u32 }
+        let max_a = if pv.get_view("max_attempts") is .Some(x) { (x.as_u64() ?? 2u64).to_u32() } else { 2u32 }
+        let sha = json_str(pv, "exe_sha256") ?? ""
+        let rel = json_str(pv, "exe_rel_path") ?? ""
+        .Some(PendingUpdateSlot { slot: ps, version: ver, seq, attempts: att, max_attempts: max_a, exe_sha256: sha, exe_rel_path: rel })
+    } else {
+        .None
+    }
+    let failed_versions: Vec<str> = []
+    if v.get_view("failed_versions") is .Some(fv) && fv.is_array() {
+        for i in 0u64..fv.len() {
+            if fv.at_view(i) is .Some(it) && it.as_str() is .Some(s) {
+                failed_versions.push(s.clone())
+            }
+        }
+    }
+    .Ok(AbSlotState { active, active_version, active_sha256, active_exe_rel_path, last_seq, pending, failed_versions })
+}
+
+/// Serializes `AbSlotState` back to `slots.json`.
+pub fn encode_ab_slots(st: AbSlotState) -> str {
+    let obj = std.json.object()
+    obj.push("active", .Str { value: st.active.clone() })
+    obj.push("active_version", .Str { value: st.active_version.clone() })
+    if st.active_sha256.len() > 0u64 {
+        obj.push("active_sha256", .Str { value: st.active_sha256.clone() })
+    } else {
+        obj.push("active_sha256", .Null)
+    }
+    if st.active_exe_rel_path.len() > 0u64 {
+        obj.push("active_exe_rel_path", .Str { value: st.active_exe_rel_path.clone() })
+    }
+    obj.push("last_seq", std.json.Value.from_u64(st.last_seq))
+    match st.pending {
+        .Some(p) => {
+            let po = std.json.object()
+            po.push("slot", .Str { value: p.slot.clone() })
+            po.push("version", .Str { value: p.version.clone() })
+            po.push("seq", std.json.Value.from_u64(p.seq))
+            po.push("attempts", std.json.Value.from_u64(p.attempts.to_u64()))
+            po.push("max_attempts", std.json.Value.from_u64(p.max_attempts.to_u64()))
+            po.push("exe_sha256", .Str { value: p.exe_sha256.clone() })
+            if p.exe_rel_path.len() > 0u64 {
+                po.push("exe_rel_path", .Str { value: p.exe_rel_path.clone() })
+            }
+            obj.push("pending", po.finish())
+        },
+        .None => obj.push("pending", .Null),
+    }
+    let fb = std.bytes.Bytes.new()
+    fb.push_byte('[')
+    for i in 0u64..st.failed_versions.len() {
+        if i > 0u64 { fb.push_byte(',') }
+        std.json.push_str(mut fb, st.failed_versions[i])
+    }
+    fb.push_byte(']')
+    let fval = try { std.json.Value.parse_bytes(fb.view_of())? } catch { std.json.Bad { .. } => .Null }
+    obj.push("failed_versions", fval)
+    let raw = obj.finish().encode()
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+}
+
+priv fn is_safe_plain_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains(":") { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Parses a local `sharex-release.json` manifest for offline A/B slot update testing.
+pub fn parse_local_manifest(text: str) -> Result<LocalManifest, str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("sharex-release.json is not valid JSON"),
+    }
+    if !v.is_object() { return .Err("sharex-release.json is not an object") }
+    let version = json_str(v, "version") ?? return .Err("manifest missing version")
+    let seq = if v.get_view("seq") is .Some(s) { s.as_u64() ?? 0u64 } else { 0u64 }
+    let channel = json_str(v, "channel") ?? "stable"
+    let file = json_str(v, "file") ?? return .Err("manifest missing file")
+    let sha256 = lower(trim_ascii(json_str(v, "sha256") ?? ""))
+    let notes = json_str(v, "notes") ?? ""
+    if !is_safe_plain_filename(file) {
+        return .Err("manifest file must be a plain filename inside the feed folder")
+    }
+    if !is_valid_sha256_hex(sha256) {
+        return .Err("manifest sha256 must be 64 lowercase hex characters")
+    }
+    .Ok(LocalManifest { version, seq, channel, file, sha256, notes })
+}
+
+/// Evaluates whether `manifest` can be staged over `state`.
+/// Refuses staging when a pending update is already staged or when the target slot matches `running_active_slot`.
+pub fn evaluate_local_update(state: AbSlotState, manifest: LocalManifest, running_active_slot: str = "") -> Result<str, str> {
+    if state.pending is .Some(_) {
+        return .Err("a pending update is already staged; clear pending first")
+    }
+    if manifest.seq <= state.last_seq {
+        return .Err("manifest seq ${manifest.seq} is not newer than last_seq ${state.last_seq}")
+    }
+    if !is_newer_version(manifest.version, state.active_version) {
+        return .Err("version ${manifest.version} is not newer than active ${state.active_version}")
+    }
+    for i in 0u64..state.failed_versions.len() {
+        if state.failed_versions[i] == manifest.version {
+            return .Err("version ${manifest.version} is on the failed skiplist")
+        }
+    }
+    let target = other_slot(state.active)
+    if running_active_slot.len() > 0u64 && target == running_active_slot {
+        return .Err("refusing to overwrite currently running active slot $target")
+    }
+    .Ok(target)
+}

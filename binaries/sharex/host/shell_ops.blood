@@ -1,0 +1,306 @@
+/// Host helpers for Debug Log file appending, Watch Folder scanning, and local A/B slot update staging.
+/// Never touches the network or real release endpoints.
+namespace sharex.host
+
+/// Appends one formatted line to `Logs/ShareX-Log-YYYY-MM.txt` inside `settings_folder`.
+pub fn append_log_file(settings_folder: str, epoch_s: i64, formatted_line: str) -> Result<str, str> needs { std.sys.Fs } {
+    let logs_dir = instance.path_join(settings_folder, "Logs")
+    let path = instance.path_join(logs_dir, sharex.core.log_file_name(epoch_s))
+    try {
+        std.sys.Fs.make_dir_all(logs_dir)?
+        let existing: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        let extra = std.bytes.of_str(formatted_line)
+        let out = Vec.with_capacity<u8>(existing.len() + extra.len())
+        for b in existing { out.push(b) }
+        for b in extra { out.push(b) }
+        std.sys.Fs.write(path, out)?
+        .Ok(path)
+    } catch {
+        std.sys.IoError { .. } => .Err("could not write $path"),
+    }
+}
+
+/// Scans one watched folder (optionally recursing up to depth 4) and returns `(full_path, size)` for matching regular files.
+pub fn scan_watch_folder(wf: sharex.core.WatchFolder) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64)> = []
+    if !wf.enabled || !instance.is_absolute_path(wf.folder_path) { return out }
+    scan_dir_rec(wf.folder_path, wf.filter, wf.include_subdirectories, 0u32, mut out)
+    out
+}
+
+priv fn scan_dir_rec(dir: str, filter: str, recurse: bool, depth: u32, mut out: Vec<(str, u64)>) needs { std.sys.Fs } {
+    if depth > 4u32 { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let ignore_case = std.os.windows()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(".") { continue }
+        let full = instance.path_join(dir, name)
+        match entries[i].kind {
+            .File => {
+                if sharex.core.matches_filter(filter, name, ignore_case) {
+                    let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch { std.sys.IoError { .. } => 0u64 }
+                    out.push((full, sz))
+                }
+            },
+            .Dir => {
+                if recurse { scan_dir_rec(full, filter, true, depth + 1u32, mut out) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv const MAX_PAYLOAD_BYTES: u64 = 268_435_456u64 // 256 MiB
+priv const MAX_JSON_BYTES: u64 = 1_048_576u64 // 1 MiB
+
+priv fn check_no_symlink_dir(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .Dir {
+            return .Err("$label must be a real directory (not a symlink or file)")
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot inspect $label: $kind"),
+    }
+}
+
+priv fn check_regular_file_capped(path: str, max_bytes: u64, label: str) -> Result<u64, str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .File {
+            return .Err("$label must be a regular file (not a symlink or directory)")
+        }
+        if st.len > max_bytes {
+            return .Err("$label exceeds size limit ($max_bytes bytes)")
+        }
+        .Ok(st.len)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot inspect $label: $kind"),
+    }
+}
+
+priv fn unique_dest_path(dst_dir: str, fname: str) -> Option<str> needs { std.sys.Fs } {
+    let first = instance.path_join(dst_dir, fname)
+    let first_exists = try { std.sys.Fs.exists(first)? } catch { std.sys.IoError { .. } => true }
+    if !first_exists { return .Some(first) }
+    // Split stem + ext on last '.'
+    let dot: u64 = fname.len()
+    let i: u64 = fname.len()
+    while i > 0u64 {
+        i -= 1u64
+        if fname.byte(i) == '.' && i > 0u64 {
+            dot = i
+            break
+        }
+    }
+    let stem = fname[0u64..dot].clone()
+    let ext = fname[dot..fname.len()].clone()
+    for n in 1u64..1000u64 {
+        let cand = instance.path_join(dst_dir, "${stem}_$n$ext")
+        let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => true }
+        if !exists { return .Some(cand) }
+    }
+    .None
+}
+
+/// Copies a newly watched file into the screenshots folder and deletes the original when `move_to_screenshots` is enabled.
+/// Rejects symlinks/non-regular files, caps file size at 256 MiB, and avoids overwriting existing files.
+pub fn maybe_move_watched_file(src_path: str, move_to_screenshots: bool, custom_screenshots: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !move_to_screenshots { return src_path.clone() }
+    if check_regular_file_capped(src_path, MAX_PAYLOAD_BYTES, "watched file") is .Err(_) {
+        return src_path.clone()
+    }
+    let dst_dir: str = if instance.is_absolute_path(custom_screenshots) {
+        custom_screenshots.clone()
+    } else {
+        match instance.documents_dir() {
+            .Some(docs) => instance.path_join(docs, "ShareX/Screenshots"),
+            .None => return src_path.clone(),
+        }
+    }
+    let fname = instance.path_file_name(src_path) ?? return src_path.clone()
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+        if check_no_symlink_dir(dst_dir, "screenshots folder") is .Err(_) { return src_path.clone() }
+        let dst_path = unique_dest_path(dst_dir, fname) ?? return src_path.clone()
+        if dst_path == src_path { return src_path.clone() }
+        let data = std.sys.Fs.read(src_path)?
+        std.sys.Fs.write(dst_path, data)?
+        std.sys.Fs.remove(src_path)?
+        dst_path
+    } catch {
+        std.sys.IoError { .. } => src_path.clone(),
+    }
+}
+
+/// Loads `slots.json` from a local slot root (defaults cleanly when absent).
+/// Rejects symlinked slot root directories and symlinked/oversized `slots.json`.
+pub fn load_ab_slots(slot_root: str) -> Result<sharex.core.AbSlotState, str> needs { std.sys.Fs } {
+    if !instance.is_absolute_path(slot_root) { return .Err("slot root must be an absolute folder path") }
+    if check_no_symlink_dir(slot_root, "slot root") is .Err(e) { return .Err(e) }
+    let path = instance.path_join(slot_root, "slots.json")
+    let has_slots = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !has_slots { return .Ok(sharex.core.AbSlotState {}) }
+    if check_regular_file_capped(path, MAX_JSON_BYTES, "slots.json") is .Err(e) { return .Err(e) }
+    match read_text(path) {
+        .Ok(.Some(text)) => sharex.core.parse_ab_slots(text),
+        .Ok(.None) => .Ok(sharex.core.AbSlotState {}),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Checks a local release feed folder (`<feed_dir>/sharex-release.json`) against `<slot_root>/slots.json`
+/// without downloading anything over the network.
+pub fn check_local_feed(slot_root: str, feed_dir: str) -> Result<(sharex.core.AbSlotState, sharex.core.LocalManifest, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let state = match load_ab_slots(slot_root) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if !instance.is_absolute_path(feed_dir) { return .Err("release feed folder must be an absolute path") }
+    if check_no_symlink_dir(feed_dir, "release feed folder") is .Err(e) { return .Err(e) }
+    let mpath = instance.path_join(feed_dir, "sharex-release.json")
+    let has_manifest = try { std.sys.Fs.exists(mpath)? } catch { std.sys.IoError { .. } => false }
+    if !has_manifest { return .Err("no sharex-release.json found in $feed_dir") }
+    if check_regular_file_capped(mpath, MAX_JSON_BYTES, "sharex-release.json") is .Err(e) { return .Err(e) }
+    let text = match read_text(mpath) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err("no sharex-release.json found in $feed_dir"),
+        .Err(e) => return .Err(e),
+    }
+    let manifest = match sharex.core.parse_local_manifest(text) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let running_slot = std.sys.Env.var("SHAREX_ACTIVE_SLOT") ?? ""
+    let target_slot = match sharex.core.evaluate_local_update(state, manifest, running_slot) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((state, manifest, target_slot))
+}
+
+/// Stages a verified local release artifact into the inactive A/B slot (`slot_a` or `slot_b`) and atomically
+/// updates `slots.json` (`pending`) without touching the active slot.
+/// Enforces lstat non-symlink checks, 256 MiB payload cap, SHA-256 verification, and 0755 mode on POSIX.
+pub fn stage_local_feed(slot_root: str, feed_dir: str) -> Result<sharex.core.AbSlotState, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let (state, manifest, target_slot) = match check_local_feed(slot_root, feed_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let src_file = instance.path_join(feed_dir, manifest.file)
+    if check_regular_file_capped(src_file, MAX_PAYLOAD_BYTES, manifest.file) is .Err(e) {
+        return .Err(e)
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(src_file)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read payload ${manifest.file}: $kind"),
+    }
+    let got_sha = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if got_sha != manifest.sha256 {
+        return .Err("SHA-256 mismatch for ${manifest.file}: expected ${manifest.sha256}, got $got_sha")
+    }
+    let slot_dir = instance.path_join(slot_root, sharex.core.slot_dir_name(target_slot))
+    let slot_dir_exists = try { std.sys.Fs.exists(slot_dir)? } catch { std.sys.IoError { .. } => false }
+    if slot_dir_exists {
+        if check_no_symlink_dir(slot_dir, "inactive slot directory") is .Err(e) { return .Err(e) }
+    }
+    let exe_name = if std.os.windows() { "sharex.exe" } else { "sharex" }
+    let dst_file = instance.path_join(slot_dir, exe_name)
+    let dst_exists = try { std.sys.Fs.exists(dst_file)? } catch { std.sys.IoError { .. } => false }
+    if dst_exists {
+        if check_regular_file_capped(dst_file, MAX_PAYLOAD_BYTES, exe_name) is .Err(e) { return .Err(e) }
+    }
+    try {
+        std.sys.Fs.make_dir_all(slot_dir)?
+        std.sys.Fs.write(dst_file, bytes)?
+        if !std.os.windows() {
+            let fd = std.sys.Fs.open(dst_file, std.sys.OpenHow.Read)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 493u32)? // 0o755
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to write inactive slot $target_slot: $kind"),
+    }
+    let next = sharex.core.AbSlotState {
+        active: state.active.clone()
+        active_version: state.active_version.clone()
+        active_sha256: state.active_sha256.clone()
+        active_exe_rel_path: state.active_exe_rel_path.clone()
+        last_seq: manifest.seq
+        pending: .Some(sharex.core.PendingUpdateSlot {
+            slot: target_slot
+            version: manifest.version.clone()
+            seq: manifest.seq
+            attempts: 0u32
+            max_attempts: 2u32
+            exe_sha256: got_sha
+            exe_rel_path: exe_name
+        })
+        failed_versions: state.failed_versions
+    }
+    let spath = instance.path_join(slot_root, "slots.json")
+    match write_text(slot_root, spath, sharex.core.encode_ab_slots(next)) {
+        .Ok(()) => .Ok(next),
+        .Err(e) => .Err("could not save slots.json: $e"),
+    }
+}
+
+/// Clears any pending staged update in `slots.json` (rollback / cancel pending).
+pub fn clear_pending_slot(slot_root: str) -> Result<sharex.core.AbSlotState, str> needs { std.sys.Fs, std.os.Libc } {
+    let state = match load_ab_slots(slot_root) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let next = sharex.core.AbSlotState {
+        active: state.active.clone()
+        active_version: state.active_version.clone()
+        active_sha256: state.active_sha256.clone()
+        active_exe_rel_path: state.active_exe_rel_path.clone()
+        last_seq: state.last_seq
+        pending: .None
+        failed_versions: state.failed_versions
+    }
+    let spath = instance.path_join(slot_root, "slots.json")
+    match write_text(slot_root, spath, sharex.core.encode_ab_slots(next)) {
+        .Ok(()) => .Ok(next),
+        .Err(e) => .Err("could not save slots.json: $e"),
+    }
+}
+
+/// Generates a 16x16 ShareX blood-drop + crimson-frame RGBA tray icon for Linux StatusNotifierItem.
+pub fn tray_icon_rgba() -> Vec<u8> {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let out = Vec.filled<u8>((w * h * 4u32).to_u64(), 0u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = (y * w + x).to_u64() * 4u64
+            let dx = x.to_i32() - 7i32
+            let dy = y.to_i32() - 8i32
+            // Rounded dark slate badge with crimson border and blood-drop center
+            let edge = x == 0u32 || x == 15u32 || y == 0u32 || y == 15u32
+            let corner = (x == 0u32 || x == 15u32) && (y == 0u32 || y == 15u32)
+            if corner { continue }
+            if edge {
+                out[idx + 0u64] = 212u8
+                out[idx + 1u64] = 43u8
+                out[idx + 2u64] = 56u8
+                out[idx + 3u64] = 255u8
+            } else if dx * dx + dy * dy <= 16i32 || (y >= 2u32 && y <= 6u32 && (dx >= -((y.to_i32() - 1i32) / 2i32)) && (dx <= ((y.to_i32() - 1i32) / 2i32))) {
+                out[idx + 0u64] = 220u8
+                out[idx + 1u64] = 38u8
+                out[idx + 2u64] = 52u8
+                out[idx + 3u64] = 255u8
+            } else {
+                out[idx + 0u64] = 24u8
+                out[idx + 1u64] = 24u8
+                out[idx + 2u64] = 28u8
+                out[idx + 3u64] = 255u8
+            }
+        }
+    }
+    out
+}

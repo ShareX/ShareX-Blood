@@ -1,17 +1,34 @@
-/// The running program: the window, the single-instance channel, the key bindings and the tools
-/// they start. Closing the window only hides it; `Exit` ends the program.
+/// The running program: main app shell, system tray, single-instance channel, global hotkeys
+/// (Hyprland, Windows, X11 grabs, Wayland GlobalShortcuts portal), After-Capture / After-Upload
+/// pipeline, Quick Task Menu, Actions Toolbar, Toast notifications, Watch Folders, Debug Log,
+/// and local-feed A/B slot update UI.
 namespace sharex.window
 
 const TITLE: str = "ShareX"
-const DEFAULT_W: f32 = 1000.0
-const DEFAULT_H: f32 = 660.0
-const MIN_W: f32 = 860.0
-const MIN_H: f32 = 540.0
+const DEFAULT_W: f32 = 1080.0
+const DEFAULT_H: f32 = 700.0
+const MIN_W: f32 = 900.0
+const MIN_H: f32 = 560.0
 priv const POLL_NS: i64 = 100_000_000i64
+priv const TRAY_POLL_NS: i64 = 120_000_000i64
+priv const WATCH_POLL_NS: i64 = 1_000_000_000i64
 /// How often a later start's request is looked for where it is a file (Windows).
 priv const REQUEST_NS: i64 = 200_000_000i64
 /// Windows allows hotkey numbers up to 0xBFFF; ours start again before that.
 priv const LAST_KEY_NUMBER: u32 = 0x8000u32
+
+// Tray menu item identifiers
+priv const TRAY_REGION: u32 = 10u32
+priv const TRAY_FULLSCREEN: u32 = 11u32
+priv const TRAY_WINDOW: u32 = 12u32
+priv const TRAY_RECORD: u32 = 13u32
+priv const TRAY_QUICK_MENU: u32 = 20u32
+priv const TRAY_ACTIONS_BAR: u32 = 21u32
+priv const TRAY_TOGGLE_KEYS: u32 = 30u32
+priv const TRAY_TOGGLE_UPLOAD: u32 = 31u32
+priv const TRAY_OPEN_SS: u32 = 40u32
+priv const TRAY_OPEN_MAIN: u32 = 41u32
+priv const TRAY_EXIT: u32 = 99u32
 
 /// What `main` hands over.
 pub struct Start {
@@ -37,34 +54,59 @@ pub struct Runtime {
     /// `state.json` as read, and why it cannot be read.
     pub options_raw: std.json.Value = .Null
     pub options_problem: str = ""
-    /// The capture that runs now; more capture keys are ignored until it ends.
+    /// Live system tray handle (Patch 26).
+    pub tray: Option<ui.Tray> = .None
+    /// Live Wayland desktop portal GlobalShortcuts handle (Patch 29).
+    pub portal_keys: Option<ui.PortalShortcuts> = .None
+    /// True when the open window is on X11 (Patch 29 X11 key grabs).
+    pub is_x11: bool = false
+    /// Watch folders file stability tracker.
+    pub watch_tracker: sharex.core.WatchTracker = sharex.core.WatchTracker {}
+    /// The capture that runs now, plus the hotkey entry that started it (for per-hotkey overrides).
     pub capture: Vec<std.sys.IoChild> = []
-    /// Background `uploader --job` runs started by After-Capture Upload.
+    pub active_capture_entry: Option<sharex.core.Entry> = .None
+    /// Background `uploader --job` runs started by After-Capture Upload, plus active After-Upload policy.
     pub uploads: Vec<std.sys.IoChild> = []
+    pub active_upload_policy: sharex.core.AfterUpload = sharex.core.AfterUpload {}
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
-    /// Windows only: the window has to give its keys back and, when wanted, register them again.
+    /// Window-bound hotkeys (Windows RegisterHotKey or Linux X11 xcb_grab_key) need re-registration.
     pub keys_dirty: bool = false
     pub keys_wanted: bool = false
     /// Every registration gets a new number, so a late press never runs another row's task.
     pub key_number: u32 = 0u32
+    /// Set whenever the window should be raised to the front (Patch 27).
+    pub raise_pending: bool = false
     pub visible: bool = true
     pub quit: bool = false
 }
 
-pub fn run(move start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+pub fn run(move start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.RaiseHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
     let rt = open_runtime(move start)
-    rebind(mut rt)
+    log_msg(mut rt, "INFO", "ShareX Blood ${sharex.VERSION} started (folder=${rt.folder})")
+    if rt.state.show_tray { open_tray(mut rt) }
+    seed_watch_folders(mut rt)
     let code = event_loop(mut rt)
     close_runtime(move rt)
     code
+}
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn log_msg(mut rt: Runtime, level: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = now_epoch_s()
+    let formatted = rt.state.debug_log.push_line(ts, level, message)
+    if sharex.host.append_log_file(rt.folder, ts, formatted) is .Ok(path) {
+        rt.state.debug_log.file_path = path
+    }
 }
 
 priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
     let Start { folder, channel, listener, background } = start
     let options: sharex.host.Options = sharex.host.load_options(folder)
     let problem: str = ""
-    let fresh: bool = false
     let config: sharex.core.Config = match sharex.host.read_text(sharex.host.config_path(folder)) {
         .Ok(.Some(text)) => match sharex.core.load_config(text, sharex.host.seed()) {
             .Ok(c) => c.clone(),
@@ -73,10 +115,7 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
                 sharex.core.Config { entries: [], raw: .Null }
             },
         },
-        .Ok(.None) => {
-            fresh = true
-            sharex.core.default_config(sharex.host.seed())
-        },
+        .Ok(.None) => sharex.core.default_config(sharex.host.seed()),
         .Err(e) => {
             problem = "HotkeysConfig.json cannot be read: $e. It is left as it is."
             sharex.core.Config { entries: [], raw: .Null }
@@ -87,27 +126,231 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
         .Some(dir) => sharex.host.open_events(dir),
         .None => .None,
     }
+    let backend: str = if std.os.windows() {
+        "Windows"
+    } else if hypr is .Some(_) {
+        "Hyprland"
+    } else {
+        "Probing..."
+    }
     let state: State = State {
         config
         disabled: options.disabled
         after_capture_editor: options.after_capture_editor
         after_capture_upload: options.after_capture_upload
+        after_capture_quick_menu: options.after_capture_quick_menu
+        after_capture_copy_path: options.after_capture_copy_path
+        after_upload_copy_url: options.after_upload_copy_url
+        after_upload_open_url: options.after_upload_open_url
+        show_tray: options.show_tray
+        show_toast: options.show_toast
+        toast_duration_s: options.toast_duration_s
+        actions_toolbar_visible: options.actions_toolbar_visible
+        watch_folders_enabled: options.watch_folders_enabled
+        watch_folders: options.watch_folders
+        hotkey_backend: backend
         can_bind: hypr is .Some(_) || std.os.windows()
         problem
         program: sharex.host.own_path() ?? "sharex"
         folder: folder.clone()
     }
     state.tools_folder.set(options.tools_folder.clone())
+    state.screenshots_folder.set(options.screenshots_folder.clone())
+    state.slot_root_input.set(options.slot_root.clone())
+    state.update_feed_input.set(options.update_feed_dir.clone())
+    state.wf_filter_input.set("*.*")
     state.status = options.problem.clone()
+    sync_selected_fields(mut state)
+    if options.slot_root.len() > 0u64 {
+        if sharex.host.load_ab_slots(options.slot_root) is .Ok(ab) {
+            state.ab_state = ab
+        }
+    }
     let rt: Runtime = Runtime {
         state, folder, channel, listener, hypr, events, visible: !background,
         options_raw: options.raw.clone(), options_problem: options.problem.clone(),
     }
-    // Ids given while reading an existing file must be on disk, or the next start gives others.
     if problem_free(rt) { save(mut rt) }
-    let _ = fresh
     rt
 }
+
+// ---- Tray icon (Patch 26) ----
+
+priv fn tray_menu_items(s: State) -> Vec<ui.TrayItem> {
+    [
+        ui.TrayItem { id: TRAY_REGION, label: "Capture Region" },
+        ui.TrayItem { id: TRAY_FULLSCREEN, label: "Capture Fullscreen" },
+        ui.TrayItem { id: TRAY_WINDOW, label: "Capture Active Window" },
+        ui.TrayItem { id: TRAY_RECORD, label: "Screen Recorder" },
+        ui.TrayItem { id: 0u32, label: "", separator: true },
+        ui.TrayItem { id: TRAY_QUICK_MENU, label: "Quick Task Menu" },
+        ui.TrayItem { id: TRAY_ACTIONS_BAR, label: "Actions Toolbar", checked: s.actions_toolbar_visible },
+        ui.TrayItem { id: TRAY_TOGGLE_KEYS, label: "Hotkeys Enabled", checked: !s.disabled },
+        ui.TrayItem { id: TRAY_TOGGLE_UPLOAD, label: "Auto-Upload (img.fish / S3)", checked: s.after_capture_upload },
+        ui.TrayItem { id: 0u32, label: "", separator: true },
+        ui.TrayItem { id: TRAY_OPEN_SS, label: "Open Screenshots Folder" },
+        ui.TrayItem { id: TRAY_OPEN_MAIN, label: "Open ShareX" },
+        ui.TrayItem { id: 0u32, label: "", separator: true },
+        ui.TrayItem { id: TRAY_EXIT, label: "Exit ShareX" },
+    ]
+}
+
+priv fn open_tray(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, ui.TrayHost } {
+    if rt.tray is .Some(_) { return }
+    let tip = if rt.state.disabled { "ShareX Blood (Hotkeys off)" } else { "ShareX Blood" }
+    let icon: Vec<u8> = if std.os.windows() { [] } else { sharex.host.tray_icon_rgba() }
+    let (iw, ih): (u32, u32) = if std.os.windows() { (0u32, 0u32) } else { (16u32, 16u32) }
+    match ui.Tray.open("sharex-blood", "ShareX", tip, icon.view_of(), iw, ih) {
+        .Some(t) => {
+            let items = tray_menu_items(rt.state)
+            let _ = t.set_menu(items.view_of())
+            rt.tray = .Some(t)
+            rt.state.tray_active = true
+            log_msg(mut rt, "INFO", "System tray icon opened")
+        },
+        .None => {
+            rt.state.tray_active = false
+            log_msg(mut rt, "WARN", "System tray icon unavailable on this session")
+        },
+    }
+}
+
+priv fn sync_tray(mut rt: Runtime) needs { ui.TrayHost } {
+    if rt.tray is .Some(t) {
+        let items = tray_menu_items(rt.state)
+        let _ = t.set_menu(items.view_of())
+        let tip = if rt.state.disabled { "ShareX Blood (Hotkeys off)" } else { "ShareX Blood" }
+        let _ = t.set_tooltip(tip)
+    }
+}
+
+priv fn close_tray(mut rt: Runtime) needs { ui.TrayHost } {
+    if rt.tray is .Some(t) {
+        let copy = t
+        copy.close()
+        rt.tray = .None
+        rt.state.tray_active = false
+    }
+}
+
+priv fn poll_tray_and_portal(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
+    let changed = false
+    // Auto-expire in-app toast banner
+    if rt.state.toast.visible {
+        if rt.state.toast.ticks_left <= 1u32 {
+            rt.state.toast.visible = false
+            rt.state.toast.ticks_left = 0u32
+            changed = true
+        } else {
+            rt.state.toast.ticks_left -= 1u32
+        }
+    }
+    // Poll system tray events (Patch 26)
+    if rt.tray is .Some(t) {
+        loop {
+            match t.poll() {
+                .None => break,
+                .Activate => {
+                    rt.visible = true
+                    rt.raise_pending = true
+                    log_msg(mut rt, "INFO", "Tray icon activated: showing window")
+                    changed = true
+                },
+                .Menu { id } => {
+                    handle_tray_menu(mut rt, id)
+                    changed = true
+                },
+            }
+        }
+    }
+    // Poll Wayland GlobalShortcuts portal events (Patch 29)
+    if rt.portal_keys is .Some(p) {
+        loop {
+            match p.poll() {
+                .None => break,
+                .Some(hk_id) => {
+                    log_msg(mut rt, "INFO", "Portal shortcut activated: $hk_id")
+                    run_hotkey(mut rt, hk_id)
+                    changed = true
+                },
+            }
+        }
+    }
+    changed
+}
+
+priv fn handle_tray_menu(mut rt: Runtime, id: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
+    match id {
+        TRAY_REGION => run_job(mut rt, "RectangleRegion", .None),
+        TRAY_FULLSCREEN => run_job(mut rt, "PrintScreen", .None),
+        TRAY_WINDOW => run_job(mut rt, "ActiveWindow", .None),
+        TRAY_RECORD => run_job(mut rt, "ScreenRecorder", .None),
+        TRAY_QUICK_MENU => {
+            rt.state.quick_menu_open = true
+            rt.visible = true
+            rt.raise_pending = true
+        },
+        TRAY_ACTIONS_BAR => {
+            rt.state.actions_toolbar_visible = !rt.state.actions_toolbar_visible
+            let _ = save_state(mut rt)
+            sync_tray(mut rt)
+            rt.visible = true
+            rt.raise_pending = true
+        },
+        TRAY_TOGGLE_KEYS => {
+            run_job(mut rt, "DisableHotkeys", .None)
+            sync_tray(mut rt)
+        },
+        TRAY_TOGGLE_UPLOAD => {
+            rt.state.after_capture_upload = !rt.state.after_capture_upload
+            let _ = save_state(mut rt)
+            sync_tray(mut rt)
+        },
+        TRAY_OPEN_SS => run_job(mut rt, "OpenScreenshotsFolder", .None),
+        TRAY_OPEN_MAIN => {
+            rt.visible = true
+            rt.raise_pending = true
+        },
+        TRAY_EXIT => rt.quit = true,
+        _ => {},
+    }
+}
+
+// ---- Watch folders ----
+
+priv fn seed_watch_folders(mut rt: Runtime) needs { std.sys.Fs } {
+    for i in 0u64..rt.state.watch_folders.len() {
+        let found = sharex.host.scan_watch_folder(rt.state.watch_folders[i])
+        for j in 0u64..found.len() {
+            rt.watch_tracker.seed_existing(found[j].0, found[j].1)
+        }
+    }
+}
+
+priv fn poll_watch_folders(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost } {
+    if !rt.state.watch_folders_enabled || rt.state.watch_folders.len() == 0u64 { return false }
+    let changed = false
+    for i in 0u64..rt.state.watch_folders.len() {
+        let wf = rt.state.watch_folders[i]
+        if !wf.enabled { continue }
+        let found = sharex.host.scan_watch_folder(wf)
+        for j in 0u64..found.len() {
+            let (path, size) = found[j]
+            if rt.watch_tracker.observe(path, size) {
+                let final_path = sharex.host.maybe_move_watched_file(path, wf.move_to_screenshots, rt.state.screenshots_folder.value)
+                let shown = instance.path_file_name(final_path) ?? final_path.clone()
+                log_msg(mut rt, "INFO", "Watch folder triggered: $final_path")
+                let ac = global_after_capture(rt.state)
+                let au = global_after_upload(rt.state)
+                run_after_capture_file(mut rt, final_path, shown, ac, au)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+// ---- Persistence ----
 
 priv fn problem_free(rt: Runtime) -> bool { rt.state.problem.len() == 0u64 }
 
@@ -115,7 +358,6 @@ priv fn save(mut rt: Runtime) needs { std.sys.Fs, std.os.Libc } {
     if !problem_free(rt) { return }
     let path: str = sharex.host.config_path(rt.folder)
     let text: str = sharex.core.save_config(rt.state.config)
-    // Never replace the file with one that cannot be read back whole.
     let whole: bool = match sharex.core.load_config(text, 0u64) {
         .Ok(c) => c.entries.len() == rt.state.config.entries.len(),
         .Err(_) => false,
@@ -135,6 +377,19 @@ priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
         tools_folder: rt.state.tools_folder.value.clone()
         after_capture_editor: rt.state.after_capture_editor
         after_capture_upload: rt.state.after_capture_upload
+        after_capture_quick_menu: rt.state.after_capture_quick_menu
+        after_capture_copy_path: rt.state.after_capture_copy_path
+        after_upload_copy_url: rt.state.after_upload_copy_url
+        after_upload_open_url: rt.state.after_upload_open_url
+        show_tray: rt.state.show_tray
+        show_toast: rt.state.show_toast
+        toast_duration_s: rt.state.toast_duration_s
+        actions_toolbar_visible: rt.state.actions_toolbar_visible
+        watch_folders_enabled: rt.state.watch_folders_enabled
+        watch_folders: rt.state.watch_folders.clone()
+        slot_root: rt.state.slot_root_input.value.clone()
+        update_feed_dir: rt.state.update_feed_input.value.clone()
+        screenshots_folder: rt.state.screenshots_folder.value.clone()
         raw: rt.options_raw.clone()
         problem: rt.options_problem.clone()
     }
@@ -145,16 +400,24 @@ priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
     true
 }
 
-/// Makes the desktop's bindings match the list.
-priv fn rebind(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
-    if std.os.windows() {
-        // A key belongs to the window; `apply_keys` does it in the event loop.
+// ---- Global hotkeys (Windows, Hyprland, X11, Wayland GlobalShortcuts portal) ----
+
+priv fn rebind(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ui.GlobalShortcutsHost } {
+    if std.os.windows() || rt.is_x11 {
+        if std.mem.replace(mut rt.portal_keys, .None) is .Some(p) {
+            let p_mut = p
+            p_mut.close()
+        }
+        rt.state.can_bind = true
+        rt.state.hotkey_backend = if std.os.windows() { "Windows" } else { "X11" }
         rt.keys_wanted = true
         rt.keys_dirty = true
         return
     }
     match rt.hypr {
         .Some(dir) => {
+            rt.state.can_bind = true
+            rt.state.hotkey_backend = "Hyprland"
             match sharex.host.bind_all(dir, rt.state.config.entries, rt.state.program, rt.folder, rt.channel, rt.state.disabled, rt.held) {
                 .Ok(bound) => {
                     let sharex.host.Bound { states, foreign } = bound
@@ -164,14 +427,54 @@ priv fn rebind(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
                 .Err(message) => {
                     rt.state.status = message.clone()
                     rt.state.states = unbound(rt.state, .Failed { reason: message.clone() })
+                    log_msg(mut rt, "WARN", "Hyprland bind failed: $message")
                 },
             }
         },
-        .None => rt.state.states = unbound(rt.state, .Unsupported),
+        .None => rebind_portal(mut rt),
     }
 }
 
-/// Registers the keys with Windows for the open window, after giving back the ones it has.
+priv fn rebind_portal(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, ui.GlobalShortcutsHost } {
+    if rt.portal_keys is .None {
+        rt.portal_keys = ui.PortalShortcuts.open()
+    }
+    match rt.portal_keys {
+        .Some(p) => {
+            rt.state.can_bind = true
+            rt.state.hotkey_backend = "Portal (GlobalShortcuts)"
+            let none: Vec<sharex.core.Bind> = []
+            let steps: Vec<sharex.core.Step> = sharex.core.plan(rt.state.config.entries, none, "", rt.state.disabled)
+            let reqs: Vec<ui.PortalShortcut> = []
+            for i in 0u64..steps.len() {
+                if steps[i].chord is .Some(_) {
+                    let entry = rt.state.config.entries[i]
+                    let desc = if entry.description.len() > 0u64 { entry.description.clone() } else { sharex.core.job_name(entry.job) }
+                    let trig = sharex.core.portal_trigger(entry.key) ?? ""
+                    reqs.push(ui.PortalShortcut { id: entry.id.clone(), description: desc, preferred_trigger: trig })
+                }
+            }
+            let bound_ok = reqs.len() == 0u64 || p.bind(reqs.view_of())
+            let states: Vec<sharex.core.State> = []
+            for i in 0u64..steps.len() {
+                if steps[i].chord is .Some(_) {
+                    states.push(if bound_ok { .Registered } else { .Failed { reason: "portal rejected shortcut bind" } })
+                } else {
+                    states.push(steps[i].state.clone())
+                }
+            }
+            rt.state.states = states
+            log_msg(mut rt, "INFO", "Portal GlobalShortcuts bind (${reqs.len()} keys, ok=$bound_ok)")
+        },
+        .None => {
+            rt.state.can_bind = false
+            rt.state.hotkey_backend = "Manual"
+            rt.state.states = unbound(rt.state, .Unsupported)
+        },
+    }
+}
+
+/// Registers window-bound hotkeys (Windows RegisterHotKey or Linux X11 xcb_grab_key).
 priv fn apply_keys(mut rt: Runtime, mut sh: ui.Window) needs { ui.WindowHost } {
     rt.keys_dirty = false
     for i in 0..rt.state.held_keys.len() { let _ = sh.unregister_hotkey(rt.state.held_keys[i].number) }
@@ -197,7 +500,6 @@ priv fn apply_keys(mut rt: Runtime, mut sh: ui.Window) needs { ui.WindowHost } {
     rt.state.states = states
 }
 
-/// The states when nothing can be bound: `wanted` replaces "registered".
 priv fn unbound(s: State, wanted: sharex.core.State) -> Vec<sharex.core.State> {
     let none: Vec<sharex.core.Bind> = []
     let steps: Vec<sharex.core.Step> = sharex.core.plan(s.config.entries, none, "", s.disabled)
@@ -209,17 +511,24 @@ priv fn unbound(s: State, wanted: sharex.core.State) -> Vec<sharex.core.State> {
     out
 }
 
-priv fn unbind_all(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
+priv fn unbind_all(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc, ui.GlobalShortcutsHost } {
     rt.keys_wanted = false
-    rt.keys_dirty = std.os.windows()
+    rt.keys_dirty = std.os.windows() || rt.is_x11
     if rt.hypr is .Some(dir) {
         if sharex.host.remove_ours(dir, rt.channel) is .Err(message) { rt.state.status = message.clone() }
     }
+    if rt.portal_keys is .Some(p) {
+        let copy = p
+        copy.close()
+        rt.portal_keys = .None
+    }
 }
 
-priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, ui.TrayHost, ui.GlobalShortcutsHost } {
+    log_msg(mut rt, "INFO", "ShareX Blood shutting down")
+    close_tray(mut rt)
     unbind_all(mut rt)
-    let Runtime { state, folder, channel, listener, hypr, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, capture, uploads, children, keys_dirty: _, keys_wanted: _, key_number: _, visible, quit } = rt
+    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, active_upload_policy: _, children, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
@@ -234,7 +543,6 @@ priv fn close_events(move events: Option<std.os.Fd>) needs { std.os.Libc } {
     }
 }
 
-/// Lets started programs live on after this one.
 priv fn detach_all(move list: Vec<std.sys.IoChild>) needs { std.sys.Process } {
     for child in move list {
         sharex.host.let_go(move child)
@@ -254,15 +562,44 @@ priv fn keep(mut rt: Runtime, move result: Result<std.sys.IoChild, str>) -> bool
     }
 }
 
-priv fn tell(mut rt: Runtime, title: str, body: str) needs { std.sys.Process } {
-    rt.state.status = "$title: $body"
-    if sharex.host.notify(title, body) is .Some(child) { rt.children.push(move child) }
+// ---- Notifications & Toasts (Patch 28 + in-app Toast card) ----
+
+priv struct ToastSpec {
+    title: str
+    body: str = ""
+    url: str = ""
+    file_path: str = ""
+    is_error: bool = false
+    allow_toast: bool = true
 }
 
-/// Runs a task, from a hotkey, the window or `--job`.
-priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn show_toast(mut rt: Runtime, spec: ToastSpec) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+    rt.state.status = if spec.body.len() > 0u64 { "${spec.title}: ${spec.body}" } else { spec.title.clone() }
+    log_msg(mut rt, if spec.is_error { "ERROR" } else { "INFO" }, rt.state.status.clone())
+    if !spec.allow_toast || !rt.state.show_toast { return }
+    let ticks = (rt.state.toast_duration_s * 1000u32) / 120u32
+    rt.state.toast = ToastCard {
+        visible: true
+        title: spec.title.clone()
+        body: spec.body.clone()
+        url: spec.url.clone()
+        file_path: spec.file_path.clone()
+        is_error: spec.is_error
+        ticks_left: if ticks < 8u32 { 8u32 } else { ticks }
+    }
+    if sharex.host.notify(spec.title, spec.body) is .Some(child) { rt.children.push(move child) }
+}
+
+priv fn tell(mut rt: Runtime, title: str, body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+    show_toast(mut rt, ToastSpec { title: title.clone(), body: body.clone() })
+}
+
+// ---- Task execution & After-Capture / After-Upload pipeline ----
+
+priv fn run_job(mut rt: Runtime, job: str, entry: Option<sharex.core.Entry>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost, ui.GlobalShortcutsHost } {
     let name: str = sharex.core.job_name(job)
     let folder: str = rt.state.tools_folder.value.clone()
+    log_msg(mut rt, "INFO", "Running task: $job ($name)")
     match sharex.core.work(job) {
         .Capture { action } => {
             if rt.capture.len() > 0u64 {
@@ -272,44 +609,67 @@ priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.
             let program: str = match sharex.host.find_tool("capture", folder) {
                 .Some(p) => p.clone(),
                 .None => {
-                    tell(mut rt, name, "the capture tool was not found")
+                    show_toast(mut rt, ToastSpec { title: name.clone(), body: "the capture tool was not found", is_error: true })
                     return
                 },
             }
             match move sharex.host.start_capture(program, action) {
-                .Ok(child) => rt.capture.push(move child),
-                .Err(message) => tell(mut rt, name, message),
+                .Ok(child) => {
+                    rt.capture.push(move child)
+                    rt.active_capture_entry = entry.clone()
+                },
+                .Err(message) => show_toast(mut rt, ToastSpec { title: name.clone(), body: message, is_error: true }),
             }
         },
         .Tool { program, arg } => {
             launch_tool_by_name(mut rt, name, program, arg)
         },
-        .OpenMainWindow => rt.visible = true,
+        .OpenMainWindow => {
+            rt.visible = true
+            rt.raise_pending = true
+        },
         .DisableHotkeys => {
             rt.state.disabled = !rt.state.disabled
             let _ = save_state(mut rt)
-            // Asked for by the person: keys kept back since a reload are looked at afresh.
             rt.held = []
             rebind(mut rt)
             tell(mut rt, "Hotkeys", if rt.state.disabled { "turned off" } else { "turned on" })
         },
         .OpenScreenshotsFolder => {
-            if !keep(mut rt, sharex.host.open_screenshots()) { tell(mut rt, name, rt.state.status.clone()) }
+            let custom = match entry {
+                .Some(e) if e.override_screenshots_folder && e.screenshots_folder.len() > 0u64 => e.screenshots_folder.clone(),
+                _ => rt.state.screenshots_folder.value.clone(),
+            }
+            if !keep(mut rt, sharex.host.open_screenshots(custom)) {
+                show_toast(mut rt, ToastSpec { title: name.clone(), body: rt.state.status.clone(), is_error: true })
+            }
+        },
+        .ToggleActionsToolbar => {
+            rt.state.actions_toolbar_visible = !rt.state.actions_toolbar_visible
+            let _ = save_state(mut rt)
+            rt.visible = true
+            rt.raise_pending = true
+        },
+        .ToggleQuickMenu => {
+            rt.state.quick_menu_open = !rt.state.quick_menu_open
+            if rt.state.quick_menu_open {
+                rt.visible = true
+                rt.raise_pending = true
+            }
         },
         .Exit => rt.quit = true,
-        .NotBuilt => tell(mut rt, name, "this task is not built yet"),
+        .NotBuilt => show_toast(mut rt, ToastSpec { title: name.clone(), body: "this task is not built yet", is_error: true }),
     }
 }
 
-/// Collects ended programs, finished captures, and background uploads.
-priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
     let old: Vec<std.sys.IoChild> = std.mem.replace(mut rt.children, [])
     for child in move old {
         if !ended(mut child) { rt.children.push(move child) } else { sharex.host.let_go(move child) }
     }
     if rt.capture.len() > 0u64 {
         try {
-            collect_capture(mut rt, rt.capture.pop()?)
+            collect_capture(mut rt, rt.capture.pop()?, win_handle)
         } catch {
             std.NotFound { .. } => rt.state.status = "No capture is running.",
         }
@@ -324,42 +684,45 @@ priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Clock
     }
 }
 
-priv fn launch_tool_by_name(mut rt: Runtime, label: str, program: str, arg: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn launch_tool_by_name(mut rt: Runtime, label: str, program: str, arg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
     let args: Vec<str> = []
     if arg.len() > 0u64 { args.push(arg.clone()) }
     launch_tool_with(mut rt, label, program, args)
 }
 
-priv fn launch_tool_with(mut rt: Runtime, label: str, program: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+priv fn launch_tool_with(mut rt: Runtime, label: str, program: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
     let folder: str = rt.state.tools_folder.value.clone()
     match sharex.host.find_tool(program, folder) {
         .Some(path) => {
             let ok = keep(mut rt, sharex.host.spawn_tool(path, args.view_of()))
-            if !ok { tell(mut rt, label, rt.state.status.clone()) }
+            if !ok { show_toast(mut rt, ToastSpec { title: label.clone(), body: rt.state.status.clone(), is_error: true }) }
         },
-        .None => tell(mut rt, label, "$program was not found"),
+        .None => show_toast(mut rt, ToastSpec { title: label.clone(), body: "$program was not found", is_error: true }),
     }
 }
 
-priv fn start_background_upload(mut rt: Runtime, file: str, shown: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn start_background_upload(mut rt: Runtime, file: str, shown: str, policy: sharex.core.AfterUpload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
     let folder: str = rt.state.tools_folder.value.clone()
     let program: str = match sharex.host.find_tool("uploader", folder) {
         .Some(p) => p.clone(),
         .None => {
-            tell(mut rt, "Upload failed", "uploader was not found")
+            show_toast(mut rt, ToastSpec { title: "Upload failed", body: "uploader was not found", file_path: file.clone(), is_error: true, allow_toast: policy.show_toast })
             return
         },
     }
     match move sharex.host.start_upload(program, file) {
         .Ok(child) => {
             rt.uploads.push(move child)
+            rt.active_upload_policy = policy
             rt.state.status = if shown.len() > 0u64 { "Uploading $shown..." } else { "Uploading screenshot..." }
+            log_msg(mut rt, "INFO", "Started silent background upload for $file")
         },
-        .Err(message) => tell(mut rt, "Upload failed", message),
+        .Err(message) => show_toast(mut rt, ToastSpec { title: "Upload failed", body: message, file_path: file.clone(), is_error: true, allow_toast: policy.show_toast }),
     }
 }
 
-priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: u64) needs { std.sys.Clock, std.sys.Process, ui.WindowHost } {
+priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
+    let policy = rt.active_upload_policy
     match sharex.host.read_upload_answer(move child) {
         .Uploaded { url, destination } => {
             let place: str = if destination == "AmazonS3" {
@@ -371,43 +734,78 @@ priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: 
             } else {
                 "Uploader"
             }
-            if sharex.host.copy_text(win_handle, url) {
-                tell(mut rt, "Uploaded to $place (link copied)", url)
+            let copied_note = if policy.copy_url_to_clipboard {
+                if sharex.host.copy_text(win_handle, url) { " (link copied)" } else { " (copy failed)" }
             } else {
-                tell(mut rt, "Uploaded to $place (copy failed)", url)
+                ""
+            }
+            show_toast(mut rt, ToastSpec {
+                title: "Uploaded to $place$copied_note"
+                body: url.clone()
+                url: url.clone()
+                file_path: rt.state.quick_menu_file.clone()
+                allow_toast: policy.show_toast
+            })
+            if policy.open_url {
+                let _ = keep(mut rt, sharex.host.open_url(url))
             }
         },
-        .Failed { message } => tell(mut rt, "Upload failed", message),
+        .Failed { message } => show_toast(mut rt, ToastSpec { title: "Upload failed", body: message, is_error: true, allow_toast: policy.show_toast }),
     }
 }
 
-priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process } {
-        if ended(mut child) {
-            let result: sharex.core.CaptureResult = sharex.host.read_answer(move child)
-            match result {
-                .Saved { file, copied } => {
-                    let shown: str = instance.path_file_name(file) ?? ""
-                    if shown.len() > 0u64 {
-                        tell(mut rt, "Screenshot saved", shown)
-                    } else {
-                        tell(mut rt, "Screenshot", if copied { "copied to the clipboard" } else { "taken" })
-                    }
-                    // A path that starts with a dash would be read as an option by the next tool.
-                    if file.len() > 0u64 && !file.starts_with("-") {
-                        if rt.state.after_capture_editor {
-                            launch_tool_by_name(mut rt, "Image Editor", "image-editor", file)
-                        }
-                        if rt.state.after_capture_upload {
-                            start_background_upload(mut rt, file, shown)
-                        }
-                    }
-                },
-                .Cancelled => {},
-                .Failed { message } => tell(mut rt, "Capture failed", message),
-            }
-        } else {
-            rt.capture.push(move child)
+priv fn run_after_capture_file(mut rt: Runtime, file: str, shown: str, ac: sharex.core.AfterCapture, au: sharex.core.AfterUpload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.NotifyHost } {
+    rt.state.quick_menu_file = file.clone()
+    if file.len() > 0u64 && !file.starts_with("-") {
+        if ac.show_quick_task_menu {
+            rt.state.quick_menu_open = true
+            rt.visible = true
+            rt.raise_pending = true
         }
+        if ac.open_in_image_editor {
+            launch_tool_by_name(mut rt, "Image Editor", "image-editor", file)
+        }
+        if ac.upload_image_to_host {
+            start_background_upload(mut rt, file, shown, au)
+        }
+    }
+}
+
+priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild, win_handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
+    if ended(mut child) {
+        let entry = std.mem.replace(mut rt.active_capture_entry, .None)
+        let global_ac = global_after_capture(rt.state)
+        let global_au = global_after_upload(rt.state)
+        let ac = match entry {
+            .Some(e) => sharex.core.effective_after_capture(global_ac, e.use_default_after_capture, e.after_capture),
+            .None => global_ac,
+        }
+        let au = match entry {
+            .Some(e) => sharex.core.effective_after_upload(global_au, e.use_default_after_upload, e.after_upload),
+            .None => global_au,
+        }
+        let result: sharex.core.CaptureResult = sharex.host.read_answer(move child)
+        match result {
+            .Saved { file, copied } => {
+                let shown: str = instance.path_file_name(file) ?? ""
+                if shown.len() > 0u64 {
+                    show_toast(mut rt, ToastSpec { title: "Screenshot saved", body: shown.clone(), file_path: file.clone(), allow_toast: ac.show_toast })
+                } else {
+                    show_toast(mut rt, ToastSpec { title: "Screenshot", body: if copied { "copied to the clipboard" } else { "taken" }, file_path: file.clone(), allow_toast: ac.show_toast })
+                }
+                if ac.copy_file_path && file.len() > 0u64 {
+                    let _ = sharex.host.copy_text(win_handle, file)
+                }
+                run_after_capture_file(mut rt, file, shown, ac, au)
+            },
+            .Cancelled => {
+                log_msg(mut rt, "INFO", "Capture cancelled")
+            },
+            .Failed { message } => show_toast(mut rt, ToastSpec { title: "Capture failed", body: message, is_error: true, allow_toast: ac.show_toast }),
+        }
+    } else {
+        rt.capture.push(move child)
+    }
 }
 
 priv fn ended(mut child: std.sys.IoChild) -> bool {
@@ -418,29 +816,32 @@ priv fn ended(mut child: std.sys.IoChild) -> bool {
     }
 }
 
-/// A hotkey was pressed. Only ids in the list do anything.
-priv fn run_hotkey(mut rt: Runtime, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn run_hotkey(mut rt: Runtime, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost, ui.GlobalShortcutsHost } {
     if sharex.core.index_of(rt.state.config.entries, id) is .Some(i) {
-        let job: str = rt.state.config.entries[i].job.clone()
-        if !rt.state.disabled || job == "DisableHotkeys" { run_job(mut rt, job) }
+        let entry = copy_of(rt.state.config.entries[i])
+        let job: str = entry.job.clone()
+        if !rt.state.disabled || job == "DisableHotkeys" {
+            run_job(mut rt, job, .Some(entry))
+        }
     }
 }
 
-/// One request from a later start. `false` when there was none.
-priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost, ui.GlobalShortcutsHost } {
     let request: instance.Request = rt.listener.serve_one() ?? return false
     let args: Vec<str> = request.args.clone()
     if args.len() == 2u64 && args[0u64] == "--hotkey" {
         run_hotkey(mut rt, args[1u64])
     } else if args.len() == 2u64 && args[0u64] == "--task" {
-        run_job(mut rt, args[1u64])
+        run_job(mut rt, args[1u64], .None)
     } else if args.len() == 1u64 && args[0u64] == "--show" {
         rt.visible = true
+        rt.raise_pending = true
+        log_msg(mut rt, "INFO", "Second instance requested show & raise")
     }
     true
 }
 
-priv fn import(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn import(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ui.GlobalShortcutsHost } {
     if !problem_free(rt) {
         rt.state.status = "Fix or remove HotkeysConfig.json and start again before importing."
         return
@@ -466,24 +867,26 @@ priv fn import(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
         .Ok(config) => {
             rt.state.config = config.clone()
             rt.state.selected = 0u64
+            sync_selected_fields(mut rt.state)
             rt.state.status = "Imported ${rt.state.config.entries.len()} hotkeys."
+            log_msg(mut rt, "INFO", rt.state.status.clone())
             save(mut rt)
             rebind(mut rt)
         },
     }
 }
 
-/// Ends setting a key and gives the bindings back.
-priv fn stop_recording(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
+priv fn stop_recording(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ui.GlobalShortcutsHost } {
     if !rt.state.recording { return }
     rt.state.recording = false
     rebind(mut rt)
 }
 
-/// `false` when nothing happened, so nothing has to be drawn again.
-priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
     match msg {
         .Request => return serve(mut rt),
+        .TrayPoll => return poll_tray_and_portal(mut rt),
+        .WatchPoll => return poll_watch_folders(mut rt),
         .KeyPressed { id } => run_hotkey(mut rt, id),
         .Desktop => {
             if rt.events is .Some(fd) {
@@ -501,8 +904,8 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
             stop_recording(mut rt)
         },
         .Exit => rt.quit = true,
-        .ShowTab { tools } => { rt.state.show_tools = tools },
         .LaunchTool { program, arg } => launch_tool_by_name(mut rt, program.clone(), program, arg),
+        // Global pipeline toggles
         .ToggleAfterEditor => {
             rt.state.after_capture_editor = !rt.state.after_capture_editor
             let _ = save_state(mut rt)
@@ -510,11 +913,30 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
         .ToggleAfterUpload => {
             rt.state.after_capture_upload = !rt.state.after_capture_upload
             let _ = save_state(mut rt)
+            sync_tray(mut rt)
         },
-        .ToggleEnabled => run_job(mut rt, "DisableHotkeys"),
+        .ToggleAfterQuickMenu => {
+            rt.state.after_capture_quick_menu = !rt.state.after_capture_quick_menu
+            let _ = save_state(mut rt)
+        },
+        .ToggleAfterCopyPath => {
+            rt.state.after_capture_copy_path = !rt.state.after_capture_copy_path
+            let _ = save_state(mut rt)
+        },
+        .ToggleAfterUploadCopyUrl => {
+            rt.state.after_upload_copy_url = !rt.state.after_upload_copy_url
+            let _ = save_state(mut rt)
+        },
+        .ToggleAfterUploadOpenUrl => {
+            rt.state.after_upload_open_url = !rt.state.after_upload_open_url
+            let _ = save_state(mut rt)
+        },
+        .ToggleEnabled => {
+            run_job(mut rt, "DisableHotkeys", .None)
+            sync_tray(mut rt)
+        },
         .RecordStart => {
             rt.state.recording = true
-            // Our own keys must reach the window while one is being set.
             unbind_all(mut rt)
         },
         .RecordStop => stop_recording(mut rt),
@@ -526,18 +948,227 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
         },
         .RunSelected => {
             if rt.state.selected < rt.state.config.entries.len() {
-                run_job(mut rt, rt.state.config.entries[rt.state.selected].job.clone())
+                let entry = copy_of(rt.state.config.entries[rt.state.selected])
+                let job = entry.job.clone()
+                run_job(mut rt, job, .Some(entry))
             }
         },
-        .ImportPathChanged { change } => {
-            let _ = rt.state.import_path.apply_change(change)
+        // Actions Toolbar & Quick Task Menu
+        .ToggleActionsToolbar => {
+            rt.state.actions_toolbar_visible = !rt.state.actions_toolbar_visible
+            let _ = save_state(mut rt)
+            sync_tray(mut rt)
         },
+        .QuickAction { job } => run_job(mut rt, job, .None),
+        .ToggleQuickMenu => { rt.state.quick_menu_open = !rt.state.quick_menu_open },
+        .CloseQuickMenu => { rt.state.quick_menu_open = false },
+        .QuickMenuRun { action } => {
+            let file = rt.state.quick_menu_file.clone()
+            let safe_arg = if file.len() > 0u64 && !file.starts_with("-") { file.clone() } else { "" }
+            match action {
+                "upload" => {
+                    if safe_arg.len() > 0u64 {
+                        let shown = instance.path_file_name(safe_arg) ?? safe_arg.clone()
+                        start_background_upload(mut rt, safe_arg, shown, global_after_upload(rt.state))
+                    }
+                },
+                "copy-path" => {
+                    if file.len() > 0u64 {
+                        if sharex.host.copy_text(win_handle, file) {
+                            tell(mut rt, "Copied path", file)
+                        }
+                    }
+                },
+                "open-folder" => run_job(mut rt, "OpenScreenshotsFolder", .None),
+                tool => launch_tool_by_name(mut rt, tool.clone(), tool, safe_arg),
+            }
+        },
+        // Toast banner actions
+        .ToastDismiss => { rt.state.toast.visible = false },
+        .ToastCopyUrl => {
+            if rt.state.toast.url.len() > 0u64 && sharex.host.copy_text(win_handle, rt.state.toast.url) {
+                rt.state.status = "Copied link: ${rt.state.toast.url}"
+            }
+        },
+        .ToastOpenFile => {
+            if rt.state.toast.file_path.len() > 0u64 {
+                let _ = keep(mut rt, sharex.host.open_local_path(rt.state.toast.file_path))
+            }
+        },
+        // Watch Folders
+        .ToggleWatchFolders => {
+            rt.state.watch_folders_enabled = !rt.state.watch_folders_enabled
+            let _ = save_state(mut rt)
+            if rt.state.watch_folders_enabled { seed_watch_folders(mut rt) }
+            log_msg(mut rt, "INFO", "Watch Folders: ${rt.state.watch_folders_enabled}")
+        },
+        .WfPathChanged { change } => { let _ = rt.state.wf_path_input.apply_change(change) },
+        .WfFilterChanged { change } => { let _ = rt.state.wf_filter_input.apply_change(change) },
+        .WfToggleRecurse => { rt.state.wf_recurse_input = !rt.state.wf_recurse_input },
+        .WfToggleMove => { rt.state.wf_move_input = !rt.state.wf_move_input },
+        .WfAdd => {
+            let path = sharex.core.trim_ascii(rt.state.wf_path_input.value.clone())
+            if !instance.is_absolute_path(path) {
+                rt.state.status = "Watch folder path must be an absolute path."
+            } else {
+                let filter = sharex.core.trim_ascii(rt.state.wf_filter_input.value.clone())
+                let wf = sharex.core.WatchFolder {
+                    folder_path: path.clone()
+                    filter: if filter.len() > 0u64 { filter } else { "*.*" }
+                    include_subdirectories: rt.state.wf_recurse_input
+                    move_to_screenshots: rt.state.wf_move_input
+                    enabled: true
+                }
+                rt.state.watch_folders.push(wf)
+                rt.state.wf_path_input.set("")
+                seed_watch_folders(mut rt)
+                let _ = save_state(mut rt)
+                rt.state.status = "Added watch folder: $path"
+                log_msg(mut rt, "INFO", "Added watch folder: $path")
+            }
+        },
+        .WfToggleItem { index } => {
+            if index < rt.state.watch_folders.len() {
+                rt.state.watch_folders[index].enabled = !rt.state.watch_folders[index].enabled
+                let _ = save_state(mut rt)
+            }
+        },
+        .WfRemoveItem { index } => {
+            if index < rt.state.watch_folders.len() {
+                let next: Vec<sharex.core.WatchFolder> = []
+                for i in 0u64..rt.state.watch_folders.len() {
+                    if i != index {
+                        let w = rt.state.watch_folders[i]
+                        next.push(sharex.core.WatchFolder {
+                            folder_path: w.folder_path.clone()
+                            filter: w.filter.clone()
+                            include_subdirectories: w.include_subdirectories
+                            move_to_screenshots: w.move_to_screenshots
+                            enabled: w.enabled
+                        })
+                    }
+                }
+                rt.state.watch_folders = next
+                let _ = save_state(mut rt)
+            }
+        },
+        // Debug Log
+        .LogFilterChanged { change } => { let _ = rt.state.log_filter.apply_change(change) },
+        .LogCopy => {
+            let txt = rt.state.debug_log.render(rt.state.log_filter.value)
+            if txt.len() > 0u64 && sharex.host.copy_text(win_handle, txt) {
+                rt.state.status = "Copied debug log to clipboard."
+            }
+        },
+        .LogClear => {
+            rt.state.debug_log.lines = []
+            rt.state.status = "Cleared in-memory debug log view."
+        },
+        .LogOpenFile => {
+            if rt.state.debug_log.file_path.len() > 0u64 {
+                let _ = keep(mut rt, sharex.host.open_local_path(rt.state.debug_log.file_path))
+            }
+        },
+        // Settings & Local A/B Update UI
+        .ToggleShowTray => {
+            rt.state.show_tray = !rt.state.show_tray
+            if rt.state.show_tray { open_tray(mut rt) } else { close_tray(mut rt) }
+            let _ = save_state(mut rt)
+        },
+        .ToggleShowToast => {
+            rt.state.show_toast = !rt.state.show_toast
+            let _ = save_state(mut rt)
+        },
+        .SetToastDuration { seconds } => {
+            rt.state.toast_duration_s = seconds
+            let _ = save_state(mut rt)
+        },
+        .ScreenshotsFolderChanged { change } => { let _ = rt.state.screenshots_folder.apply_change(change) },
+        .ScreenshotsFolderSave => {
+            if save_state(mut rt) { rt.state.status = "Screenshots folder saved." }
+        },
+        .OpenScreenshotsFolder => run_job(mut rt, "OpenScreenshotsFolder", .None),
+        .OpenSettingsFolder => {
+            let _ = keep(mut rt, sharex.host.open_local_path(rt.folder))
+        },
+        .ImportPathChanged { change } => { let _ = rt.state.import_path.apply_change(change) },
         .Import => import(mut rt),
-        .ToolsChanged { change } => {
-            let _ = rt.state.tools_folder.apply_change(change)
-        },
+        .ToolsChanged { change } => { let _ = rt.state.tools_folder.apply_change(change) },
         .ToolsSave => {
             if save_state(mut rt) { rt.state.status = "Tools folder saved." }
+        },
+        .SlotRootChanged { change } => { let _ = rt.state.slot_root_input.apply_change(change) },
+        .UpdateFeedChanged { change } => { let _ = rt.state.update_feed_input.apply_change(change) },
+        .UpdateSavePaths => {
+            if save_state(mut rt) {
+                rt.state.update_status = "Saved local Slot Root and Release Feed paths."
+                log_msg(mut rt, "INFO", "Saved local A/B update paths")
+            }
+        },
+        .UpdateInspectSlots => {
+            let sr = sharex.core.trim_ascii(rt.state.slot_root_input.value.clone())
+            match sharex.host.load_ab_slots(sr) {
+                .Ok(st) => {
+                    rt.state.ab_state = st
+                    rt.state.update_status = "Loaded slots.json from $sr"
+                    log_msg(mut rt, "INFO", "Inspected A/B slots at $sr")
+                },
+                .Err(e) => {
+                    rt.state.update_status = "Inspect failed: $e"
+                    log_msg(mut rt, "WARN", "Inspect slots failed: $e")
+                },
+            }
+        },
+        .UpdateCheckLocal => {
+            let sr = sharex.core.trim_ascii(rt.state.slot_root_input.value.clone())
+            let fd = sharex.core.trim_ascii(rt.state.update_feed_input.value.clone())
+            match sharex.host.check_local_feed(sr, fd) {
+                .Ok((st, man, target)) => {
+                    rt.state.ab_state = st
+                    rt.state.update_status = "Update available: v${man.version} (seq ${man.seq}, ${man.channel}) -> inactive slot $target"
+                    rt.state.update_manifest_summary = "File: ${man.file} | SHA-256: ${man.sha256} | Notes: ${man.notes}"
+                    log_msg(mut rt, "INFO", rt.state.update_status.clone())
+                },
+                .Err(e) => {
+                    rt.state.update_status = "No update staged: $e"
+                    rt.state.update_manifest_summary = ""
+                    log_msg(mut rt, "INFO", "Local update check: $e")
+                },
+            }
+        },
+        .UpdateStageLocal => {
+            let sr = sharex.core.trim_ascii(rt.state.slot_root_input.value.clone())
+            let fd = sharex.core.trim_ascii(rt.state.update_feed_input.value.clone())
+            match sharex.host.stage_local_feed(sr, fd) {
+                .Ok(next) => {
+                    let stage_msg = match next.pending {
+                        .Some(p) => "Staged v${p.version} into inactive slot ${p.slot} (SHA-256 verified). Restart launcher to activate.",
+                        .None => "Staged update.",
+                    }
+                    rt.state.ab_state = next
+                    rt.state.update_status = stage_msg.clone()
+                    show_toast(mut rt, ToastSpec { title: "Update staged", body: stage_msg })
+                },
+                .Err(e) => {
+                    rt.state.update_status = "Stage failed: $e"
+                    show_toast(mut rt, ToastSpec { title: "Update failed", body: e, is_error: true })
+                },
+            }
+        },
+        .UpdateClearPending => {
+            let sr = sharex.core.trim_ascii(rt.state.slot_root_input.value.clone())
+            match sharex.host.clear_pending_slot(sr) {
+                .Ok(next) => {
+                    rt.state.ab_state = next
+                    rt.state.update_status = "Cleared pending slot; active slot stays ${rt.state.ab_state.active}."
+                    rt.state.status = rt.state.update_status.clone()
+                    log_msg(mut rt, "INFO", rt.state.update_status.clone())
+                },
+                .Err(e) => {
+                    rt.state.update_status = "Clear pending failed: $e"
+                    rt.state.status = rt.state.update_status.clone()
+                },
+            }
         },
         other => {
             let fx: Effects = edit(mut rt.state, other, sharex.host.seed())
@@ -556,7 +1187,7 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
             visible: rt.visible
         }
         theme: blood_sheet.host_theme(rt.state.theme)
-        capacity: 8192u64
+        capacity: 12288u64
     }
     sh.window_with(ui.app.MAIN, TITLE, spec)
     sh.on_close(.Closed)
@@ -568,9 +1199,15 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.children.len() > 0u64 {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
     }
+    if rt.tray is .Some(_) || rt.portal_keys is .Some(_) || rt.state.toast.visible {
+        sh.every("tray", std.time.Duration { ns: TRAY_POLL_NS }, .TrayPoll)
+    }
+    if rt.state.watch_folders_enabled && rt.state.watch_folders.len() > 0u64 {
+        sh.every("watch", std.time.Duration { ns: WATCH_POLL_NS }, .WatchPoll)
+    }
 }
 
-priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.RaiseHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
@@ -591,6 +1228,17 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 return 1u8
             }
             opened = true
+            // Probe whether the native Linux window is X11 (Patch 29) before initial hotkey rebind
+            // so X11 sessions never open a stray Wayland GlobalShortcuts portal session.
+            let h = r.window_handle(ui.app.MAIN)
+            if !std.os.windows() && rt.hypr is .None && ui.is_x11_window(h) {
+                rt.is_x11 = true
+            }
+            rebind(mut rt)
+        }
+        if rt.raise_pending {
+            rt.raise_pending = false
+            let _ = ui.raise_handle(r.window_handle(ui.app.MAIN))
         }
         if rt.keys_dirty && r.find_slot(ui.app.MAIN) is .Some(slot) {
             let leased = r.take_slot(slot)
