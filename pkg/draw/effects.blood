@@ -1,0 +1,316 @@
+namespace draw
+
+/// The strongest blur: a larger sigma is taken as this.
+pub const MAX_SIGMA: f32 = 200.0
+
+/// Radii of ShareX's three box blurs for `sigma`.
+priv fn box_radii(sigma: f32) -> [u64; 3] {
+    let radii: [u64; 3] = [0, 0, 0]
+    if !(sigma > 0.0) { return radii }
+    let n: f32 = 3.0
+    let ideal = std.f32.sqrt(12.0 * sigma * sigma / n + 1.0)
+    let low = std.f32.floor(ideal).to_i64()
+    if low % 2 == 0 { low -= 1 }
+    let high = low + 2
+    let wl = low.to_f32()
+    let count = (12.0 * sigma * sigma - n * wl * wl - 4.0 * n * wl - 3.0 * n) / (-4.0 * wl - 4.0)
+    let m = std.f32.floor(count + 0.5).to_i64()
+    for i in 0..3u64 {
+        let size = std.num.max(if i.to_i64() < m { low } else { high }, 1)
+        radii[i] = ((size - 1) / 2).to_u64()
+    }
+    radii
+}
+
+/// How far a blur of `sigma` carries a pixel.
+pub fn blur_reach(sigma: f32) -> u64 {
+    let r = box_radii(std.f32.min(sigma, MAX_SIGMA))
+    r[0] + r[1] + r[2]
+}
+
+/// Box blur along each row, `src` into `dst`, edges clamped.
+priv fn box_rows(src: [u8], mut dst: [u8], w: u64, ch: u64, radius: u64) needs { std.tasks.Tasks } {
+    let pitch = w * ch
+    let size = 2 * radius + 1
+    let half = size / 2
+    let scale = 4294967296u64 / size + 1
+    std.tasks.par_for_chunks_mut(mut dst, pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            let from = (band * BAND + row) * pitch
+            for c in 0..ch {
+                box_line(src[from + c..from + pitch], mut out[row * pitch + c..(row + 1) * pitch], w, ch, radius, half, scale)
+            }
+        }
+    })
+}
+
+@overflow(wrap)
+priv fn box_line(src: [u8], mut out: [u8], w: u64, step: u64, radius: u64, half: u64, scale: u64) {
+    let sum = src[0].to_u64() * radius
+    for i in 0..=radius { sum += src[std.num.min(i, w - 1) * step].to_u64() }
+    for x in 0..w {
+        out[x * step] = (((sum + half) * scale) >> 32).to_u8()
+        let add = x + radius + 1
+        let next = src[(if add < w { add } else { w - 1 }) * step]
+        let last = src[(if x >= radius { x - radius } else { 0 }) * step]
+        sum = sum + next.to_u64() - last.to_u64()
+    }
+}
+
+/// Box blur down each column, `src` into `dst`, a band of rows per task.
+priv fn box_columns(src: [u8], mut dst: [u8], pitch: u64, h: u64, radius: u64) needs { std.tasks.Tasks } {
+    let size = 2 * radius + 1
+    let half = (size / 2).to_u32()
+    let scale = 4294967296u64 / size + 1
+    let rows = std.num.max(BAND * 2, radius)
+    std.tasks.par_for_chunks_mut(mut dst, pitch * rows, |band: u64, mut out: [u8]| -> () {
+        column_band(src, mut out, pitch, h, band * rows, radius, half, scale)
+    })
+}
+
+@overflow(wrap)
+priv fn column_band(src: [u8], mut out: [u8], pitch: u64, h: u64, first: u64, radius: u64, half: u32, scale: u64) {
+    let sums: Vec<u32> = Vec.filled(pitch, 0u32)
+    let s = sums.view_of_mut()
+    for k in 0..2 * radius + 1 {
+        let y = if first + k >= radius { std.num.min(first + k - radius, h - 1) } else { 0 }
+        let line = src[y * pitch..(y + 1) * pitch]
+        for i in 0..pitch { s[i] += line[i].to_u32() }
+    }
+    for row in 0..out.len() / pitch {
+        let y = first + row
+        for i in 0..pitch { out[row * pitch + i] = (((s[i] + half).to_u64() * scale) >> 32).to_u8() }
+        let add = std.num.min(y + radius + 1, h - 1)
+        let sub = if y >= radius { y - radius } else { 0 }
+        let next = src[add * pitch..(add + 1) * pitch]
+        let last = src[sub * pitch..(sub + 1) * pitch]
+        for i in 0..pitch { s[i] = s[i] + next[i].to_u32() - last[i].to_u32() }
+    }
+}
+
+/// Three box blurs, as ShareX's gaussian blur, over a `w` x `h` buffer of `ch` channels
+/// (premultiplied when there are four).
+priv fn blur_bytes(mut data: Vec<u8>, w: u64, h: u64, ch: u64, sigma: f32) needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 { return }
+    let radii = box_radii(std.f32.min(sigma, MAX_SIGMA))
+    let tmp: Vec<u8> = Vec.filled(data.len(), 0u8)
+    for i in 0..3u64 {
+        let radius = radii[i]
+        if radius == 0 { continue }
+        box_rows(data.view_of(), mut tmp.view_of_mut(), w, ch, radius)
+        box_columns(tmp.view_of(), mut data.view_of_mut(), w * ch, h, radius)
+    }
+}
+
+/// A premultiplied copy of `w` x `h` pixels from (`x`, `y`).
+priv fn cut_premultiplied(img: view image.Image, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let src: [u8] = img.pixels.view_of()
+    let pitch = img.w.to_u64() * 4
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4 * BAND, |band: u64, mut part: [u8]| -> () {
+        for row in 0..part.len() / (w * 4) {
+            let from = (y + band * BAND + row) * pitch + x * 4
+            let line = src[from..from + w * 4]
+            let base = row * w * 4
+            for i in 0..w {
+                let p = i * 4
+                let a = line[p + 3].to_u32()
+                if a == 255 {
+                    part[base + p] = line[p]
+                    part[base + p + 1] = line[p + 1]
+                    part[base + p + 2] = line[p + 2]
+                } else {
+                    part[base + p] = mul8(line[p].to_u32(), a).to_u8()
+                    part[base + p + 1] = mul8(line[p + 1].to_u32(), a).to_u8()
+                    part[base + p + 2] = mul8(line[p + 2].to_u32(), a).to_u8()
+                }
+                part[base + p + 3] = a.to_u8()
+            }
+        }
+    })
+    out
+}
+
+/// The blurred picture under the mask, premultiplied and the size of the mask.
+priv fn blurred(img: view image.Image, m: Mask, sigma: f32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let reach = blur_reach(sigma)
+    let x0 = std.num.max(m.x, reach) - reach
+    let y0 = std.num.max(m.y, reach) - reach
+    let x1 = std.num.min(m.x + m.w + reach, img.w.to_u64())
+    let y1 = std.num.min(m.y + m.h + reach, img.h.to_u64())
+    let w = x1 - x0
+    let area = cut_premultiplied(img, x0, y0, w, y1 - y0)
+    blur_bytes(mut area, w, y1 - y0, 4, sigma)
+    if x0 == m.x && y0 == m.y && w == m.w && y1 - y0 == m.h { return area }
+    let out: Vec<u8> = Vec.with_capacity_u8(m.w * m.h * 4)
+    for y in 0..m.h {
+        let from = ((m.y - y0 + y) * w + m.x - x0) * 4
+        out.push_bytes(area.view_of()[from..from + m.w * 4])
+    }
+    out
+}
+
+/// Blurs what the mask covers. `sigma` is ShareX's blur amount.
+pub fn blur(mut img: image.Image, m: Mask, sigma: f32) needs { std.tasks.Tasks } {
+    if !(sigma > 0.0) || !mask_fits(img, m) { return }
+    let layer = blurred(img, m, sigma)
+    replace_layer(mut img, m, layer.view_of())
+}
+
+/// Square cells of `size` pixels on a grid from the picture's top-left, each the colour at its
+/// centre.
+pub fn pixelate(mut img: image.Image, m: Mask, size: f32) needs { std.tasks.Tasks } {
+    if !mask_fits(img, m) { return }
+    let width = img.w.to_u64()
+    let height = img.h.to_u64()
+    let cell = std.num.max(index_in(std.f32.floor(size), std.num.max(width, height)), 1)
+    let layer: Vec<u8> = Vec.filled(m.w * m.h * 4, 0u8)
+    let src: [u8] = img.pixels.view_of()
+    let mw = m.w
+    let mx = m.x
+    let my = m.y
+    std.tasks.par_for_chunks_mut(mut layer.view_of_mut(), mw * 4 * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / (mw * 4) {
+            let y = my + band * BAND + row
+            let top = y / cell * cell
+            let v = (top + std.num.min(top + cell, height)).to_f32() * 0.5 - 0.5
+            let x = mx
+            let color: Vec<u8> = Vec.filled(4, 0u8)
+            while x < mx + mw {
+                let left = x / cell * cell
+                let right = std.num.min(left + cell, width)
+                let u = (left + right).to_f32() * 0.5 - 0.5
+                sample_bilinear(src, width, height, u, v, mut color.view_of_mut())
+                for at in x..std.num.min(right, mx + mw) {
+                    let p = (row * mw + at - mx) * 4
+                    for c in 0..4u64 { out[p + c] = color[c] }
+                }
+                x = right
+            }
+        }
+    })
+    replace_layer(mut img, m, layer.view_of())
+}
+
+priv fn mix(from: u8, to: u32, cover: u32) -> u8 {
+    if cover == 255 { to.to_u8() } else { ((from.to_u32() * (255 - cover) + to * cover + 127) / 255).to_u8() }
+}
+
+/// Holds every channel under `color`, as a highlighter pen. The colour's alpha is the strength.
+pub fn highlight(mut img: image.Image, m: Mask, color: Color) needs { std.tasks.Tasks } {
+    if color.a == 0 || !mask_fits(img, m) { return }
+    let pitch = img.w.to_u64() * 4
+    let cover: [u8] = m.data.view_of()
+    let mw = m.w
+    let mx = m.x
+    let a = color.a.to_u32()
+    let limit: [u32; 3] = [color.r.to_u32(), color.g.to_u32(), color.b.to_u32()]
+    let from = m.y * pitch
+    let to = (m.y + m.h) * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            for i in 0..mw {
+                let c = cover[(band * BAND + row) * mw + i].to_u32()
+                if c == 0 { continue }
+                let at = row * pitch + (mx + i) * 4
+                for k in 0..3u64 {
+                    let v = out[at + k].to_u32()
+                    let h = std.num.min(v, limit[k])
+                    let full = if a == 255 { h } else { v - ((v - h) * a + 127) / 255 }
+                    out[at + k] = mix(out[at + k], full, c)
+                }
+            }
+        }
+    })
+}
+
+/// Turns the colours under the mask into their negatives; alpha stays.
+pub fn invert(mut img: image.Image, m: Mask) needs { std.tasks.Tasks } {
+    if !mask_fits(img, m) { return }
+    let pitch = img.w.to_u64() * 4
+    let cover: [u8] = m.data.view_of()
+    let mw = m.w
+    let mx = m.x
+    let from = m.y * pitch
+    let to = (m.y + m.h) * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            for i in 0..mw {
+                let c = cover[(band * BAND + row) * mw + i].to_u32()
+                if c == 0 { continue }
+                let at = row * pitch + (mx + i) * 4
+                for k in 0..3u64 { out[at + k] = mix(out[at + k], 255 - out[at + k].to_u32(), c) }
+            }
+        }
+    })
+}
+
+/// Mitchell weights, as Skia's bicubic filter.
+priv fn weights(t: f32) -> [f32; 4] {
+    let u = 1.0 - t
+    [
+        1.0 / 18.0 - 9.0 / 18.0 * t + 15.0 / 18.0 * t * t - 7.0 / 18.0 * t * t * t,
+        1.0 / 18.0 + 9.0 / 18.0 * u + 27.0 / 18.0 * u * u - 21.0 / 18.0 * u * u * u,
+        1.0 / 18.0 + 9.0 / 18.0 * t + 27.0 / 18.0 * t * t - 21.0 / 18.0 * t * t * t,
+        1.0 / 18.0 - 9.0 / 18.0 * u + 15.0 / 18.0 * u * u - 7.0 / 18.0 * u * u * u,
+    ]
+}
+
+/// Shows what is around `center` enlarged `zoom` times under the mask.
+pub fn magnify(mut img: image.Image, m: Mask, center: Point, zoom: f32) needs { std.tasks.Tasks } {
+    if !mask_fits(img, m) { return }
+    let z = if zoom > 1.0 { zoom } else { 1.0 }
+    let width = img.w.to_u64()
+    let height = img.h.to_u64()
+    let layer: Vec<u8> = Vec.filled(m.w * m.h * 4, 0u8)
+    let src: [u8] = img.pixels.view_of()
+    let mw = m.w
+    let mx = m.x
+    let my = m.y
+    std.tasks.par_for_chunks_mut(mut layer.view_of_mut(), mw * 4 * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / (mw * 4) {
+            let v = center.y + ((my + band * BAND + row).to_f32() + 0.5 - center.y) / z - 0.5
+            let top = std.f32.floor(v)
+            let wy = weights(v - top)
+            for i in 0..mw {
+                let u = center.x + ((mx + i).to_f32() + 0.5 - center.x) / z - 0.5
+                let left = std.f32.floor(u)
+                let wx = weights(u - left)
+                let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                for j in 0..4u64 {
+                    let y = index_in(top + j.to_f32() - 1.0, height - 1)
+                    for k in 0..4u64 {
+                        let x = index_in(left + k.to_f32() - 1.0, width - 1)
+                        let at = (y * width + x) * 4
+                        let w = wx[k] * wy[j]
+                        for c in 0..4u64 { sum[c] += w * premultiplied(src, at, c).to_f32() }
+                    }
+                }
+                let p = (row * mw + i) * 4
+                let alpha = clampf(sum[3] + 0.5, 0.0, 255.0).to_u8()
+                for c in 0..3u64 { out[p + c] = clampf(sum[c] + 0.5, 0.0, alpha.to_f32()).to_u8() }
+                out[p + 3] = alpha
+            }
+        }
+    })
+    replace_layer(mut img, m, layer.view_of())
+}
+
+/// Blurs (when `sigma` is above zero) and darkens everything outside the union of `holes`.
+/// `darken` is the black's alpha.
+pub fn spotlight(mut img: image.Image, holes: [Path], darken: u8, sigma: f32) needs { std.tasks.Tasks } {
+    let width = img.w.to_u64()
+    let height = img.h.to_u64()
+    if width == 0 || height == 0 || width > MAX_PIXELS / height || img.pixels.len() != width * height * 4 { return }
+    let inside = mask_empty()
+    for p in holes { Mask.union(mut inside, fill_mask(p, img.w, img.h)) }
+    let data: Vec<u8> = Vec.filled(width * height, 255u8)
+    for y in 0..inside.h {
+        for x in 0..inside.w { data[(y + inside.y) * width + x + inside.x] = 255 - inside.data[y * inside.w + x] }
+    }
+    let outside = Mask { x: 0, y: 0, w: width, h: height, data }
+    if sigma > 0.0 { blur(mut img, outside, sigma) }
+    paint_mask(mut img, outside, Color { r: 0, g: 0, b: 0, a: darken })
+}

@@ -1,0 +1,188 @@
+namespace pointer
+
+/// As many tracks as are kept. The oldest go first.
+pub const KEPT: u64 = 300u64
+priv const PART: u64 = 262_144u64
+priv const LARGEST: u64 = 67_108_864u64
+
+/// A place at a time. `x` and `y` are parts of the picture's width and height.
+@derive(Copy, Eq)
+pub struct Mark { pub ms: f64, pub x: f64, pub y: f64 }
+
+pub struct Track {
+    /// The recording itself shows the pointer.
+    pub drawn: bool = false
+    pub moves: Vec<Mark> = []
+    pub clicks: Vec<Mark> = []
+}
+
+@derive(std.Json)
+priv struct Saved { pub drawn: bool = false, pub moves: Vec<Vec<f64>> = [], pub clicks: Vec<Vec<f64>> = [] }
+
+/// Blood's shared folder for tracks, or empty when there is no home folder.
+pub fn folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && !d.is_empty() { return std.path.join(d, "sharex-blood/pointer") }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(d) && !d.is_empty() { return std.path.join(d, "sharex-blood/pointer") }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() { return std.path.join(h, ".local/share/sharex-blood/pointer") }
+    ""
+}
+
+/// A name for a video that stays when the file is moved or renamed: a hash of its length, its start and its end.
+pub fn fingerprint(video: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(video, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let length = std.sys.Fs.size(fd)?
+        let hash = std.crypto.Sha256.new()
+        let size: Vec<u8> = []
+        for i in 0u64..8u64 { size.push(((length >> (i * 8u64)) & 255u64).to_u8()) }
+        hash.update(size.view_of())
+        hash.update(std.sys.Fs.read_exact_at(fd, 0u64, std.num.min<u64>(length, PART))?.view_of())
+        if length > PART {
+            let at = std.num.max<u64>(length - PART, PART)
+            hash.update(std.sys.Fs.read_exact_at(fd, at, length - at)?.view_of())
+        }
+        let sum = hash.finish()
+        let out = ""
+        let digits = "0123456789abcdef"
+        for i in 0u64..16u64 {
+            let hi = (sum[i] >> 4u8).to_u64()
+            let lo = (sum[i] & 15u8).to_u64()
+            out = "$out${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+        }
+        .Some(out)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The file with a video's track, when there is one.
+pub fn find(dir: str, video: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let name = fingerprint(video) ?? return .None
+    let path = std.path.join(dir, "$name.json")
+    if try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } { .Some(path) } else { .None }
+}
+
+priv fn marks(from: Vec<Vec<f64>>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let last = 0.0
+    for m in from {
+        // A damaged mark is left out: a search needs them in order.
+        if m.len() != 3u64 || !(m[0u64] >= last) || !(std.f64.abs(m[1u64]) < 100.0) || !(std.f64.abs(m[2u64]) < 100.0) { continue }
+        last = m[0u64]
+        out.push(Mark { ms: m[0u64], x: m[1u64], y: m[2u64] })
+    }
+    out
+}
+
+pub fn parse(text: str) -> Option<Track> {
+    let s: Saved = try { std.json.decode<Saved>(text)? } catch { _ => return .None }
+    .Some(Track { drawn: s.drawn, moves: marks(s.moves), clicks: marks(s.clicks) })
+}
+
+pub fn load(path: str) -> Option<Track> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, LARGEST)? } catch { std.sys.IoError { .. } => return .None }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .None }
+    parse(text)
+}
+
+priv fn digits(v: f64) -> str {
+    let n = std.f64.round(std.f64.abs(v) * 100_000.0).to_u64()
+    let rest = "${n % 100_000u64}"
+    while rest.len() < 5u64 { rest = "0$rest" }
+    "${if v < 0.0 && n > 0u64 { "-" } else { "" }}${n / 100_000u64}.$rest"
+}
+
+priv fn write_marks(mut out: std.bytes.Bytes, list: Vec<Mark>) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        let m = list[i]
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("[${std.f64.round(std.f64.max(m.ms, 0.0)).to_u64()},${digits(m.x)},${digits(m.y)}]")
+    }
+    out.push_byte(']')
+}
+
+pub fn show(t: Track) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"drawn\":${t.drawn},\"moves\":")
+    write_marks(mut out, t.moves)
+    out.push_str(",\"clicks\":")
+    write_marks(mut out, t.clicks)
+    out.push_byte('}')
+    out
+}
+
+/// Keeps a finished video's track. False when it can't be kept, which harms nothing but the track.
+pub fn save(dir: str, video: str, t: Track) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || (t.moves.is_empty() && t.clicks.is_empty()) { return false }
+    let name = fingerprint(video) ?? return false
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "$name.json"), show(t).view_of())?
+    } catch { std.sys.IoError { .. } => return false }
+    tidy(dir)
+    true
+}
+
+/// Removes the oldest tracks above `KEPT`. Only names of our own kind.
+priv fn tidy(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let found: Vec<(std.time.Timestamp, str)> = []
+    for e in entries {
+        if e.name.len() != 37u64 || !e.name.ends_with(".json") { continue }
+        let path = std.path.join(dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(s) { found.push((s.modified, path)) }
+    }
+    if found.len() <= KEPT { return }
+    found.sort_by_key(|f| f.0)
+    for i in 0..found.len() - KEPT { match (try std.sys.Fs.remove(found[i].1)) { .Ok(_) | .Err(_) => {} } }
+}
+
+/// The first mark at or after a time.
+priv fn first_from(list: Vec<Mark>, ms: f64) -> u64 {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if list[mid].ms < ms { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where the pointer was at a time, in a straight line between two marks.
+pub fn Track.at(t: Track, ms: f64) -> Option<(f64, f64)> {
+    let n = t.moves.len()
+    if n == 0u64 { return .None }
+    let i = first_from(t.moves, ms)
+    if i == 0u64 { return .Some((t.moves[0u64].x, t.moves[0u64].y)) }
+    if i == n { return .Some((t.moves[n - 1u64].x, t.moves[n - 1u64].y)) }
+    let a = t.moves[i - 1u64]
+    let b = t.moves[i]
+    let part = (ms - a.ms) / std.f64.max(b.ms - a.ms, 1.0e-9)
+    .Some((a.x + (b.x - a.x) * part, a.y + (b.y - a.y) * part))
+}
+
+/// The same without shaking. `width` is in seconds: more is calmer.
+pub fn Track.smoothed(t: Track, ms: f64, width: f64) -> Option<(f64, f64)> {
+    if width <= 0.001 { return t.at(ms) }
+    let x = 0.0
+    let y = 0.0
+    let all = 0.0
+    for step in 0u64..25u64 {
+        let off = (step.to_f64() - 12.0) / 12.0
+        let weight = std.f64.exp(-off * off * 4.0)
+        let (px, py) = t.at(ms + off * width * 500.0) ?? return .None
+        x += px * weight
+        y += py * weight
+        all += weight
+    }
+    .Some((x / all, y / all))
+}
+
+/// The clicks from `from` up to but not at `to`.
+pub fn Track.clicks_between(t: Track, from: f64, to: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let i = first_from(t.clicks, from)
+    while i < t.clicks.len() && t.clicks[i].ms < to { out.push(t.clicks[i]); i += 1u64 }
+    out
+}

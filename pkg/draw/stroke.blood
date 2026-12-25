@@ -1,0 +1,185 @@
+namespace draw
+
+priv const MITER_LIMIT: f32 = 10.0
+priv const MAX_DASHES: u64 = 100_000
+
+priv fn dash_pattern(d: Dash, width: f32) -> Vec<f32> {
+    let w = std.f32.max(width, 1.0)
+    match d {
+        .Solid => [],
+        .Dash => [3.0 * w, w],
+        .Dot => [w, w],
+        .DashDot => [3.0 * w, w, w, w],
+        .DashDotDot => [3.0 * w, w, w, w, w, w],
+    }
+}
+
+/// Cuts every contour into its drawn pieces.
+priv fn dashed(source: Path, pattern: [f32]) -> Path {
+    let out = path_new()
+    let start: u64 = 0
+    let count: u64 = 0
+    let ends = source.ends.len()
+    for c in 0..ends + 1 {
+        let end = if c < ends { source.ends[c] } else { source.points.len() }
+        let closed = if c < ends { source.closed[c] } else { false }
+        if end <= start {
+            start = end
+            continue
+        }
+        let n = end - start
+        let segments = if closed { n } else { n - 1 }
+        let slot: u64 = 0
+        let left = pattern[0]
+        let on = true
+        Path.move_to(mut out, source.points[start])
+        for i in 0..segments {
+            let a = source.points[start + i]
+            let b = source.points[start + (i + 1) % n]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let length = std.f32.sqrt(dx * dx + dy * dy)
+            let done: f32 = 0.0
+            while length - done > left && count < MAX_DASHES {
+                done += left
+                let at = point(a.x + dx * (done / length), a.y + dy * (done / length))
+                if on {
+                    Path.line_to(mut out, at)
+                    Path.finish(mut out, false)
+                } else {
+                    Path.move_to(mut out, at)
+                }
+                on = !on
+                slot = (slot + 1) % pattern.len()
+                left = pattern[slot]
+                count += 1
+            }
+            left -= length - done
+            if on { Path.line_to(mut out, b) }
+        }
+        Path.finish(mut out, false)
+        start = end
+    }
+    out
+}
+
+/// Unit direction from `a` to `b`.
+priv fn direction(a: Point, b: Point) -> Point {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = std.f32.sqrt(dx * dx + dy * dy)
+    if l > 0.0 { point(dx / l, dy / l) } else { point(1.0, 0.0) }
+}
+
+priv fn offset(p: Point, d: Point, half: f32) -> Point { point(p.x + d.y * half, p.y - d.x * half) }
+
+/// The corner at `p` between direction `d0` in and `d1` out, on the side `offset` points to.
+priv fn join_at(mut out: Path, p: Point, d0: Point, d1: Point, half: f32, join: Join) {
+    let a = offset(p, d0, half)
+    let b = offset(p, d1, half)
+    let turn = d0.x * d1.y - d0.y * d1.x
+    let along = d0.x * d1.x + d0.y * d1.y
+    Path.line_to(mut out, a)
+    if turn < 0.0 {
+        // Inner side: through the corner itself, which the winding rule covers once.
+        Path.line_to(mut out, p)
+        Path.line_to(mut out, b)
+        return
+    }
+    if turn < 0.0001 && along > 0.0 {
+        Path.line_to(mut out, b)
+        return
+    }
+    match join {
+        .Round => {
+            let a0 = std.f32.atan2(a.y - p.y, a.x - p.x)
+            let a1 = std.f32.atan2(b.y - p.y, b.x - p.x)
+            let sweep = a1 - a0
+            if sweep < 0.0 { sweep += std.f32.PI * 2.0 }
+            Path.arc(mut out, p, half, a0, sweep)
+        }
+        _ => {
+            let limit: f32 = if join == .ShortMiter { 4.0 } else { MITER_LIMIT }
+            let scale = 1.0 + along
+            // Miter length over width is sqrt(2 / (1 + cos of the turn)).
+            if scale > 2.0 / (limit * limit) {
+                Path.line_to(mut out, point(p.x + (d0.y + d1.y) * half / scale, p.y - (d0.x + d1.x) * half / scale))
+            }
+            Path.line_to(mut out, b)
+        }
+    }
+}
+
+/// The end of an open line at `p`, heading `d`.
+priv fn cap_at(mut out: Path, p: Point, d: Point, half: f32, cap: Cap) {
+    let a = offset(p, d, half)
+    Path.line_to(mut out, a)
+    match cap {
+        .Butt => Path.line_to(mut out, offset(p, point(-d.x, -d.y), half)),
+        .Round => Path.arc(mut out, p, half, std.f32.atan2(a.y - p.y, a.x - p.x), std.f32.PI),
+    }
+}
+
+/// The filled area (non-zero rule) covered by a pen of `width` along `source`.
+pub fn outline_of(source: Path, width: f32, join: Join, cap: Cap, dash: Dash) -> Path {
+    let out = path_new()
+    if !(width > 0.0) { return out }
+    let pattern = dash_pattern(dash, width)
+    if pattern.len() == 0 {
+        outline_into(mut out, source, width * 0.5, join, cap)
+    } else {
+        outline_into(mut out, dashed(source, pattern.view_of()), width * 0.5, join, cap)
+    }
+    out
+}
+
+priv fn outline_into(mut out: Path, source: Path, half: f32, join: Join, cap: Cap) {
+    let start: u64 = 0
+    let ends = source.ends.len()
+    for c in 0..ends + 1 {
+        let end = if c < ends { source.ends[c] } else { source.points.len() }
+        let points: Vec<Point> = []
+        for i in start..end { points.push(source.points[i]) }
+        let closed = if c < ends { source.closed[c] } else { false }
+        start = end
+        // A closed contour that repeats its first point.
+        if closed && points.len() > 1 {
+            let first = points[0]
+            let last = points[points.len() - 1]
+            if std.f32.abs(first.x - last.x) < 0.001 && std.f32.abs(first.y - last.y) < 0.001 { points.truncate(points.len() - 1) }
+        }
+        let n = points.len()
+        if n < 2 {
+            if n == 1 && cap == .Round {
+                Path.move_to(mut out, point(points[0].x + half, points[0].y))
+                Path.arc(mut out, points[0], half, 0.0, std.f32.PI * 2.0)
+                Path.close(mut out)
+            }
+            continue
+        }
+        if closed {
+            // Two rings walked in opposite directions.
+            for side in 0..2u64 {
+                Path.finish(mut out, false)
+                for k in 0..n {
+                    let i = if side == 0 { k } else { n - 1 - k }
+                    let prev = if side == 0 { points[(i + n - 1) % n] } else { points[(i + 1) % n] }
+                    let next = if side == 0 { points[(i + 1) % n] } else { points[(i + n - 1) % n] }
+                    join_at(mut out, points[i], direction(prev, points[i]), direction(points[i], next), half, join)
+                }
+                Path.close(mut out)
+            }
+            continue
+        }
+        Path.finish(mut out, false)
+        Path.line_to(mut out, offset(points[0], direction(points[0], points[1]), half))
+        for i in 1..n - 1 { join_at(mut out, points[i], direction(points[i - 1], points[i]), direction(points[i], points[i + 1]), half, join) }
+        cap_at(mut out, points[n - 1], direction(points[n - 2], points[n - 1]), half, cap)
+        for k in 1..n - 1 {
+            let i = n - 1 - k
+            join_at(mut out, points[i], direction(points[i + 1], points[i]), direction(points[i], points[i - 1]), half, join)
+        }
+        cap_at(mut out, points[0], direction(points[1], points[0]), half, cap)
+        Path.close(mut out)
+    }
+}

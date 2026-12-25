@@ -1,0 +1,227 @@
+namespace print
+
+/// Validates a CUPS printer name: rejects empty leading-dash names (option injection) and control bytes.
+pub fn validate_printer_name(name: str) -> str fails { Error } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "" }
+    let bs = std.bytes.of_str(trimmed)
+    if bs[0u64] == '-' {
+        fail .InvalidOption { message: "printer name must not start with '-'" }
+    }
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 || b == '/' {
+            fail .InvalidOption { message: "printer name contains invalid characters" }
+        }
+    }
+    if trimmed.len() > 128u64 {
+        fail .InvalidOption { message: "printer name is too long" }
+    }
+    trimmed.clone()
+}
+
+/// Strips control bytes from a CUPS job title and limits length to 128 bytes on UTF-8 boundaries.
+pub fn sanitize_job_title(title: str) -> str {
+    let trimmed = title.trim()
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(trimmed.len(), 128u64))
+    let pos = 0u64
+    while pos < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, pos)
+        if dec.len == 0u64 { break }
+        if out.len() + dec.len > 128u64 { break }
+        if dec.len == 1u64 {
+            let b = trimmed.byte(pos)
+            if b >= 0x20u8 && b != 0x7fu8 { out.push_byte(b) }
+        } else {
+            out.push_str(trimmed[pos..(pos + dec.len)])
+        }
+        pos += dec.len
+    }
+    if out.len() == 0u64 { return "ShareX Image" }
+    out.to_str() ?? "ShareX Image"
+}
+
+/// Builds safe argv for CUPS `lp` (reads PDF bytes from stdin).
+/// Never invokes a shell; rejects leading-dash printer names.
+pub fn build_lp_args(printer: str, copies: u32, title: str, media: str) -> Vec<str> fails { Error } {
+    let p = validate_printer_name(printer)?
+    let safe_copies = clamp_copies(copies)
+    let safe_title = sanitize_job_title(title)
+    let args: Vec<str> = []
+    if !p.is_empty() {
+        args.push("-d")
+        args.push(p)
+    }
+    args.push("-n")
+    args.push("$safe_copies")
+    args.push("-t")
+    args.push(safe_title)
+    if !media.is_empty() {
+        args.push("-o")
+        args.push("media=$media")
+    }
+    // Print already-sized PDF as-is without extra scaling by CUPS.
+    args.push("-o")
+    args.push("print-scaling=none")
+    args
+}
+
+/// Pure parser for `lpstat -p` and `lpstat -d` output.
+/// Returns `(printers, default_printer_name)`.
+pub fn parse_lpstat_output(p_out: str, d_out: str) -> (Vec<PrinterInfo>, str) {
+    let default_name = parse_default_line(d_out)
+    let printers: Vec<PrinterInfo> = []
+    let lines = p_out.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("printer ") { continue }
+        let rest: view str = trimmed[8u64..trimmed.len()]
+        let sp = try rest.find(" ")
+        let name = match sp {
+            .Ok(idx) => {
+                let n: view str = rest[0u64..idx]
+                n.to_owned()
+            }
+            .Err(_) => rest.to_owned(),
+        }
+        if name.is_empty() { continue }
+        let status = match sp {
+            .Ok(idx) => {
+                let st: view str = rest[(idx + 1u64)..rest.len()]
+                st.trim().clone()
+            }
+            .Err(_) => "",
+        }
+        let accepting = !status.contains("disabled")
+        let is_default = !default_name.is_empty() && name == default_name
+        printers.push(PrinterInfo { name, is_default, accepting, status })
+    }
+    (move printers, default_name)
+}
+
+priv fn parse_default_line(d_out: str) -> str {
+    let lines = d_out.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        let prefix = "system default destination:"
+        if trimmed.starts_with(prefix) {
+            let tail: view str = trimmed[prefix.len()..trimmed.len()]
+            return tail.trim().clone()
+        }
+    }
+    ""
+}
+
+/// Queries CUPS for available printers and the system default.
+/// Returns an empty list (never fails) when CUPS or printers are absent.
+pub fn list_printers() -> Vec<PrinterInfo> needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return Vec.new() }
+    let p_out = run_lpstat("-p")
+    let d_out = run_lpstat("-d")
+    let (printers, _) = parse_lpstat_output(p_out, d_out)
+    printers
+}
+
+priv fn run_lpstat(flag: str) -> str needs { std.sys.Process } {
+    // The answer is parsed as English text, and a print server that is away must not hold the caller.
+    let cmd = std.sys.command("env")
+    cmd.args.push("LC_ALL=C")
+    cmd.args.push("lpstat")
+    cmd.args.push(flag.clone())
+    cmd.timeout_ns = 5_000_000_000u64
+    let res = try {
+        std.sys.run_bytes(cmd, 262_144u64)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if !(res.status is .Code { code: 0 }) { return "" }
+    std.text.from_utf8(res.stdout) ?? ""
+}
+
+/// Renders `source` onto a page and writes it atomically to `path`.
+/// Writes PNG when `path` ends with `.png` (case-insensitive), otherwise writes PDF.
+pub fn write_print_file(path: str, source: view image.Image, settings: PrintSettings, title: str) needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .InvalidOption { message: "output file path is empty" }
+    }
+    let norm = normalize_settings(settings)
+    let page_h = page_size_hundredths(norm.paper_size, norm.orientation, source.w, source.h)
+    let rendered = render_image_page(source, page_h, norm, DEFAULT_SUPERSAMPLE)?
+    if is_png_path(path) {
+        let bytes = try {
+            imaging.encode(rendered, .Png)?
+        } catch {
+            e => fail .ImageFailed { message: "failed to encode print PNG: $e" }
+        }
+        try {
+            imaging.save_bytes(path, bytes.view_of())?
+        } catch {
+            e => fail .Io { message: "failed to write '$path': $e" }
+        }
+        return
+    }
+    let pdf = encode_pdf(rendered, page_h, title)?
+    try {
+        imaging.save_bytes(path, pdf.view_of())?
+    } catch {
+        e => fail .Io { message: "failed to write '$path': $e" }
+    }
+}
+
+priv fn is_png_path(path: str) -> bool {
+    let low = ascii_lower(path.trim())
+    low.ends_with(".png")
+}
+
+/// Renders `source` to PDF and submits it to CUPS via `lp` on stdin.
+/// Returns `Error.NoPrinter` when no printer is available.
+pub fn print_image_cups(source: view image.Image, settings: PrintSettings, title: str) -> str needs { std.sys.Process } fails { Error } {
+    if !(std.os.target() is .Linux) {
+        fail .CommandFailed { message: "Direct printing is currently implemented on Linux (CUPS). Use Print to file on this system." }
+    }
+    let norm = normalize_settings(settings)
+    let chosen = if !norm.printer.trim().is_empty() {
+        norm.printer.trim().clone()
+    } else if !norm.default_printer_override.trim().is_empty() {
+        norm.default_printer_override.trim().clone()
+    } else {
+        ""
+    }
+    let printers = list_printers()
+    if printers.is_empty() && chosen.is_empty() {
+        fail .NoPrinter
+    }
+    let media = norm.paper_size.cups_media()
+    let args = build_lp_args(chosen, norm.copies, title, media)?
+    let page_h = page_size_hundredths(norm.paper_size, norm.orientation, source.w, source.h)
+    let rendered = render_image_page(source, page_h, norm, DEFAULT_SUPERSAMPLE)?
+    let pdf = encode_pdf(rendered, page_h, title)?
+
+    let cmd = std.sys.command("lp")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 30_000_000_000u64
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .CommandFailed { message: "could not launch lp: $kind" }
+    }
+    let write_ok = true
+    match (try child.write_all(pdf.view_of())) {
+        .Ok(()) => {}
+        .Err(_) => { write_ok = false }
+    }
+    child.close_stdin()
+    let out = try {
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .CommandFailed { message: "lp failed while finishing: $kind" }
+    }
+    if !write_ok || !(out.status is .Code { code: 0 }) {
+        let msg = out.stderr.trim()
+        if msg.is_empty() {
+            fail .CommandFailed { message: "lp exited with an error" }
+        }
+        fail .CommandFailed { message: msg.clone() }
+    }
+    out.stdout.trim().clone()
+}

@@ -1,0 +1,379 @@
+namespace draw
+
+/// One source-over pixel. `r`, `g`, `b` are premultiplied by `sa`.
+@overflow(wrap)
+priv fn over(mut d: [u8], r: u32, g: u32, b: u32, sa: u32) {
+    let keep = 255 - sa
+    let da = d[3].to_u32()
+    if da == 255 {
+        d[0] = (r + ((d[0].to_u32() * keep + 255) >> 8)).to_u8()
+        d[1] = (g + ((d[1].to_u32() * keep + 255) >> 8)).to_u8()
+        d[2] = (b + ((d[2].to_u32() * keep + 255) >> 8)).to_u8()
+        return
+    }
+    let oa = sa + ((da * keep + 255) >> 8)
+    if oa == 0 { return }
+    d[0] = straight(r + ((mul8(d[0].to_u32(), da) * keep + 255) >> 8), oa)
+    d[1] = straight(g + ((mul8(d[1].to_u32(), da) * keep + 255) >> 8), oa)
+    d[2] = straight(b + ((mul8(d[2].to_u32(), da) * keep + 255) >> 8), oa)
+    d[3] = oa.to_u8()
+}
+
+priv fn straight(premultiplied: u32, a: u32) -> u8 {
+    let v = (premultiplied * 255 + a / 2) / a
+    if v > 255 { 255 } else { v.to_u8() }
+}
+
+/// Whether `m` lies inside `img`. A mask made for a larger picture does not, and draws nothing.
+priv fn mask_fits(img: view image.Image, m: Mask) -> bool {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    m.w > 0 && m.h > 0 && m.w <= w && m.h <= h && m.x <= w - m.w && m.y <= h - m.h
+        && m.data.len() == m.w * m.h && img.pixels.len() == w * h * 4
+}
+
+/// Paints `color` over the picture through the mask.
+pub fn paint_mask(mut img: image.Image, m: Mask, color: Color) needs { std.tasks.Tasks } {
+    if color.a == 0 || !mask_fits(img, m) { return }
+    let pitch = img.w.to_u64() * 4
+    let cover: [u8] = m.data.view_of()
+    let mw = m.w
+    let mx = m.x
+    let ca = color.a.to_u32()
+    let cr = color.r.to_u32()
+    let cg = color.g.to_u32()
+    let cb = color.b.to_u32()
+    let from = m.y * pitch
+    let to = (m.y + m.h) * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            let my = band * BAND + row
+            for i in 0..mw {
+                let c = cover[my * mw + i].to_u32()
+                if c == 0 { continue }
+                let sa = if c == 255 { ca } else { mul8(ca, c) }
+                let at = row * pitch + (mx + i) * 4
+                over(mut out[at..at + 4], mul8(cr, sa), mul8(cg, sa), mul8(cb, sa), sa)
+            }
+        }
+    })
+}
+
+/// Paints a premultiplied RGBA layer, the size of the mask, over the picture through the mask.
+priv fn paint_layer(mut img: image.Image, m: Mask, layer: [u8]) needs { std.tasks.Tasks } {
+    if !mask_fits(img, m) { return }
+    paint_layer_inner(mut img, m, layer)
+}
+
+priv fn paint_layer_inner(mut img: image.Image, m: Mask, layer: [u8]) needs { std.tasks.Tasks } {
+    let pitch = img.w.to_u64() * 4
+    let cover: [u8] = m.data.view_of()
+    let mw = m.w
+    let mx = m.x
+    let from = m.y * pitch
+    let to = (m.y + m.h) * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            let my = band * BAND + row
+            for i in 0..mw {
+                let c = cover[my * mw + i].to_u32()
+                if c == 0 { continue }
+                let p = (my * mw + i) * 4
+                let r = layer[p].to_u32()
+                let g = layer[p + 1].to_u32()
+                let b = layer[p + 2].to_u32()
+                let a = layer[p + 3].to_u32()
+                let at = row * pitch + (mx + i) * 4
+                if c == 255 {
+                    over(mut out[at..at + 4], r, g, b, a)
+                } else {
+                    over(mut out[at..at + 4], mul8(r, c), mul8(g, c), mul8(b, c), mul8(a, c))
+                }
+            }
+        }
+    })
+}
+
+/// Replaces pixels under the mask with a premultiplied RGBA layer, interpolated by coverage.
+priv fn replace_layer(mut img: image.Image, m: Mask, layer: [u8]) needs { std.tasks.Tasks } {
+    if !mask_fits(img, m) { return }
+    let pitch = img.w.to_u64() * 4
+    let cover: [u8] = m.data.view_of()
+    let mw = m.w
+    let mx = m.x
+    let from = m.y * pitch
+    let to = (m.y + m.h) * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            let my = band * BAND + row
+            for i in 0..mw {
+                let c = cover[my * mw + i].to_u32()
+                if c == 0 { continue }
+                let p = (my * mw + i) * 4
+                let sr = layer[p].to_u32()
+                let sg = layer[p + 1].to_u32()
+                let sb = layer[p + 2].to_u32()
+                let sa = layer[p + 3].to_u32()
+                let at = row * pitch + (mx + i) * 4
+                if c == 255 {
+                    if sa == 0 {
+                        out[at] = 0
+                        out[at + 1] = 0
+                        out[at + 2] = 0
+                        out[at + 3] = 0
+                    } else if sa == 255 {
+                        out[at] = sr.to_u8()
+                        out[at + 1] = sg.to_u8()
+                        out[at + 2] = sb.to_u8()
+                        out[at + 3] = 255
+                    } else {
+                        out[at] = straight(sr, sa)
+                        out[at + 1] = straight(sg, sa)
+                        out[at + 2] = straight(sb, sa)
+                        out[at + 3] = sa.to_u8()
+                    }
+                    continue
+                }
+                let keep = 255 - c
+                let da = out[at + 3].to_u32()
+                let dpr = if da == 255 { out[at].to_u32() } else { mul8(out[at].to_u32(), da) }
+                let dpg = if da == 255 { out[at + 1].to_u32() } else { mul8(out[at + 1].to_u32(), da) }
+                let dpb = if da == 255 { out[at + 2].to_u32() } else { mul8(out[at + 2].to_u32(), da) }
+                let oa = (da * keep + sa * c + 127) / 255
+                if oa == 0 {
+                    out[at] = 0
+                    out[at + 1] = 0
+                    out[at + 2] = 0
+                    out[at + 3] = 0
+                } else if oa == 255 {
+                    out[at] = ((dpr * keep + sr * c + 127) / 255).to_u8()
+                    out[at + 1] = ((dpg * keep + sg * c + 127) / 255).to_u8()
+                    out[at + 2] = ((dpb * keep + sb * c + 127) / 255).to_u8()
+                    out[at + 3] = 255
+                } else {
+                    out[at] = straight((dpr * keep + sr * c + 127) / 255, oa)
+                    out[at + 1] = straight((dpg * keep + sg * c + 127) / 255, oa)
+                    out[at + 2] = straight((dpb * keep + sb * c + 127) / 255, oa)
+                    out[at + 3] = oa.to_u8()
+                }
+            }
+        }
+    })
+}
+
+/// Fills `p` with `color`, smooth edged.
+pub fn fill_path(mut img: image.Image, p: Path, color: Color) needs { std.tasks.Tasks } fails { Error } {
+    check_image(img)?
+    check_path(p)?
+    if color.a == 0 { return }
+    let m = fill_mask(p, img.w, img.h)
+    paint_mask(mut img, m, color)
+}
+
+/// Strokes `p` with round or flat ends; dashed pens always end flat, as in ShareX.
+pub fn stroke_path(mut img: image.Image, p: Path, stroke: Stroke, join: Join) needs { std.tasks.Tasks } fails { Error } {
+    check_image(img)?
+    check_path(p)?
+    check_number(stroke.width)?
+    let cap: Cap = if stroke.dash == .Solid { .Round } else { .Butt }
+    fill_path(mut img, outline_of(p, stroke.width, join, cap, stroke.dash), stroke.color)?
+}
+
+fn check_path(p: Path) fails { Error } {
+    if p.points.len() > MAX_POINTS * 64 { fail Error.TooMuch }
+    for q in p.points { check_point(q)? }
+}
+
+/// Skia's blur radius to sigma.
+priv fn radius_to_sigma(r: f32) -> f32 { if r > 0.0 { 0.57735 * r + 0.5 } else { 0.0 } }
+
+/// The shadow of the opaque area of `body` (all paths of a mark joined), drawn under the mark.
+pub fn draw_shadow(mut img: image.Image, body: [Path], shadow: Shadow) needs { std.tasks.Tasks } fails { Error } {
+    draw_shadow_core(mut img, body, shadow, false, path_new(), mask_empty())?
+}
+
+priv fn draw_shadow_core(mut img: image.Image, body: [Path], shadow: Shadow, clipped: bool, clip: Path, inside: Mask) needs { std.tasks.Tasks } fails { Error } {
+    check_image(img)?
+    check_number(shadow.dx)?
+    check_number(shadow.dy)?
+    check_number(shadow.blur_radius)?
+    check_number(shadow.opacity)?
+    let opacity = clampf(shadow.opacity * (shadow.color.a.to_f32() / 255.0), 0.0, 1.0)
+    if opacity <= 0.0 { return }
+    let sigma = std.f32.min(radius_to_sigma(shadow.blur_radius), MAX_SIGMA)
+    let reach = blur_reach(sigma)
+    // Rasterized on a canvas `pad` wider on every side, so the blur has room at the edges.
+    let pad = reach + 2
+    let wide = img.w.to_u64() + 2 * pad
+    let tall = img.h.to_u64() + 2 * pad
+    let shift = pad.to_f32()
+    let all = mask_empty()
+    for p in body {
+        check_path(p)?
+        let q = path_new()
+        Path.append(mut q, p)
+        Path.translate(mut q, shadow.dx + shift, shadow.dy + shift)
+        Mask.union(mut all, fill_mask(q, wide.to_u32(), tall.to_u32()))
+    }
+    if all.w == 0 { return }
+    if clipped {
+        let cq = path_new()
+        Path.append(mut cq, clip)
+        Path.translate(mut cq, shadow.dx + shift, shadow.dy + shift)
+        Mask.intersect(mut all, fill_mask(cq, wide.to_u32(), tall.to_u32()))
+    }
+    let left = std.num.max(all.x, reach) - reach
+    let top = std.num.max(all.y, reach) - reach
+    let right = std.num.min(all.x + all.w + reach, wide)
+    let bottom = std.num.min(all.y + all.h + reach, tall)
+    let w = right - left
+    let h = bottom - top
+    let alpha: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..all.h {
+        for x in 0..all.w { alpha[(y + all.y - top) * w + x + all.x - left] = all.data[y * all.w + x] }
+    }
+    blur_bytes(mut alpha, w, h, 1, sigma)
+    // Back to picture coordinates, clipped.
+    let x0 = std.num.max(left, pad)
+    let y0 = std.num.max(top, pad)
+    let x1 = std.num.min(right, pad + img.w.to_u64())
+    let y1 = std.num.min(bottom, pad + img.h.to_u64())
+    if x1 <= x0 || y1 <= y0 { return }
+    let cw = x1 - x0
+    let data: Vec<u8> = Vec.filled(cw * (y1 - y0), 0u8)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let a = alpha[(y - top) * w + x - left]
+            data[(y - y0) * cw + x - x0] = (a.to_f32() * opacity + 0.5).to_u8()
+        }
+    }
+    let m = Mask { x: x0 - pad, y: y0 - pad, w: cw, h: y1 - y0, data }
+    if clipped { Mask.intersect(mut m, inside) }
+    paint_mask(mut img, m, Color { r: shadow.color.r, g: shadow.color.g, b: shadow.color.b, a: 255 })
+}
+
+/// Draws `picture` with its top-left at (`x`, `y`), at `opacity` 0 to 1. Parts outside are cut off.
+pub fn draw_picture(mut img: image.Image, picture: view image.Image, x: i64, y: i64, opacity: f32) needs { std.tasks.Tasks } fails { Error } {
+    check_image(img)?
+    check_image(picture)?
+    if x > 1000000 || x < -1000000 || y > 1000000 || y < -1000000 { fail Error.TooMuch }
+    check_number(opacity)?
+    let amount = (clampf(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    if amount == 0 { return }
+    let x0 = std.num.max(x, 0)
+    let y0 = std.num.max(y, 0)
+    let x1 = std.num.min(x + picture.w.to_i64(), img.w.to_i64())
+    let y1 = std.num.min(y + picture.h.to_i64(), img.h.to_i64())
+    if x1 <= x0 || y1 <= y0 { return }
+    let pitch = img.w.to_u64() * 4
+    let spitch = picture.w.to_u64() * 4
+    let src: [u8] = picture.pixels.view_of()
+    let left = x0.to_u64()
+    let count = (x1 - x0).to_u64()
+    let skip_x = (x0 - x).to_u64()
+    let skip_y = (y0 - y).to_u64()
+    let from = y0.to_u64() * pitch
+    let to = y1.to_u64() * pitch
+    let pixels = img.pixels.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut pixels[from..to], pitch * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / pitch {
+            let line = (skip_y + band * BAND + row) * spitch + skip_x * 4
+            for i in 0..count {
+                let s = line + i * 4
+                let a = src[s + 3].to_u32()
+                let sa = if amount == 255 { a } else { mul8(a, amount) }
+                if sa == 0 { continue }
+                let at = row * pitch + (left + i) * 4
+                if sa == 255 {
+                    out[at] = src[s]
+                    out[at + 1] = src[s + 1]
+                    out[at + 2] = src[s + 2]
+                    out[at + 3] = 255
+                    continue
+                }
+                over(mut out[at..at + 4], mul8(src[s].to_u32(), sa), mul8(src[s + 1].to_u32(), sa), mul8(src[s + 2].to_u32(), sa), sa)
+            }
+        }
+    })
+}
+
+/// Draws `picture` stretched into `dest` and turned `rotation` degrees about its centre
+/// (bilinear). Use `draw_picture` for a picture at its own size: it is much faster.
+pub fn draw_picture_in(mut img: image.Image, picture: view image.Image, dest: Rect, opacity: f32, rotation: f32) needs { std.tasks.Tasks } fails { Error } {
+    stretch(mut img, picture, dest, opacity, rotation, true)?
+}
+
+/// `draw_picture_in`, blending neighbouring pixels only when `smooth`.
+priv fn stretch(mut img: image.Image, picture: view image.Image, dest: Rect, opacity: f32, rotation: f32, smooth: bool) needs { std.tasks.Tasks } fails { Error } {
+    check_image(img)?
+    check_image(picture)?
+    check_number(dest.left)?
+    check_number(dest.top)?
+    check_number(dest.right)?
+    check_number(dest.bottom)?
+    check_number(rotation)?
+    check_number(opacity)?
+    let amount = (clampf(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    if amount == 0 || !(Rect.width(dest) > 0.0 && Rect.height(dest) > 0.0) { return }
+    let sx = picture.w.to_f32() / Rect.width(dest)
+    let sy = picture.h.to_f32() / Rect.height(dest)
+    if sx - sx != 0.0 || sy - sy != 0.0 { return }
+    let shape = rect_path(dest)
+    let center = Rect.center(dest)
+    Path.rotate(mut shape, center, rotation)
+    let m = fill_mask(shape, img.w, img.h)
+    if m.w == 0 { return }
+    let layer: Vec<u8> = Vec.filled(m.w * m.h * 4, 0u8)
+    let src: [u8] = picture.pixels.view_of()
+    let sw = picture.w.to_u64()
+    let sh = picture.h.to_u64()
+    let mw = m.w
+    let mx = m.x
+    let my = m.y
+    let cos = std.f32.cos(rotation * (std.f32.PI / 180.0))
+    let sin = std.f32.sin(rotation * (std.f32.PI / 180.0))
+    std.tasks.par_for_chunks_mut(mut layer.view_of_mut(), mw * 4 * BAND, |band: u64, mut out: [u8]| -> () {
+        for row in 0..out.len() / (mw * 4) {
+            let py = (my + band * BAND + row).to_f32() + 0.5 - center.y
+            for i in 0..mw {
+                let px = (mx + i).to_f32() + 0.5 - center.x
+                let u = (center.x + px * cos + py * sin - dest.left) * sx - 0.5
+                let v = (center.y - px * sin + py * cos - dest.top) * sy - 0.5
+                let at = (row * mw + i) * 4
+                if smooth {
+                    sample_bilinear(src, sw, sh, u, v, mut out[at..at + 4])
+                } else {
+                    sample_bilinear(src, sw, sh, std.f32.floor(u + 0.5), std.f32.floor(v + 0.5), mut out[at..at + 4])
+                }
+                if amount < 255 {
+                    for c in 0..4u64 { out[at + c] = mul8(out[at + c].to_u32(), amount).to_u8() }
+                }
+            }
+        }
+    })
+    paint_layer(mut img, m, layer.view_of())
+}
+
+priv fn premultiplied(src: [u8], at: u64, channel: u64) -> u32 {
+    if channel == 3 { src[at + 3].to_u32() } else { mul8(src[at + channel].to_u32(), src[at + 3].to_u32()) }
+}
+
+/// The premultiplied colour at (`u`, `v`), edges clamped.
+priv fn sample_bilinear(src: [u8], w: u64, h: u64, u: f32, v: f32, mut out: [u8]) {
+    let x = clampf(u, 0.0, (w - 1).to_f32())
+    let y = clampf(v, 0.0, (h - 1).to_f32())
+    let x0 = std.num.min(x.to_u64(), w - 1)
+    let y0 = std.num.min(y.to_u64(), h - 1)
+    let x1 = std.num.min(x0 + 1, w - 1)
+    let y1 = std.num.min(y0 + 1, h - 1)
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    for c in 0..4u64 {
+        let top = premultiplied(src, (y0 * w + x0) * 4, c).to_f32() * (1.0 - fx) + premultiplied(src, (y0 * w + x1) * 4, c).to_f32() * fx
+        let low = premultiplied(src, (y1 * w + x0) * 4, c).to_f32() * (1.0 - fx) + premultiplied(src, (y1 * w + x1) * 4, c).to_f32() * fx
+        out[c] = (top * (1.0 - fy) + low * fy + 0.5).to_u8()
+    }
+}

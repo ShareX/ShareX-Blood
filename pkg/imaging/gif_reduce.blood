@@ -1,0 +1,142 @@
+namespace imaging
+
+/// A box of the 32768-cell colour histogram, as a run of `cells`.
+@derive(Copy)
+priv struct Box {
+    start: u64,
+    end: u64,
+    channel: u32,
+    score: u64,
+}
+
+priv fn cell_part(cell: u32, channel: u32) -> u32 { (cell >> (10 - 5 * channel)) & 31 }
+
+priv fn measure(cells: view Vec<u32>, counts: view Vec<u32>, start: u64, end: u64) -> Box {
+    let low = [31u32; 3]
+    let high = [0u32; 3]
+    let total: u64 = 0
+    for i in start..end {
+        let cell = cells[i]
+        total += counts[cell.to_u64()].to_u64()
+        for c in 0..3u32 {
+            let v = cell_part(cell, c)
+            low[c.to_u64()] = std.num.min<u32>(low[c.to_u64()], v)
+            high[c.to_u64()] = std.num.max<u32>(high[c.to_u64()], v)
+        }
+    }
+    let channel = 0u32
+    let range = 0u32
+    for c in 0..3u32 {
+        let r = if high[c.to_u64()] >= low[c.to_u64()] { high[c.to_u64()] - low[c.to_u64()] } else { 0 }
+        if r > range {
+            range = r
+            channel = c
+        }
+    }
+    Box { start, end, channel, score: range.to_u64() * total }
+}
+
+/// At most 256 colours with alpha 0 or 255, which the GIF encoder takes. A picture already
+/// within that keeps its colours; others are reduced by median cut. As Canary, only alpha 0
+/// is transparent and every other pixel becomes opaque.
+pub fn reduce_to_256(source: view image.Image) -> image.Image fails { Error } {
+    let n = checked_source(source)?
+    let src = source.pixels.view_of()
+    let exact: Map<u32, u32> = Map.new()
+    let transparent = false
+    let distinct: u32 = 0
+    let fits = true
+    for quad in 0..n / 4 {
+        let at = quad * 4
+        if src[at + 3] == 0 {
+            transparent = true
+            continue
+        }
+        let key = (src[at].to_u32() << 16) | (src[at + 1].to_u32() << 8) | src[at + 2].to_u32()
+        if fits && !exact.contains(key) {
+            distinct += 1
+            exact.insert(key, distinct)
+            fits = distinct <= 256
+        }
+        if !fits && transparent { break }
+    }
+    if distinct + (if transparent { 1u32 } else { 0u32 }) > 256 { fits = false }
+    let limit: u64 = if transparent { 255 } else { 256 }
+    let palette: Vec<[u8; 3]> = []
+    let lookup: Vec<u32> = []
+    if !fits {
+        let counts: Vec<u32> = Vec.filled(32768u64, 0u32)
+        let sums: Vec<u64> = Vec.filled(98304u64, 0u64)
+        for quad in 0..n / 4 {
+            let at = quad * 4
+            if src[at + 3] == 0 { continue }
+            let cell = colour_cell(src, at)
+            counts[cell] += 1
+            for c in 0..3u64 { sums[cell * 3 + c] += src[at + c].to_u64() }
+        }
+        let cells: Vec<u32> = []
+        for i in 0..32768u64 { if counts[i] > 0 { cells.push(i.to_u32()) } }
+        let boxes: Vec<Box> = [measure(cells, counts, 0, cells.len())]
+        while boxes.len() < limit {
+            let pick: u64 = 0
+            for i in 1..boxes.len() { if boxes[i].score > boxes[pick].score { pick = i } }
+            let chosen = boxes[pick]
+            if chosen.score == 0 { break }
+            // Order the box's cells along its widest channel, then cut at the median pixel.
+            let ordered: Vec<u32> = []
+            let total: u64 = 0
+            for level in 0..32u32 {
+                for i in chosen.start..chosen.end {
+                    if cell_part(cells[i], chosen.channel) == level {
+                        ordered.push(cells[i])
+                        total += counts[cells[i].to_u64()].to_u64()
+                    }
+                }
+            }
+            for i in 0..ordered.len() { cells[chosen.start + i] = ordered[i] }
+            let cut = chosen.start
+            let seen: u64 = 0
+            while cut < chosen.end - 1 && seen < total / 2 {
+                seen += counts[cells[cut].to_u64()].to_u64()
+                cut += 1
+            }
+            if cut == chosen.start { cut += 1 }
+            boxes[pick] = measure(cells, counts, chosen.start, cut)
+            boxes.push(measure(cells, counts, cut, chosen.end))
+        }
+        lookup = Vec.filled(32768u64, 0u32)
+        for index in 0..boxes.len() {
+            let chosen = boxes[index]
+            let total: u64 = 0
+            let colour = [0u64; 3]
+            for i in chosen.start..chosen.end {
+                let cell = cells[i].to_u64()
+                lookup[cell] = index.to_u32()
+                total += counts[cell].to_u64()
+                for c in 0..3u64 { colour[c] += sums[cell * 3 + c] }
+            }
+            let t = std.num.max<u64>(total, 1)
+            palette.push([(colour[0u64] / t).to_u8(), (colour[1u64] / t).to_u8(), (colour[2u64] / t).to_u8()])
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for quad in 0..n / 4 {
+        let at = quad * 4
+        if src[at + 3] == 0 {
+            for _ in 0..4 { out.push(0u8) }
+            continue
+        }
+        if fits {
+            out.push_bytes(src[at..at + 3])
+        } else {
+            let colour = palette[lookup[colour_cell(src, at)].to_u64()]
+            for c in 0..3u64 { out.push(colour[c]) }
+        }
+        out.push(255u8)
+    }
+    image.Image { w: source.w, h: source.h, pixels: move out }
+}
+
+priv fn colour_cell(src: [u8], at: u64) -> u64 {
+    ((src[at].to_u64() >> 3) << 10) | ((src[at + 1].to_u64() >> 3) << 5) | (src[at + 2].to_u64() >> 3)
+}

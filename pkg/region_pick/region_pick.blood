@@ -1,0 +1,171 @@
+/// Frozen pictures of every display, and the rectangle a person drags on them. The window that uses it opens one cover
+/// window for each display (`WindowSpec.cover`) and draws it with `draw`.
+namespace region_pick
+
+/// A drag smaller than this on either side (picture pixels) selects nothing.
+pub const MIN_REGION_PX: i64 = 4i64
+priv const MAX_DISPLAY_PIXELS: u64 = 268_435_456u64
+
+/// A rectangle dragged on display `display`, in picture pixels: `(ax, ay)` is where it started.
+@derive(Copy, Eq, Show)
+pub struct Region { pub display: u64, pub ax: i64, pub ay: i64, pub bx: i64, pub by: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Down { display: u64, x: i64, y: i64 }
+    Move { x: i64, y: i64 }
+    Up { x: i64, y: i64 }
+    Cancel
+}
+
+pub enum Outcome {
+    Nothing
+    Cancelled
+    Picked { picture: image.Image }
+}
+
+pub struct Picker {
+    shots: Vec<ui.DisplayShot> = Vec.new()
+    images: Vec<ui.ImageId> = Vec.new()
+    chosen: Option<Region> = .None
+    dragging: bool = false
+}
+
+pub fn Picker.picking(p: Picker) -> bool { p.shots.len() > 0u64 }
+
+/// How many covers to open.
+pub fn Picker.count(p: Picker) -> u64 { p.shots.len() }
+
+/// Reads every display and starts the pick. The answer says what went wrong, or is empty.
+pub fn Picker.begin(mut p: Picker) -> str needs { ui.ScreenHost } {
+    match move ui.read_screen() {
+        .Ok { displays } => p.begin_with(move displays)
+        .Cancelled => "Screen capture cancelled."
+        .Denied => "The system refused to share the screen."
+        .Unsupported => "The screen can't be captured on this desktop."
+        .Unavailable { reason } => "Could not read the screen: $reason"
+    }
+}
+
+pub fn Picker.begin_with(mut p: Picker, move displays: Vec<ui.DisplayShot>) -> str {
+    if displays.is_empty() { return "Could not read the screen: no display was found." }
+    p.end()
+    for _ in 0..displays.len() { p.images.push(ui.ImageId.none()) }
+    p.shots = displays
+    ""
+}
+
+/// Drops the frozen pictures, so that the covers go away.
+pub fn Picker.end(mut p: Picker) {
+    p.shots = Vec.new()
+    p.images = Vec.new()
+    p.chosen = .None
+    p.dragging = false
+}
+
+/// Hands the frozen picture of display `index` to its cover, once.
+pub fn Picker.upload(mut p: Picker, index: u64, handle: u64) needs { ui.WindowHost } {
+    if index >= p.shots.len() || handle == 0u64 || !p.images[index].is_none() || !well_formed(p.shots[index]) { return }
+    let raw = ui.WindowHost.image(handle, 0u64, p.shots[index].rgba.view_of(), p.shots[index].pixel_w.to_u64(), p.shots[index].pixel_h.to_u64())
+    p.images[index] = ui.ImageId { raw: raw.to_u32() }
+}
+
+pub fn Picker.handle(mut p: Picker, e: Event) -> Outcome {
+    if !p.picking() { return .Nothing }
+    match e {
+        .Down { display, x, y } => {
+            p.chosen = .Some(Region { display, ax: x, ay: y, bx: x, by: y })
+            p.dragging = true
+        }
+        .Move { x, y } => if p.dragging && p.chosen is .Some(r) { p.chosen = .Some(Region { display: r.display, ax: r.ax, ay: r.ay, bx: x, by: y }) }
+        .Up { x, y } => {
+            if !p.dragging { return .Nothing }
+            p.dragging = false
+            let done = match p.chosen { .Some(r) => Region { display: r.display, ax: r.ax, ay: r.ay, bx: x, by: y }, .None => return .Nothing }
+            p.chosen = .None
+            if done.display < p.shots.len() && move crop(p.shots[done.display], done) is .Some(picture) {
+                p.end()
+                return .Picked { picture }
+            }
+        }
+        .Cancel => { p.end(); return .Cancelled }
+    }
+    .Nothing
+}
+
+/// `(left, top, width, height)` of `r` clipped to a `w` x `h` picture.
+pub fn bounds(r: Region, w: u32, h: u32) -> (i64, i64, i64, i64) {
+    let mw = w.to_i64()
+    let mh = h.to_i64()
+    let x0 = std.num.clamp<i64>(std.num.min<i64>(r.ax, r.bx), 0i64, mw)
+    let y0 = std.num.clamp<i64>(std.num.min<i64>(r.ay, r.by), 0i64, mh)
+    let x1 = std.num.clamp<i64>(std.num.max<i64>(r.ax, r.bx), 0i64, mw)
+    let y1 = std.num.clamp<i64>(std.num.max<i64>(r.ay, r.by), 0i64, mh)
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+priv fn well_formed(d: ui.DisplayShot) -> bool {
+    let px = d.pixel_w.to_u64() * d.pixel_h.to_u64()
+    px > 0u64 && px <= MAX_DISPLAY_PIXELS && d.rgba.len() == px * 4u64
+}
+
+/// The part of `d` inside `r`, or nothing when the drag was too small to be meant.
+pub fn crop(d: ui.DisplayShot, r: Region) -> Option<image.Image> {
+    if !well_formed(d) { return .None }
+    let (x, y, w, h) = bounds(r, d.pixel_w, d.pixel_h)
+    if w < MIN_REGION_PX || h < MIN_REGION_PX { return .None }
+    let line = w.to_u64() * 4u64
+    let out = Vec.zeroed_u8(h.to_u64() * line)
+    let stride = d.pixel_w.to_u64() * 4u64
+    for row in 0..h.to_u64() {
+        let from = (y.to_u64() + row) * stride + x.to_u64() * 4u64
+        out.copy_from_slice(row * line, d.rgba[from..from + line], 0u64, line)
+    }
+    .Some(image.Image { w: w.to_u64().to_u32(), h: h.to_u64().to_u32(), pixels: out })
+}
+
+/// The whole of display `index`, frozen, with the dragged rectangle and `hint` at the top.
+pub fn draw<Msg>(mut v: ui.View<Msg>, p: Picker, index: u64, hint: str, pal: blood_sheet.Palette, send: |Event| -> Msg) {
+    if index >= p.shots.len() { return }
+    let w = p.shots[index].width_pt.to_f32()
+    let h = p.shots[index].height_pt.to_f32()
+    let pw = p.shots[index].pixel_w
+    let ph = p.shots[index].pixel_h
+    let raw = p.images[index]
+    let chosen: Option<Region> = match p.chosen { .Some(r) if r.display == index => .Some(r), _ => .None }
+    v.stack("cover", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.key(.Escape, ui.Mods {}, send(.Cancel))
+        if !raw.is_none() {
+            v.image("picture", ui.Size { w, h }, raw)
+            v.describe(0u8, "Frozen screen")
+        }
+        if chosen is .Some(r) && pw > 0u32 && ph > 0u32 {
+            let (x, y, rw, rh) = bounds(r, pw, ph)
+            let kx = w / pw.to_f32()
+            let ky = h / ph.to_f32()
+            let edge = v.style(ui.Style { border_w: 2.0, border: .Some(pal.red), corners: .Sharp })
+            v.col("sel_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x.to_f32() * kx, top: y.to_f32() * ky } }, |mut v| {
+                v.rect("sel", ui.Box { w: .Fixed { pt: std.num.max<f32>(1.0, rw.to_f32() * kx) }, h: .Fixed { pt: std.num.max<f32>(1.0, rh.to_f32() * ky) }, style: edge })
+            })
+        }
+        let hint_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+        let chip_st = v.style(ui.Style { bg: .Some(pal.ground), border_w: 1.0, border: .Some(pal.rule_strong), radius: 3.0, pad: ui.Insets.all(8.0) })
+        v.col("hint_at", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 24.0 } }, |mut v| {
+            v.col("hint_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| { v.text("hint", hint, hint_st) })
+        })
+    })
+    let fw = pw.to_f32()
+    let fh = ph.to_f32()
+    let dragging = p.dragging
+    v.on_input(|move e| {
+        let x = std.f32.floor(e.x * fw / std.num.max<f32>(1.0, e.rect.w)).to_i64()
+        let y = std.f32.floor(e.y * fh / std.num.max<f32>(1.0, e.rect.h)).to_i64()
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(send(.Down { display: index, x, y }))
+            .Down { button: .Right, .. } => .Send(send(.Cancel))
+            .Move => if dragging { .Send(send(.Move { x, y })) } else { .Pass }
+            .Up { button: .Left } => .Send(send(.Up { x, y }))
+            _ => .Pass
+        }
+    })
+}

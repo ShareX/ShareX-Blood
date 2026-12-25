@@ -1,0 +1,358 @@
+namespace draw
+
+/// What a mark is. The rectangle from `Mark.start` to `Mark.end` places the boxed kinds.
+pub enum Kind {
+    Rectangle { radius: f32 },
+    Ellipse,
+    Polygon { points: Vec<Point> },
+    /// From `start` to `end`; `curve` bends it through that point.
+    Line { curve: Option<Point> },
+    Arrow { head: ArrowStyle, curve: Option<Point>, rounded: bool },
+    Freehand { points: Vec<Point>, smooth: bool, arrow_head: bool },
+    Text { text: str, font: Font },
+    /// A numbered circle centred on `start`; `font.size` sets its size.
+    Step { number: i32, numbering: StepType, font: Font, tail: Option<Point> },
+    /// A rounded box of text with a tail towards `tail`.
+    Balloon { text: str, font: Font, radius: f32, tail: Option<Point> },
+    Picture { picture: image.Image, opacity: f32 },
+    Blur { sigma: f32, ellipse: bool },
+    Pixelate { size: f32, ellipse: bool },
+    Highlight { color: Color, ellipse: bool },
+    Spotlight { darken: u8, blur: f32, ellipse: bool },
+    Magnify { zoom: f32, ellipse: bool },
+    Invert { ellipse: bool },
+    /// Covers with `Style.fill`, or with `colors` stretched across (`vertical` runs them top to
+    /// bottom), ShareX's smart eraser.
+    Eraser { colors: Vec<Color>, vertical: bool },
+}
+
+/// `stroke` is the outline, or the pen of lines and arrows (a width of 0 draws none). `fill`
+/// is the inside, or the background of text (an alpha of 0 draws none).
+@derive(Copy)
+pub struct Style {
+    stroke: Stroke = Stroke { color: Color { r: 239, g: 68, b: 68, a: 255 }, width: 4.0, dash: .Solid },
+    fill: Color = Color { r: 0, g: 0, b: 0, a: 0 },
+    shadow: Option<Shadow> = .None,
+    /// Degrees clockwise about the mark's centre.
+    rotation: f32 = 0.0,
+}
+
+pub struct Mark {
+    kind: Kind,
+    start: Point = Point { x: 0.0, y: 0.0 },
+    end: Point = Point { x: 0.0, y: 0.0 },
+    style: Style = Style {},
+}
+
+/// ShareX's text padding inside a text box and inside a balloon.
+priv const TEXT_PADDING: f32 = 8.0
+priv const BALLOON_PADDING: f32 = 12.0
+
+/// A mark's shape: an inside and a pen outline, both ready to fill.
+priv struct Parts {
+    fill: Path,
+    fill_color: Color,
+    pen: Path,
+    pen_color: Color,
+}
+
+priv fn draw_parts(mut img: image.Image, parts: Parts, shadow: Option<Shadow>) needs { std.tasks.Tasks } fails { Error } {
+    if shadow is .Some(s) {
+        let body: Vec<Path> = []
+        if parts.fill_color.a > 0 && parts.fill.points.len() > 0 {
+            let copy = path_new()
+            Path.append(mut copy, parts.fill)
+            body.push(move copy)
+        }
+        if parts.pen_color.a > 0 && parts.pen.points.len() > 0 {
+            let copy = path_new()
+            Path.append(mut copy, parts.pen)
+            body.push(move copy)
+        }
+        draw_shadow(mut img, body.view_of(), s)?
+    }
+    fill_path(mut img, parts.fill, parts.fill_color)?
+    fill_path(mut img, parts.pen, parts.pen_color)?
+}
+
+/// A closed shape filled with `style.fill` and outlined with `style.stroke`.
+priv fn boxed(move shape: Path, style: Style, center: Point, join: Join) -> Parts {
+    Path.rotate(mut shape, center, style.rotation)
+    let cap: Cap = if style.stroke.dash == .Solid { .Round } else { .Butt }
+    let pen = outline_of(shape, style.stroke.width, join, cap, style.stroke.dash)
+    Parts { fill: shape, fill_color: style.fill, pen, pen_color: style.stroke.color }
+}
+
+/// The rectangle shrunk so a pen of `width` stays inside it.
+priv fn deflated(r: Rect, width: f32) -> Rect {
+    if !(width > 0.0) { return r }
+    let d = width * 0.5
+    let c = Rect.center(r)
+    Rect {
+        left: std.f32.min(r.left + d, c.x),
+        top: std.f32.min(r.top + d, c.y),
+        right: std.f32.max(r.right - d, c.x),
+        bottom: std.f32.max(r.bottom - d, c.y),
+    }
+}
+
+priv fn area(r: Rect, ellipse: bool, rotation: f32) -> Path {
+    let p = if ellipse { ellipse_path(r) } else { rect_path(r) }
+    Path.rotate(mut p, Rect.center(r), rotation)
+    p
+}
+
+priv fn check_points(points: [Point]) fails { Error } {
+    if points.len() > MAX_POINTS { fail Error.TooMuch }
+    for p in points { check_point(p)? }
+}
+
+priv fn points_center(points: [Point]) -> Point {
+    Rect.center(Path.bounds(polygon_path(points, false)))
+}
+
+/// Fills laid-out text at `origin`: outline under the letters, as ShareX.
+priv fn text_parts(move glyphs: Path, origin: Point, center: Point, font: Font, outline: Stroke, rotation: f32) -> Parts {
+    Path.translate(mut glyphs, origin.x, origin.y)
+    Path.rotate(mut glyphs, center, rotation)
+    let pen = outline_of(glyphs, outline.width, .Round, .Butt, .Solid)
+    // The letters go over their outline, so the outline is the "fill" here.
+    Parts { fill: pen, fill_color: outline.color, pen: glyphs, pen_color: font.color }
+}
+
+priv fn draw_text_mark(mut img: image.Image, text: str, font: Font, mark: Mark) needs { std.tasks.Tasks, TextSys } fails { Error } {
+    let r = rect_of(mark.start, mark.end)
+    r.right = std.f32.max(r.right, r.left + 10.0)
+    r.bottom = std.f32.max(r.bottom, r.top + 10.0)
+    let center = Rect.center(rect_of(mark.start, mark.end))
+    if mark.style.fill.a > 0 {
+        let back = rect_path(r)
+        Path.rotate(mut back, center, mark.style.rotation)
+        if mark.style.shadow is .Some(s) && text.len() == 0 {
+            let copy = path_new()
+            Path.append(mut copy, back)
+            let body: Vec<Path> = [move copy]
+            draw_shadow(mut img, body.view_of(), s)?
+        }
+        fill_path(mut img, back, mark.style.fill)?
+    }
+    if text.len() == 0 { return }
+    let sw = std.f32.max(mark.style.stroke.width, 0.0)
+    let wrap = std.f32.max(Rect.width(r) - 2.0 * (TEXT_PADDING + sw), 1.0)
+    let placed = layout(text, font, wrap)?
+    let h = Rect.height(r)
+    let y = std.f32.max(TEXT_PADDING, std.f32.min((h - placed.height) * 0.5, std.f32.max(TEXT_PADDING, h - placed.height - TEXT_PADDING)))
+    let glyphs = path_new()
+    Path.append(mut glyphs, placed.glyphs)
+    let parts = text_parts(move glyphs, point(r.left + TEXT_PADDING + sw, r.top + y), center, font, mark.style.stroke, mark.style.rotation)
+    // Text is clipped to its box.
+    let clip = rect_path(r)
+    Path.rotate(mut clip, center, mark.style.rotation)
+    let inside = fill_mask(clip, img.w, img.h)
+    if mark.style.shadow is .Some(s) {
+        let body: Vec<Path> = []
+        if parts.fill_color.a > 0 && parts.fill.points.len() > 0 {
+            let a = path_new()
+            Path.append(mut a, parts.fill)
+            body.push(move a)
+        }
+        if parts.pen_color.a > 0 && parts.pen.points.len() > 0 {
+            let b = path_new()
+            Path.append(mut b, parts.pen)
+            body.push(move b)
+        }
+        draw_shadow_core(mut img, body.view_of(), s, true, clip, inside)?
+    }
+    let under = fill_mask(parts.fill, img.w, img.h)
+    Mask.intersect(mut under, inside)
+    paint_mask(mut img, under, parts.fill_color)
+    let letters = fill_mask(parts.pen, img.w, img.h)
+    Mask.intersect(mut letters, inside)
+    paint_mask(mut img, letters, parts.pen_color)
+}
+
+/// The radius of a step circle holding `label`.
+pub fn step_radius(label: str, font: Font) -> f32 needs { TextSys } fails { Error } {
+    check_number(font.size)?
+    let small = Font { family: font.family.clone(), size: std.f32.max(font.size * 0.6, 1.0), bold: font.bold, italic: font.italic }
+    let placed = layout(label, small, 0.0)?
+    let base = std.f32.max(font.size * 0.7, 12.0)
+    let padding = std.f32.max(font.size * 0.35, 6.0)
+    std.f32.max(base, std.f32.max(placed.width, placed.height) * 0.5 + padding)
+}
+
+/// Draws one mark. Spotlights drawn this way darken on their own; `render` joins them.
+pub fn apply(mut img: image.Image, mark: Mark) needs { std.tasks.Tasks, TextSys } fails { Error } {
+    check_image(img)?
+    check_point(mark.start)?
+    check_point(mark.end)?
+    check_number(mark.style.rotation)?
+    check_number(mark.style.stroke.width)?
+    let style = mark.style
+    if style.stroke.width < 0.0 { style.stroke.width = 0.0 }
+    let a = mark.start
+    let b = mark.end
+    let r = rect_of(a, b)
+    let center = Rect.center(r)
+    let width = style.stroke.width
+    let cap: Cap = if style.stroke.dash == .Solid { .Round } else { .Butt }
+    match mark.kind {
+        .Rectangle { radius } => {
+            check_number(radius)?
+            let inner = deflated(r, width)
+            draw_parts(mut img, boxed(rounded_rect_path(inner, radius), style, center, .Miter), style.shadow)?
+        }
+        .Ellipse => draw_parts(mut img, boxed(ellipse_path(deflated(r, width)), style, center, .Miter), style.shadow)?,
+        .Polygon { points } => {
+            check_points(points.view_of())?
+            draw_parts(mut img, boxed(polygon_path(points.view_of(), true), style, points_center(points.view_of()), .Miter), style.shadow)?
+        }
+        .Line { curve } => {
+            if curve is .Some(c) { check_point(c)? }
+            let line = line_path(a, b, curve)
+            Path.rotate(mut line, center, style.rotation)
+            let pen = outline_of(line, width, .Round, cap, style.stroke.dash)
+            draw_parts(mut img, Parts { fill: path_new(), fill_color: Color {}, pen, pen_color: style.stroke.color }, style.shadow)?
+        }
+        .Arrow { head, curve, rounded } => {
+            if curve is .Some(c) { check_point(c)? }
+            let figures = arrow_figures(a, b, head, width, curve)
+            let lines = path_new()
+            Path.append(mut lines, figures.lines)
+            let solids = path_new()
+            Path.append(mut solids, figures.solids)
+            Path.rotate(mut lines, center, style.rotation)
+            Path.rotate(mut solids, center, style.rotation)
+            let join: Join = if rounded { .Round } else { .Miter }
+            let ends: Cap = if rounded && style.stroke.dash == .Solid { .Round } else { .Butt }
+            let pen = outline_of(lines, width, join, ends, style.stroke.dash)
+            Path.append(mut pen, outline_of(solids, width, join, ends, .Solid))
+            draw_parts(mut img, Parts { fill: solids, fill_color: style.stroke.color, pen, pen_color: style.stroke.color }, style.shadow)?
+        }
+        .Freehand { points, smooth, arrow_head } => {
+            check_points(points.view_of())?
+            let middle = points_center(points.view_of())
+            let line = freehand_path(points.view_of(), smooth)
+            Path.rotate(mut line, middle, style.rotation)
+            let pen = outline_of(line, width, .Round, cap, style.stroke.dash)
+            let solids = path_new()
+            if arrow_head {
+                solids = freehand_head(points.view_of(), width)
+                Path.rotate(mut solids, middle, style.rotation)
+                Path.append(mut pen, outline_of(solids, width, .Round, .Round, .Solid))
+            }
+            draw_parts(mut img, Parts { fill: solids, fill_color: style.stroke.color, pen, pen_color: style.stroke.color }, style.shadow)?
+        }
+        .Text { text, font } => draw_text_mark(mut img, text, font, mark)?,
+        .Step { number, numbering, font, tail } => {
+            if tail is .Some(t) { check_point(t)? }
+            let label = step_label(number, numbering)
+            let radius = step_radius(label, font)?
+            draw_parts(mut img, boxed(step_path(a, radius, tail), style, a, .ShortMiter), style.shadow)?
+            let small = Font { family: font.family.clone(), size: std.f32.max(font.size * 0.6, 1.0), bold: font.bold, italic: font.italic, underline: font.underline, color: font.color }
+            let placed = layout(label, small, 0.0)?
+            let glyphs = path_new()
+            Path.append(mut glyphs, placed.glyphs)
+            Path.translate(mut glyphs, a.x - placed.width * 0.5, a.y - placed.height * 0.5)
+            Path.rotate(mut glyphs, a, style.rotation)
+            fill_path(mut img, glyphs, font.color)?
+        }
+        .Balloon { text, font, radius, tail } => {
+            check_number(radius)?
+            if tail is .Some(t) { check_point(t)? }
+            let body = Rect { left: r.left, top: r.top, right: std.f32.max(r.right, r.left + 20.0), bottom: std.f32.max(r.bottom, r.top + 20.0) }
+            draw_parts(mut img, boxed(balloon_path(body, radius, tail), style, center, .Miter), style.shadow)?
+            if text.len() == 0 { return }
+            let wrap = std.f32.max(Rect.width(body) - 2.0 * BALLOON_PADDING, 1.0)
+            let placed = layout(text, font, wrap)?
+            let h = Rect.height(body)
+            let y = std.f32.max(BALLOON_PADDING, std.f32.min((h - placed.height) * 0.5, std.f32.max(BALLOON_PADDING, h - placed.height - BALLOON_PADDING)))
+            let glyphs = path_new()
+            Path.append(mut glyphs, placed.glyphs)
+            Path.translate(mut glyphs, body.left + BALLOON_PADDING, body.top + y)
+            Path.rotate(mut glyphs, center, style.rotation)
+            fill_path(mut img, glyphs, font.color)?
+        }
+        .Picture { picture, opacity } => {
+            let w = Rect.width(r)
+            let h = Rect.height(r)
+            // No size asked for: the picture's own, from `start`.
+            if !(w > 0.0 && h > 0.0) && style.rotation == 0.0 {
+                draw_picture(mut img, picture, std.f32.floor(a.x + 0.5).to_i64(), std.f32.floor(a.y + 0.5).to_i64(), opacity)?
+            } else if style.rotation == 0.0 && w == picture.w.to_f32() && h == picture.h.to_f32() && r.left == std.f32.floor(r.left) && r.top == std.f32.floor(r.top) {
+                draw_picture(mut img, picture, r.left.to_i64(), r.top.to_i64(), opacity)?
+            } else {
+                draw_picture_in(mut img, picture, r, opacity, style.rotation)?
+            }
+        }
+        .Blur { sigma, ellipse } => {
+            check_number(sigma)?
+            blur(mut img, fill_mask(area(r, ellipse, style.rotation), img.w, img.h), sigma)
+        }
+        .Pixelate { size, ellipse } => {
+            check_number(size)?
+            pixelate(mut img, fill_mask(area(r, ellipse, style.rotation), img.w, img.h), size)
+        }
+        .Highlight { color, ellipse } => highlight(mut img, fill_mask(area(r, ellipse, style.rotation), img.w, img.h), color),
+        .Spotlight { darken, blur: amount, ellipse } => {
+            check_number(amount)?
+            let holes: Vec<Path> = [area(r, ellipse, style.rotation)]
+            spotlight(mut img, holes.view_of(), darken, amount)
+        }
+        .Magnify { zoom, ellipse } => {
+            check_number(zoom)?
+            magnify(mut img, fill_mask(area(r, ellipse, style.rotation), img.w, img.h), center, zoom)
+            if width > 0.0 && style.stroke.color.a > 0 {
+                let edge = area(deflated(r, width), ellipse, style.rotation)
+                fill_path(mut img, outline_of(edge, width, .Miter, cap, style.stroke.dash), style.stroke.color)?
+            }
+        }
+        .Invert { ellipse } => invert(mut img, fill_mask(area(r, ellipse, style.rotation), img.w, img.h)),
+        .Eraser { colors, vertical } => {
+            let shape = area(r, false, style.rotation)
+            if colors.len() == 0 {
+                fill_path(mut img, shape, style.fill)?
+                return
+            }
+            if colors.len() > 65536 { fail Error.TooMuch }
+            let strip: Vec<u8> = []
+            for c in colors {
+                strip.push(c.r)
+                strip.push(c.g)
+                strip.push(c.b)
+                strip.push(c.a)
+            }
+            let count = colors.len().to_u32()
+            let edge = image.Image { w: if vertical { 1 } else { count }, h: if vertical { count } else { 1 }, pixels: strip }
+            stretch(mut img, edge, r, 1.0, style.rotation, false)?
+        }
+    }
+}
+
+/// A copy of `base` with every mark on it, in ShareX's order: all spotlights first, as one
+/// darkened surround, then each mark in turn.
+pub fn render(base: view image.Image, marks: [Mark]) -> image.Image needs { std.tasks.Tasks, TextSys } fails { Error } {
+    check_image(base)?
+    if marks.len() > MAX_MARKS { fail Error.TooMuch }
+    let img = image.Image { w: base.w, h: base.h, pixels: base.pixels.clone() }
+    let holes: Vec<Path> = []
+    let darken: u8 = 0
+    let sigma: f32 = 0.0
+    for m in marks {
+        if m.kind is .Spotlight { darken: d, blur: s, ellipse } {
+            check_point(m.start)?
+            check_point(m.end)?
+            check_number(s)?
+            check_number(m.style.rotation)?
+            holes.push(area(rect_of(m.start, m.end), ellipse, m.style.rotation))
+            darken = std.num.max(darken, d)
+            sigma = std.f32.max(sigma, s)
+        }
+    }
+    if holes.len() > 0 { spotlight(mut img, holes.view_of(), darken, sigma) }
+    for m in marks {
+        if m.kind is .Spotlight { .. } { continue }
+        apply(mut img, m)?
+    }
+    img
+}

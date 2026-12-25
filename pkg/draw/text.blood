@@ -1,0 +1,264 @@
+namespace draw
+
+/// The Linux font libraries behind text. Wire it at the root or in a test.
+pub shareable extern service TextSys {
+    priv fn shape(family: [u8], text: [u8], size: f32, style: u32, mut out: [f32]) -> u64 = "blood_draw_text_shape"
+    priv fn families(mut out: [u8]) -> u64 = "blood_draw_font_families"
+}
+
+/// The names of the installed font families in the order of the alphabet.
+pub fn font_families() -> Vec<str> needs { TextSys } {
+    let room: Vec<u8> = Vec.zeroed_u8(65_536)
+    let need = TextSys.families(mut room.view_of_mut())
+    if need > room.len() {
+        room = Vec.zeroed_u8(need + 4096)
+        need = TextSys.families(mut room.view_of_mut())
+        if need > room.len() { return [] }
+    }
+    let out: Vec<str> = []
+    for name in std.text.from_utf8_lossy(room.view_of()[0..need]).split("\n") { if !name.is_empty() { out.push("$name") } }
+    out
+}
+
+@derive(Eq, Show, Copy)
+pub enum Align { Left, Center, Right }
+
+pub struct Font {
+    /// A name Fontconfig knows. A missing font falls back to the closest installed one.
+    family: str = "Segoe UI",
+    /// Height in image pixels.
+    size: f32 = 24.0,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    align: Align = .Center,
+    color: Color = Color { r: 255, g: 255, b: 255, a: 255 },
+}
+
+/// One drawn line: bytes `start..end` of the text.
+pub struct Line {
+    start: u64,
+    end: u64,
+    x: f32,
+    top: f32,
+    width: f32,
+    /// Byte offset and x of the left edge of each cluster, then of the line's end.
+    at: Vec<u64>,
+    stops: Vec<f32>,
+}
+
+/// Text placed with the box's top-left at (0, 0).
+pub struct Layout {
+    lines: Vec<Line>,
+    width: f32,
+    height: f32,
+    line_height: f32,
+    /// Glyph outlines and underlines, ready to fill.
+    glyphs: Path,
+}
+
+/// Where the caret before byte `index` goes: x, top and height.
+@derive(Copy)
+pub struct Caret { x: f32, top: f32, height: f32 }
+
+priv struct Shaped {
+    values: Vec<f32>,
+}
+
+priv fn shape(text: str, font: Font, size: f32) -> Shaped needs { TextSys } fails { Error } {
+    let style: u32 = (if font.bold { 1u32 } else { 0 }) | (if font.italic { 2u32 } else { 0 })
+    let capacity: u64 = 2048 + text.len() * 96
+    let values: Vec<f32> = Vec.filled(capacity, 0.0f32)
+    let need = TextSys.shape(font.family, text, size, style, mut values.view_of_mut())
+    if need == 0 { fail Error.NoFont }
+    if need > 4_000_000 { fail Error.TooMuch }
+    if need > capacity {
+        values = Vec.filled(need, 0.0f32)
+        if TextSys.shape(font.family, text, size, style, mut values.view_of_mut()) != need { fail Error.NoFont }
+    }
+    Shaped { values }
+}
+
+priv fn cluster_count(s: Shaped) -> u64 { s.values[5].to_u64() }
+
+/// The x of each byte that starts a cluster, -1 elsewhere, and each cluster's advance.
+priv fn advances(s: Shaped, mut adv: Vec<f32>) {
+    for i in 0..cluster_count(s) {
+        let at = s.values[7 + i * 3].to_u64()
+        if at < adv.len() { adv[at] = s.values[7 + i * 3 + 2] }
+    }
+}
+
+/// Splits one paragraph into lines no wider than `wrap`, as byte ranges within it.
+priv fn wrap_lines(text: str, font: Font, size: f32, wrap: f32) -> Vec<(u64, u64)> needs { TextSys } fails { Error } {
+    let n = text.len()
+    let out: Vec<(u64, u64)> = []
+    if n == 0 || !(wrap > 0.0) {
+        out.push((0u64, n))
+        return out
+    }
+    let shaped = shape(text, font, size)?
+    let adv: Vec<f32> = Vec.filled(n, -1.0f32)
+    advances(shaped, mut adv)
+    let start: u64 = 0
+    let width: f32 = 0.0
+    // The byte after the last space of the line so far, and the width up to it.
+    let break_at: u64 = 0
+    let break_width: f32 = 0.0
+    for i in 0..n {
+        if adv[i] < 0.0 { continue }
+        let space = text.byte(i) == ' ' || text.byte(i) == '\t'
+        if !space && i > start && width + adv[i] > wrap + 0.01 {
+            if break_at > start {
+                out.push((start, break_at))
+                start = break_at
+                width -= break_width
+            } else {
+                out.push((start, i))
+                start = i
+                width = 0.0
+            }
+            // A word longer than the box breaks again inside itself.
+            if i > start && width + adv[i] > wrap + 0.01 {
+                out.push((start, i))
+                start = i
+                width = 0.0
+            }
+        }
+        width += adv[i]
+        if space {
+            break_at = i + 1
+            break_width = width
+        }
+    }
+    out.push((start, n))
+    out
+}
+
+priv fn check_text(text: str, font: Font) -> f32 fails { Error } {
+    if text.len() > MAX_TEXT_BYTES || font.family.len() > 128 { fail Error.TooMuch }
+    check_number(font.size)?
+    clampf(font.size, 1.0, 2000.0)
+}
+
+/// Lays `text` out. A `wrap` above zero wraps and aligns inside that width, else the widest
+/// line sets the width. New lines split paragraphs.
+pub fn layout(text: str, font: Font, wrap: f32) -> Layout needs { TextSys } fails { Error } {
+    let size = check_text(text, font)?
+    check_number(wrap)?
+    let line_height = 1.33 * size
+    let lines: Vec<Line> = []
+    let shaped: Vec<Shaped> = []
+    let widest: f32 = 0.0
+    let n = text.len()
+    let from: u64 = 0
+    while from <= n {
+        let to = from
+        while to < n && text.byte(to) != '\n' { to += 1 }
+        let paragraph: str = text[from..to].clone()
+        for pair in wrap_lines(paragraph, font, size, wrap)? {
+            if lines.len() >= 2000 { fail Error.TooMuch }
+            let (a, b) = pair
+            let visible = b
+            while visible > a && paragraph.byte(visible - 1) == ' ' { visible -= 1 }
+            let whole: str = paragraph[a..b].clone()
+            let s = shape(whole, font, size)?
+            let adv: Vec<f32> = Vec.filled(b - a, -1.0f32)
+            advances(s, mut adv)
+            let at: Vec<u64> = []
+            let stops: Vec<f32> = []
+            let pen: f32 = 0.0
+            let width: f32 = 0.0
+            for i in 0..b - a {
+                if adv[i] < 0.0 { continue }
+                at.push(from + a + i)
+                stops.push(pen)
+                pen += adv[i]
+                if a + i < visible { width = pen }
+            }
+            at.push(from + b)
+            stops.push(pen)
+            widest = std.f32.max(widest, width)
+            lines.push(Line { start: from + a, end: from + b, x: 0.0, top: lines.len().to_f32() * line_height, width, at, stops })
+            shaped.push(move s)
+        }
+        from = to + 1
+    }
+    let box_width = if wrap > 0.0 { wrap } else { widest }
+    let glyphs = path_new()
+    for i in 0..lines.len() {
+        let x = match font.align {
+            .Left => 0.0,
+            .Center => (box_width - lines[i].width) * 0.5,
+            .Right => box_width - lines[i].width,
+        }
+        lines[i].x = x
+        for k in 0..lines[i].stops.len() { lines[i].stops[k] += x }
+        let v = shaped[i].values.view_of()
+        let ascent = v[0]
+        let descent = v[1]
+        let baseline = lines[i].top + (line_height - (ascent + descent)) * 0.5 + ascent
+        add_outlines(mut glyphs, v[7 + cluster_count(shaped[i]) * 3..7 + cluster_count(shaped[i]) * 3 + v[6].to_u64()], x, baseline)
+        if font.underline && lines[i].width > 0.0 {
+            let top = baseline + v[2]
+            Path.append(mut glyphs, rect_path(Rect { left: x, top, right: x + lines[i].width, bottom: top + v[3] }))
+        }
+    }
+    let height = lines.len().to_f32() * line_height
+    Layout { lines, width: box_width, height, line_height, glyphs }
+}
+
+priv fn add_outlines(mut out: Path, ops: [f32], x: f32, y: f32) {
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i].to_u64()
+        i += 1
+        if op == 0 {
+            Path.move_to(mut out, point(x + ops[i], y + ops[i + 1]))
+            i += 2
+        } else if op == 1 {
+            Path.line_to(mut out, point(x + ops[i], y + ops[i + 1]))
+            i += 2
+        } else if op == 2 {
+            Path.quad_to(mut out, point(x + ops[i], y + ops[i + 1]), point(x + ops[i + 2], y + ops[i + 3]))
+            i += 4
+        } else if op == 3 {
+            Path.cubic_to(mut out, point(x + ops[i], y + ops[i + 1]), point(x + ops[i + 2], y + ops[i + 3]), point(x + ops[i + 4], y + ops[i + 5]))
+            i += 6
+        } else {
+            Path.close(mut out)
+        }
+    }
+    Path.finish(mut out, true)
+}
+
+/// The caret before byte `index` (the text's length puts it at the end).
+pub fn Layout.caret(l: Layout, index: u64) -> Caret {
+    if l.lines.len() == 0 { return Caret { x: 0.0, top: 0.0, height: l.line_height } }
+    let line: u64 = 0
+    for i in 0..l.lines.len() {
+        if l.lines[i].start <= index { line = i }
+    }
+    let count = std.num.min(l.lines[line].at.len(), l.lines[line].stops.len())
+    let x: f32 = if count > 0 { l.lines[line].stops[0] } else { 0.0 }
+    for k in 0..count {
+        if l.lines[line].at[k] <= index { x = l.lines[line].stops[k] }
+    }
+    Caret { x, top: l.lines[line].top, height: l.line_height }
+}
+
+/// The byte a click at (`x`, `y`) puts the caret before.
+pub fn Layout.index_at(l: Layout, x: f32, y: f32) -> u64 {
+    if l.lines.len() == 0 { return 0 }
+    let line = index_in(std.f32.floor(y / l.line_height), l.lines.len() - 1)
+    let best: u64 = l.lines[line].start
+    let distance = MAX_COORD * 4.0
+    for k in 0..l.lines[line].at.len() {
+        let d = std.f32.abs(l.lines[line].stops[k] - x)
+        if d < distance {
+            distance = d
+            best = l.lines[line].at[k]
+        }
+    }
+    best
+}

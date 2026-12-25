@@ -1,0 +1,217 @@
+namespace imaging
+
+/// The sizes an icon may hold, as ShareX's icon converter offers them.
+pub const ICON_SIZES: [u32; 6] = [16, 32, 48, 64, 128, 256]
+
+/// The largest entry of an icon, the deepest colour winning a tie.
+priv fn ico_decode(d: [u8], max_pixels: u64) -> image.Image fails { Error } {
+    if d.len() < 6 { fail Error.Malformed }
+    let count = le16(d, 4).to_u64()
+    if count == 0 || !has(d, 6, count * 16) { fail Error.Malformed }
+    let best: u64 = 6
+    let score: u64 = 0
+    for i in 0..count {
+        let at = 6 + i * 16
+        let w: u64 = if d[at] == 0 { 256 } else { d[at].to_u64() }
+        let h: u64 = if d[at + 1] == 0 { 256 } else { d[at + 1].to_u64() }
+        let s = w * h * 65536 + le16(d, at + 6).to_u64()
+        if s > score {
+            score = s
+            best = at
+        }
+    }
+    let len = le32(d, best + 8).to_u64()
+    let at = le32(d, best + 12).to_u64()
+    if !has(d, at, len) { fail Error.Malformed }
+    let data = d[at..at + len]
+    if sniff(data) is .Some(.Png) { return blood_decode(data, max_pixels)? }
+    dib_decode(data, max_pixels)?
+}
+
+/// An icon's bitmap: a header, a palette, the colours and a 1-bit mask, rows bottom up.
+priv fn dib_decode(d: [u8], max_pixels: u64) -> image.Image fails { Error } {
+    if d.len() < 40 || le32(d, 0) < 40 || le32(d, 0).to_u64() > d.len() { fail Error.Malformed }
+    let header = le32(d, 0).to_u64()
+    let w = le32(d, 4)
+    let h = le32(d, 8) / 2
+    let depth = le16(d, 14)
+    if le32(d, 16) != 0 { fail Error.Unsupported }
+    let bytes = checked_bytes(w, h, std.num.min<u64>(max_pixels, 1_048_576))?
+    if depth != 1 && depth != 4 && depth != 8 && depth != 24 && depth != 32 { fail Error.Unsupported }
+    let colors: u64 = if depth > 8 {
+        0
+    } else {
+        let used = le32(d, 32)
+        if used == 0 || used > (1u32 << depth) { (1u32 << depth).to_u64() } else { used.to_u64() }
+    }
+    let pitch = (w.to_u64() * depth.to_u64() + 31) / 32 * 4
+    let mask_pitch = (w.to_u64() + 31) / 32 * 4
+    let xor = header + colors * 4
+    let mask = xor + pitch * h.to_u64()
+    if !has(d, xor, pitch * h.to_u64()) { fail Error.Malformed }
+    let masked = has(d, mask, mask_pitch * h.to_u64())
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes)
+    for y in 0..h.to_u64() {
+        let line = h.to_u64() - 1 - y
+        let row = xor + line * pitch
+        for x in 0..w.to_u64() {
+            let entry: u64 = if depth > 8 {
+                row + x * (depth.to_u64() / 8)
+            } else {
+                let byte = d[row + x * depth.to_u64() / 8].to_u32()
+                let shift = 8 - depth - ((x * depth.to_u64()) % 8).to_u32()
+                let index = ((byte >> shift) & ((1u32 << depth) - 1)).to_u64()
+                if index >= colors { fail Error.Malformed }
+                header + index * 4
+            }
+            out.push(d[entry + 2])
+            out.push(d[entry + 1])
+            out.push(d[entry])
+            let clear = masked && (d[mask + line * mask_pitch + x / 8] & (128u8 >> (x % 8).to_u8())) != 0
+            out.push(if clear { 0u8 } else if depth == 32 { d[entry + 3] } else { 255u8 })
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// The picture fitted into a transparent `size` x `size` square with Catmull-Rom, edges that
+/// fall between pixels smoothed.
+pub fn fit_square(source: view image.Image, size: u32) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let canvas = blank(size, size)?
+    let by_width = size.to_f32() / source.w.to_f32()
+    let by_height = size.to_f32() / source.h.to_f32()
+    let scale = if by_width < by_height { by_width } else { by_height }
+    let width = source.w.to_f32() * scale
+    let height = source.h.to_f32() * scale
+    let left = (size.to_f32() - width) / 2.0
+    let top = (size.to_f32() - height) / 2.0
+    let src = source.pixels.view_of()
+    for y in 0..size {
+        let cover_y = coverage(y.to_f32(), top, height)
+        for x in 0..size {
+            let cover = coverage(x.to_f32(), left, width) * cover_y
+            if !(cover > 0.0) { continue }
+            let px = (x.to_f32() + 0.5 - left) * (source.w.to_f32() / width) - 0.5
+            let py = (y.to_f32() + 0.5 - top) * (source.h.to_f32() / height) - 0.5
+            let (cols, col_weights) = four_taps(px, source.w)
+            let (rows, row_weights) = four_taps(py, source.h)
+            let sum = [0.0f32; 4]
+            for j in 0..4u64 {
+                for i in 0..4u64 {
+                    let weight = row_weights[j] * col_weights[i]
+                    let at = (rows[j] * source.w.to_u64() + cols[i]) * 4
+                    let alpha = src[at + 3].to_f32()
+                    sum[3u64] += alpha * weight
+                    for c in 0..3u64 { sum[c] += src[at + c].to_f32() * alpha * weight }
+                }
+            }
+            for c in 0..4u64 { sum[c] = sum[c] * cover }
+            let at = (y.to_u64() * size.to_u64() + x.to_u64()) * 4
+            let a = to_byte(sum[3u64].to_f64())
+            for c in 0..3u64 {
+                canvas.pixels[at + c] = if a == 0 { 0u8 } else { to_byte((sum[c] / sum[3u64]).to_f64()) }
+            }
+            canvas.pixels[at + 3] = a
+        }
+    }
+    canvas
+}
+
+priv fn coverage(pixel: f32, start: f32, length: f32) -> f32 {
+    let low = if pixel > start { pixel } else { start }
+    let high = if pixel + 1.0 < start + length { pixel + 1.0 } else { start + length }
+    if high > low { high - low } else { 0.0 }
+}
+
+priv fn four_taps(position: f32, size: u32) -> ([u64; 4], [f32; 4]) {
+    let base = std.f64.floor(position.to_f64())
+    let fraction = position - base.to_f32()
+    let taps = [0u64; 4]
+    let weights = [0.0f32; 4]
+    let total: f32 = 0.0
+    for k in 0..4u64 {
+        let w = kernel(.CatmullRom, k.to_f32() - 1.0 - fraction)
+        weights[k] = w
+        total += w
+        taps[k] = std.num.min<i64>(std.num.max<i64>(base.to_i64() - 1 + k.to_i64(), 0), size.to_i64() - 1).to_u64()
+    }
+    for k in 0..4u64 { weights[k] = weights[k] / total }
+    (taps, weights)
+}
+
+/// One 32-bit bitmap entry with its transparency mask.
+priv fn dib_encode(square: view image.Image) -> Vec<u8> {
+    let n = square.w.to_u64()
+    let mask_pitch = (n + 31) / 32 * 4
+    let out: Vec<u8> = []
+    push_le32(mut out, 40)
+    push_le32(mut out, square.w)
+    push_le32(mut out, square.h * 2)
+    push_le16(mut out, 1)
+    push_le16(mut out, 32)
+    push_le32(mut out, 0)
+    push_le32(mut out, ((n * 4 + mask_pitch) * n).to_u32())
+    for _ in 0..4 { push_le32(mut out, 0) }
+    for y in 0..n {
+        let row = (n - 1 - y) * n * 4
+        for x in 0..n {
+            let at = row + x * 4
+            out.push(square.pixels[at + 2])
+            out.push(square.pixels[at + 1])
+            out.push(square.pixels[at])
+            out.push(square.pixels[at + 3])
+        }
+    }
+    for y in 0..n {
+        let row = (n - 1 - y) * n * 4
+        let line: Vec<u8> = Vec.filled(mask_pitch, 0u8)
+        for x in 0..n {
+            if square.pixels[row + x * 4 + 3] < 128 { line[x / 8] = line[x / 8] | (128u8 >> (x % 8).to_u8()) }
+        }
+        out.push_bytes(line.view_of())
+    }
+    out
+}
+
+/// A `.ico` holding the picture at each of `sizes` (from `ICON_SIZES`), smallest first. The
+/// 256 entry is PNG, the others are 32-bit bitmaps.
+pub fn encode_icon(source: view image.Image, sizes: [u32]) -> Vec<u8> fails { Error } {
+    let wanted: Vec<u32> = []
+    for size in ICON_SIZES {
+        for s in sizes {
+            if s == size {
+                wanted.push(size)
+                break
+            }
+        }
+    }
+    for s in sizes {
+        let known = false
+        for size in ICON_SIZES { if s == size { known = true } }
+        if !known { fail Error.Unsupported }
+    }
+    if wanted.len() == 0 { fail Error.Unsupported }
+    let directory: Vec<u8> = []
+    push_le16(mut directory, 0)
+    push_le16(mut directory, 1)
+    push_le16(mut directory, wanted.len().to_u32())
+    let body: Vec<u8> = []
+    let offset = 6 + wanted.len().to_u32() * 16
+    for size in wanted {
+        let square = fit_square(source, size)?
+        let data = if size == 256 { png_write(square, false) } else { dib_encode(square) }
+        let edge: u8 = if size == 256 { 0 } else { size.to_u8() }
+        directory.push(edge)
+        directory.push(edge)
+        directory.push(0u8)
+        directory.push(0u8)
+        push_le16(mut directory, 1)
+        push_le16(mut directory, 32)
+        push_le32(mut directory, data.len().to_u32())
+        push_le32(mut directory, offset + body.len().to_u32())
+        body.push_bytes(data.view_of())
+    }
+    directory.push_bytes(body.view_of())
+    directory
+}

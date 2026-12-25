@@ -1,0 +1,517 @@
+namespace imaging
+
+// A plain VP8 key-frame encoder (RFC 6386): every macroblock predicted from the average of its
+// neighbours, the default token probabilities, one token partition, no loop filter.
+
+/// The boolean entropy coder of section 7.
+priv struct Coder {
+    out: Vec<u8>,
+    low: u64,
+    range: u32,
+    bits: u32,
+}
+
+priv fn coder() -> Coder { Coder { out: [], low: 0, range: 255, bits: 24 } }
+
+priv fn put(mut c: Coder, bit: bool, probability: u8) {
+    let split = 1 + (((c.range - 1) * probability.to_u32()) >> 8)
+    if bit {
+        c.low += split.to_u64()
+        c.range -= split
+    } else {
+        c.range = split
+    }
+    while c.range < 128 {
+        c.range = c.range << 1
+        if (c.low & 0x8000_0000) != 0 { carry(mut c) }
+        c.low = (c.low << 1) & 0xffff_ffff
+        c.bits -= 1
+        if c.bits == 0 {
+            c.out.push((c.low >> 24).to_u8())
+            c.low = c.low & 0x00ff_ffff
+            c.bits = 8
+        }
+    }
+}
+
+priv fn carry(mut c: Coder) {
+    let i = c.out.len()
+    while i > 0 {
+        i -= 1
+        if c.out[i] < 255 {
+            c.out[i] = c.out[i] + 1
+            return
+        }
+        c.out[i] = 0
+    }
+}
+
+priv fn put_literal(mut c: Coder, count: u32, value: u32) {
+    for i in 0..count { put(mut c, ((value >> (count - 1 - i)) & 1) != 0, 128) }
+}
+
+priv fn finish(mut c: Coder) -> Vec<u8> {
+    for _ in 0..32 { put(mut c, false, 128) }
+    c.out.clone()
+}
+
+/// The step index libwebp uses for a quality from 0 to 100.
+priv fn step_index(quality: u32) -> u64 {
+    let q = std.num.min<u32>(quality, 100).to_f64() / 100.0
+    let linear = if q < 0.75 { q * (2.0 / 3.0) } else { 2.0 * q - 1.0 }
+    let index = 127.0 * (1.0 - std.f64.pow(linear, 1.0 / 3.0))
+    if !(index > 0.0) { return 0 }
+    std.num.min<u64>(std.f64.round_ties_even(index).to_i64().to_u64(), 127)
+}
+
+priv fn zigzag(i: u64) -> u64 {
+    let order: [u64; 16] = [0u64, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+    order[i]
+}
+
+/// Divides by the quantizer step, leaning towards zero so noise costs little.
+priv fn quantize(value: i32, step: i32, lean: i32) -> i32 {
+    let size = if value < 0 { -value } else { value }
+    let q = std.num.min<i32>((size + lean) / step, 2047)
+    if value < 0 { -q } else { q }
+}
+
+/// Writes the tokens of one block, `levels` in coding order, and says whether any was written.
+priv fn put_block(mut c: Coder, plane: u64, context: u64, levels: view Vec<i32>, start: u64, first: u64) -> bool {
+    let bands: [u64; 16] = [0u64, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
+    let end: u64 = 0
+    for i in first..16u64 { if levels[start + i] != 0 { end = i + 1 } }
+    let ctx = context
+    let after_zero = false
+    let i = first
+    while i < end {
+        let p = plane * 264 + bands[i] * 33 + ctx * 11
+        let level = levels[start + i]
+        let size = if level < 0 { (-level).to_i64().to_u64() } else { level.to_i64().to_u64() }
+        if !after_zero { put(mut c, true, VP8_COEFF_PROBS[p]) }
+        if size == 0 {
+            put(mut c, false, VP8_COEFF_PROBS[p + 1])
+            after_zero = true
+            ctx = 0
+            i += 1
+            continue
+        }
+        put(mut c, true, VP8_COEFF_PROBS[p + 1])
+        after_zero = false
+        put(mut c, size != 1, VP8_COEFF_PROBS[p + 2])
+        ctx = if size == 1 { 1u64 } else { 2u64 }
+        if size > 1 {
+            put(mut c, size > 4, VP8_COEFF_PROBS[p + 3])
+            if size <= 4 {
+                put(mut c, size != 2, VP8_COEFF_PROBS[p + 4])
+                if size != 2 { put(mut c, size == 4, VP8_COEFF_PROBS[p + 5]) }
+            } else {
+                put_large(mut c, p, size)
+            }
+        }
+        put(mut c, level < 0, 128)
+        i += 1
+    }
+    if end < 16 {
+        let at = if end > first { end } else { first }
+        // After the last level the block ends; an empty block ends at once.
+        let p = plane * 264 + bands[at] * 33 + ctx * 11
+        put(mut c, false, VP8_COEFF_PROBS[p])
+    }
+    end > first
+}
+
+/// Sizes of 5 and more: a category, then its extra bits.
+priv fn put_large(mut c: Coder, p: u64, size: u64) {
+    let category: u64 = if size <= 6 { 0 } else if size <= 10 { 1 } else if size <= 18 { 2 } else if size <= 34 { 3 } else if size <= 66 { 4 } else { 5 }
+    put(mut c, category >= 2, VP8_COEFF_PROBS[p + 6])
+    if category < 2 {
+        put(mut c, category == 1, VP8_COEFF_PROBS[p + 7])
+    } else {
+        put(mut c, category >= 4, VP8_COEFF_PROBS[p + 8])
+        if category < 4 {
+            put(mut c, category == 3, VP8_COEFF_PROBS[p + 9])
+        } else {
+            put(mut c, category == 5, VP8_COEFF_PROBS[p + 10])
+        }
+    }
+    let base: [u64; 6] = [5u64, 7, 11, 19, 35, 67]
+    let count: [u32; 6] = [1u32, 2, 3, 4, 5, 11]
+    let odds: [u8; 36] = [
+        159u8, 0, 0, 0, 0, 0,
+        165, 145, 0, 0, 0, 0,
+        173, 148, 140, 0, 0, 0,
+        176, 155, 140, 135, 0, 0,
+        180, 157, 141, 134, 130, 0,
+        254, 254, 243, 230, 196, 177,
+    ]
+    let tail: [u8; 5] = [153u8, 140, 133, 130, 129]
+    let extra = (size - base[category]).to_u32()
+    for i in 0..count[category] {
+        let probability = if i < 6 { odds[category * 6 + i.to_u64()] } else { tail[i.to_u64() - 6] }
+        put(mut c, ((extra >> (count[category] - 1 - i)) & 1) != 0, probability)
+    }
+}
+
+/// The forward transform of a 4 x 4 residual, in place at `at`.
+priv fn dct(mut b: Vec<i32>, at: u64) {
+    for i in 0..4u64 {
+        let r = at + i * 4
+        let a = (b[r] + b[r + 3]) * 8
+        let x = (b[r + 1] + b[r + 2]) * 8
+        let y = (b[r + 1] - b[r + 2]) * 8
+        let z = (b[r] - b[r + 3]) * 8
+        b[r] = a + x
+        b[r + 2] = a - x
+        b[r + 1] = (y * 2217 + z * 5352 + 14500) >> 12
+        b[r + 3] = (z * 2217 - y * 5352 + 7500) >> 12
+    }
+    for i in 0..4u64 {
+        let r = at + i
+        let a = b[r] + b[r + 12]
+        let x = b[r + 4] + b[r + 8]
+        let y = b[r + 4] - b[r + 8]
+        let z = b[r] - b[r + 12]
+        b[r] = (a + x + 7) >> 4
+        b[r + 8] = (a - x + 7) >> 4
+        b[r + 4] = ((y * 2217 + z * 5352 + 12000) >> 16) + (if z != 0 { 1i32 } else { 0i32 })
+        b[r + 12] = (z * 2217 - y * 5352 + 51000) >> 16
+    }
+}
+
+/// The decoder's inverse transform (section 14.3), so predictions match what it rebuilds.
+priv fn idct(mut b: Vec<i32>, at: u64) {
+    for i in 0..4u64 {
+        let r = at + i
+        let a = b[r] + b[r + 8]
+        let x = b[r] - b[r + 8]
+        let y = ((b[r + 4] * 35468) >> 16) - (b[r + 12] + ((b[r + 12] * 20091) >> 16))
+        let z = (b[r + 4] + ((b[r + 4] * 20091) >> 16)) + ((b[r + 12] * 35468) >> 16)
+        b[r] = a + z
+        b[r + 4] = x + y
+        b[r + 12] = a - z
+        b[r + 8] = x - y
+    }
+    for i in 0..4u64 {
+        let r = at + i * 4
+        let a = b[r] + b[r + 2]
+        let x = b[r] - b[r + 2]
+        let y = ((b[r + 1] * 35468) >> 16) - (b[r + 3] + ((b[r + 3] * 20091) >> 16))
+        let z = (b[r + 1] + ((b[r + 1] * 20091) >> 16)) + ((b[r + 3] * 35468) >> 16)
+        b[r] = (a + z + 4) >> 3
+        b[r + 3] = (a - z + 4) >> 3
+        b[r + 1] = (x + y + 4) >> 3
+        b[r + 2] = (x - y + 4) >> 3
+    }
+}
+
+/// The transform of the sixteen luma averages, and its inverse.
+priv fn walsh(mut b: Vec<i32>) {
+    for i in 0..4u64 {
+        let r = i * 4
+        let a = b[r] + b[r + 3]
+        let x = b[r + 1] + b[r + 2]
+        let y = b[r + 1] - b[r + 2]
+        let z = b[r] - b[r + 3]
+        b[r] = a + x
+        b[r + 1] = y + z
+        b[r + 2] = a - x
+        b[r + 3] = z - y
+    }
+    for i in 0..4u64 {
+        let a = b[i] + b[i + 12]
+        let x = b[i + 4] + b[i + 8]
+        let y = b[i + 4] - b[i + 8]
+        let z = b[i] - b[i + 12]
+        let out = [a + x, y + z, a - x, z - y]
+        for k in 0..4u64 { b[i + k * 4] = (out[k] + (if out[k] > 0 { 1i32 } else { 0i32 })) / 2 }
+    }
+}
+
+priv fn inverse_walsh(mut b: Vec<i32>) {
+    for i in 0..4u64 {
+        let a = b[i] + b[12 + i]
+        let x = b[4 + i] + b[8 + i]
+        let y = b[4 + i] - b[8 + i]
+        let z = b[i] - b[12 + i]
+        b[i] = a + x
+        b[4 + i] = y + z
+        b[8 + i] = a - x
+        b[12 + i] = z - y
+    }
+    for i in 0..4u64 {
+        let r = i * 4
+        let a = b[r] + b[r + 3]
+        let x = b[r + 1] + b[r + 2]
+        let y = b[r + 1] - b[r + 2]
+        let z = b[r] - b[r + 3]
+        b[r] = (a + x + 3) >> 3
+        b[r + 1] = (y + z + 3) >> 3
+        b[r + 2] = (a - x + 3) >> 3
+        b[r + 3] = (z - y + 3) >> 3
+    }
+}
+
+/// A plane as the source has it and as the decoder will rebuild it, whole macroblocks wide.
+priv struct Plane {
+    source: Vec<u8>,
+    built: Vec<u8>,
+    width: u64,
+}
+
+/// The average of the rebuilt row above and column to the left of a `size` square.
+priv fn predict(p: view Plane, x: u64, y: u64, size: u64) -> i32 {
+    let sum = 0u32
+    let count = 0u64
+    if y > 0 {
+        for i in 0..size { sum += p.built[(y - 1) * p.width + x + i].to_u32() }
+        count += size
+    }
+    if x > 0 {
+        for i in 0..size { sum += p.built[(y + i) * p.width + x - 1].to_u32() }
+        count += size
+    }
+    if count == 0 { return 128 }
+    ((sum + (count / 2).to_u32()) / count.to_u32()).to_i64().to_i32()
+}
+
+/// Fills `b` with the differences from `guess` of the `side` x `side` blocks, transformed.
+priv fn differences(p: view Plane, x: u64, y: u64, side: u64, guess: i32, mut b: Vec<i32>) {
+    for by in 0..side {
+        for bx in 0..side {
+            let block = (by * side + bx) * 16
+            for j in 0..4u64 {
+                let line = (y + by * 4 + j) * p.width + x + bx * 4
+                for i in 0..4u64 { b[block + j * 4 + i] = p.source[line + i].to_i64().to_i32() - guess }
+            }
+            dct(mut b, block)
+        }
+    }
+}
+
+/// Rebuilds the blocks from their dequantized transforms, as the decoder does.
+priv fn rebuild(mut p: Plane, x: u64, y: u64, side: u64, guess: i32, mut b: Vec<i32>) {
+    for by in 0..side {
+        for bx in 0..side {
+            let block = (by * side + bx) * 16
+            idct(mut b, block)
+            for j in 0..4u64 {
+                let line = (y + by * 4 + j) * p.width + x + bx * 4
+                for i in 0..4u64 {
+                    let v = std.num.min<i32>(std.num.max<i32>(guess + b[block + j * 4 + i], 0), 255)
+                    p.built[line + i] = v.to_i64().to_u64().to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// Luma, then the two chroma planes, in the limited range of BT.601 that WebP uses.
+priv fn planes(source: view image.Image, columns: u64, rows: u64) -> (Plane, Plane, Plane) {
+    let w = source.w.to_u64()
+    let h = source.h.to_u64()
+    let luma_width = columns * 16
+    let chroma_width = columns * 8
+    let y: Vec<u8> = Vec.with_capacity_u8(luma_width * rows * 16)
+    let u: Vec<u8> = Vec.with_capacity_u8(chroma_width * rows * 8)
+    let v: Vec<u8> = Vec.with_capacity_u8(chroma_width * rows * 8)
+    let px = source.pixels.view_of()
+    for row in 0..rows * 16 {
+        let line = std.num.min<u64>(row, h - 1) * w
+        for column in 0..luma_width {
+            let at = (line + std.num.min<u64>(column, w - 1)) * 4
+            let sum = 16839 * px[at].to_u32() + 33059 * px[at + 1].to_u32() + 6420 * px[at + 2].to_u32()
+            y.push(((sum + (1u32 << 15) + (16u32 << 16)) >> 16).to_u8())
+        }
+    }
+    for row in 0..rows * 8 {
+        for column in 0..chroma_width {
+            let r = 0i32
+            let g = 0i32
+            let b = 0i32
+            for j in 0..2u64 {
+                for i in 0..2u64 {
+                    let at = (std.num.min<u64>(row * 2 + j, h - 1) * w + std.num.min<u64>(column * 2 + i, w - 1)) * 4
+                    r += px[at].to_i64().to_i32()
+                    g += px[at + 1].to_i64().to_i32()
+                    b += px[at + 2].to_i64().to_i32()
+                }
+            }
+            let offset: i32 = (128 << 18) + (1 << 17)
+            u.push(clamp_byte((-9719 * r - 19081 * g + 28800 * b + offset) >> 18))
+            v.push(clamp_byte((28800 * r - 24116 * g - 4684 * b + offset) >> 18))
+        }
+    }
+    (
+        Plane { built: Vec.filled(y.len(), 0u8), source: move y, width: luma_width },
+        Plane { built: Vec.filled(u.len(), 0u8), source: move u, width: chroma_width },
+        Plane { built: Vec.filled(v.len(), 0u8), source: move v, width: chroma_width },
+    )
+}
+
+priv fn clamp_byte(v: i32) -> u8 { std.num.min<i32>(std.num.max<i32>(v, 0), 255).to_i64().to_u64().to_u8() }
+
+/// The `VP8 ` chunk: one key frame.
+priv fn vp8_frame(source: view image.Image, quality: u32) -> Vec<u8> fails { Error } {
+    let columns = (source.w.to_u64() + 15) / 16
+    let rows = (source.h.to_u64() + 15) / 16
+    let index = step_index(quality)
+    let dc = VP8_DC_STEPS[index].to_i64().to_i32()
+    let ac = VP8_AC_STEPS[index].to_i64().to_i32()
+    let y2_dc = dc * 2
+    let y2_ac = std.num.max<i32>(ac * 155 / 100, 8)
+    let uv_dc = std.num.min<i32>(dc, 132)
+
+    let head = coder()
+    // Colour space, clamping, no segments, loop filter off, one partition.
+    put_literal(mut head, 2, 0)
+    put(mut head, false, 128)
+    put(mut head, false, 128)
+    put_literal(mut head, 9, 0)
+    put(mut head, false, 128)
+    put_literal(mut head, 2, 0)
+    put_literal(mut head, 7, index.to_u32())
+    put_literal(mut head, 5, 0)
+    put(mut head, false, 128)
+    for i in 0..1056u64 { put(mut head, false, VP8_UPDATE_PROBS[i]) }
+    put(mut head, false, 128)
+
+    let (luma, cb, cr) = planes(source, columns, rows)
+    let tokens = coder()
+    // Which blocks above and to the left had levels: 4 luma, 2 + 2 chroma and the averages.
+    let above: Vec<u8> = Vec.filled(columns * 9, 0u8)
+    let left: Vec<u8> = Vec.filled(9, 0u8)
+    let coefficients: Vec<i32> = Vec.filled(256, 0i32)
+    let chroma: Vec<i32> = Vec.filled(64, 0i32)
+    let averages: Vec<i32> = Vec.filled(16, 0i32)
+    let levels: Vec<i32> = Vec.filled(16, 0i32)
+    for my in 0..rows {
+        for i in 0..9u64 { left[i] = 0 }
+        for mx in 0..columns {
+            // Both predictions are the plain average.
+            put(mut head, true, 145)
+            put(mut head, false, 156)
+            put(mut head, false, 163)
+            put(mut head, false, 142)
+
+            let guess = predict(luma, mx * 16, my * 16, 16)
+            differences(luma, mx * 16, my * 16, 4, guess, mut coefficients)
+            for i in 0..16u64 { averages[i] = coefficients[i * 16] }
+            walsh(mut averages)
+            for i in 0..16u64 {
+                let step = if i == 0 { y2_dc } else { y2_ac }
+                levels[i] = quantize(averages[zigzag(i)], step, step / 2)
+            }
+            let context = (above[mx * 9 + 8] + left[8]).to_u64()
+            let coded: u8 = if put_block(mut tokens, 1, context, levels, 0, 0) { 1 } else { 0 }
+            above[mx * 9 + 8] = coded
+            left[8] = coded
+            for i in 0..16u64 { averages[zigzag(i)] = levels[i] * (if i == 0 { y2_dc } else { y2_ac }) }
+            inverse_walsh(mut averages)
+            for by in 0..4u64 {
+                for bx in 0..4u64 {
+                    let block = (by * 4 + bx) * 16
+                    levels[0u64] = 0
+                    for i in 1..16u64 { levels[i] = quantize(coefficients[block + zigzag(i)], ac, ac * 3 / 8) }
+                    let context = (above[mx * 9 + bx] + left[by]).to_u64()
+                    let coded: u8 = if put_block(mut tokens, 0, context, levels, 0, 1) { 1 } else { 0 }
+                    above[mx * 9 + bx] = coded
+                    left[by] = coded
+                    coefficients[block] = averages[by * 4 + bx]
+                    for i in 1..16u64 { coefficients[block + zigzag(i)] = levels[i] * ac }
+                }
+            }
+            rebuild(mut luma, mx * 16, my * 16, 4, guess, mut coefficients)
+
+            put_chroma(mut tokens, mut cb, mx, my, uv_dc, ac, mut above, mx * 9 + 4, mut left, 4, mut chroma, mut levels)
+            put_chroma(mut tokens, mut cr, mx, my, uv_dc, ac, mut above, mx * 9 + 6, mut left, 6, mut chroma, mut levels)
+        }
+    }
+
+    let first = finish(mut head)
+    let rest = finish(mut tokens)
+    if first.len() >= 524_288 { fail Error.TooLarge { w: source.w, h: source.h } }
+    let out: Vec<u8> = []
+    let tag = (first.len().to_u32() << 5) | 16u32
+    out.push((tag & 255).to_u8())
+    out.push(((tag >> 8) & 255).to_u8())
+    out.push(((tag >> 16) & 255).to_u8())
+    out.push_bytes(b"\x9d\x01\x2a")
+    push_le16(mut out, source.w)
+    push_le16(mut out, source.h)
+    out.push_bytes(first.view_of())
+    out.push_bytes(rest.view_of())
+    out
+}
+
+priv fn put_chroma(mut tokens: Coder, mut p: Plane, mx: u64, my: u64, dc: i32, ac: i32, mut above: Vec<u8>, top: u64, mut left: Vec<u8>, side: u64, mut b: Vec<i32>, mut levels: Vec<i32>) {
+    let guess = predict(p, mx * 8, my * 8, 8)
+    differences(p, mx * 8, my * 8, 2, guess, mut b)
+    for by in 0..2u64 {
+        for bx in 0..2u64 {
+            let block = (by * 2 + bx) * 16
+            for i in 0..16u64 {
+                let step = if i == 0 { dc } else { ac }
+                levels[i] = quantize(b[block + zigzag(i)], step, if i == 0 { step / 2 } else { step * 3 / 8 })
+            }
+            let context = (above[top + bx] + left[side + by]).to_u64()
+            let coded: u8 = if put_block(mut tokens, 2, context, levels, 0, 0) { 1 } else { 0 }
+            above[top + bx] = coded
+            left[side + by] = coded
+            for i in 0..16u64 { b[block + zigzag(i)] = levels[i] * (if i == 0 { dc } else { ac }) }
+        }
+    }
+    rebuild(mut p, mx * 8, my * 8, 2, guess, mut b)
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8], body: [u8]) {
+    out.push_bytes(name)
+    push_le32(mut out, body.len().to_u32())
+    out.push_bytes(body)
+    if (body.len() & 1) == 1 { out.push(0u8) }
+}
+
+/// The alpha chunk: the channel as the green of a lossless stream, without its 5 header bytes.
+priv fn alpha_chunk(source: view image.Image) -> Vec<u8> fails { Error } {
+    let grey = blank(source.w, source.h)?
+    for p in 0..source.pixels.len() / 4 {
+        grey.pixels[p * 4 + 1] = source.pixels[p * 4 + 3]
+        grey.pixels[p * 4 + 3] = 255
+    }
+    let file = webp_bytes(grey)?
+    let length = le32(file.view_of(), 16).to_u64()
+    if length < 5 || !has(file.view_of(), 20, length) { fail Error.Unsupported }
+    let out: Vec<u8> = [1u8]
+    out.push_bytes(file.view_of()[25u64..20 + length])
+    out
+}
+
+/// A lossy WebP file at `quality` from 0 to 100. Transparency is kept exactly.
+priv fn webp_lossy(source: view image.Image, quality: u32) -> Vec<u8> fails { Error } {
+    if source.w > 16383 || source.h > 16383 { fail Error.TooLarge { w: source.w, h: source.h } }
+    let frame = vp8_frame(source, quality)?
+    let clear = for p in 0..source.pixels.len() / 4 {
+        if source.pixels[p * 4 + 3] != 255 { break true }
+    } else { false }
+    let body: Vec<u8> = []
+    body.push_bytes(b"WEBP")
+    if clear {
+        let header: Vec<u8> = []
+        push_le32(mut header, 16)
+        let w = source.w - 1
+        let h = source.h - 1
+        for v in [w, h] {
+            push_le16(mut header, v & 65535)
+            header.push((v >> 16).to_u8())
+        }
+        push_chunk(mut body, b"VP8X", header.view_of())
+        let alpha = alpha_chunk(source)?
+        push_chunk(mut body, b"ALPH", alpha.view_of())
+    }
+    push_chunk(mut body, b"VP8 ", frame.view_of())
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF")
+    push_le32(mut out, body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out
+}

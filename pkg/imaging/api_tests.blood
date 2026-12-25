@@ -1,0 +1,126 @@
+namespace imaging
+
+priv fn check(holds: bool, what: str) needs { std.test.Asserts } {
+    std.test.assert_msg(holds, what)
+}
+
+/// An opaque picture with few colours, or with `alpha` one that uses transparency.
+priv fn sample(w: u32, h: u32, alpha: bool) -> image.Image fails { Error } {
+    let picture = blank(w, h)?
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            picture.pixels[at] = ((x % 8) * 32).to_u8()
+            picture.pixels[at + 1] = ((y % 6) * 40).to_u8()
+            picture.pixels[at + 2] = (((x + y) % 2) * 200).to_u8()
+            picture.pixels[at + 3] = if alpha && x < w / 2 { ((y * 20) % 256).to_u8() } else { 255u8 }
+        }
+    }
+    picture
+}
+
+priv fn same(a: view image.Image, b: view image.Image) -> bool {
+    a.w == b.w && a.h == b.h && a.pixels.view_of().eq(b.pixels.view_of())
+}
+
+priv fn round_trips(source: view image.Image, format: Format) -> bool fails { Error } {
+    let bytes = encode(source, format)?
+    let kind = sniff(bytes.view_of())
+    if !(kind is .Some(k)) || k != format.kind() { return false }
+    same(source, decode(bytes.view_of(), Options {})?)
+}
+
+test "lossless formats give the same pixels back" {
+    let clear = sample(23, 17, true)?
+    check(round_trips(clear, .PngFast)?, "fast png")
+    check(round_trips(clear, .Png)?, "png")
+    check(round_trips(clear, .Tiff)?, "tiff")
+    check(round_trips(clear, .WebpLossless)?, "webp")
+    let solid = sample(23, 17, false)?
+    check(round_trips(solid, .Bmp)?, "bmp")
+    check(round_trips(solid, .Gif)?, "gif")
+}
+
+test "jpeg and bmp put white behind transparency, gif and ico keep it" {
+    let clear = blank(16, 16)?
+    let jpeg = decode(encode(clear, .Jpeg { quality: 90 })?.view_of(), Options {})?
+    check(jpeg.pixels[0u64] >= 253 && jpeg.pixels[3u64] == 255, "white jpeg")
+    let bmp = decode(encode(clear, .Bmp)?.view_of(), Options {})?
+    check(bmp.pixels[0u64] == 255 && bmp.pixels[3u64] == 255, "white bmp")
+    let gif = decode(encode(clear, .Gif)?.view_of(), Options {})?
+    check(gif.pixels[3u64] == 0, "clear gif")
+    let faint = blank(2, 1)?
+    faint.pixels[0u64] = 200
+    faint.pixels[3u64] = 1
+    let kept = decode(encode(faint, .Gif)?.view_of(), Options {})?
+    check(kept.pixels[0u64] == 200 && kept.pixels[3u64] == 255 && kept.pixels[7u64] == 0, "faint gif")
+    let icon = decode(encode(sample(300, 300, true)?, .Ico)?.view_of(), Options {})?
+    std.test.assert_eq("largest icon entry", "${icon.w}x${icon.h}", "256x256")
+}
+
+test "lossy webp is a key frame of the right size, with alpha when needed" {
+    let solid = sample(33, 17, false)?
+    let bytes = encode(solid, .WebpLossy { quality: 80 })?
+    check(bytes[0u64..4].eq(b"RIFF") && bytes[12u64..16].eq(b"VP8 "), "plain container")
+    check(bytes[23u64..26].eq(b"\x9d\x01\x2a") && bytes[26u64] == 33 && bytes[28u64] == 17, "key frame header")
+    let clear = sample(33, 17, true)?
+    let extended = encode(clear, .WebpLossy { quality: 80 })?
+    check(extended[12u64..16].eq(b"VP8X") && extended[30u64..34].eq(b"ALPH"), "alpha chunks")
+}
+
+test "a picture over the size limit becomes jpeg" {
+    let picture = sample(200, 200, false)?
+    let small = prepare_image(picture, .Bmp, 90, 1_000)?
+    check(small.kind == .Bmp, "under the limit")
+    let large = prepare_image(picture, .Bmp, 90, 10)?
+    check(large.kind == .Jpeg, "over the limit")
+    let off = prepare_image(picture, .Bmp, 90, 0)?
+    check(off.kind == .Bmp, "no limit")
+}
+
+test "format from the file name" {
+    check(format_for("a/b.JPG", 80) == .Jpeg { quality: 80 }, "jpg")
+    check(format_for("shot.tif", 80) == .Tiff, "tif")
+    check(format_for("v1.0/shot", 80) == .Png, "no extension")
+}
+
+test "crop, sizes and corners" {
+    let picture = sample(40, 30, false)?
+    let part = crop(picture, -5, 10, 20, 100)?
+    std.test.assert_eq("negative origin moves to the edge, as Canary", "${part.w}x${part.h}", "20x20")
+    let (w, h) = target_size(400, 300, 200, 0, true, .Largest)
+    std.test.assert_eq("follow the width", "${w}x${h}", "200x150")
+    let small = thumbnail(picture, 20, 20)?
+    std.test.assert_eq("thumbnail", "${small.w}x${small.h}", "20x15")
+    let round = rounded_corners(picture, 10)?
+    check(round.pixels[3u64] == 0 && round.pixels[(15u64 * 40 + 20) * 4 + 3] == 255, "corners")
+    check(same(picture, rotate270(rotate90(picture)?)?), "quarter turns")
+}
+
+test "saving replaces the file and a failed save keeps it" {
+    provide { std.sys.SystemFs } {
+        let picture = sample(9, 9, false)?
+        let path = ".blood/imaging-save-test.png"
+        save(path, picture, .Png)?
+        let loaded = load(path, Options {})?
+        check(same(picture, loaded), "saved")
+        let refused = try {
+            let wide = blank(16384, 1)?
+            save(path, wide, .WebpLossy { quality: 80 })?
+            false
+        } catch { e => e != .Io }
+        check(refused, "failed save")
+        check(same(picture, load(path, Options {})?), "old file whole")
+        let missing = try {
+            save(".blood/no-such-folder/x.png", picture, .Png)?
+            false
+        } catch { e => e == .Io }
+        check(missing, "missing folder")
+        // The longest name Linux allows leaves no room for a name made by adding to it.
+        let long: str = ".blood/${std.text.repeat("n", 251)}.png"
+        save(long, picture, .Png)?
+        check(same(picture, load(long, Options {})?), "longest name")
+        try { std.sys.Fs.remove(long)? } catch { std.sys.IoError { .. } => check(false, "cleanup") }
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => check(false, "cleanup") }
+    }
+}

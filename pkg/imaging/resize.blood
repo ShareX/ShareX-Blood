@@ -1,0 +1,297 @@
+namespace imaging
+
+/// How a resize maps the picture onto the requested size, as ShareX's image resizer.
+@derive(Eq, Show, Copy)
+pub enum Mode {
+    /// Crop to the new shape and cover all of it.
+    Fill,
+    /// Fit inside, centred, transparent around.
+    Fit,
+    Stretch,
+}
+
+/// `Mitchell`, `CatmullRom` take four source pixels per axis and do not average when
+/// shrinking (ShareX's resizer and resize effect). `Smooth` is Catmull-Rom widened when
+/// shrinking, for viewers and thumbnails.
+@derive(Eq, Show, Copy)
+pub enum Filter { Mitchell, CatmullRom, Smooth, Nearest, Lanczos }
+
+/// Which side wins when both are given and the aspect ratio is kept.
+@derive(Eq, Show, Copy)
+pub enum Anchor { Largest, Width, Height }
+
+priv fn at_least_one(v: f64) -> u32 {
+    let r = std.f64.round_ties_even(v)
+    if r < 1.0 { 1 } else if r > 1000000.0 { 1_000_000 } else { r.to_i64().to_u64().to_u32() }
+}
+
+/// The size a resize asks for; 0 means keep that side, or follow the other with `keep_aspect`.
+pub fn target_size(sw: u32, sh: u32, width: u32, height: u32, keep_aspect: bool, anchor: Anchor) -> (u32, u32) {
+    if !keep_aspect { return (if width > 0 { width } else { sw }, if height > 0 { height } else { sh }) }
+    let w = std.num.max<u32>(sw, 1).to_f64()
+    let h = std.num.max<u32>(sh, 1).to_f64()
+    if width == 0 && height == 0 { return (sw, sh) }
+    if width == 0 || (height > 0 && anchor == .Height) { return (at_least_one(height.to_f64() / h * w), height) }
+    if height == 0 || anchor == .Width { return (width, at_least_one(width.to_f64() / w * h)) }
+    let by_width = width.to_f64() / w
+    let by_height = height.to_f64() / h
+    let scale = if by_width > by_height { by_width } else { by_height }
+    (at_least_one(w * scale), at_least_one(h * scale))
+}
+
+priv fn kernel(filter: Filter, x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let b: f32 = if filter == .Mitchell { 1.0 / 3.0 } else { 0.0 }
+    let c: f32 = if filter == .Mitchell { 1.0 / 3.0 } else { 0.5 }
+    let k = if a < 1.0 {
+        (12.0 - 9.0 * b - 6.0 * c) * (a * a * a) + (-18.0 + 12.0 * b + 6.0 * c) * (a * a) + (6.0 - 2.0 * b)
+    } else if a < 2.0 {
+        (-b - 6.0 * c) * (a * a * a) + (6.0 * b + 30.0 * c) * (a * a) + (-12.0 * b - 48.0 * c) * a + (8.0 * b + 24.0 * c)
+    } else {
+        0.0
+    }
+    k / 6.0
+}
+
+/// For each output position along one axis: a run of source positions and their weights.
+priv struct Taps {
+    first: Vec<u64>,
+    offset: Vec<u64>,
+    weight: Vec<f32>,
+}
+
+/// Positions `start + (i + 0.5) * step` of the source, `size` long.
+priv fn axis_taps(filter: Filter, start: f32, step: f32, count: u32, size: u32) -> Taps {
+    let first: Vec<u64> = []
+    let offset: Vec<u64> = [0u64]
+    let weight: Vec<f32> = []
+    let widen: f32 = if filter == .Smooth && step > 1.0 { step } else { 1.0 }
+    let last = size.to_i64() - 1
+    for i in 0..count {
+        let centre = start + (i.to_f32() + 0.5) * step
+        let position = centre - 0.5
+        let low: i64 = 0
+        let high: i64 = 0
+        if filter == .Smooth {
+            let support = 2.0f32 * widen
+            low = std.num.min<i64>(std.num.max<i64>(std.f64.floor((centre - support).to_f64()).to_i64(), 0), last)
+            high = std.num.min<i64>(std.num.max<i64>(std.f64.ceil((centre + support).to_f64()).to_i64(), low + 1), last + 1)
+        } else {
+            low = std.f64.floor(position.to_f64()).to_i64() - 1
+            high = low + 4
+        }
+        let base = weight.len()
+        let total: f32 = 0.0
+        for j in low..high {
+            let w = kernel(filter, (j.to_f32() - position) / widen)
+            weight.push(w)
+            total += w
+        }
+        for k in base..weight.len() { weight[k] = weight[k] / total }
+        // Positions outside the picture repeat its edge; the reader clamps them.
+        first.push((low + 8).to_u64())
+        offset.push(weight.len())
+    }
+    Taps { first: move first, offset: move offset, weight: move weight }
+}
+
+priv fn clamped(position: u64, size: u64) -> u64 {
+    if position < 8 { 0 } else if position - 8 >= size { size - 1 } else { position - 8 }
+}
+
+/// Separable filtering on premultiplied colour, rows first then columns, into `canvas` at
+/// (`x0`, `y0`).
+priv fn filter_into(source: view image.Image, horizontal: view Taps, vertical: view Taps, mut canvas: image.Image, x0: u32, y0: u32) {
+    let sw = source.w.to_u64()
+    let sh = source.h.to_u64()
+    let width = horizontal.first.len()
+    let height = vertical.first.len()
+    let src = source.pixels.view_of()
+    let row: Vec<f32> = Vec.filled(sw * 4, 0.0f32)
+    for y in 0..height {
+        for i in 0..sw * 4 { row[i] = 0.0 }
+        let base = vertical.offset[y]
+        for k in base..vertical.offset[y + 1] {
+            let line = clamped(vertical.first[y] + (k - base), sh) * sw * 4
+            let w = vertical.weight[k]
+            for x in 0..sw {
+                let at = line + x * 4
+                let alpha = src[at + 3].to_f32()
+                let scaled = alpha * w
+                row[x * 4] += src[at].to_f32() * scaled
+                row[x * 4 + 1] += src[at + 1].to_f32() * scaled
+                row[x * 4 + 2] += src[at + 2].to_f32() * scaled
+                row[x * 4 + 3] += scaled
+            }
+        }
+        let out = ((y0.to_u64() + y) * canvas.w.to_u64() + x0.to_u64()) * 4
+        for x in 0..width {
+            let start = horizontal.offset[x]
+            let sum = [0.0f32; 4]
+            for k in start..horizontal.offset[x + 1] {
+                let at = clamped(horizontal.first[x] + (k - start), sw) * 4
+                let w = horizontal.weight[k]
+                for c in 0..4u64 { sum[c] += row[at + c] * w }
+            }
+            let alpha = sum[3u64]
+            let a = to_byte(alpha.to_f64())
+            let to = out + x * 4
+            for c in 0..3u64 {
+                canvas.pixels[to + c] = if a == 0 { 0u8 } else { to_byte((sum[c] / alpha).to_f64()) }
+            }
+            canvas.pixels[to + 3] = a
+        }
+    }
+}
+
+/// A byte nearest to `v`, halves to even.
+priv fn even_byte(v: f32) -> u8 {
+    let r = std.f64.round_ties_even(v.to_f64())
+    if r <= 0.0 { 0u8 } else if r >= 255.0 { 255u8 } else { r.to_i64().to_u64().to_u8() }
+}
+
+/// Canary's resize effect: the 4 x 4 Catmull-Rom cubic of the premultiplied bytes around each
+/// new pixel centre, edges repeated, colour held to alpha, no averaging when shrinking.
+priv fn cubic_draw(source: view image.Image, width: u32, height: u32) -> image.Image fails { Error } {
+    let sw = source.w.to_i64()
+    let sh = source.h.to_i64()
+    let src = source.pixels.view_of()
+    let pm: Vec<u8> = Vec.with_capacity_u8(source.pixels.len())
+    for p in 0..source.pixels.len() / 4 {
+        let alpha = src[p * 4 + 3]
+        for c in 0..3u64 { pm.push(premultiply(src[p * 4 + c], alpha)) }
+        pm.push(alpha)
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(checked_bytes(width, height, MAX_PIXELS)?)
+    let scale_x = source.w.to_f32() / width.to_f32()
+    let scale_y = source.h.to_f32() / height.to_f32()
+    for y in 0..height {
+        let cy = (y.to_f32() + 0.5) * scale_y
+        let base_y = std.f64.floor((cy - 1.5).to_f64()).to_i64()
+        let wy = cubic_weights((cy + 0.5) - std.f64.floor((cy + 0.5).to_f64()).to_f32())
+        for x in 0..width {
+            let cx = (x.to_f32() + 0.5) * scale_x
+            let base_x = std.f64.floor((cx - 1.5).to_f64()).to_i64()
+            let wx = cubic_weights((cx + 0.5) - std.f64.floor((cx + 0.5).to_f64()).to_f32())
+            let sum = [0.0f32; 4]
+            for j in 0..4u64 {
+                let py = std.num.min<i64>(std.num.max<i64>(base_y + j.to_i64(), 0), sh - 1)
+                let line = [0.0f32; 4]
+                for i in 0..4u64 {
+                    let px = std.num.min<i64>(std.num.max<i64>(base_x + i.to_i64(), 0), sw - 1)
+                    let at = (py * sw + px).to_u64() * 4
+                    for c in 0..4u64 { line[c] += wx[i] * (pm[at + c].to_f32() / 255.0) }
+                }
+                for c in 0..4u64 { sum[c] += wy[j] * line[c] }
+            }
+            let a: f32 = if sum[3u64] < 0.0 { 0.0 } else if sum[3u64] > 1.0 { 1.0 } else { sum[3u64] }
+            let alpha = even_byte(a * 255.0)
+            for c in 0..3u64 {
+                let held: f32 = if sum[c] < 0.0 { 0.0 } else if sum[c] > a { a } else { sum[c] }
+                let value = even_byte(held * 255.0)
+                out.push(if alpha == 0 { 0u8 } else { even_byte(value.to_f32() * (255.0 / alpha.to_f32())) })
+            }
+            out.push(alpha)
+        }
+    }
+    image.Image { w: width, h: height, pixels: move out }
+}
+
+priv fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t * t * t
+    [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
+}
+
+/// Resizes to exactly `width` x `height`.
+pub fn resize(source: view image.Image, width: u32, height: u32, mode: Mode, filter: Filter) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let _ = checked_bytes(width, height, MAX_PIXELS)?
+    if mode == .Stretch && filter == .CatmullRom && !(width == source.w && height == source.h) {
+        return cubic_draw(source, width, height)?
+    }
+    let left: f32 = 0.0
+    let top: f32 = 0.0
+    let sw = source.w.to_f32()
+    let sh = source.h.to_f32()
+    let x: u32 = 0
+    let y: u32 = 0
+    let w = width
+    let h = height
+    match mode {
+        .Stretch => {},
+        .Fill => {
+            let source_aspect = source.w.to_f64() / source.h.to_f64()
+            let aspect = width.to_f64() / height.to_f64()
+            if source_aspect > aspect {
+                let crop_width = (source.h.to_f64() * aspect).to_f32()
+                left = (sw - crop_width) / 2.0
+                sw = crop_width
+            } else {
+                let crop_height = (source.w.to_f64() / aspect).to_f32()
+                top = (sh - crop_height) / 2.0
+                sh = crop_height
+            }
+        },
+        .Fit => {
+            let by_width = width.to_f64() / source.w.to_f64()
+            let by_height = height.to_f64() / source.h.to_f64()
+            let scale = if by_width < by_height { by_width } else { by_height }
+            w = std.num.min<u32>(at_least_one(source.w.to_f64() * scale), width)
+            h = std.num.min<u32>(at_least_one(source.h.to_f64() * scale), height)
+            x = (width - w) / 2
+            y = (height - h) / 2
+        },
+    }
+    let canvas = blank(width, height)?
+    let whole = std.f64.floor(left.to_f64()) == left.to_f64() && std.f64.floor(top.to_f64()) == top.to_f64()
+    if whole && sw == w.to_f32() && sh == h.to_f32() {
+        let part = crop(source, left.to_f64().to_i64().to_i32(), top.to_f64().to_i64().to_i32(), w.to_i32(), h.to_i32())?
+        let pitch = w.to_u64() * 4
+        for row in 0..h.to_u64() {
+            let to = ((y.to_u64() + row) * width.to_u64() + x.to_u64()) * 4
+            for i in 0..pitch { canvas.pixels[to + i] = part.pixels[row * pitch + i] }
+        }
+        return canvas
+    }
+    if filter == .Nearest || filter == .Lanczos {
+        let part = if mode == .Fill {
+            let cw = at_least_one(sw.to_f64())
+            let ch = at_least_one(sh.to_f64())
+            crop(source, left.to_f64().to_i64().to_i32(), top.to_f64().to_i64().to_i32(), cw.to_i32(), ch.to_i32())?
+        } else {
+            copy(source)
+        }
+        let kind: image.Filter = if filter == .Nearest { .Nearest } else { .Lanczos }
+        let scaled = try { image.resample(part, w, h, kind)? } catch { e => fail from_image_error(e) }
+        return resize_canvas(scaled, y.to_i32(), (width - w - x).to_i32(), (height - h - y).to_i32(), x.to_i32(), [0u8, 0u8, 0u8, 0u8])?
+    }
+    let horizontal = axis_taps(filter, left, sw / w.to_f32(), w, source.w)
+    let vertical = axis_taps(filter, top, sh / h.to_f32(), h, source.h)
+    filter_into(source, horizontal, vertical, mut canvas, x, y)
+    canvas
+}
+
+/// The area at (`x`, `y`), `w` x `h` large, drawn onto `width` x `height`. Filtered even when the
+/// size stays the same, as ShareX's GIF trimmer does.
+pub fn resize_area(source: view image.Image, x: u32, y: u32, w: u32, h: u32, width: u32, height: u32, filter: Filter) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    if w == 0 || h == 0 || x >= source.w || y >= source.h || w > source.w - x || h > source.h - y { fail Error.TooLarge { w, h } }
+    let canvas = blank(width, height)?
+    let horizontal = axis_taps(filter, x.to_f32(), w.to_f32() / width.to_f32(), width, source.w)
+    let vertical = axis_taps(filter, y.to_f32(), h.to_f32() / height.to_f32(), height, source.h)
+    filter_into(source, horizontal, vertical, mut canvas, 0, 0)
+    canvas
+}
+
+/// The picture made small enough for a `width` x `height` box, keeping its shape. One that
+/// already fits is copied.
+pub fn thumbnail(source: view image.Image, width: u32, height: u32) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    if width == 0 || height == 0 { fail Error.TooLarge { w: width, h: height } }
+    if source.w <= width && source.h <= height { return copy(source) }
+    let by_width = width.to_f64() / source.w.to_f64()
+    let by_height = height.to_f64() / source.h.to_f64()
+    let scale = if by_width < by_height { by_width } else { by_height }
+    resize(source, at_least_one(source.w.to_f64() * scale), at_least_one(source.h.to_f64() * scale), .Stretch, .Smooth)?
+}

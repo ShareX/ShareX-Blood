@@ -1,0 +1,178 @@
+namespace draw
+
+/// Coverage (0 to 255) of a shape over the part of the picture it touches.
+pub struct Mask {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    data: Vec<u8>,
+}
+
+pub fn mask_empty() -> Mask { Mask { x: 0, y: 0, w: 0, h: 0, data: [] } }
+
+/// Signed area of one edge, clipped to rows `0..h` and columns `0..w`, into `acc` of stride `w + 2`.
+priv fn add_edge(mut acc: [f32], w: u64, h: u64, a: Point, b: Point) {
+    if std.f32.abs(a.y - b.y) <= 0.00001 { return }
+    let dir: f32 = if a.y < b.y { 1.0 } else { -1.0 }
+    let top = if a.y < b.y { a } else { b }
+    let bottom = if a.y < b.y { b } else { a }
+    let height = h.to_f32()
+    if bottom.y <= 0.0 || top.y >= height { return }
+    let dxdy = (bottom.x - top.x) / (bottom.y - top.y)
+    let y0 = std.f32.max(top.y, 0.0)
+    let y1 = std.f32.min(bottom.y, height)
+    // Cut where the edge leaves the columns, so the outside parts become upright lines.
+    let width = w.to_f32()
+    let cuts: [f32; 4] = [y0, y1, y1, y1]
+    if std.f32.abs(dxdy) > 0.00001 {
+        let at0 = top.y + (0.0 - top.x) / dxdy
+        let at1 = top.y + (width - top.x) / dxdy
+        let first = std.f32.min(at0, at1)
+        let second = std.f32.max(at0, at1)
+        cuts[1] = clampf(first, y0, y1)
+        cuts[2] = clampf(second, y0, y1)
+    }
+    for i in 0..3u64 {
+        let from = cuts[i]
+        let to = cuts[i + 1]
+        if to - from <= 0.00001 { continue }
+        let xa = clampf(top.x + dxdy * (from - top.y), 0.0, width)
+        let xb = clampf(top.x + dxdy * (to - top.y), 0.0, width)
+        add_inside(mut acc, w, h, dir, xa, from, xb, to)
+    }
+}
+
+priv fn add_inside(mut acc: [f32], w: u64, h: u64, dir: f32, xa: f32, ya: f32, xb: f32, yb: f32) {
+    let stride = w + 2
+    let dxdy = (xb - xa) / (yb - ya)
+    let x = xa
+    let first = index_in(ya, h)
+    let last = index_in(std.f32.ceil(yb), h)
+    for row in first..last {
+        let dy = std.f32.min((row + 1).to_f32(), yb) - std.f32.max(row.to_f32(), ya)
+        let next = x + dxdy * dy
+        let d = dy * dir
+        let x0 = clampf(std.f32.min(x, next), 0.0, w.to_f32())
+        let x1 = clampf(std.f32.max(x, next), 0.0, w.to_f32())
+        let x0f = std.f32.floor(x0)
+        let x0i = index_in(x0f, w)
+        let x1c = std.f32.ceil(x1)
+        let x1i = index_in(x1c, w)
+        let base = row * stride
+        if x1i <= x0i + 1 {
+            let mid = 0.5 * (x0 + x1) - x0f
+            acc[base + x0i] += d - d * mid
+            acc[base + x0i + 1] += d * mid
+        } else {
+            let s = 1.0 / (x1 - x0)
+            let f0 = x0 - x0f
+            let a0 = 0.5 * s * (1.0 - f0) * (1.0 - f0)
+            let f1 = x1 - x1c + 1.0
+            let am = 0.5 * s * f1 * f1
+            acc[base + x0i] += d * a0
+            if x1i == x0i + 2 {
+                acc[base + x0i + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - f0)
+                acc[base + x0i + 1] += d * (a1 - a0)
+                for xi in x0i + 2..x1i - 1 { acc[base + xi] += d * s }
+                let a2 = a1 + (x1i - x0i - 3).to_f32() * s
+                acc[base + x1i - 1] += d * (1.0 - a2 - am)
+            }
+            acc[base + x1i] += d * am
+        }
+        x = next
+    }
+}
+
+/// Smooth-edged coverage of `p` under the non-zero rule, on a `width` x `height` picture.
+/// Open contours are closed, as a fill does.
+pub fn fill_mask(p: Path, width: u32, height: u32) -> Mask needs { std.tasks.Tasks } {
+    if p.points.len() == 0 { return mask_empty() }
+    let b = Path.bounds(p)
+    let left = index_in(std.f32.floor(b.left), width.to_u64())
+    let top = index_in(std.f32.floor(b.top), height.to_u64())
+    let right = index_in(std.f32.ceil(b.right), width.to_u64())
+    let bottom = index_in(std.f32.ceil(b.bottom), height.to_u64())
+    if right <= left || bottom <= top { return mask_empty() }
+    let w = right - left
+    let h = bottom - top
+    if w > MAX_PIXELS / h { return mask_empty() }
+    let stride = w + 2
+    let acc: Vec<f32> = Vec.filled(stride * h, 0.0f32)
+    let ox = left.to_f32()
+    let oy = top.to_f32()
+    let start: u64 = 0
+    let ends = p.ends.len()
+    for c in 0..ends + 1 {
+        // The last round takes a contour that was never finished.
+        let end = if c < ends { p.ends[c] } else { p.points.len() }
+        if end > start + 1 {
+            for i in start..end {
+                let a = p.points[i]
+                let z = p.points[if i + 1 < end { i + 1 } else { start }]
+                add_edge(mut acc.view_of_mut(), w, h, point(a.x - ox, a.y - oy), point(z.x - ox, z.y - oy))
+            }
+        }
+        start = end
+    }
+    let data: Vec<u8> = Vec.filled(w * h, 0u8)
+    let areas: [f32] = acc.view_of()
+    std.tasks.par_for_chunks_mut(mut data.view_of_mut(), w * BAND, |band: u64, mut out: [u8]| -> () {
+        let rows = out.len() / w
+        for r in 0..rows {
+            let from = (band * BAND + r) * stride
+            let sum: f32 = 0.0
+            for i in 0..w {
+                sum += areas[from + i]
+                let v = std.f32.abs(sum)
+                out[r * w + i] = if v >= 0.999 { 255u8 } else { (v * 255.0 + 0.5).to_u8() }
+            }
+        }
+    })
+    Mask { x: left, y: top, w, h, data }
+}
+
+/// Lays `other` over this coverage, as painting one opaque shape over another does.
+pub fn Mask.union(mut m: Mask, move other: Mask) {
+    if other.w == 0 { return }
+    if m.w == 0 {
+        m = other
+        return
+    }
+    let left = std.num.min(m.x, other.x)
+    let top = std.num.min(m.y, other.y)
+    let right = std.num.max(m.x + m.w, other.x + other.w)
+    let bottom = std.num.max(m.y + m.h, other.y + other.h)
+    let w = right - left
+    let data: Vec<u8> = Vec.filled(w * (bottom - top), 0u8)
+    for y in 0..m.h {
+        for x in 0..m.w { data[(y + m.y - top) * w + x + m.x - left] = m.data[y * m.w + x] }
+    }
+    for y in 0..other.h {
+        for x in 0..other.w {
+            let at = (y + other.y - top) * w + x + other.x - left
+            let a = data[at].to_u32()
+            let b = other.data[y * other.w + x].to_u32()
+            data[at] = (b + mul8(a, 255 - b)).to_u8()
+        }
+    }
+    m = Mask { x: left, y: top, w, h: bottom - top, data }
+}
+
+/// Keeps only what `other` also covers.
+pub fn Mask.intersect(mut m: Mask, other: Mask) {
+    for y in 0..m.h {
+        for x in 0..m.w {
+            let px = x + m.x
+            let py = y + m.y
+            let inside = px >= other.x && px < other.x + other.w && py >= other.y && py < other.y + other.h
+            let c: u32 = if inside { other.data[(py - other.y) * other.w + px - other.x].to_u32() } else { 0 }
+            m.data[y * m.w + x] = mul8(m.data[y * m.w + x].to_u32(), c).to_u8()
+        }
+    }
+}
+
+/// Rows handled by one task.
+priv const BAND: u64 = 32

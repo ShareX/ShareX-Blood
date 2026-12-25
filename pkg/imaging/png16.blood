@@ -1,0 +1,84 @@
+namespace imaging
+
+priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p > a { p - a } else { a - p }
+    let pb = if p > b { p - b } else { b - p }
+    let pc = if p > c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// 16-bit PNG, reduced to 8 bits by rounding as ShareX Canary does; `pkg/image` keeps the high
+/// byte. Interlaced files go to `pkg/image`.
+priv fn png16_decode(d: [u8], max_pixels: u64) -> image.Image fails { Error } {
+    if d.len() < 33 || !d[12..16].eq(b"IHDR") { fail Error.Malformed }
+    let w = be32(d, 16)
+    let h = be32(d, 20)
+    let color = d[25]
+    if d[28] != 0 { return blood_decode(d, max_pixels)? }
+    let channels: u64 = match color { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    if channels == 0 { fail Error.Malformed }
+    let bytes = checked_bytes(w, h, max_pixels)?
+    let bpp = channels * 2
+    let pitch = w.to_u64() * bpp
+    let expected = (pitch + 1) * h.to_u64()
+    if expected > 536_870_912 { fail Error.TooLarge { w, h } }
+    let data: Vec<u8> = []
+    let key: Option<(u32, u32, u32)> = .None
+    let at: u64 = 8
+    while has(d, at, 12) {
+        let len = be32(d, at).to_u64()
+        if !has(d, at + 8, len) { fail Error.Malformed }
+        let name = d[at + 4..at + 8]
+        if name.eq(b"IDAT") { data.push_bytes(d[at + 8..at + 8 + len]) }
+        if name.eq(b"tRNS") {
+            if color == 0 && len == 2 { key = .Some((be16(d, at + 8), 0, 0)) }
+            if color == 2 && len == 6 { key = .Some((be16(d, at + 8), be16(d, at + 10), be16(d, at + 12))) }
+        }
+        if name.eq(b"IEND") { break }
+        at += 12 + len
+    }
+    let options = std.compress.deflate.Options { max_out: expected }
+    let inflated: Result<Vec<u8>, bool> = try {
+        .Ok(std.compress.deflate.inflate_zlib(data.view_of(), options)?)
+    } catch { _ => .Err(false) }
+    let .Ok(raw) = move inflated else { fail Error.Malformed }
+    if raw.len() != expected { fail Error.Malformed }
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes)
+    for y in 0..h.to_u64() {
+        let start = y * (pitch + 1)
+        let filter = raw[start]
+        if filter > 4 { fail Error.Malformed }
+        let row = start + 1
+        for i in 0..pitch {
+            let a: i32 = if i >= bpp { raw[row + i - bpp].to_i32() } else { 0 }
+            let b: i32 = if y > 0 { raw[row + i - pitch - 1].to_i32() } else { 0 }
+            let c: i32 = if y > 0 && i >= bpp { raw[row + i - pitch - 1 - bpp].to_i32() } else { 0 }
+            let add = match filter { 1 => a, 2 => b, 3 => (a + b) / 2, 4 => paeth(a, b, c), _ => 0 }
+            raw[row + i] = ((raw[row + i].to_i32() + add) & 255).to_u8()
+        }
+        for x in 0..w.to_u64() {
+            let px = row + x * bpp
+            let v = [65535u32; 4]
+            for s in 0..channels { v[s] = be16(raw.view_of(), px + s * 2) }
+            let clear = match key {
+                .Some((r, g, b)) => v[0] == r && (color == 0 || (v[1] == g && v[2] == b)),
+                .None => false,
+            }
+            let n = [0u8; 4]
+            for s in 0..4u64 { n[s] = ((v[s] + 128) / 257).to_u8() }
+            if color == 0 || color == 4 {
+                out.push(n[0])
+                out.push(n[0])
+                out.push(n[0])
+                out.push(if color == 4 { n[1] } else if clear { 0 } else { 255 })
+            } else {
+                out.push(n[0])
+                out.push(n[1])
+                out.push(n[2])
+                out.push(if clear { 0 } else { n[3] })
+            }
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}

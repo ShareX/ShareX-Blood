@@ -1,0 +1,87 @@
+namespace imaging
+
+/// The largest ICC profile kept, after inflating.
+priv const MAX_ICC: u64 = 4_194_304
+
+pub struct Metadata {
+    pub orientation: u32,
+    pub icc: Vec<u8>,
+}
+
+/// The EXIF orientation and ICC profile of a file. Anything broken is simply absent.
+pub fn metadata(d: [u8], kind: Kind) -> Metadata {
+    let orientation = 1u32
+    let icc: Vec<u8> = []
+    match kind {
+        .Jpeg => {
+            let at: u64 = 2
+            let parts: u32 = 0
+            while has(d, at, 4) && d[at] == 0xff {
+                let marker = d[at + 1]
+                if marker == 0xff { at += 1; continue }
+                if marker == 0xda || marker == 0xd9 { break }
+                if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { at += 2; continue }
+                let len = be16(d, at + 2).to_u64()
+                if len < 2 || !has(d, at + 2, len) { break }
+                let body = d[at + 4..at + 2 + len]
+                if marker == 0xe1 && body.len() > 6 && body[0..6].eq(b"Exif\x00\x00") && orientation == 1 {
+                    orientation = tiff_orientation(body[6..body.len()])
+                }
+                // Profile chunks are numbered from 1 and written in order.
+                if marker == 0xe2 && body.len() > 14 && body[0..12].eq(b"ICC_PROFILE\x00") {
+                    if body[12].to_u32() == parts + 1 && icc.len() + body.len() <= MAX_ICC {
+                        icc.push_bytes(body[14..body.len()])
+                        parts += 1
+                    }
+                }
+                at += 2 + len
+            }
+        },
+        .Png => {
+            let at: u64 = 8
+            // Only the first profile is tried, so many broken ones cannot cost much.
+            let tried = false
+            while has(d, at, 12) {
+                let len = be32(d, at).to_u64()
+                if !has(d, at + 8, len) { break }
+                let name = d[at + 4..at + 8]
+                let body = d[at + 8..at + 8 + len]
+                if name.eq(b"eXIf") { orientation = tiff_orientation(body) }
+                if name.eq(b"iCCP") {
+                    let n: u64 = 0
+                    while n < body.len() && n < 80 && body[n] != 0 { n += 1 }
+                    if n + 2 <= body.len() && !tried {
+                        tried = true
+                        let options = std.compress.deflate.Options { max_out: MAX_ICC }
+                        let inflated: Result<Vec<u8>, bool> = try {
+                            .Ok(std.compress.deflate.inflate_zlib(body[n + 2..body.len()], options)?)
+                        } catch { _ => .Err(false) }
+                        if inflated is .Ok(bytes) { icc.push_bytes(bytes.view_of()) }
+                    }
+                }
+                at += 12 + len
+            }
+        },
+        .Webp => {
+            let at: u64 = 12
+            while has(d, at, 8) {
+                let len = le32(d, at + 4).to_u64()
+                if !has(d, at + 8, len) { break }
+                let name = d[at..at + 4]
+                let body = d[at + 8..at + 8 + len]
+                if name.eq(b"ICCP") && len <= MAX_ICC && icc.len() == 0 { icc.push_bytes(body) }
+                if name.eq(b"EXIF") {
+                    let skip: u64 = if body.len() > 6 && body[0..6].eq(b"Exif\x00\x00") { 6 } else { 0 }
+                    orientation = tiff_orientation(body[skip..body.len()])
+                }
+                at += 8 + len + (len & 1)
+            }
+        },
+        .Tiff => {
+            orientation = tiff_orientation(d)
+            if tiff_blob(d, 34675) is .Some(blob) && blob.1 <= MAX_ICC { icc.push_bytes(d[blob.0..blob.0 + blob.1]) }
+        },
+        _ => {},
+    }
+    Metadata { orientation, icc: move icc }
+}

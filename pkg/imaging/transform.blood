@@ -1,0 +1,267 @@
+namespace imaging
+
+/// Canary's crop: the origin is held inside the picture, then the size to what is left of it.
+/// An empty rectangle gives a copy.
+pub fn crop(source: view image.Image, x: i32, y: i32, width: i32, height: i32) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let w = source.w.to_i64()
+    let h = source.h.to_i64()
+    let cx = std.num.min<i64>(std.num.max<i64>(x.to_i64(), 0), w)
+    let cy = std.num.min<i64>(std.num.max<i64>(y.to_i64(), 0), h)
+    let cw = std.num.min<i64>(std.num.max<i64>(width.to_i64(), 0), w - cx)
+    let ch = std.num.min<i64>(std.num.max<i64>(height.to_i64(), 0), h - cy)
+    if cw <= 0 || ch <= 0 { return copy(source) }
+    let out: Vec<u8> = Vec.with_capacity_u8(cw.to_u64() * ch.to_u64() * 4)
+    for row in 0..ch.to_u64() {
+        let at = ((cy.to_u64() + row) * w.to_u64() + cx.to_u64()) * 4
+        out.push_bytes(source.pixels.view_of()[at..at + cw.to_u64() * 4])
+    }
+    image.Image { w: cw.to_u64().to_u32(), h: ch.to_u64().to_u32(), pixels: move out }
+}
+
+/// A picture whose pixel count matches its sides, so the loops below cannot run outside it.
+priv fn checked_source(source: view image.Image) -> u64 fails { Error } {
+    let n = checked_bytes(source.w, source.h, MAX_PIXELS)?
+    if source.pixels.len() != n { fail Error.Malformed }
+    n
+}
+
+/// Builds a `w` x `h` picture whose pixel (x, y) is source pixel `ox + x * ax + y * bx`.
+priv fn remap(source: view image.Image, w: u32, h: u32, origin: i64, ax: i64, bx: i64) -> image.Image fails { Error } {
+    let n = checked_source(source)?
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let src = source.pixels.view_of()
+    for y in 0..h.to_i64() {
+        let at = origin + y * bx
+        for _ in 0..w {
+            let p = at.to_u64() * 4
+            out.push_bytes(src[p..p + 4])
+            at += ax
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// A quarter turn clockwise.
+pub fn rotate90(source: view image.Image) -> image.Image fails { Error } {
+    let w = source.w.to_i64()
+    let h = source.h.to_i64()
+    remap(source, source.h, source.w, (h - 1) * w, 0 - w, 1)?
+}
+
+pub fn rotate180(source: view image.Image) -> image.Image fails { Error } {
+    let w = source.w.to_i64()
+    let h = source.h.to_i64()
+    remap(source, source.w, source.h, w * h - 1, -1, 0 - w)?
+}
+
+/// A quarter turn counter-clockwise.
+pub fn rotate270(source: view image.Image) -> image.Image fails { Error } {
+    let w = source.w.to_i64()
+    remap(source, source.h, source.w, w - 1, w, -1)?
+}
+
+/// Mirrors left to right, top to bottom, or both.
+@derive(Eq, Show, Copy)
+pub enum Flip { Horizontal, Vertical, Both }
+
+pub fn flip(source: view image.Image, way: Flip) -> image.Image fails { Error } {
+    let horizontally = way != .Vertical
+    let vertically = way != .Horizontal
+    let w = source.w.to_i64()
+    let h = source.h.to_i64()
+    let origin = (if vertically { (h - 1) * w } else { 0 }) + (if horizontally { w - 1 } else { 0 })
+    remap(source, source.w, source.h, origin, if horizontally { -1 } else { 1 }, if vertically { 0 - w } else { w })?
+}
+
+/// Straight-alpha `top` drawn over `under`.
+priv fn over(top: [u8; 4], under: [u8; 4]) -> [u8; 4] {
+    let sa = top[3].to_u32()
+    if sa == 255 { return top }
+    let inverse = 255 - sa
+    let ca = under[3u64].to_u32()
+    let alpha = sa * 255 + ca * inverse
+    let out = [0u8; 4]
+    out[3u64] = ((alpha + 127) / 255).to_u8()
+    if alpha == 0 { return out }
+    for c in 0..3u64 {
+        let blended = top[c].to_u32() * sa * 255 + under[c].to_u32() * ca * inverse
+        out[c] = ((blended + alpha / 2) / alpha).to_u8()
+    }
+    out
+}
+
+/// Adds `left`, `top`, `right` and `bottom` pixels (negative ones cut) with `background` under
+/// the whole picture. A canvas with nothing left gives a copy.
+pub fn resize_canvas(source: view image.Image, top: i32, right: i32, bottom: i32, left: i32, background: [u8; 4]) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let sw = source.w.to_i64()
+    let sh = source.h.to_i64()
+    let nw = sw + left.to_i64() + right.to_i64()
+    let nh = sh + top.to_i64() + bottom.to_i64()
+    if nw <= 0 || nh <= 0 { return copy(source) }
+    if nw > 1_000_000 || nh > 1_000_000 { fail Error.TooLarge { w: 0, h: 0 } }
+    let w = nw.to_u64().to_u32()
+    let h = nh.to_u64().to_u32()
+    let out: Vec<u8> = Vec.with_capacity_u8(checked_bytes(w, h, MAX_PIXELS)?)
+    let src = source.pixels.view_of()
+    for y in 0..nh {
+        let sy = y - top.to_i64()
+        for x in 0..nw {
+            let sx = x - left.to_i64()
+            let pixel = if sy >= 0 && sy < sh && sx >= 0 && sx < sw {
+                let at = (sy * sw + sx).to_u64() * 4
+                over([src[at], src[at + 1], src[at + 2], src[at + 3]], background)
+            } else {
+                background
+            }
+            for c in 0..4u64 { out.push(pixel[c]) }
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// The same margin on every side.
+pub fn pad(source: view image.Image, margin: i32, background: [u8; 4]) -> image.Image fails { Error } {
+    resize_canvas(source, margin, margin, margin, margin, background)?
+}
+
+/// The picture over a solid colour.
+pub fn flatten(source: view image.Image, background: [u8; 4]) -> image.Image fails { Error } {
+    resize_canvas(source, 0, 0, 0, 0, background)?
+}
+
+/// Size of the box that holds a `w` x `h` picture turned by `degrees`.
+pub fn rotated_size(w: u32, h: u32, degrees: f32) -> (u32, u32) {
+    let (sin, cos) = std.f32.sin_cos_degrees(degrees)
+    let bw = std.f32.abs(w.to_f32() * cos) + std.f32.abs(h.to_f32() * sin)
+    let bh = std.f32.abs(w.to_f32() * sin) + std.f32.abs(h.to_f32() * cos)
+    (round_up(bw), round_up(bh))
+}
+
+priv fn std.f32.sin_cos_degrees(degrees: f32) -> (f32, f32) {
+    let radians = degrees * 0.017453292
+    (std.f64.sin(radians.to_f64()).to_f32(), std.f64.cos(radians.to_f64()).to_f32())
+}
+
+priv fn round_up(v: f32) -> u32 {
+    let up = std.f64.ceil((v - 0.001).to_f64())
+    if up < 1.0 { 1 } else if up > 1000000.0 { 1_000_000 } else { up.to_i64().to_u64().to_u32() }
+}
+
+/// Clockwise by `degrees` about the centre, sampled bilinearly. With `auto_resize` the canvas
+/// grows to hold the turned picture, else it keeps its size and clips. Uncovered pixels are
+/// transparent.
+pub fn rotate(source: view image.Image, degrees: f32, auto_resize: bool) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let value = degrees.to_f64()
+    if !(value > -1000000.0 && value < 1000000.0) { fail Error.Unsupported }
+    let quarters = value / 90.0
+    if auto_resize && std.f64.floor(quarters) == quarters {
+        let turn = ((quarters.to_i64() % 4) + 4) % 4
+        return match turn {
+            1 => rotate90(source)?,
+            2 => rotate180(source)?,
+            3 => rotate270(source)?,
+            _ => copy(source),
+        }
+    }
+    let (nw, nh) = if auto_resize { rotated_size(source.w, source.h, degrees) } else { (source.w, source.h) }
+    let out: Vec<u8> = Vec.with_capacity_u8(checked_bytes(nw, nh, MAX_PIXELS)?)
+    let (sin, cos) = std.f32.sin_cos_degrees(degrees)
+    let w = source.w.to_f32()
+    let h = source.h.to_f32()
+    let src = source.pixels.view_of()
+    for y in 0..nh {
+        let dy = y.to_f32() + 0.5 - nh.to_f32() / 2.0
+        for x in 0..nw {
+            let dx = x.to_f32() + 0.5 - nw.to_f32() / 2.0
+            let sx = dx * cos + dy * sin + w / 2.0
+            let sy = dy * cos - dx * sin + h / 2.0
+            if !(sx >= 0.0 && sx < w && sy >= 0.0 && sy < h) {
+                for _ in 0..4 { out.push(0u8) }
+                continue
+            }
+            let fx = std.f64.floor((sx - 0.5).to_f64())
+            let fy = std.f64.floor((sy - 0.5).to_f64())
+            let tx = (sx - 0.5) - fx.to_f32()
+            let ty = (sy - 0.5) - fy.to_f32()
+            let sum = [0.0f32; 4]
+            for j in 0..2i64 {
+                let py = std.num.min<i64>(std.num.max<i64>(fy.to_i64() + j, 0), source.h.to_i64() - 1)
+                for i in 0..2i64 {
+                    let px = std.num.min<i64>(std.num.max<i64>(fx.to_i64() + i, 0), source.w.to_i64() - 1)
+                    let weight = (if i == 0 { 1.0 - tx } else { tx }) * (if j == 0 { 1.0 - ty } else { ty })
+                    let at = (py * source.w.to_i64() + px).to_u64() * 4
+                    let alpha = src[at + 3]
+                    sum[3u64] += alpha.to_f32() / 255.0 * weight
+                    for c in 0..3u64 { sum[c] += premultiply(src[at + c], alpha).to_f32() / 255.0 * weight }
+                }
+            }
+            push_demultiplied(mut out, sum)
+        }
+    }
+    image.Image { w: nw, h: nh, pixels: move out }
+}
+
+/// `colour * alpha / 255`, rounded as Canary's drawing libraries round it.
+priv fn premultiply(colour: u8, alpha: u8) -> u8 {
+    let product = colour.to_u32() * alpha.to_u32() + 128
+    ((product + (product >> 8)) >> 8).to_u8()
+}
+
+/// Rounds a premultiplied 0..1 sum to bytes, then appends the straight pixel, as Canary.
+priv fn push_demultiplied(mut out: Vec<u8>, sum: [f32; 4]) {
+    let alpha = to_byte(sum[3u64].to_f64() * 255.0)
+    for c in 0..3u64 {
+        let value = to_byte(sum[c].to_f64() * 255.0)
+        out.push(if alpha == 0 {
+            0u8
+        } else if alpha == 255 {
+            value
+        } else {
+            to_byte(value.to_f64() / (alpha.to_f64() / 255.0))
+        })
+    }
+    out.push(alpha)
+}
+
+/// Appends the straight pixel of a `[colour * alpha, ..., alpha]` sum.
+priv fn push_unpremultiplied(mut out: Vec<u8>, sum: [f32; 4]) {
+    let alpha = sum[3u64]
+    let a = to_byte(alpha.to_f64())
+    for c in 0..3u64 {
+        out.push(if a == 0 { 0u8 } else { to_byte((sum[c] / alpha).to_f64()) })
+    }
+    out.push(a)
+}
+
+/// Makes the corners transparent outside a circle of `radius`, with smooth edges.
+pub fn rounded_corners(source: view image.Image, radius: u32) -> image.Image fails { Error } {
+    let _ = checked_source(source)?
+    let out = copy(source)
+    let r = std.num.min<u32>(radius, std.num.min<u32>(source.w, source.h) / 2)
+    if r == 0 { return out }
+    let rf = r.to_f64()
+    let pitch = source.w.to_u64() * 4
+    for y in 0..r {
+        for x in 0..r {
+            let inside = 0u32
+            for j in 0..4u32 {
+                let dy = rf - (y.to_f64() + (j.to_f64() + 0.5) / 4.0)
+                for i in 0..4u32 {
+                    let dx = rf - (x.to_f64() + (i.to_f64() + 0.5) / 4.0)
+                    if dx * dx + dy * dy <= rf * rf { inside += 1 }
+                }
+            }
+            if inside == 16 { continue }
+            for corner in 0..4u32 {
+                let cx = if (corner & 1) == 0 { x } else { source.w - 1 - x }
+                let cy = if (corner & 2) == 0 { y } else { source.h - 1 - y }
+                let at = cy.to_u64() * pitch + cx.to_u64() * 4 + 3
+                out.pixels[at] = ((out.pixels[at].to_u32() * inside + 8) / 16).to_u8()
+            }
+        }
+    }
+    out
+}

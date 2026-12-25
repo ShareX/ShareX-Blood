@@ -1,0 +1,138 @@
+namespace print
+
+/// Encodes an already-rendered opaque white-backed page into a single-page PDF 1.4 document.
+/// Page size is specified in hundredths of an inch (1 hundredth = 0.72 PDF points).
+/// Image data is stored losslessly with `/FlateDecode` (`DeviceRGB`).
+pub fn encode_pdf(page: view image.Image, page_hundredths: (u32, u32), title: str) -> Vec<u8> fails { Error } {
+    if page.w == 0u32 || page.h == 0u32 || page_hundredths.0 == 0u32 || page_hundredths.1 == 0u32 {
+        fail .InvalidOption { message: "PDF page dimensions must be positive" }
+    }
+    let expected = page.w.to_u64() * page.h.to_u64() * 4u64
+    if page.pixels.len() != expected {
+        fail .ImageFailed { message: "page pixel buffer does not match dimensions" }
+    }
+    let rgb_len = page.w.to_u64() * page.h.to_u64() * 3u64
+    let rgb: Vec<u8> = Vec.with_capacity_u8(rgb_len)
+    let src = page.pixels.view_of()
+    let n_px = page.w.to_u64() * page.h.to_u64()
+    for i in 0..n_px {
+        let at = i * 4u64
+        rgb.push(src[at])
+        rgb.push(src[at + 1u64])
+        rgb.push(src[at + 2u64])
+    }
+    let deflated = std.compress.deflate.deflate_zlib_level(rgb.view_of(), 6u8)
+    let pt_w = format_pt(page_hundredths.0)
+    let pt_h = format_pt(page_hundredths.1)
+    let safe_title = sanitize_pdf_text(title)
+
+    let out = std.bytes.Bytes.with_capacity(deflated.len() + 1024u64)
+    let offsets: Vec<u64> = Vec.with_capacity(7u64)
+    offsets.push(0u64)
+
+    out.push_bytes(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")
+
+    // Object 1: Catalog
+    offsets.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Object 2: Pages
+    offsets.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    // Object 3: Page
+    offsets.push(out.len())
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    out.push_str(pt_w)
+    out.push_str(" ")
+    out.push_str(pt_h)
+    out.push_str("] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    // Object 4: Image XObject (FlateDecode DeviceRGB)
+    offsets.push(out.len())
+    out.push_str("4 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+    out.push_u64(page.w.to_u64())
+    out.push_str(" /Height ")
+    out.push_u64(page.h.to_u64())
+    out.push_str(" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ")
+    out.push_u64(deflated.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(deflated.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    // Object 5: Content stream placing Im0 over the full MediaBox
+    let content = "q\n$pt_w 0 0 $pt_h 0 0 cm\n/Im0 Do\nQ\n"
+    offsets.push(out.len())
+    out.push_str("5 0 obj\n<< /Length ")
+    out.push_u64(content.len())
+    out.push_str(" >>\nstream\n")
+    out.push_str(content)
+    out.push_str("endstream\nendobj\n")
+
+    // Object 6: Info dictionary
+    offsets.push(out.len())
+    out.push_str("6 0 obj\n<< /Title (")
+    out.push_str(safe_title)
+    out.push_str(") /Producer (ShareX Blood print) >>\nendobj\n")
+
+    let xref_pos = out.len()
+    out.push_str("xref\n0 7\n0000000000 65535 f \n")
+    for i in 1..7u64 {
+        push_xref_offset(mut out, offsets[i])
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size 7 /Root 1 0 R /Info 6 0 R >>\nstartxref\n")
+    out.push_u64(xref_pos)
+    out.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Formats hundredths of an inch as PDF points (`hundredths * 72 / 100`) with 2 decimals.
+priv fn format_pt(hundredths: u32) -> str {
+    let scaled = hundredths.to_u64() * 72u64
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac == 0u64 {
+        return "$whole"
+    }
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn push_xref_offset(mut out: std.bytes.Bytes, off: u64) {
+    let digits = "$off"
+    let pad = if digits.len() < 10u64 { 10u64 - digits.len() } else { 0u64 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_str(digits)
+}
+
+/// Strips control bytes, escapes PDF literal string delimiters, and bounds length at UTF-8 boundaries.
+pub fn sanitize_pdf_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(text.len(), 256u64))
+    let kept = 0u64
+    let pos = 0u64
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        if dec.len == 0u64 { break }
+        if kept + dec.len > 200u64 { break }
+        if dec.len == 1u64 {
+            let b = text.byte(pos)
+            if b < 0x20u8 || b == 0x7fu8 {
+                pos += 1u64
+                continue
+            }
+            if b == '(' || b == ')' || b == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+        } else {
+            out.push_str(text[pos..(pos + dec.len)])
+        }
+        kept += dec.len
+        pos += dec.len
+    }
+    out.to_str() ?? "ShareX Image"
+}
