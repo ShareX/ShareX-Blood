@@ -1,0 +1,434 @@
+/// Window runner and background worker for `video-tools`.
+namespace video_tools.window
+
+pub const TITLE: str = "ShareX - Video tools"
+priv const DEFAULT_W: f32 = 960.0
+priv const DEFAULT_H: f32 = 640.0
+priv const MIN_W: f32 = 740.0
+priv const MIN_H: f32 = 540.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Main
+}
+
+pub enum WorkAsk {
+    Convert { ff: str, args: Vec<str>, out: str }
+    Thumbnails { ff: str, video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
+    Quit
+}
+
+pub enum WorkReply {
+    Done { path: str, message: str }
+    Failed { message: str, bad: bool }
+}
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub thumbnailer: bool = false
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub input_file: str = ""
+    pub probe_summary: str = ""
+    pub codec: video_tools.core.Codec = .X264
+    pub use_bitrate: bool = false
+    pub quality: i32 = 23i32
+    pub bitrate: i32 = 3000i32
+    pub thumb_count: u32 = 9u32
+    pub thumb_columns: u32 = 3u32
+    pub thumb_max_width: u32 = 512u32
+    pub thumb_combine: bool = true
+    pub thumb_random: bool = false
+    pub thumb_keep: bool = false
+    pub thumb_info: bool = true
+    pub thumb_timestamp: bool = true
+    pub thumb_shadow: bool = true
+    pub thumb_border: bool = true
+    pub busy: bool = false
+    pub percent: u64 = 0u64
+    pub last_out: str = ""
+    pub note: str = "Ready."
+    pub note_bad: bool = false
+    pub settings_file: str = ""
+    pub settings_broken: bool = false
+}
+
+@derive(Copy)
+pub enum Msg {
+    Theme { mode: blood_sheet.ThemeMode }
+    Tab { thumbnailer: bool }
+    PickInput
+    SetCodec { codec: video_tools.core.Codec }
+    SetUseBitrate { on: bool }
+    StepQuality { delta: i32 }
+    StepBitrate { delta: i32 }
+    StepThumbCount { delta: i32 }
+    StepThumbCols { delta: i32 }
+    StepThumbWidth { delta: i32 }
+    ToggleThumb { flag: u8 }
+    StartConvert
+    StartThumbnails
+    Cancel
+    RevealFolder
+}
+
+priv fn worker_loop(
+    asks: std.sync.Channel<WorkAsk>,
+    replies: std.sync.Channel<WorkReply>,
+    stop: std.sync.Atomic<bool>,
+    pct: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
+        match move ask {
+            .Quit => return
+            .Convert { ff, args, out } => {
+                match move ffmpeg.run_with_progress(ff, args.view_of(), stop, pct) {
+                    .Succeeded { .. } => {
+                        let size = match (try std.sys.Fs.stat(out)) { .Ok(st) => st.len, .Err(_) => 0u64 }
+                        let msg = "Converted (${size / 1024u64} KiB"
+                        if ffmpeg.probe_output(ff, out, size) is .Some(o) {
+                            if o.width > 0u32 && o.height > 0u32 { msg.push(", ${o.width}x${o.height}") }
+                            if o.bitrate_kbps is .Some(br) { msg.push(", ${std.f64.floor(br + 0.5).to_u64()} kb/s") }
+                        }
+                        msg.push(")")
+                        let _ = replies.try_send(.Done { path: out.clone(), message: msg })
+                    }
+                    .Stopped => { let _ = replies.try_send(.Failed { message: "Conversion cancelled.", bad: false }) }
+                    .Failed { message } => { let _ = replies.try_send(.Failed { message, bad: true }) }
+                }
+            }
+            .Thumbnails { ff, video, opts, seed } => {
+                match move video_tools.core.take_thumbnails(ff, video, opts, seed, stop, pct) {
+                    .Ok(frames) => {
+                        let path = if !frames.is_empty() { frames[0u64].path.clone() } else { "" }
+                        let _ = replies.try_send(.Done { path, message: "Created ${frames.len()} thumbnail output(s)." })
+                    }
+                    .Err(m) => {
+                        let bad = !stop.load(std.sync.Ordering.Relaxed)
+                        let _ = replies.try_send(.Failed { message: m, bad })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let s = State {
+        thumbnailer: req.thumbnailer
+        ffmpeg_bin: ffmpeg.find_ffmpeg()
+        settings_file: video_tools.core.settings_path()
+    }
+    match video_tools.core.load_settings(s.settings_file) {
+        .Ok(saved) => {
+            s.theme = if saved.theme == "Light" { .Light } else { .Dark }
+            s.codec = video_tools.core.codec_from_name(saved.codec) ?? .X264
+            s.use_bitrate = saved.use_bitrate
+            s.quality = saved.quality
+            s.bitrate = saved.bitrate
+            s.thumb_count = saved.thumb_count
+            s.thumb_columns = saved.thumb_columns
+            s.thumb_max_width = saved.thumb_max_width
+            s.thumb_combine = saved.thumb_combine
+            s.thumb_random = saved.thumb_random
+            s.thumb_keep = saved.thumb_keep
+            s.thumb_info = saved.thumb_info
+            s.thumb_timestamp = saved.thumb_timestamp
+            s.thumb_shadow = saved.thumb_shadow
+            s.thumb_border = saved.thumb_border
+        }
+        .Err(m) => {
+            s.settings_broken = true
+            s.note = m
+            s.note_bad = true
+        }
+    }
+    if !req.file.is_empty() { set_input(mut s, req.file) }
+
+    let asks = std.sync.Channel.unbounded<WorkAsk>()
+    let replies = std.sync.Channel.unbounded<WorkReply>()
+    let stop = std.sync.Atomic.new(false)
+    let pct = std.sync.Atomic.new(0u64)
+    let exit_code = 0u8
+
+    scope {
+        let worker = fork { worker_loop(asks, replies, stop, pct) }
+        exit_code = run_loop(mut s, req.job, asks, replies, stop, pct)
+        stop.store(true, std.sync.Ordering.Relaxed)
+        let _ = asks.try_send(.Quit)
+        let _ = worker.join_ok()
+    }
+    asks.release()
+    replies.release()
+    persist(s)
+    exit_code
+}
+
+priv fn run_loop(
+    mut s: State,
+    job: bool,
+    asks: std.sync.Channel<WorkAsk>,
+    replies: std.sync.Channel<WorkReply>,
+    stop: std.sync.Atomic<bool>,
+    pct: std.sync.Atomic<u64>,
+) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        while move replies.try_recv() is .Ok(rep) {
+            s.busy = false
+            match move rep {
+                .Done { path, message } => {
+                    s.last_out = path
+                    s.note = message
+                    s.note_bad = false
+                }
+                .Failed { message, bad } => {
+                    s.note = message
+                    s.note_bad = bad
+                }
+            }
+            r.invalidate(.Main)
+        }
+        if s.busy {
+            let p = pct.load(std.sync.Ordering.Relaxed)
+            if p != s.percent {
+                s.percent = p
+                r.invalidate(.Main)
+            }
+        }
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                return video_tools.cli.failed(job, video_tools.cli.EXIT_FAILED, "open-failed", "Could not open Video tools window")
+            }
+            if job { video_tools.cli.opened() }
+            opened = true
+        }
+        r.set_idle_wait_ms(if s.busy { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, move msg, asks, stop, pct)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn persist(s: State) needs { std.sys.Fs } {
+    if s.settings_broken || s.settings_file == "" { return }
+    let _ = video_tools.core.save_settings(s.settings_file, video_tools.core.SavedSettings {
+        theme: if s.theme is .Light { "Light" } else { "Dark" }
+        codec: s.codec.id()
+        use_bitrate: s.use_bitrate
+        quality: s.quality
+        bitrate: s.bitrate
+        thumb_count: s.thumb_count
+        thumb_columns: s.thumb_columns
+        thumb_max_width: s.thumb_max_width
+        thumb_combine: s.thumb_combine
+        thumb_random: s.thumb_random
+        thumb_keep: s.thumb_keep
+        thumb_info: s.thumb_info
+        thumb_timestamp: s.thumb_timestamp
+        thumb_shadow: s.thumb_shadow
+        thumb_border: s.thumb_border
+    })
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+            visible: true
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    })
+}
+
+priv fn set_input(mut s: State, path: str) needs { std.sys.Process } {
+    s.input_file = path.clone()
+    s.probe_summary = match ffmpeg.probe(s.ffmpeg_bin, path) {
+        .Some(info) => info.summary()
+        .None => ""
+    }
+    s.note = "Selected video."
+    s.note_bad = false
+}
+
+priv fn handle_msg(
+    mut s: State,
+    move msg: Msg,
+    asks: std.sync.Channel<WorkAsk>,
+    stop: std.sync.Atomic<bool>,
+    pct: std.sync.Atomic<u64>,
+) needs { std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    match move msg {
+        .Theme { mode } => { s.theme = mode }
+        .Tab { thumbnailer } => { s.thumbnailer = thumbnailer }
+        .Cancel => {
+            if s.busy {
+                stop.store(true, std.sync.Ordering.Relaxed)
+                s.note = "Stopping FFmpeg..."
+                s.note_bad = false
+            }
+        }
+        .RevealFolder => {
+            if !s.last_out.is_empty() {
+                if (try ui.desktop.reveal_file(s.last_out)) is .Err(_) {
+                    s.note = "Could not open folder."
+                    s.note_bad = true
+                }
+            }
+        }
+        .PickInput => {
+            if s.busy { return }
+            let exts: Vec<str> = ["mp4", "mkv", "mov", "webm", "avi", "gif", "webp", "apng"]
+            match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a video"), allowed_extensions: move exts })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { set_input(mut s, paths[0u64]) }
+                .Ok(.None) => {}
+                .Err(_) => { s.note = "Could not open file dialog."; s.note_bad = true }
+            }
+        }
+        .SetCodec { codec } => {
+            s.codec = codec
+            let (lo, hi) = codec.quality_range()
+            if s.quality < lo { s.quality = lo }
+            if s.quality > hi { s.quality = hi }
+        }
+        .SetUseBitrate { on } => { s.use_bitrate = on }
+        .StepQuality { delta } => {
+            let (lo, hi) = s.codec.quality_range()
+            let next = s.quality + delta
+            s.quality = if next < lo { lo } else if next > hi { hi } else { next }
+        }
+        .StepBitrate { delta } => {
+            let next = s.bitrate + delta
+            s.bitrate = if next < 250i32 { 250i32 } else if next > 50_000i32 { 50_000i32 } else { next }
+        }
+        .StepThumbCount { delta } => {
+            let next = s.thumb_count.to_i32() + delta
+            s.thumb_count = if next < 1i32 { 1u32 } else if next > 100i32 { 100u32 } else { next.to_u32() }
+        }
+        .StepThumbCols { delta } => {
+            let next = s.thumb_columns.to_i32() + delta
+            s.thumb_columns = if next < 1i32 { 1u32 } else if next > 20i32 { 20u32 } else { next.to_u32() }
+        }
+        .StepThumbWidth { delta } => {
+            let next = s.thumb_max_width.to_i32() + delta
+            s.thumb_max_width = if next < 64i32 { 64u32 } else if next > 2048i32 { 2048u32 } else { next.to_u32() }
+        }
+        .ToggleThumb { flag } => {
+            match flag {
+                0u8 => { s.thumb_combine = !s.thumb_combine }
+                1u8 => { s.thumb_info = !s.thumb_info }
+                2u8 => { s.thumb_timestamp = !s.thumb_timestamp }
+                3u8 => { s.thumb_shadow = !s.thumb_shadow }
+                4u8 => { s.thumb_border = !s.thumb_border }
+                5u8 => { s.thumb_random = !s.thumb_random }
+                _ => { s.thumb_keep = !s.thumb_keep }
+            }
+        }
+        .StartConvert => {
+            if s.busy || s.input_file.is_empty() { return }
+            let ext = s.codec.extension()
+            let folder: Option<str> = match (try std.path.parent(s.input_file)) { .Ok(p) => .Some(p), .Err(_) => .None }
+            let ask = ui.desktop.SaveFileOptions {
+                title: .Some("Save converted video")
+                default_name: .Some("output.${ext}")
+                directory: folder
+                allowed_extensions: [ext.clone()]
+            }
+            match (try ui.desktop.save_file(ask)) {
+                .Ok(.Some(raw_out)) => {
+                    let out = video_tools.core.normalize_save_path(raw_out, s.codec)
+                    let settings = video_tools.core.ConvertSettings {
+                        input: s.input_file.clone()
+                        codec: s.codec
+                        use_bitrate: s.use_bitrate || !s.codec.can_choose_rate_control()
+                        quality: s.quality
+                        bitrate: s.bitrate
+                    }
+                    let args = video_tools.core.build_args(settings, out)
+                    s.busy = true
+                    s.percent = 0u64
+                    stop.store(false, std.sync.Ordering.Relaxed)
+                    pct.store(0u64, std.sync.Ordering.Relaxed)
+                    s.note = "Converting with ${s.codec.display_name()}..."
+                    s.note_bad = false
+                    let _ = asks.try_send(.Convert { ff: s.ffmpeg_bin.clone(), args: move args, out })
+                }
+                .Ok(.None) => {}
+                .Err(_) => { s.note = "Could not open save dialog."; s.note_bad = true }
+            }
+        }
+        .StartThumbnails => {
+            if s.busy || s.input_file.is_empty() { return }
+            let opts = video_tools.core.ThumbOptions {
+                count: s.thumb_count
+                columns: s.thumb_columns
+                max_thumbnail_width: s.thumb_max_width
+                combine: s.thumb_combine
+                random_frame: s.thumb_random
+                keep_screenshots: s.thumb_keep
+                add_video_info: s.thumb_info
+                add_timestamp: s.thumb_timestamp
+                draw_shadow: s.thumb_shadow
+                draw_border: s.thumb_border
+            }
+            s.busy = true
+            s.percent = 0u64
+            stop.store(false, std.sync.Ordering.Relaxed)
+            pct.store(0u64, std.sync.Ordering.Relaxed)
+            s.note = "Extracting thumbnails..."
+            s.note_bad = false
+            let _ = asks.try_send(.Thumbnails { ff: s.ffmpeg_bin.clone(), video: s.input_file.clone(), opts: move opts, seed: std.sys.Clock.now() })
+        }
+    }
+}

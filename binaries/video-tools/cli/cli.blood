@@ -1,0 +1,553 @@
+/// Command line and `--job` interface for `video-tools`.
+namespace video_tools.cli
+
+priv const HELP: str = "video-tools: ShareX Blood Video Converter and Video Thumbnailer\n\nUsage:\n  video-tools                                      Open Video Converter window\n  video-tools --converter | --thumbnailer          Open on chosen tab\n  video-tools FILE                                 Open Video Converter with FILE\n  video-tools convert INPUT --out FILE [options]   Convert video with FFmpeg\n  video-tools thumbnails INPUT --out-dir DIR [opt] Extract thumbnails / contact sheet\n  video-tools info INPUT                           Print video summary via FFmpeg\n  video-tools --job                                Read one JSON request on stdin, write JSON on stdout\n  video-tools --version                            Print 'video-tools 0.1.0 contract 1'\n\nConvert options:\n  --codec NAME     x264, x265, h264_nvenc, hevc_nvenc, h264_amf, hevc_amf, h264_qsv, hevc_qsv, vp8, vp9, av1, xvid, gif, webp, apng\n  --quality N      Constant quality / CRF (default 23)\n  --bitrate KBPS   Target bitrate in kb/s (switches rate control to bitrate)\n\nThumbnails options:\n  --count N, --columns N, --max-width N, --padding N, --spacing N, --ext png|jpg|webp, --suffix TEXT\n  --random, --keep, --no-combine, --no-shadow, --no-border, --no-info, --no-timestamp\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub thumbnailer: bool = false
+    pub file: str = ""
+    pub job: bool = false
+}
+
+pub struct ConvertRequest {
+    pub settings: video_tools.core.ConvertSettings = video_tools.core.ConvertSettings {}
+    pub out: str = ""
+}
+
+pub struct ThumbRequest {
+    pub file: str = ""
+    pub opts: video_tools.core.ThumbOptions = video_tools.core.ThumbOptions {}
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { request: WindowRequest }
+    Convert { request: ConvertRequest, job: bool }
+    Thumbnails { request: ThumbRequest, job: bool }
+    Info { file: str, job: bool }
+    BuildArgs { request: ConvertRequest }
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("video-tools ${video_tools.VERSION} contract ${video_tools.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    match args[0u64] {
+        "convert" => parse_convert(args)
+        "thumbnails" => parse_thumbnails(args)
+        "info" => {
+            if args.len() != 2u64 || args[1u64].starts_with("-") { return .Err("info requires one video FILE") }
+            .Ok(.Info { file: args[1u64].clone(), job: false })
+        }
+        _ => parse_window(args)
+    }
+}
+
+priv fn parse_window(args: [str]) -> Result<Next, str> {
+    let r = WindowRequest {}
+    for a in args {
+        if a == "--converter" {
+            r.thumbnailer = false
+        } else if a == "--thumbnailer" {
+            r.thumbnailer = true
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a' (try --help)")
+        } else if r.file == "" {
+            r.file = a.clone()
+        } else {
+            return .Err("expected at most one video file")
+        }
+    }
+    .Ok(.Window { request: move r })
+}
+
+priv fn parse_convert(args: [str]) -> Result<Next, str> {
+    let r = ConvertRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("--out requires a file path") }
+            r.out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--codec" {
+            if i + 1u64 >= args.len() { return .Err("--codec requires a codec name") }
+            let .Some(c) = video_tools.core.codec_from_name(args[i + 1u64]) else { return .Err("unknown codec '${args[i + 1u64]}'") }
+            r.settings.codec = c
+            i += 2u64
+        } else if a == "--quality" {
+            if i + 1u64 >= args.len() { return .Err("--quality requires an integer") }
+            let q = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => return .Err("invalid --quality") }
+            if q < -100i64 || q > 1000i64 { return .Err("--quality out of range") }
+            r.settings.quality = q.to_i32()
+            r.settings.use_bitrate = false
+            i += 2u64
+        } else if a == "--bitrate" {
+            if i + 1u64 >= args.len() { return .Err("--bitrate requires kb/s") }
+            let b = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => return .Err("invalid --bitrate") }
+            if b < 0i64 || b > 500_000i64 { return .Err("--bitrate must be between 0 and 500000") }
+            r.settings.bitrate = b.to_i32()
+            r.settings.use_bitrate = true
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.settings.input == "" {
+            r.settings.input = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.settings.input == "" { return .Err("convert requires INPUT file") }
+    if r.out == "" { return .Err("convert requires --out FILE") }
+    .Ok(.Convert { request: move r, job: false })
+}
+
+priv fn parse_u32_arg(s: str, name: str, lo: u32, hi: u32) -> Result<u32, str> {
+    let v = try { std.num.parse_u64(s)? } catch { _ => return .Err("invalid integer for $name") }
+    if v < lo.to_u64() || v > hi.to_u64() { return .Err("$name must be between $lo and $hi") }
+    .Ok(v.to_u32())
+}
+
+priv fn parse_thumbnails(args: [str]) -> Result<Next, str> {
+    let r = ThumbRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--random" { r.opts.random_frame = true; i += 1u64 }
+        else if a == "--keep" { r.opts.keep_screenshots = true; i += 1u64 }
+        else if a == "--no-combine" { r.opts.combine = false; i += 1u64 }
+        else if a == "--combine" { r.opts.combine = true; i += 1u64 }
+        else if a == "--no-shadow" { r.opts.draw_shadow = false; i += 1u64 }
+        else if a == "--no-border" { r.opts.draw_border = false; i += 1u64 }
+        else if a == "--no-info" { r.opts.add_video_info = false; i += 1u64 }
+        else if a == "--no-timestamp" { r.opts.add_timestamp = false; i += 1u64 }
+        else if a == "--out-dir" {
+            if i + 1u64 >= args.len() { return .Err("--out-dir requires a folder") }
+            r.opts.out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--count" {
+            if i + 1u64 >= args.len() { return .Err("--count requires a number") }
+            r.opts.count = match parse_u32_arg(args[i + 1u64], "--count", 1u32, 100u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--columns" {
+            if i + 1u64 >= args.len() { return .Err("--columns requires a number") }
+            r.opts.columns = match parse_u32_arg(args[i + 1u64], "--columns", 1u32, 20u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--max-width" {
+            if i + 1u64 >= args.len() { return .Err("--max-width requires a number") }
+            r.opts.max_thumbnail_width = match parse_u32_arg(args[i + 1u64], "--max-width", 0u32, 4096u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--padding" {
+            if i + 1u64 >= args.len() { return .Err("--padding requires a number") }
+            r.opts.padding = match parse_u32_arg(args[i + 1u64], "--padding", 0u32, 200u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--spacing" {
+            if i + 1u64 >= args.len() { return .Err("--spacing requires a number") }
+            r.opts.spacing = match parse_u32_arg(args[i + 1u64], "--spacing", 0u32, 200u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--ext" {
+            if i + 1u64 >= args.len() { return .Err("--ext requires png, jpg, or webp") }
+            r.opts.extension = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--suffix" {
+            if i + 1u64 >= args.len() { return .Err("--suffix requires text") }
+            r.opts.suffix = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.file == "" {
+            r.file = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.file == "" { return .Err("thumbnails requires INPUT file") }
+    if video_tools.core.validate_thumb_options(r.opts) is .Err(e) { return .Err(e) }
+    .Ok(.Thumbnails { request: move r, job: false })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Input")
+    input: Option<str> = .None
+    @std.Json(rename: "File")
+    file: Option<str> = .None
+    @std.Json(rename: "Output")
+    output: Option<str> = .None
+    @std.Json(rename: "OutputDir")
+    out_dir: Option<str> = .None
+    @std.Json(rename: "Codec")
+    codec: Option<str> = .None
+    @std.Json(rename: "UseBitrate")
+    use_bitrate: bool = false
+    @std.Json(rename: "Quality")
+    quality: Option<i32> = .None
+    @std.Json(rename: "Bitrate")
+    bitrate: Option<i32> = .None
+    @std.Json(rename: "Count")
+    count: Option<u32> = .None
+    @std.Json(rename: "Columns")
+    columns: Option<u32> = .None
+    @std.Json(rename: "MaxWidth")
+    max_width: Option<u32> = .None
+    @std.Json(rename: "Padding")
+    padding: Option<u32> = .None
+    @std.Json(rename: "Spacing")
+    spacing: Option<u32> = .None
+    @std.Json(rename: "Extension")
+    extension: Option<str> = .None
+    @std.Json(rename: "Suffix")
+    suffix: Option<str> = .None
+    @std.Json(rename: "Random")
+    random: bool = false
+    @std.Json(rename: "Keep")
+    keep: bool = false
+    @std.Json(rename: "Combine")
+    combine: Option<bool> = .None
+    @std.Json(rename: "Shadow")
+    shadow: Option<bool> = .None
+    @std.Json(rename: "Border")
+    border: Option<bool> = .None
+    @std.Json(rename: "AddInfo")
+    add_info: Option<bool> = .None
+    @std.Json(rename: "AddTimestamp")
+    add_timestamp: Option<bool> = .None
+    @std.Json(rename: "Tool")
+    tool: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct JobErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct JobErrorReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = false
+    @std.Json(rename: "Error")
+    error: JobErrorBody
+}
+
+@derive(std.Json)
+priv struct BuildArgsReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "BuildArgs"
+    @std.Json(rename: "Args")
+    args: Vec<str>
+}
+
+@derive(std.Json)
+priv struct InfoReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Info"
+    @std.Json(rename: "DurationMs")
+    duration_ms: u64
+    @std.Json(rename: "Bitrate")
+    bitrate: i64
+    @std.Json(rename: "VideoCodec")
+    video_codec: str
+    @std.Json(rename: "Width")
+    width: u32
+    @std.Json(rename: "Height")
+    height: u32
+    @std.Json(rename: "Fps")
+    fps: f64
+    @std.Json(rename: "AudioCodec")
+    audio_codec: str
+    @std.Json(rename: "Summary")
+    summary: str
+}
+
+@derive(std.Json)
+priv struct ConvertReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Convert"
+    @std.Json(rename: "Output")
+    output: str
+    @std.Json(rename: "FileSize")
+    file_size: u64
+    @std.Json(rename: "Width")
+    width: u32
+    @std.Json(rename: "Height")
+    height: u32
+}
+
+@derive(std.Json)
+priv struct ThumbsReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Thumbnails"
+    @std.Json(rename: "Files")
+    files: Vec<str>
+}
+
+@derive(std.Json)
+priv struct OpenReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = video_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Open"
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let req = try { std.json.decode<JobRequest>(text)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "Invalid JSON job request"))
+    }
+    if req.contract != video_tools.CONTRACT {
+        return .Err(("unsupported-contract", "Unsupported contract version ${req.contract}; expected ${video_tools.CONTRACT}"))
+    }
+    match req.action {
+        "BuildArgs" => {
+            let .Some(inp) = req.input else { return .Err(("bad-request", "BuildArgs requires Input")) }
+            let .Some(out) = req.output else { return .Err(("bad-request", "BuildArgs requires Output")) }
+            let codec = match req.codec {
+                .Some(c) => match video_tools.core.codec_from_name(c) { .Some(v) => v, .None => return .Err(("bad-request", "Unknown codec '$c'")) }
+                .None => video_tools.core.Codec.X264
+            }
+            let br = req.bitrate ?? 3000i32
+            if br < 0i32 || br > 500_000i32 { return .Err(("bad-request", "Bitrate must be between 0 and 500000")) }
+            .Ok(.BuildArgs {
+                request: ConvertRequest {
+                    settings: video_tools.core.ConvertSettings {
+                        input: inp.clone()
+                        codec
+                        use_bitrate: req.use_bitrate
+                        quality: req.quality ?? 23i32
+                        bitrate: br
+                    }
+                    out: out.clone()
+                }
+            })
+        }
+        "Info" => {
+            let .Some(f) = req.file else { return .Err(("bad-request", "Info requires File")) }
+            if !video_tools.core.is_absolute_path(f) { return .Err(("bad-request", "File must be an absolute path")) }
+            .Ok(.Info { file: f.clone(), job: true })
+        }
+        "Convert" => {
+            let .Some(inp) = req.input else { return .Err(("bad-request", "Convert requires Input")) }
+            let .Some(out) = req.output else { return .Err(("bad-request", "Convert requires Output")) }
+            if !video_tools.core.is_absolute_path(inp) || !video_tools.core.is_absolute_path(out) { return .Err(("bad-request", "Paths must be absolute")) }
+            let codec = match req.codec {
+                .Some(c) => match video_tools.core.codec_from_name(c) { .Some(v) => v, .None => return .Err(("bad-request", "Unknown codec '$c'")) }
+                .None => video_tools.core.Codec.X264
+            }
+            let br = req.bitrate ?? 3000i32
+            if br < 0i32 || br > 500_000i32 { return .Err(("bad-request", "Bitrate must be between 0 and 500000")) }
+            .Ok(.Convert {
+                request: ConvertRequest {
+                    settings: video_tools.core.ConvertSettings {
+                        input: inp.clone()
+                        codec
+                        use_bitrate: req.use_bitrate
+                        quality: req.quality ?? 23i32
+                        bitrate: br
+                    }
+                    out: out.clone()
+                }
+                job: true
+            })
+        }
+        "Thumbnails" => {
+            let .Some(f) = req.file else { return .Err(("bad-request", "Thumbnails requires File")) }
+            if !video_tools.core.is_absolute_path(f) { return .Err(("bad-request", "File must be an absolute path")) }
+            let out_dir = (req.out_dir ?? "").clone()
+            if !out_dir.is_empty() && !video_tools.core.is_absolute_path(out_dir) { return .Err(("bad-request", "OutputDir must be an absolute path")) }
+            let opts = video_tools.core.ThumbOptions {
+                out_dir
+                extension: (req.extension ?? "png").clone()
+                count: req.count ?? 9u32
+                suffix: (req.suffix ?? "_Thumbnail").clone()
+                random_frame: req.random
+                keep_screenshots: req.keep
+                max_thumbnail_width: req.max_width ?? 512u32
+                combine: req.combine ?? true
+                padding: req.padding ?? 10u32
+                spacing: req.spacing ?? 10u32
+                columns: req.columns ?? 3u32
+                add_video_info: req.add_info ?? true
+                add_timestamp: req.add_timestamp ?? true
+                draw_shadow: req.shadow ?? true
+                draw_border: req.border ?? true
+            }
+            if video_tools.core.validate_thumb_options(opts) is .Err(e) { return .Err(("bad-request", e)) }
+            .Ok(.Thumbnails { request: ThumbRequest { file: f.clone(), opts: move opts }, job: true })
+        }
+        "Open" => {
+            let thumb = match req.tool {
+                .Some("Thumbnailer") => true
+                _ => false
+            }
+            .Ok(.Window { request: WindowRequest { thumbnailer: thumb, file: (req.file ?? "").clone(), job: true } })
+        }
+        _ => .Err(("bad-request", "Unknown action '${req.action}'"))
+    }
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "Could not read stdin: ${kind}") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST { return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request exceeds 64 KiB limit") } }
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request is not valid UTF-8") }
+    }
+    match move parse_job_json(text) {
+        .Ok(next) => next
+        .Err((code, msg)) => .Exit { code: failed(true, EXIT_USAGE, code, msg) }
+    }
+}
+
+pub fn cmd_build_args(req: ConvertRequest) -> u8 needs { std.sys.Stdio } {
+    let args = video_tools.core.build_args(req.settings, req.out)
+    write_out("${std.json.encode<BuildArgsReply>(BuildArgsReply { args: move args })}\n")
+}
+
+pub fn cmd_info(file: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let .Some(info) = ffmpeg.probe(ff, file) else {
+        return failed(job, EXIT_FAILED, "ffmpeg-failed", "Could not read video info from '${file}'")
+    }
+    let summary = info.summary()
+    if job {
+        let reply = InfoReply {
+            duration_ms: info.duration_ms
+            bitrate: info.bitrate
+            video_codec: info.video_codec.clone()
+            width: info.width
+            height: info.height
+            fps: info.fps
+            audio_codec: info.audio_codec.clone()
+            summary
+        }
+        write_out("${std.json.encode<InfoReply>(reply)}\n")
+    } else {
+        write_out("${summary}\n")
+    }
+}
+
+pub fn cmd_convert(req: ConvertRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let args = video_tools.core.build_args(req.settings, req.out)
+    let stop = std.sync.Atomic.new(false)
+    let pct = std.sync.Atomic.new(0u64)
+    match move ffmpeg.run_with_progress(ff, args.view_of(), stop, pct) {
+        .Succeeded { .. } => {
+            let size = match (try std.sys.Fs.stat(req.out)) { .Ok(st) => st.len, .Err(_) => 0u64 }
+            let out_info = ffmpeg.probe_output(ff, req.out, size)
+            let w = match out_info { .Some(o) => o.width, .None => 0u32 }
+            let h = match out_info { .Some(o) => o.height, .None => 0u32 }
+            if job {
+                write_out("${std.json.encode<ConvertReply>(ConvertReply { output: req.out.clone(), file_size: size, width: w, height: h })}\n")
+            } else {
+                write_out("${req.out}\n")
+            }
+        }
+        .Stopped => failed(job, EXIT_FAILED, "cancelled", "Conversion cancelled")
+        .Failed { message } => {
+            let code = if message.contains("NotFound") { "ffmpeg-missing" } else { "ffmpeg-failed" }
+            failed(job, EXIT_FAILED, code, message)
+        }
+    }
+}
+
+pub fn cmd_thumbnails(req: ThumbRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let stop = std.sync.Atomic.new(false)
+    let pct = std.sync.Atomic.new(0u64)
+    let seed = std.sys.Clock.now()
+    match move video_tools.core.take_thumbnails(ff, req.file, req.opts, seed, stop, pct) {
+        .Ok(frames) => {
+            let paths: Vec<str> = Vec.with_capacity(frames.len())
+            for f in frames { paths.push(f.path.clone()) }
+            if job {
+                write_out("${std.json.encode<ThumbsReply>(ThumbsReply { files: move paths })}\n")
+            } else {
+                write_out("${std.text.join(paths, "\n")}\n")
+            }
+        }
+        .Err(m) => failed(job, EXIT_FAILED, "ffmpeg-failed", m)
+    }
+}
+
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenReply>(OpenReply {})}\n")
+}
+
+pub fn failed(job: bool, exit_code: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let reply = JobErrorReply { error: JobErrorBody { code: code.clone(), message: message.clone() } }
+        let _ = write_out("${std.json.encode<JobErrorReply>(reply)}\n")
+    } else {
+        std.sys.Stdio.eprintln("video-tools: $message")
+    }
+    exit_code
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("video-tools: $why")
+    EXIT_USAGE
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())) {
+        .Ok(_) => 0u8
+        .Err(_) => EXIT_FAILED
+    }
+}

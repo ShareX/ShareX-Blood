@@ -1,0 +1,67 @@
+# Video tools contract 1
+
+`video-tools` holds ShareX's two batch FFmpeg video utilities in one standalone Blood Sheet window with two tabs: **Video Converter** (all 15 Canary encoders, CRF/quality or target bitrate, exact FFmpeg arguments, live progress and cancel) and **Video Thumbnailer** (even or random frame sampling, individual frames or combined contact sheet with WhiteSmoke background, optional 3 px drop shadow, 1 px black border, video info header and per-frame timestamps). It runs without ShareX and exposes CLI and `--job` JSON modes.
+
+Reference: ShareX Canary (`crates/sharex-tools/src/video_converter.rs`, `video_thumbnailer.rs`, `crates/sharex-nsh-app/src/tool_video_gif.rs`).
+
+## Started with
+
+| Started with | What it does |
+|---|---|
+| No arguments, or `--converter` | Opens the window on Video Converter |
+| `--thumbnailer` | Opens the window on Video Thumbnailer |
+| `FILE` | Opens the window with `FILE` preloaded in Video Converter |
+| `convert INPUT --out FILE [options]` | Converts `INPUT` with FFmpeg, no window |
+| `thumbnails INPUT --out-dir DIR [options]` | Extracts frames and optionally builds a contact sheet, no window |
+| `info INPUT` | Prints ShareX's video info summary for `INPUT` |
+| `--job` | Reads one JSON request on stdin (max 64 KiB) and writes one JSON response on stdout |
+| `--version`, `-V` | Prints `video-tools 0.1.0 contract 1` |
+| `--help`, `-h` | Prints usage |
+
+`convert` options:
+- `--codec NAME`: `x264` (default), `x265`, `h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`, `vp8`, `vp9`, `av1`, `xvid`, `gif`, `webp`, `apng`
+- `--quality N`: constant quality/CRF clamped to the codec's range (`x264`/`x265`: 0..51, `vp8`: 4..63, `vp9`/`av1`: 0..63, `xvid`: 1..31; default 23)
+- `--bitrate KBPS`: switches rate control to target bitrate (kb/s, default 3000)
+
+`thumbnails` options:
+- `--count N` (default 9, 1..100), `--columns N` (default 3, 1..20), `--max-width N` (default 512, 0..4096, 0 = original)
+- `--padding N` (default 10, 0..200), `--spacing N` (default 10, 0..200), `--ext png|jpg|jpeg|webp` (default `png`), `--suffix TEXT` (default `_Thumbnail`; path separators and `..` refused)
+- `--random`, `--keep`, `--no-combine`, `--no-shadow`, `--no-border`, `--no-info`, `--no-timestamp`
+
+Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job request.
+
+## Feature parity
+
+| Feature | Reference | Status in `video-tools` 0.1.0 |
+|---|---|---|
+| All 15 Video Converter codecs & exact FFmpeg args | Canary | Done |
+| `-protocol_whitelist file,pipe` & leading-`-` path guard on every local input/output | Canary | Done |
+| Constant quality vs bitrate, per-codec quality limits, HEVC `hvc1` tag | Canary | Done |
+| Animation-only input skips audio encoder | Canary | Done |
+| Output extension rule (`output_file_path`) | Canary | Done |
+| Progress bar, Cancel (`q` then kill; cancels thumbnail loops too), output size/bitrate/resolution report | Canary | Done |
+| Even and random frame slice calculation (`frame_times`) | Canary | Done |
+| Contact sheet (`WhiteSmoke`, columns, padding, spacing, shadow, border, info, timestamps) | Canary | Done |
+| Keep individual screenshots or delete after combining | Canary | Done |
+| Open/Save dialogs & Show output folder | Canary | Done |
+| CLI (`convert`, `thumbnails`, `info`) and `--job` JSON | New | Done |
+
+Note on issue #1 wording: Canary's Video Converter and Video Thumbnailer operate on one selected video file at a time (multi-file queue batching is not in Canary).
+
+## Window
+
+960 x 640 points, minimum 740 x 540. Persists theme, codec, rate control, quality, bitrate and thumbnailer options in `$XDG_DATA_HOME/sharex-blood/video-tools/state.json`. Damaged settings are reported and left untouched.
+
+## Job
+
+Every request has `Contract: 1` and an `Action`. Unknown fields are refused. File paths must be absolute (POSIX `/...`, Windows `X:\...` or `X:/...`, or UNC `\\...`).
+
+| Action | Fields |
+|---|---|
+| `BuildArgs` | `Input`, `Output`, `Codec`, `UseBitrate`, `Quality`, `Bitrate` |
+| `Info` | `File` |
+| `Convert` | `Input`, `Output`, `Codec`, `UseBitrate`, `Quality`, `Bitrate` |
+| `Thumbnails` | `File`, `OutputDir`, `Count`, `Columns`, `MaxWidth`, `Padding`, `Spacing`, `Extension`, `Suffix`, `Random`, `Keep`, `Combine`, `Shadow`, `Border`, `AddInfo`, `AddTimestamp` |
+| `Open` | `Tool` (`"Converter"` or `"Thumbnailer"`), `File` (optional) |
+
+Error codes: `bad-request`, `unsupported-contract`, `ffmpeg-missing`, `ffmpeg-failed`, `cancelled`, `io-error`, `open-failed`.
