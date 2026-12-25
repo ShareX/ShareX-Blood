@@ -1,0 +1,1338 @@
+/// Standalone Blood Sheet Image Viewer window (`1280x800` default, usable down to `740x540`).
+/// Features: background decode + neighbor preload, bounded 192 MiB LRU cache, zero-upload GPU
+/// UV-cropped pan and zoom, in-memory rotate/flip, clipboard/file actions, sibling tool hooks,
+/// disabled placeholders with reasons for unbuilt tools, fullscreen, and Print & Print Preview.
+namespace image_viewer.window
+
+pub const DEFAULT_W: f32 = 1280.0
+pub const DEFAULT_H: f32 = 800.0
+pub const MIN_W: f32 = 740.0
+pub const MIN_H: f32 = 540.0
+
+priv const TITLE_H: f32 = 44.0
+priv const TOOLBAR_H: f32 = 40.0
+priv const TOOLBAR_ROW_H: f32 = 34.0
+pub const TOOLBAR_TWO_ROW_BP: f32 = 1120.0
+priv const TOOLS_STRIP_H: f32 = 34.0
+priv const FOOTER_H: f32 = 40.0
+
+pub fn toolbar_height(vw: f32) -> f32 {
+    if vw < TOOLBAR_TWO_ROW_BP { TOOLBAR_ROW_H * 2.0 } else { TOOLBAR_H }
+}
+
+priv const IDLE_WAIT_MS: u64 = 60_000u64
+
+@derive(Copy, Eq)
+pub enum ViewerMsg {
+    Theme { mode: blood_sheet.ThemeMode },
+    OpenFile,
+    PasteClipboard,
+    Prev,
+    Next,
+    First,
+    Last,
+    ZoomIn,
+    ZoomOut,
+    Zoom100,
+    ZoomFit,
+    RotateLeft,
+    RotateRight,
+    FlipH,
+    FlipV,
+    CycleBackdrop,
+    ToggleFullscreen,
+    CopyImage,
+    CopyPath,
+    OpenFolder,
+    SaveAs,
+    OpenPrint,
+    LaunchPin,
+    LaunchEdit,
+    LaunchMetadata,
+    LaunchQr,
+    Print { msg: PrintMsg },
+}
+
+priv struct CachedEntry {
+    index: u64,
+    path: str,
+    loaded: image_viewer.core.LoadedImage,
+}
+
+priv struct ViewerState {
+    playlist: image_viewer.core.Playlist = image_viewer.core.Playlist {},
+    settings: image_viewer.core.ViewerSettings = image_viewer.core.ViewerSettings {},
+    state_broken: Option<str> = .None,
+    current: Option<image_viewer.core.LoadedImage> = .None,
+    transformed: Option<image.Image> = .None,
+    transform: image_viewer.core.ViewTransform = image_viewer.core.ViewTransform {},
+    zoom: image_viewer.core.ZoomState = image_viewer.core.ZoomState.fit(),
+    cache: Vec<CachedEntry> = Vec.new(),
+    tex: ui.ImageId = ui.ImageId.none(),
+    tex_w: u32 = 0u32,
+    tex_h: u32 = 0u32,
+    tex_dirty: bool = false,
+    checker_tex: ui.ImageId = ui.ImageId.none(),
+    checker_w: u32 = 0u32,
+    checker_h: u32 = 0u32,
+    load_gen: u64 = 0u64,
+    loading_name: str = "",
+    error_msg: str = "",
+    toast: str = "",
+    toast_until_ns: u64 = 0u64,
+    fullscreen: bool = false,
+    vw: f32 = DEFAULT_W,
+    vh: f32 = DEFAULT_H,
+    dragging: bool = false,
+    drag_x: f32 = 0.0,
+    drag_y: f32 = 0.0,
+    last_click_ns: u64 = 0u64,
+    last_click_x: f32 = 0.0,
+    last_click_y: f32 = 0.0,
+    ptr_x: f32 = 640.0,
+    ptr_y: f32 = 400.0,
+    redraw: bool = true,
+    close_requested: bool = false,
+    print_panel: PrintPanelState = PrintPanelState {},
+    has_pin: bool = false,
+    has_edit: bool = false,
+    has_metadata: bool = false,
+    has_qr: bool = false,
+}
+
+priv fn viewport_rect(st: ViewerState) -> (f32, f32, f32, f32) {
+    let top = if st.fullscreen { 0.0 } else { TITLE_H + 1.0 + toolbar_height(st.vw) + 1.0 }
+    let bot = if st.fullscreen { FOOTER_H + 1.0 } else { TOOLS_STRIP_H + 1.0 + FOOTER_H + 1.0 }
+    let h = std.num.max<f32>(40.0, st.vh - top - bot)
+    (0.0, top, st.vw, h)
+}
+
+priv fn has_display_image(st: view ViewerState) -> bool {
+    st.transformed is .Some(_) || st.current is .Some(_)
+}
+
+priv fn build_checker_rgba(w: u32, h: u32) -> Vec<u8> {
+    let cell = 8u32
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        let cy = y / cell
+        for x in 0..w {
+            let light = (cy + x / cell) % 2u32 == 0u32
+            let c: u8 = if light { 66u8 } else { 44u8 }
+            out.push(c)
+            out.push(c)
+            out.push(c)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+pub fn sibling_filename(name: str, is_windows: bool) -> str {
+    if is_windows { "$name.exe" } else { name.clone() }
+}
+
+priv fn sibling_exists(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Process.self_path()) is .Ok(self_p) {
+        if (try std.path.parent(self_p)) is .Ok(dir) && !dir.is_empty() {
+            return std.sys.Fs.exists(std.path.join(dir, sibling_filename(name, std.os.windows()))) ?? false
+        }
+    }
+    false
+}
+
+priv fn launch_sibling(name: str, arg: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let self_p = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return .Err("cannot locate sibling binary '$name'"),
+    }
+    let dir = try { std.path.parent(self_p)? } catch {
+        _ => return .Err("cannot resolve application folder"),
+    }
+    let exe = std.path.join(dir, sibling_filename(name, std.os.windows()))
+    if !(std.sys.Fs.exists(exe) ?? false) {
+        return .Err("'$name' is not installed beside image-viewer")
+    }
+    let cmd = std.sys.command(exe)
+    if name == "pin-to-screen" {
+        cmd.args.push("--file")
+        cmd.args.push(arg.clone())
+    } else if name == "qr-code" {
+        cmd.args.push("scan")
+        cmd.args.push(arg.clone())
+    } else {
+        cmd.args.push(arg.clone())
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, detached: true, reset_sigpipe: true })?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to launch '$name': $kind"),
+    }
+    if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+        std.sys.IoChild.abort(move kept)
+        return .Err("failed to detach '$name'")
+    }
+    .Ok(())
+}
+
+priv fn set_toast(mut st: ViewerState, msg: str, now_ns: u64) {
+    st.toast = msg.clone()
+    st.toast_until_ns = now_ns + 2_000_000_000u64
+    st.redraw = true
+}
+
+priv fn cache_get(st: ViewerState, index: u64, path: str) -> Option<image_viewer.core.LoadedImage> {
+    for e in st.cache {
+        if e.index == index && e.path == path {
+            return .Some(e.loaded.clone_loaded())
+        }
+    }
+    .None
+}
+
+priv fn cache_has(st: ViewerState, index: u64, path: str) -> bool {
+    for e in st.cache {
+        if e.index == index && e.path == path { return true }
+    }
+    false
+}
+
+priv fn cache_put(mut st: ViewerState, index: u64, path: str, move loaded: image_viewer.core.LoadedImage) {
+    for i in 0..st.cache.len() {
+        if st.cache[i].index == index && st.cache[i].path == path {
+            return
+        }
+    }
+    st.cache.push(CachedEntry { index, path: path.clone(), loaded: move loaded })
+    let slots: Vec<image_viewer.core.CacheSlot> = []
+    for e in st.cache {
+        slots.push(image_viewer.core.CacheSlot {
+            index: e.index,
+            path: e.path.clone(),
+            bytes: e.loaded.pixel_bytes(),
+        })
+    }
+    let drop_indices = image_viewer.core.pick_evictions(slots.view_of(), st.playlist.index, image_viewer.core.MAX_CACHE_BYTES)
+    if drop_indices.is_empty() { return }
+    let keep: Vec<CachedEntry> = []
+    for i in 0..st.cache.len() {
+        if drop_indices.contains(i) { continue }
+        let e = std.mem.replace<CachedEntry>(mut st.cache[i], CachedEntry { index: 0u64, path: "", loaded: image_viewer.core.LoadedImage { image: image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } } })
+        keep.push(move e)
+    }
+    st.cache = move keep
+}
+
+priv fn show_loaded(mut st: ViewerState, move loaded: image_viewer.core.LoadedImage) {
+    st.current = .Some(move loaded)
+    st.transformed = .None
+    st.transform = image_viewer.core.ViewTransform.identity()
+    st.zoom = image_viewer.core.ZoomState.fit()
+    st.loading_name = ""
+    st.error_msg = ""
+    st.tex_dirty = true
+    st.print_panel.preview_dirty = true
+    st.redraw = true
+}
+
+priv fn queue_prefetch(st: ViewerState, req_tx: std.sync.Sink<LoadRequest>) {
+    if !st.playlist.can_navigate() { return }
+    let offsets: [i64; 3] = [1i64, -1i64, 2i64]
+    for off in offsets {
+        if st.playlist.target(off) is .Some(idx) {
+            if st.playlist.images.get_cloned(idx) is .Some(path) {
+                if !cache_has(st, idx, path) {
+                    let _ = req_tx.try_send(LoadRequest { gen: st.load_gen, index: idx, path, quit: false })
+                }
+            }
+        }
+    }
+}
+
+priv fn request_index(mut st: ViewerState, idx: u64, req_tx: std.sync.Sink<LoadRequest>) {
+    if idx >= st.playlist.len() { return }
+    st.playlist.index = idx
+    st.load_gen += 1u64
+    let path = st.playlist.current() ?? ""
+    if path.is_empty() { return }
+    if cache_get(st, idx, path) is .Some(cached) {
+        show_loaded(mut st, move cached)
+        queue_prefetch(st, req_tx)
+        return
+    }
+    st.loading_name = image_viewer.core.file_name(path)
+    st.error_msg = ""
+    st.redraw = true
+    let _ = req_tx.try_send(LoadRequest { gen: st.load_gen, index: idx, path, quit: false })
+    queue_prefetch(st, req_tx)
+}
+
+priv fn open_path(mut st: ViewerState, path: str, req_tx: std.sync.Sink<LoadRequest>) needs { std.sys.Fs } {
+    st.cache.clear()
+    st.playlist = image_viewer.core.playlist_from_file(path)
+    request_index(mut st, st.playlist.index, req_tx)
+}
+
+priv fn sync_gpu_textures(mut st: ViewerState, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let (_, _, vpw, vph) = viewport_rect(st)
+    let want_cw = std.num.max<u32>(32u32, (vpw * 0.5).to_i64().to_u64().to_u32())
+    let want_ch = std.num.max<u32>(32u32, (vph * 0.5).to_i64().to_u64().to_u32())
+    if st.checker_tex.is_none() || st.checker_w != want_cw || st.checker_h != want_ch {
+        let chk = build_checker_rgba(want_cw, want_ch)
+        let old_c = st.checker_tex.raw.to_u64()
+        let raw_c = ui.WindowHost.image(handle, old_c, chk.view_of(), want_cw.to_u64(), want_ch.to_u64())
+        st.checker_tex = ui.ImageId { raw: raw_c.to_u32() }
+        st.checker_w = want_cw
+        st.checker_h = want_ch
+        st.redraw = true
+    }
+    if st.tex_dirty {
+        if st.transformed is .Some(img) {
+            let (tw, th, px) = image_viewer.core.gpu_ready_pixels(img)
+            let old = st.tex.raw.to_u64()
+            let raw = ui.WindowHost.image(handle, old, px.view_of(), tw.to_u64(), th.to_u64())
+            st.tex = ui.ImageId { raw: raw.to_u32() }
+            st.tex_w = tw
+            st.tex_h = th
+        } else if st.current is .Some(loaded) {
+            let (tw, th, px) = image_viewer.core.gpu_ready_pixels(loaded.image)
+            let old = st.tex.raw.to_u64()
+            let raw = ui.WindowHost.image(handle, old, px.view_of(), tw.to_u64(), th.to_u64())
+            st.tex = ui.ImageId { raw: raw.to_u32() }
+            st.tex_w = tw
+            st.tex_h = th
+        } else {
+            st.tex = ui.ImageId.none()
+            st.tex_w = 0u32
+            st.tex_h = 0u32
+        }
+        st.tex_dirty = false
+        st.zoom = image_viewer.core.clamp_pan(st.zoom, st.tex_w, st.tex_h, vpw, vph)
+        st.redraw = true
+    }
+    if st.print_panel.open {
+        if st.transformed is .Some(img) {
+            sync_print_preview(mut st.print_panel, img, handle)
+        } else if st.current is .Some(loaded) {
+            sync_print_preview(mut st.print_panel, loaded.image, handle)
+        }
+    }
+}
+
+/// Patches the main image's `ImageInst` inside `win.core.fb.images` right before `win.present`
+/// so panning and zooming a 4K texture is a zero-upload GPU UV-crop update.
+priv fn patch_canvas_uv(st: ViewerState, mut win: ui.Window) {
+    if st.tex.is_none() || st.tex_w == 0u32 || st.tex_h == 0u32 { return }
+    let (vx, vy, vw, vh) = viewport_rect(st)
+    let .Some(q) = image_viewer.core.image_quad_uv(st.zoom, st.tex_w, st.tex_h, vx, vy, vw, vh) else { return }
+    let target_raw = st.tex.raw
+    for i in 0..win.core.fb.images.len() {
+        let im = win.core.fb.images[i]
+        if im.image == target_raw {
+            win.core.fb.images[i] = ui.engine.ImageInst {
+                rect: std.simd.f32x4.from_array([q.x, q.y, q.w, q.h]),
+                clip: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                uv: std.simd.f32x4.from_array([q.u0, q.v0, q.u1, q.v1]),
+                tint: im.tint,
+                image: im.image,
+                flags: im.flags,
+            }
+        }
+    }
+    // Checkerboard is generated at exact viewport aspect, so clamp UV cleanly to [0, 1].
+    if st.settings.backdrop is .Checker && !st.checker_tex.is_none() {
+        let chk_raw = st.checker_tex.raw
+        for i in 0..win.core.fb.images.len() {
+            let im = win.core.fb.images[i]
+            if im.image == chk_raw {
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                    clip: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_viewer(st: ViewerState, now_ns: u64, mut v: ui.View<ViewerMsg>) {
+    let pal = blood_sheet.palette(st.settings.theme)
+    let ground_st = v.style(ui.Style { bg: .Some(pal.ground), corners: .Sharp })
+    let mark_st = v.style(ui.Style { bg: .Some(pal.red), corners: .Sharp })
+    let title_st = v.style(ui.Style { font: blood_sheet.ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let sub_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let body_st = v.style(ui.Style { font: blood_sheet.ui_font(12.5, ui.FACE_REGULAR), color: .Some(pal.text) })
+    let sand_st = v.style(ui.Style { font: blood_sheet.tabular_font(12.0), color: .Some(pal.sand) })
+    let mono_st = v.style(ui.Style { font: blood_sheet.mono_font(11.5), color: .Some(pal.quiet) })
+    let err_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.danger_text) })
+    let has_img = st.current is .Some(_)
+    let cur_path = st.playlist.current() ?? ""
+    let has_file = !cur_path.is_empty() && st.current is .Some(_)
+    let (_, _, vp_w, vp_h) = viewport_rect(st)
+    let zoom_pct = if has_img && st.tex_w > 0u32 {
+        (image_viewer.core.effective_scale(st.zoom, st.tex_w, st.tex_h, vp_w, vp_h) * 100.0).to_i64()
+    } else {
+        100i64
+    }
+
+    let canvas_bg_col = match st.settings.backdrop {
+        .Checker => ui.Color.from_rgb(0x2a2a2au32, 1.0),
+        .Dark => ui.Color.from_rgb(0x0a0a0au32, 1.0),
+        .Light => ui.Color.from_rgb(0xf2eeeau32, 1.0),
+    }
+    let canvas_st = v.style(ui.Style { bg: .Some(canvas_bg_col), corners: .Sharp, clip_children: true })
+
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill, style: ground_st }, |mut v| {
+        v.col("main_col", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            // Title strip (hidden in fullscreen)
+            if !st.fullscreen {
+                v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: TITLE_H }, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, right: 16.0 } }, |mut v| {
+                    v.rect("mark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: mark_st })
+                    blood_sheet.blood_drop(mut v, "drop", pal.red)
+                    v.text("app", "Image Viewer", title_st)
+                    v.text("sub", "ShareX Blood", sub_st)
+                    if st.playlist.can_navigate() {
+                        v.text("pos", "${st.playlist.index + 1u64} / ${st.playlist.len()}", sand_st)
+                    }
+                    v.space()
+                    blood_sheet.underline_tab(mut v, "t_dark", "Dark", st.settings.theme is .Dark, pal, .Theme { mode: .Dark })
+                    blood_sheet.underline_tab(mut v, "t_light", "Light", st.settings.theme is .Light, pal, .Theme { mode: .Light })
+                    blood_sheet.ghost_button(mut v, "btn_fs", "Fullscreen", "Toggle fullscreen (F11)", 28.0, .Hug, true, pal, .ToggleFullscreen)
+                })
+                blood_sheet.rule_h(mut v, "r_title", pal.rule)
+
+                // Primary toolbar (all actions stay visible; wraps to two rows below TOOLBAR_TWO_ROW_BP)
+                if st.vw >= TOOLBAR_TWO_ROW_BP {
+                    v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_H }, align: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                        blood_sheet.ghost_button(mut v, "tb_open", "Open", "Open image (Ctrl+O)", 28.0, .Hug, true, pal, .OpenFile)
+                        blood_sheet.ghost_button(mut v, "tb_paste", "Paste", "Open image from clipboard (Ctrl+V)", 28.0, .Hug, true, pal, .PasteClipboard)
+                        blood_sheet.rule_v(mut v, "rv1", pal.rule)
+                        blood_sheet.ghost_button(mut v, "tb_prev", "<", "Previous image (Left)", 28.0, .Fixed { pt: 30.0 }, st.playlist.can_go_left(), pal, .Prev)
+                        blood_sheet.ghost_button(mut v, "tb_next", ">", "Next image (Right)", 28.0, .Fixed { pt: 30.0 }, st.playlist.can_go_right(), pal, .Next)
+                        blood_sheet.rule_v(mut v, "rv2", pal.rule)
+                        blood_sheet.ghost_button(mut v, "tb_zm", "-", "Zoom out (-)", 28.0, .Fixed { pt: 28.0 }, has_img, pal, .ZoomOut)
+                        blood_sheet.ghost_button(mut v, "tb_100", "100%", "Actual size 100% (1)", 28.0, .Hug, has_img, pal, .Zoom100)
+                        blood_sheet.ghost_button(mut v, "tb_zp", "+", "Zoom in (+)", 28.0, .Fixed { pt: 28.0 }, has_img, pal, .ZoomIn)
+                        blood_sheet.ghost_button(mut v, "tb_fit", "Fit", "Fit to window (F / 0)", 28.0, .Hug, has_img, pal, .ZoomFit)
+                        blood_sheet.rule_v(mut v, "rv3", pal.rule)
+                        blood_sheet.ghost_button(mut v, "tb_rl", "Rot L", "Rotate left 90 degrees (Shift+R)", 28.0, .Hug, has_img, pal, .RotateLeft)
+                        blood_sheet.ghost_button(mut v, "tb_rr", "Rot R", "Rotate right 90 degrees (R)", 28.0, .Hug, has_img, pal, .RotateRight)
+                        blood_sheet.ghost_button(mut v, "tb_fh", "Flip H", "Flip horizontally in memory", 28.0, .Hug, has_img, pal, .FlipH)
+                        blood_sheet.ghost_button(mut v, "tb_fv", "Flip V", "Flip vertically in memory", 28.0, .Hug, has_img, pal, .FlipV)
+                        blood_sheet.ghost_button(mut v, "tb_bg", st.settings.backdrop.label(), "Cycle canvas background", 28.0, .Hug, true, pal, .CycleBackdrop)
+                        v.space()
+                        blood_sheet.ghost_button(mut v, "tb_copy", "Copy", "Copy image (Ctrl+C)", 28.0, .Hug, has_img, pal, .CopyImage)
+                        blood_sheet.ghost_button(mut v, "tb_path", "Copy path", "Copy file path (Ctrl+Shift+C)", 28.0, .Hug, has_file, pal, .CopyPath)
+                        blood_sheet.ghost_button(mut v, "tb_dir", "Folder", "Open containing folder", 28.0, .Hug, has_file, pal, .OpenFolder)
+                        blood_sheet.ghost_button(mut v, "tb_save", "Save as", "Save copy (Ctrl+S)", 28.0, .Hug, has_img, pal, .SaveAs)
+                        blood_sheet.stamp_button(mut v, "tb_print", "PRINT", "Print and preview (Ctrl+P)", 28.0, has_img, pal, .OpenPrint)
+                    })
+                } else {
+                    v.col("toolbar_2r", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_ROW_H * 2.0 } }, |mut v| {
+                        v.row("toolbar_r1", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_ROW_H }, align: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                            blood_sheet.ghost_button(mut v, "tb_open", "Open", "Open image (Ctrl+O)", 26.0, .Hug, true, pal, .OpenFile)
+                            blood_sheet.ghost_button(mut v, "tb_paste", "Paste", "Open image from clipboard (Ctrl+V)", 26.0, .Hug, true, pal, .PasteClipboard)
+                            blood_sheet.rule_v(mut v, "rv1", pal.rule)
+                            blood_sheet.ghost_button(mut v, "tb_prev", "<", "Previous image (Left)", 26.0, .Fixed { pt: 30.0 }, st.playlist.can_go_left(), pal, .Prev)
+                            blood_sheet.ghost_button(mut v, "tb_next", ">", "Next image (Right)", 26.0, .Fixed { pt: 30.0 }, st.playlist.can_go_right(), pal, .Next)
+                            blood_sheet.rule_v(mut v, "rv2", pal.rule)
+                            blood_sheet.ghost_button(mut v, "tb_zm", "-", "Zoom out (-)", 26.0, .Fixed { pt: 28.0 }, has_img, pal, .ZoomOut)
+                            blood_sheet.ghost_button(mut v, "tb_100", "100%", "Actual size 100% (1)", 26.0, .Hug, has_img, pal, .Zoom100)
+                            blood_sheet.ghost_button(mut v, "tb_zp", "+", "Zoom in (+)", 26.0, .Fixed { pt: 28.0 }, has_img, pal, .ZoomIn)
+                            blood_sheet.ghost_button(mut v, "tb_fit", "Fit", "Fit to window (F / 0)", 26.0, .Hug, has_img, pal, .ZoomFit)
+                            v.space()
+                            blood_sheet.ghost_button(mut v, "tb_bg", st.settings.backdrop.label(), "Cycle canvas background", 26.0, .Hug, true, pal, .CycleBackdrop)
+                        })
+                        blood_sheet.rule_h(mut v, "r_tb_mid", pal.rule)
+                        v.row("toolbar_r2", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_ROW_H - 1.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                            blood_sheet.ghost_button(mut v, "tb_rl", "Rot L", "Rotate left 90 degrees (Shift+R)", 26.0, .Hug, has_img, pal, .RotateLeft)
+                            blood_sheet.ghost_button(mut v, "tb_rr", "Rot R", "Rotate right 90 degrees (R)", 26.0, .Hug, has_img, pal, .RotateRight)
+                            blood_sheet.ghost_button(mut v, "tb_fh", "Flip H", "Flip horizontally in memory", 26.0, .Hug, has_img, pal, .FlipH)
+                            blood_sheet.ghost_button(mut v, "tb_fv", "Flip V", "Flip vertically in memory", 26.0, .Hug, has_img, pal, .FlipV)
+                            v.space()
+                            blood_sheet.ghost_button(mut v, "tb_copy", "Copy", "Copy image (Ctrl+C)", 26.0, .Hug, has_img, pal, .CopyImage)
+                            blood_sheet.ghost_button(mut v, "tb_path", "Copy path", "Copy file path (Ctrl+Shift+C)", 26.0, .Hug, has_file, pal, .CopyPath)
+                            blood_sheet.ghost_button(mut v, "tb_dir", "Folder", "Open containing folder", 26.0, .Hug, has_file, pal, .OpenFolder)
+                            blood_sheet.ghost_button(mut v, "tb_save", "Save as", "Save copy (Ctrl+S)", 26.0, .Hug, has_img, pal, .SaveAs)
+                            blood_sheet.stamp_button(mut v, "tb_print", "PRINT", "Print and preview (Ctrl+P)", 26.0, has_img, pal, .OpenPrint)
+                        })
+                    })
+                }
+                blood_sheet.rule_h(mut v, "r_tb", pal.rule)
+            }
+
+            // Main canvas viewport
+            v.stack("canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }, |mut v| {
+                if has_img {
+                    // Checkerboard background image (tiled via patch_canvas_uv)
+                    if st.settings.backdrop is .Checker && !st.checker_tex.is_none() {
+                        v.image("checker_bg", ui.Size { w: vp_w, h: vp_h }, st.checker_tex)
+                    }
+                    // Main image (UV-cropped and positioned smoothly by patch_canvas_uv)
+                    if !st.tex.is_none() {
+                        v.image("main_img", ui.Size { w: vp_w, h: vp_h }, st.tex)
+                    }
+                    // Edge navigation chevron buttons when folder has multiple images
+                    if st.playlist.can_navigate() {
+                        let nav_bg = ui.Color.srgb(16u8, 16u8, 18u8, 0.72)
+                        let nav_hov = ui.Color.srgb(36u8, 36u8, 40u8, 0.90)
+                        let nav_st_l = v.style(ui.Style {
+                            font: ui.Font.aligned(22.0, ui.FACE_SEMIBOLD, .Center),
+                            bg: .Some(nav_bg),
+                            hover_bg: .Some(nav_hov),
+                            border_w: 1.0,
+                            border: .Some(ui.Color.from_rgb(0x3a3a3au32, 1.0)),
+                            color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)),
+                            radius: 3.0,
+                            pad: ui.Insets.xy(0.0, 22.0),
+                        })
+                        v.row("nav_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                            if st.playlist.can_go_left() {
+                                v.button_box("edge_prev", "<", .Fixed { pt: 48.0 }, .Fixed { pt: 76.0 }, nav_st_l, .Prev)
+                            }
+                            v.space()
+                            if st.playlist.can_go_right() {
+                                v.button_box("edge_next", ">", .Fixed { pt: 48.0 }, .Fixed { pt: 76.0 }, nav_st_l, .Next)
+                            }
+                        })
+                    }
+                } else {
+                    // Balanced empty state at 1280x800 (no empty half window)
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(pal.s1),
+                        border_w: 1.0,
+                        border: .Some(pal.rule),
+                        radius: 3.0,
+                        pad: ui.Insets.xy(32.0, 28.0),
+                    })
+                    let h_st = v.style(ui.Style { font: blood_sheet.ui_font(18.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                    v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: ground_st }, |mut v| {
+                        v.col("empty_card", ui.Box { w: .Fixed { pt: std.num.min<f32>(680.0, st.vw - 64.0) }, h: .Hug, gap: 14.0, style: card_st }, |mut v| {
+                            v.text("eh", if !st.loading_name.is_empty() { "Loading ${st.loading_name}..." } else { "Open an image to view" }, h_st)
+                            if !st.error_msg.is_empty() {
+                                v.text("eerr", st.error_msg, err_st)
+                            } else {
+                                v.text("ed", "Drop an image file onto this window, open one from disk, or paste from the clipboard. Supported: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF.", sub_st)
+                            }
+                            v.row("ebtns", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                                blood_sheet.stamp_button(mut v, "e_open", "OPEN IMAGE", "Choose an image file (Ctrl+O)", 34.0, true, pal, .OpenFile)
+                                blood_sheet.ghost_button(mut v, "e_paste", "Paste from clipboard", "Open image on clipboard (Ctrl+V)", 34.0, .Hug, true, pal, .PasteClipboard)
+                            })
+                            blood_sheet.rule_h(mut v, "e_rule", pal.rule)
+                            blood_sheet.section_label(mut v, "e_sh", "SHORTCUTS", pal)
+                            v.row("e_sc1", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
+                                v.text("sc1a", "Left / Right / Wheel: Prev / Next", mono_st)
+                                v.space()
+                                v.text("sc1b", "Ctrl + Wheel / + / -: Zoom at pointer", mono_st)
+                            })
+                            v.row("e_sc2", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
+                                v.text("sc2a", "Drag: Pan   Double-click: Fit / 100%", mono_st)
+                                v.space()
+                                v.text("sc2b", "R / Shift+R: Rotate   F11: Fullscreen", mono_st)
+                            })
+                            v.row("e_sc3", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
+                                v.text("sc3a", "Ctrl+C / Ctrl+Shift+C: Copy img / path", mono_st)
+                                v.space()
+                                v.text("sc3b", "Ctrl+S: Save copy   Ctrl+P: Print", mono_st)
+                            })
+                        })
+                    })
+                }
+
+                // Loading badge over current image while switching
+                if has_img && !st.loading_name.is_empty() {
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 0.86)),
+                        border_w: 1.0,
+                        border: .Some(pal.rule_strong),
+                        radius: 2.0,
+                        pad: ui.Insets.xy(10.0, 4.0),
+                    })
+                    v.col("load_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                        v.row("load_badge", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: badge_st }, |mut v| {
+                            v.text("lt", "Loading ${st.loading_name}...", sand_st)
+                        })
+                    })
+                }
+
+                // Transient toast message
+                if !st.toast.is_empty() && now_ns < st.toast_until_ns {
+                    let t_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 0.90)),
+                        border_w: 1.0,
+                        border: .Some(pal.red),
+                        radius: 2.0,
+                        pad: ui.Insets.xy(12.0, 4.0),
+                    })
+                    let t_txt = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
+                    v.col("toast_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 14.0 } }, |mut v| {
+                        v.row("toast", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: t_st }, |mut v| {
+                            v.text("tt", st.toast, t_txt)
+                        })
+                    })
+                }
+            })
+
+            // Tools strip (visible enabled sibling tools + disabled placeholders with reasons)
+            if !st.fullscreen {
+                blood_sheet.rule_h(mut v, "r_tools", pal.rule)
+                v.row("tools_strip", ui.Box { w: .Fill, h: .Fixed { pt: TOOLS_STRIP_H }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                    blood_sheet.section_label(mut v, "tl_lbl", "TOOLS", pal)
+                    let need_save = has_img && !has_file
+                    blood_sheet.ghost_button(mut v, "tl_edit", "Edit", if need_save { "Save image to a file first" } else if st.has_edit { "Open this image in the editor" } else { "image-editor binary not found beside image-viewer" }, 24.0, .Hug, has_file && st.has_edit, pal, .LaunchEdit)
+                    blood_sheet.ghost_button(mut v, "tl_pin", "Pin to screen", if need_save { "Save image to a file first" } else if st.has_pin { "Pin this image on top" } else { "pin-to-screen binary not found beside image-viewer" }, 24.0, .Hug, has_file && st.has_pin, pal, .LaunchPin)
+                    blood_sheet.ghost_button(mut v, "tl_meta", "Metadata", if need_save { "Save image to a file first" } else if st.has_metadata { "Inspect EXIF and metadata" } else { "metadata binary not found beside image-viewer" }, 24.0, .Hug, has_file && st.has_metadata, pal, .LaunchMetadata)
+                    blood_sheet.ghost_button(mut v, "tl_qr", "Scan QR", if need_save { "Save image to a file first" } else if st.has_qr { "Scan barcodes and QR codes" } else { "qr-code binary not found beside image-viewer" }, 24.0, .Hug, has_file && st.has_qr, pal, .LaunchQr)
+                    v.space()
+                    // Future tools stay visible but disabled with clear reason
+                    blood_sheet.ghost_button(mut v, "dis_fx", "Effects (not built)", "image-effects is not built yet", 24.0, .Hug, false, pal, .ZoomFit)
+                    blood_sheet.ghost_button(mut v, "dis_ocr", "OCR (not built)", "ocr is not built yet", 24.0, .Hug, false, pal, .ZoomFit)
+                    blood_sheet.ghost_button(mut v, "dis_up", "Upload (not built)", "uploaders are not built yet", 24.0, .Hug, false, pal, .ZoomFit)
+                })
+            }
+
+            // Footer / info line
+            blood_sheet.rule_h(mut v, "r_ftr", pal.rule)
+            v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: FOOTER_H }, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }, |mut v| {
+                if st.current is .Some(loaded) {
+                    let disp_w = if st.transformed is .Some(ti) { ti.w } else { loaded.image.w }
+                    let disp_h = if st.transformed is .Some(ti) { ti.h } else { loaded.image.h }
+                    let info = image_viewer.core.status_text(st.playlist.position(), .Some(loaded.meta.path.clone()), .Some((disp_w, disp_h)))
+                    v.text("f_info", info, sand_st)
+                    v.text("f_fmt", loaded.meta.format, mono_st)
+                    if loaded.meta.file_bytes > 0u64 {
+                        v.text("f_sz", image_viewer.core.format_bytes(loaded.meta.file_bytes), mono_st)
+                    }
+                    if loaded.meta.animated {
+                        let amb_st = v.style(ui.Style { font: blood_sheet.ui_font(11.5, ui.FACE_MEDIUM), color: .Some(pal.amber) })
+                        v.text("f_anim", "Frame 1 (animation pending)", amb_st)
+                    }
+                    if !image_viewer.core.ViewTransform.is_identity(st.transform) {
+                        v.text("f_xform", "Rotated/flipped in memory", mono_st)
+                    }
+                    v.space()
+                    if !st.error_msg.is_empty() {
+                        v.text("f_err", st.error_msg, err_st)
+                    } else if st.state_broken is .Some(_) {
+                        v.text("f_err", "Settings unreadable; using defaults (file kept untouched).", err_st)
+                    }
+                    let zoom_lbl = if st.zoom.fit_mode { "Fit ($zoom_pct%)" } else { "$zoom_pct%" }
+                    v.text("f_zoom", zoom_lbl, sand_st)
+                } else {
+                    v.text("f_ready", if st.state_broken is .Some(_) { "Settings unreadable; using defaults (file kept untouched)." } else { "Ready" }, sub_st)
+                    v.space()
+                    v.text("f_hint", "ShareX Blood  |  Image Viewer", body_st)
+                }
+            })
+        })
+
+        // Modal Print & Print Preview overlay
+        if st.print_panel.open {
+            draw_print_overlay(mut v, st.print_panel, st.vw, st.vh, pal, |move m| ViewerMsg.Print { msg: m })
+        }
+    })
+}
+
+priv fn persist(mut st: ViewerState) needs { std.sys.Fs, std.sys.Env } {
+    if image_viewer.core.save_settings(st.settings, st.state_broken) is .Err(msg) {
+        st.error_msg = msg
+    }
+}
+
+priv fn rebuild_transform(mut st: ViewerState) {
+    if st.current is .Some(loaded) {
+        if st.transform.is_identity() {
+            st.transformed = .None
+        } else {
+            st.transformed = .Some(image_viewer.core.apply_transform(loaded.image, st.transform))
+        }
+        st.tex_dirty = true
+        st.print_panel.preview_dirty = true
+        st.redraw = true
+    }
+}
+
+priv fn apply_msg(
+    mut st: ViewerState,
+    mut win: ui.Window,
+    msg: ViewerMsg,
+    req_tx: std.sync.Sink<LoadRequest>,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    st.redraw = true
+    match msg {
+        .Theme { mode } => {
+            st.settings.theme = mode
+            let _ = win.set_theme(blood_sheet.host_theme(mode))
+            persist(mut st)
+        }
+        .OpenFile => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open image"),
+                can_choose_files: true,
+                allowed_extensions: ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff"],
+            }
+            match (try ui.desktop.open_files(opts)) {
+                .Ok(.Some(paths)) if !paths.is_empty() => open_path(mut st, paths[0u64], req_tx),
+                .Ok(_) => {},
+                .Err(_) => { st.error_msg = "Open file dialog is unavailable on this desktop." },
+            }
+        }
+        .PasteClipboard => {
+            match move read_clipboard_image() {
+                .Ok(bytes) => {
+                    match move image_viewer.core.decode_image_bytes(bytes.view_of(), "Clipboard") {
+                        .Ok(loaded) => {
+                            st.playlist = image_viewer.core.Playlist.empty()
+                            st.cache.clear()
+                            show_loaded(mut st, move loaded)
+                            set_toast(mut st, "Opened clipboard image", now_ns)
+                        }
+                        .Err(e) => {
+                            st.error_msg = e
+                        }
+                    }
+                }
+                .Err((_, e)) => {
+                    st.error_msg = e
+                }
+            }
+        }
+        .Prev => {
+            if st.playlist.target(-1i64) is .Some(idx) { request_index(mut st, idx, req_tx) }
+        }
+        .Next => {
+            if st.playlist.target(1i64) is .Some(idx) { request_index(mut st, idx, req_tx) }
+        }
+        .First => {
+            if st.playlist.can_go_left() { request_index(mut st, 0u64, req_tx) }
+        }
+        .Last => {
+            if st.playlist.can_go_right() { request_index(mut st, st.playlist.len() - 1u64, req_tx) }
+        }
+        .ZoomIn => {
+            let (_, _, vw, vh) = viewport_rect(st)
+            st.zoom = image_viewer.core.zoom_step(st.zoom, 1.0, st.tex_w, st.tex_h, vw, vh)
+        }
+        .ZoomOut => {
+            let (_, _, vw, vh) = viewport_rect(st)
+            st.zoom = image_viewer.core.zoom_step(st.zoom, -1.0, st.tex_w, st.tex_h, vw, vh)
+        }
+        .Zoom100 => {
+            st.zoom = image_viewer.core.ZoomState.actual()
+        }
+        .ZoomFit => {
+            st.zoom = image_viewer.core.ZoomState.fit()
+        }
+        .RotateLeft => {
+            st.transform = st.transform.rotate_ccw()
+            rebuild_transform(mut st)
+        }
+        .RotateRight => {
+            st.transform = st.transform.rotate_cw()
+            rebuild_transform(mut st)
+        }
+        .FlipH => {
+            st.transform = st.transform.toggle_flip_h()
+            rebuild_transform(mut st)
+        }
+        .FlipV => {
+            st.transform = st.transform.toggle_flip_v()
+            rebuild_transform(mut st)
+        }
+        .CycleBackdrop => {
+            st.settings.backdrop = st.settings.backdrop.next()
+            persist(mut st)
+        }
+        .ToggleFullscreen => {
+            let _ = ui.WindowHost.toggle_fullscreen(win.host_handle())
+            st.fullscreen = !st.fullscreen
+        }
+        .CopyImage => {
+            let res: Result<(), str> = if st.transformed is .Some(img) {
+                write_clipboard_image(img)
+            } else if st.current is .Some(loaded) {
+                write_clipboard_image(loaded.image)
+            } else {
+                .Err("No image loaded.")
+            }
+            match res {
+                .Ok(()) => set_toast(mut st, "Copied image", now_ns),
+                .Err(e) => st.error_msg = e,
+            }
+        }
+        .CopyPath => {
+            if st.playlist.current() is .Some(path) {
+                if ui.engine.host_clipboard_write(win.host_handle(), path) {
+                    set_toast(mut st, "Copied path", now_ns)
+                } else {
+                    st.error_msg = "Failed to copy path to clipboard."
+                }
+            }
+        }
+        .OpenFolder => {
+            if st.playlist.current() is .Some(path) {
+                if (try ui.desktop.reveal_file(path)) is .Err(e) {
+                    st.error_msg = "Could not open folder: $e"
+                }
+            }
+        }
+        .SaveAs => {
+            if has_display_image(st) {
+                let def_name = if st.playlist.current() is .Some(p) {
+                    image_viewer.core.file_name(p)
+                } else {
+                    "image.png"
+                }
+                let opts = ui.desktop.SaveFileOptions {
+                    title: .Some("Save image copy"),
+                    default_name: .Some(def_name),
+                    allowed_extensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "ico"],
+                }
+                match (try ui.desktop.save_file(opts)) {
+                    .Ok(.Some(out_path)) => {
+                        let sres: Result<(), str> = if st.transformed is .Some(img) {
+                            image_viewer.core.save_image_file(out_path, img)
+                        } else if st.current is .Some(loaded) {
+                            image_viewer.core.save_image_file(out_path, loaded.image)
+                        } else {
+                            .Err("No image loaded.")
+                        }
+                        match sres {
+                            .Ok(()) => set_toast(mut st, "Saved ${image_viewer.core.file_name(out_path)}", now_ns),
+                            .Err(e) => st.error_msg = e,
+                        }
+                    }
+                    .Ok(.None) => {},
+                    .Err(_) => { st.error_msg = "Save dialog is unavailable on this desktop." },
+                }
+            }
+        }
+        .OpenPrint => {
+            if has_display_image(st) {
+                st.print_panel.open_with(st.settings.print_settings)
+            }
+        }
+        .LaunchPin => {
+            if st.playlist.current() is .Some(path) {
+                match launch_sibling("pin-to-screen", path) {
+                    .Ok(()) => set_toast(mut st, "Opened in Pin to screen", now_ns),
+                    .Err(e) => st.error_msg = e,
+                }
+            }
+        }
+        .LaunchEdit => {
+            if st.playlist.current() is .Some(path) {
+                match launch_sibling("image-editor", path) {
+                    .Ok(()) => set_toast(mut st, "Opened in Image editor", now_ns),
+                    .Err(e) => st.error_msg = e,
+                }
+            }
+        }
+        .LaunchMetadata => {
+            if st.playlist.current() is .Some(path) {
+                match launch_sibling("metadata", path) {
+                    .Ok(()) => set_toast(mut st, "Opened in Metadata", now_ns),
+                    .Err(e) => st.error_msg = e,
+                }
+            }
+        }
+        .LaunchQr => {
+            if st.playlist.current() is .Some(path) {
+                match launch_sibling("qr-code", path) {
+                    .Ok(()) => set_toast(mut st, "Started QR scan", now_ns),
+                    .Err(e) => st.error_msg = e,
+                }
+            }
+        }
+        .Print { msg: pmsg } => {
+            let title = if st.playlist.current() is .Some(p) { p } else { "Clipboard" }
+            if st.transformed is .Some(img) {
+                if apply_print_msg(mut st.print_panel, pmsg, img, title) {
+                    st.settings.print_settings = print.normalize_settings(st.print_panel.settings)
+                    persist(mut st)
+                }
+            } else if st.current is .Some(loaded) {
+                if apply_print_msg(mut st.print_panel, pmsg, loaded.image, title) {
+                    st.settings.print_settings = print.normalize_settings(st.print_panel.settings)
+                    persist(mut st)
+                }
+            } else {
+                st.print_panel.close()
+            }
+        }
+    }
+}
+
+priv fn present_viewer_frame(
+    st: ViewerState,
+    now_ns: u64,
+    mut win: ui.Window,
+    mut scene: ui.Scene<ViewerMsg>,
+) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = st.vw
+    scene.slab.v.vh = st.vh
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_viewer(st, now_ns, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) {
+            patch_canvas_uv(st, mut win)
+        }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+priv fn route_ev(
+    mut st: ViewerState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<ViewerMsg>,
+    ev: ui.engine.HostEvent,
+    req_tx: std.sync.Sink<LoadRequest>,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let handled = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_viewer(st, now_ns, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                handled = true
+                apply_msg(mut st, mut win, msg, req_tx, now_ns)
+                pump = .Draw
+            }
+        }
+    }
+    handled
+}
+
+priv fn parse_first_drop_path(uris: str) -> Option<str> {
+    for line in uris.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("file://") {
+            let raw: view str = t[7u64..t.len()]
+            return .Some(percent_decode(raw.to_owned()))
+        }
+        return .Some(t.clone())
+    }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    let i = 0u64
+    while i < src.len() {
+        if src[i] == '%' && i + 2u64 < src.len() {
+            let h1 = hex_val(src[i + 1u64])
+            let h2 = hex_val(src[i + 2u64])
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push(((a << 4u8) | b))
+                i += 3u64
+                continue
+            }
+        }
+        out.push(src[i])
+        i += 1u64
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn drain_worker_results(mut st: ViewerState, done_ch: std.sync.Channel<LoadResult>) {
+    loop {
+        match move done_ch.try_recv() {
+            .Ok(res) => {
+                if move res.loaded is .Some(img) {
+                    let is_current = res.index == st.playlist.index && (st.playlist.current() ?? "") == res.path
+                    if is_current && res.gen >= st.load_gen {
+                        let copy_for_cache = img.clone_loaded()
+                        show_loaded(mut st, move img)
+                        cache_put(mut st, res.index, res.path, move copy_for_cache)
+                    } else {
+                        cache_put(mut st, res.index, res.path, move img)
+                    }
+                } else if move res.error is .Some(err) {
+                    if res.index == st.playlist.index && res.gen >= st.load_gen {
+                        st.current = .None
+                        st.transformed = .None
+                        st.tex_dirty = true
+                        st.loading_name = ""
+                        st.error_msg = err
+                        st.redraw = true
+                    }
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Hands the print panel's request to the printer thread and shows its answers.
+priv fn exchange_printer_work(
+    mut st: ViewerState,
+    printer_ch: std.sync.Channel<PrinterJob>,
+    printed_ch: std.sync.Channel<PrinterAnswer>,
+) {
+    if std.mem.replace<Option<PrinterJob>>(mut st.print_panel.asked, .None) is .Some(job) {
+        let _ = printer_ch.try_send(move job)
+    }
+    while move printed_ch.try_recv() is .Ok(answer) {
+        st.print_panel.take_answer(move answer)
+        st.redraw = true
+    }
+}
+
+priv fn compute_wait_ms(moving: bool, now_ns: u64, toast_until_ns: u64) -> u64 {
+    if moving { return 16u64 }
+    if toast_until_ns > now_ns {
+        return std.num.min<u64>(IDLE_WAIT_MS, (toast_until_ns - now_ns) / 1_000_000u64 + 1u64)
+    }
+    IDLE_WAIT_MS
+}
+
+pub fn run_viewer(req: image_viewer.cli.ViewerRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    run_viewer_inner(req, .None)
+}
+
+pub fn run_viewer_with_image(req: image_viewer.cli.ViewerRequest, move loaded: image_viewer.core.LoadedImage) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    run_viewer_inner(req, .Some(move loaded))
+}
+
+priv fn run_viewer_inner(
+    req: image_viewer.cli.ViewerRequest,
+    move initial_img: Option<image_viewer.core.LoadedImage>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image Viewer", blood_sheet.host_theme(req.settings.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() {
+        return image_viewer.cli.failed(req.job, image_viewer.cli.EXIT_FAILED, "open-failed", "cannot open image viewer window")
+    }
+    let action_name = if initial_img is .Some(_) { "OpenClipboard" } else if req.explicit_list { "OpenFiles" } else { "OpenFile" }
+    image_viewer.cli.reply_window_open(req, action_name)
+
+    let st = ViewerState {
+        settings: req.settings.clone(),
+        state_broken: req.state_broken.clone(),
+        has_pin: sibling_exists("pin-to-screen"),
+        has_edit: sibling_exists("image-editor"),
+        has_metadata: sibling_exists("metadata"),
+        has_qr: sibling_exists("qr-code"),
+    }
+
+    let wake_pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try std.sys.Unix.pair_nonblocking()
+    let (wake_read_fd, wake_write_fd, wake_r, wake_w): (i32, i32, Option<std.os.Fd>, Option<std.os.Fd>) = match move wake_pair {
+        .Ok((r, w)) => (r.borrow().raw_fd(), w.borrow().raw_fd(), .Some(move r), .Some(move w)),
+        .Err(_) => (-1i32, -1i32, .None, .None),
+    }
+    let fd_watch: Option<ui.FdWake> = if wake_read_fd >= 0i32 { win.watch_fd(wake_read_fd, EV_LOAD_DONE) } else { .None }
+
+    let req_ch = std.sync.Channel.unbounded<LoadRequest>()
+    let done_ch = std.sync.Channel.unbounded<LoadResult>()
+    let req_tx = req_ch.sink()
+    let printer_ch = std.sync.Channel.unbounded<PrinterJob>()
+    let printed_ch = std.sync.Channel.unbounded<PrinterAnswer>()
+    let host = win.host_handle()
+
+    let exit_code = 0u8
+    scope {
+        let worker = fork { decode_worker_loop(req_ch, done_ch, wake_write_fd) }
+        let printer_worker = fork { printer_worker_loop(printer_ch, printed_ch, wake_write_fd) }
+
+        if move initial_img is .Some(img) {
+            show_loaded(mut st, move img)
+        } else if req.explicit_list && !req.files.is_empty() {
+            let exists: Vec<bool> = []
+            for p in req.files {
+                exists.push(std.sys.Fs.exists(p) ?? false)
+            }
+            if image_viewer.core.Playlist.from_files(req.files.view_of(), req.selected, exists.view_of()) is .Some(pl) {
+                st.playlist = move pl
+                request_index(mut st, st.playlist.index, req_tx)
+            } else {
+                st.error_msg = "None of the supplied paths is an existing image file."
+            }
+        } else if !req.files.is_empty() {
+            open_path(mut st, req.files[0u64], req_tx)
+        }
+
+        if req.fullscreen {
+            let _ = ui.WindowHost.toggle_fullscreen(host)
+            st.fullscreen = true
+        }
+        if req.open_print {
+            st.print_panel.open_with(st.settings.print_settings)
+        }
+
+        let scene = ui.Scene.new<ViewerMsg>(st.vw, st.vh)
+        let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 {
+            evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        }
+
+        while !st.close_requested && win.is_open() {
+            drain_worker_results(mut st, done_ch)
+            exchange_printer_work(mut st, printer_ch, printed_ch)
+            sync_gpu_textures(mut st, host)
+            let now = std.sys.Clock.now()
+            if !st.toast.is_empty() && now >= st.toast_until_ns {
+                st.toast = ""
+                st.redraw = true
+            }
+            if st.redraw {
+                scene.invalidate()
+                st.redraw = false
+            }
+            let moving = present_viewer_frame(st, now, mut win, mut scene)
+            let wait = compute_wait_ms(moving, now, st.toast_until_ns)
+            let n = win.poll(wait, mut evs.slice_mut(0u64, 64u64))
+
+            for i in 0..n {
+                let ev = evs[i]
+                if ev.kind == EV_LOAD_DONE {
+                    drain_wake_fd(wake_read_fd)
+                    drain_worker_results(mut st, done_ch)
+                    if fd_watch is .Some(w) { let _ = w.rearm() }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_QUIT {
+                    st.close_requested = true
+                    break
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let nw = ev.a.to_f32() / 16.0
+                    let nh = ev.b.to_f32() / 16.0
+                    if nw > 10.0 && nh > 10.0 {
+                        st.vw = nw
+                        st.vh = nh
+                        let (_, _, vpw, vph) = viewport_rect(st)
+                        st.zoom = image_viewer.core.clamp_pan(st.zoom, st.tex_w, st.tex_h, vpw, vph)
+                        st.redraw = true
+                    }
+                    continue
+                }
+                let now_ev = std.sys.Clock.now()
+                if ev.kind == ui.engine.EV_FILE_DROP {
+                    let uris = ui.take_file_drop(host)
+                    if parse_first_drop_path(uris) is .Some(drop_path) {
+                        open_path(mut st, drop_path, req_tx)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_MOVE {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    st.ptr_x = px
+                    st.ptr_y = py
+                    if st.dragging && !st.print_panel.open {
+                        let dx = px - st.drag_x
+                        let dy = py - st.drag_y
+                        st.drag_x = px
+                        st.drag_y = py
+                        let (_, _, vpw, vph) = viewport_rect(st)
+                        st.zoom = image_viewer.core.clamp_pan(
+                            image_viewer.core.ZoomState {
+                                fit_mode: false,
+                                scale: image_viewer.core.effective_scale(st.zoom, st.tex_w, st.tex_h, vpw, vph),
+                                pan_x: st.zoom.pan_x + dx,
+                                pan_y: st.zoom.pan_y + dy,
+                            },
+                            st.tex_w,
+                            st.tex_h,
+                            vpw,
+                            vph,
+                        )
+                        st.redraw = true
+                    } else {
+                        let _ = route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_DOWN {
+                    let btn = ui.engine.button_from_mods(ev.mods)
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    if btn is .Middle && !st.print_panel.open {
+                        st.zoom = image_viewer.core.ZoomState.fit()
+                        st.redraw = true
+                        continue
+                    }
+                    if route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev) { continue }
+                    if !scene.pressed().is_none() {
+                        st.last_click_ns = 0u64
+                        continue
+                    }
+                    if btn is .Left && !st.print_panel.open && st.current is .Some(_) {
+                        let (vx, vy, vpw, vph) = viewport_rect(st)
+                        if px >= vx && px <= vx + vpw && py >= vy && py <= vy + vph {
+                            let dt = if now_ev >= st.last_click_ns { now_ev - st.last_click_ns } else { 400_000_000u64 }
+                            let dist = std.f32.abs(px - st.last_click_x) + std.f32.abs(py - st.last_click_y)
+                            if dt < 400_000_000u64 && dist <= 6.0 {
+                                st.last_click_ns = 0u64
+                                if st.zoom.fit_mode {
+                                    st.zoom = image_viewer.core.ZoomState.actual()
+                                } else {
+                                    st.zoom = image_viewer.core.ZoomState.fit()
+                                }
+                                st.redraw = true
+                            } else {
+                                st.last_click_ns = now_ev
+                                st.last_click_x = px
+                                st.last_click_y = py
+                                st.dragging = true
+                                st.drag_x = px
+                                st.drag_y = py
+                            }
+                        }
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_UP {
+                    st.dragging = false
+                    let _ = route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_SCROLL {
+                    if st.print_panel.open { continue }
+                    let dy = ev.b.to_f32() / 16.0
+                    let ctrl = (ev.mods & 1u32) != 0u32
+                    if ctrl && dy != 0.0 && st.current is .Some(_) {
+                        let (vx, vy, vpw, vph) = viewport_rect(st)
+                        let notches = if dy > 0.0 { 1.0 } else { -1.0 }
+                        let local_x = std.num.min<f32>(std.num.max<f32>(st.ptr_x - vx, 0.0), vpw)
+                        let local_y = std.num.min<f32>(std.num.max<f32>(st.ptr_y - vy, 0.0), vph)
+                        st.zoom = image_viewer.core.zoom_at_pointer(st.zoom, notches, st.tex_w, st.tex_h, vpw, vph, local_x, local_y)
+                        st.redraw = true
+                    } else if dy > 0.0 {
+                        apply_msg(mut st, mut win, .Prev, req_tx, now_ev)
+                    } else if dy < 0.0 {
+                        apply_msg(mut st, mut win, .Next, req_tx, now_ev)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_KEY {
+                    handle_key(mut st, mut win, ev, req_tx, now_ev)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_TEXT {
+                    handle_text_key(mut st, mut win, ev.b, req_tx, now_ev)
+                    continue
+                }
+            }
+        }
+        let _ = req_tx.try_send(LoadRequest { quit: true })
+        req_tx.release()
+        let _ = printer_ch.try_send(PrinterJob.Quit)
+        let _ = worker.join_ok()
+        let _ = printer_worker.join_ok()
+    }
+    req_ch.release()
+    done_ch.release()
+    printer_ch.release()
+    printed_ch.release()
+    match move fd_watch {
+        .Some(w) => w.close(),
+        .None => {},
+    }
+    match move wake_r {
+        .Some(fd) => { let _ = try std.sys.Fs.close(move fd) },
+        .None => {},
+    }
+    match move wake_w {
+        .Some(fd) => { let _ = try std.sys.Fs.close(move fd) },
+        .None => {},
+    }
+    if win.is_open() { win.close() }
+    exit_code
+}
+
+priv fn handle_key(
+    mut st: ViewerState,
+    mut win: ui.Window,
+    ev: ui.engine.HostEvent,
+    req_tx: std.sync.Sink<LoadRequest>,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let kc = ev.a
+    let ctrl = (ev.mods & 1u32) != 0u32
+    let shift = (ev.mods & 2u32) != 0u32
+
+    // Escape closes print overlay first, then exits fullscreen.
+    if kc == 27i32 {
+        if st.print_panel.open {
+            st.print_panel.close()
+            st.redraw = true
+        } else if st.fullscreen {
+            apply_msg(mut st, mut win, .ToggleFullscreen, req_tx, now_ns)
+        }
+        return
+    }
+    if st.print_panel.open {
+        return
+    }
+    if kc == 0xF702i32 || kc == 0xF72Ci32 { apply_msg(mut st, mut win, .Prev, req_tx, now_ns) }
+    else if kc == 0xF703i32 || kc == 0xF72Di32 { apply_msg(mut st, mut win, .Next, req_tx, now_ns) }
+    else if kc == 0xF729i32 { apply_msg(mut st, mut win, .First, req_tx, now_ns) }
+    else if kc == 0xF72Bi32 { apply_msg(mut st, mut win, .Last, req_tx, now_ns) }
+    else if kc == 0xF70Ei32 { apply_msg(mut st, mut win, .ToggleFullscreen, req_tx, now_ns) }
+    else if kc == 43i32 || kc == 61i32 { apply_msg(mut st, mut win, .ZoomIn, req_tx, now_ns) }
+    else if kc == 45i32 { apply_msg(mut st, mut win, .ZoomOut, req_tx, now_ns) }
+    else if kc == 48i32 || kc == 102i32 || kc == 70i32 { apply_msg(mut st, mut win, .ZoomFit, req_tx, now_ns) }
+    else if kc == 49i32 { apply_msg(mut st, mut win, .Zoom100, req_tx, now_ns) }
+    else if kc == 114i32 || kc == 82i32 {
+        if shift { apply_msg(mut st, mut win, .RotateLeft, req_tx, now_ns) }
+        else { apply_msg(mut st, mut win, .RotateRight, req_tx, now_ns) }
+    }
+    else if ctrl && (kc == 111i32 || kc == 79i32) { apply_msg(mut st, mut win, .OpenFile, req_tx, now_ns) }
+    else if ctrl && (kc == 118i32 || kc == 86i32) { apply_msg(mut st, mut win, .PasteClipboard, req_tx, now_ns) }
+    else if ctrl && shift && (kc == 99i32 || kc == 67i32) { apply_msg(mut st, mut win, .CopyPath, req_tx, now_ns) }
+    else if ctrl && (kc == 99i32 || kc == 67i32) { apply_msg(mut st, mut win, .CopyImage, req_tx, now_ns) }
+    else if ctrl && (kc == 115i32 || kc == 83i32) { apply_msg(mut st, mut win, .SaveAs, req_tx, now_ns) }
+    else if ctrl && (kc == 112i32 || kc == 80i32) { apply_msg(mut st, mut win, .OpenPrint, req_tx, now_ns) }
+    else if (ctrl && (kc == 119i32 || kc == 87i32)) || kc == 113i32 || kc == 81i32 { st.close_requested = true }
+}
+
+/// Handles single-key printable shortcuts delivered as `EV_TEXT` on Linux (`shell_linux.c`).
+priv fn handle_text_key(
+    mut st: ViewerState,
+    mut win: ui.Window,
+    ch: i32,
+    req_tx: std.sync.Sink<LoadRequest>,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    if st.print_panel.open { return }
+    if ch == 43i32 || ch == 61i32 { apply_msg(mut st, mut win, .ZoomIn, req_tx, now_ns) }
+    else if ch == 45i32 { apply_msg(mut st, mut win, .ZoomOut, req_tx, now_ns) }
+    else if ch == 48i32 || ch == 102i32 || ch == 70i32 { apply_msg(mut st, mut win, .ZoomFit, req_tx, now_ns) }
+    else if ch == 49i32 { apply_msg(mut st, mut win, .Zoom100, req_tx, now_ns) }
+    else if ch == 114i32 { apply_msg(mut st, mut win, .RotateRight, req_tx, now_ns) }
+    else if ch == 82i32 { apply_msg(mut st, mut win, .RotateLeft, req_tx, now_ns) }
+    else if ch == 113i32 || ch == 81i32 { st.close_requested = true }
+}

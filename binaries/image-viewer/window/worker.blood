@@ -1,0 +1,136 @@
+/// Background image decode and neighbor preload worker.
+/// Never blocks the UI thread on large image decodes; wakes `Window.poll` immediately via a
+/// non-blocking `Unix.pair_nonblocking` socket registered with `Window.watch_fd`.
+namespace image_viewer.window
+
+pub const EV_LOAD_DONE: u32 = 0x4201u32
+
+pub struct LoadRequest {
+    pub gen: u64 = 0u64,
+    pub index: u64 = 0u64,
+    pub path: str = "",
+    pub quit: bool = false,
+}
+
+pub struct LoadResult {
+    pub gen: u64 = 0u64,
+    pub index: u64 = 0u64,
+    pub path: str = "",
+    pub loaded: Option<image_viewer.core.LoadedImage> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Runs on a background thread under `std.tasks.PoolTasks`. Drains the request channel,
+/// keeping only the latest generation so rapid arrow-key scrubbing skips stale work.
+pub fn decode_worker_loop(
+    req_ch: std.sync.Channel<LoadRequest>,
+    done_ch: std.sync.Channel<LoadResult>,
+    wake_fd: i32,
+) needs { std.sys.Fs, std.os.Libc } {
+    let pending: Vec<LoadRequest> = []
+    loop {
+        if pending.is_empty() {
+            let first = try { req_ch.recv()? } catch {
+                std.sync.ChannelClosed => break,
+            }
+            if first.quit { break }
+            pending.push(move first)
+        }
+        loop {
+            match move req_ch.try_recv() {
+                .Ok(next) => {
+                    if next.quit { return }
+                    pending.push(move next)
+                }
+                .Err(_) => break,
+            }
+        }
+        let latest_gen = 0u64
+        for r in pending {
+            if r.gen > latest_gen { latest_gen = r.gen }
+        }
+        let picked: Option<LoadRequest> = .None
+        let kept: Vec<LoadRequest> = []
+        for r in pending {
+            if r.gen < latest_gen { continue }
+            if picked is .None {
+                picked = .Some(LoadRequest { gen: r.gen, index: r.index, path: r.path.clone(), quit: r.quit })
+            } else {
+                kept.push(LoadRequest { gen: r.gen, index: r.index, path: r.path.clone(), quit: r.quit })
+            }
+        }
+        pending = move kept
+        let .Some(job) = picked else { continue }
+
+        let result = match move image_viewer.core.load_image_file(job.path) {
+            .Ok(img) => LoadResult {
+                gen: job.gen,
+                index: job.index,
+                path: job.path,
+                loaded: .Some(move img),
+                error: .None,
+            },
+            .Err(msg) => LoadResult {
+                gen: job.gen,
+                index: job.index,
+                path: job.path,
+                loaded: .None,
+                error: .Some(msg),
+            },
+        }
+        if move done_ch.try_send(move result) is .Ok(()) && wake_fd >= 0i32 {
+            let byte: [u8; 1] = [1u8]
+            let _ = try std.os.Libc.write(wake_fd, byte)
+        }
+    }
+}
+
+/// Work for the printer thread. CUPS commands can take seconds, so none runs on the UI thread.
+pub enum PrinterJob {
+    List,
+    Print { source: image.Image, settings: print.PrintSettings, title: str },
+    Quit,
+}
+
+pub enum PrinterAnswer {
+    Printers { list: Vec<print.PrinterInfo> },
+    Printed { message: str },
+    Failed { message: str },
+}
+
+/// Runs on a background thread: answers each `PrinterJob` in order and wakes the window.
+pub fn printer_worker_loop(
+    req_ch: std.sync.Channel<PrinterJob>,
+    done_ch: std.sync.Channel<PrinterAnswer>,
+    wake_fd: i32,
+) needs { std.sys.Process, std.os.Libc } {
+    loop {
+        let job = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed => break,
+        }
+        let answer = match move job {
+            .Quit => break,
+            .List => PrinterAnswer.Printers { list: print.list_printers() },
+            .Print { source, settings, title } => match (try print.print_image_cups(source, settings, title)) {
+                .Ok(message) => PrinterAnswer.Printed { message },
+                .Err(e) => PrinterAnswer.Failed { message: e.message() },
+            },
+        }
+        if move done_ch.try_send(move answer) is .Ok(()) && wake_fd >= 0i32 {
+            let byte: [u8; 1] = [1u8]
+            let _ = try std.os.Libc.write(wake_fd, byte)
+        }
+    }
+}
+
+/// Drains pending wake bytes from the non-blocking read end.
+pub fn drain_wake_fd(read_fd: i32) needs { std.os.Libc } {
+    if read_fd < 0i32 { return }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        match (try std.os.Libc.read(read_fd, mut buf)) {
+            .Ok(n) => if n <= 0i64 { break },
+            .Err(_) => break,
+        }
+    }
+}

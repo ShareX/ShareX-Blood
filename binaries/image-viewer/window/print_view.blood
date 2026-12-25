@@ -1,0 +1,436 @@
+/// Integrated Blood Sheet Print & live Print Preview overlay for `image-viewer`.
+/// Uses `pkg/print` for Canary-parity page layout, live preview rendering, PDF/PNG print-to-file,
+/// and Linux CUPS printing. Never sends jobs to a real printer without clicking `PRINT`.
+namespace image_viewer.window
+
+@derive(Copy, Eq)
+pub enum PrintMsg {
+    Close,
+    SelectPrinter { index: u64 },
+    RefreshPrinters,
+    StepCopies { delta: i32 },
+    SetPaper { paper: print.PaperSize },
+    SetOrientation { orientation: print.Orientation },
+    StepMargin { delta: i32 },
+    ToggleAutoRotate,
+    ToggleAutoScale,
+    ToggleAllowEnlarge,
+    ToggleCenter,
+    SavePdf,
+    SavePng,
+    PrintNow,
+}
+
+pub struct PrintPanelState {
+    pub open: bool = false,
+    pub settings: print.PrintSettings = print.PrintSettings {},
+    pub printers: Vec<print.PrinterInfo> = Vec.new(),
+    pub preview_tex: ui.ImageId = ui.ImageId.none(),
+    pub preview_w: u32 = 0u32,
+    pub preview_h: u32 = 0u32,
+    pub preview_dirty: bool = true,
+    pub status: str = "",
+    pub status_err: bool = false,
+    /// Work for the printer thread; the window loop sends it off.
+    pub asked: Option<PrinterJob> = .None,
+    pub looking: bool = false,
+    pub printing: bool = false,
+}
+
+/// Opens the panel and asks the printer thread for the printers; `take_answer` fills them in.
+pub fn PrintPanelState.open_with(mut ps: PrintPanelState, settings: print.PrintSettings) {
+    ps.open = true
+    ps.settings = print.normalize_settings(settings)
+    ps.preview_dirty = true
+    ps.look_for_printers()
+}
+
+pub fn PrintPanelState.look_for_printers(mut ps: PrintPanelState) {
+    if ps.looking { return }
+    ps.looking = true
+    ps.asked = .Some(PrinterJob.List)
+    ps.status = "Looking for printers..."
+    ps.status_err = false
+}
+
+/// Shows what the printer thread answered.
+pub fn PrintPanelState.take_answer(mut ps: PrintPanelState, move answer: PrinterAnswer) {
+    match move answer {
+        .Printers { list } => {
+            ps.looking = false
+            ps.printers = move list
+            // Preselect the system default when no printer is chosen yet.
+            if ps.settings.printer.is_empty() && !ps.printers.is_empty() {
+                ps.settings.printer = ps.printers[0u64].name.clone()
+                for p in ps.printers {
+                    if p.is_default {
+                        ps.settings.printer = p.name.clone()
+                        break
+                    }
+                }
+            }
+            if ps.printing { return }
+            ps.status = if ps.printers.is_empty() {
+                "No printers found in CUPS. Use Save PDF or Save PNG."
+            } else {
+                ""
+            }
+            ps.status_err = false
+        }
+        .Printed { message } => {
+            ps.printing = false
+            ps.status = if message.is_empty() { "Sent to printer." } else { "Sent: $message" }
+            ps.status_err = false
+        }
+        .Failed { message } => {
+            ps.printing = false
+            ps.status = message
+            ps.status_err = true
+        }
+    }
+}
+
+pub fn PrintPanelState.close(mut ps: PrintPanelState) {
+    ps.open = false
+}
+
+pub fn sync_print_preview(mut ps: PrintPanelState, source: view image.Image, host_handle: u64) needs { ui.WindowHost } {
+    if !ps.open || !ps.preview_dirty || host_handle == 0u64 { return }
+    let page_h = print.page_size_hundredths(ps.settings.paper_size, ps.settings.orientation, source.w, source.h)
+    let ss = print.preview_supersample(page_h)
+    let rendered = match move (try print.render_image_page(source, page_h, ps.settings, ss)) {
+        .Ok(img) => img,
+        .Err(e) => {
+            ps.status = e.message()
+            ps.status_err = true
+            ps.preview_dirty = false
+            return
+        }
+    }
+    let old = ps.preview_tex.raw.to_u64()
+    let raw = ui.WindowHost.image(host_handle, old, rendered.pixels.view_of(), rendered.w.to_u64(), rendered.h.to_u64())
+    ps.preview_tex = ui.ImageId { raw: raw.to_u32() }
+    ps.preview_w = rendered.w
+    ps.preview_h = rendered.h
+    ps.preview_dirty = false
+}
+
+pub fn apply_print_msg(
+    mut ps: PrintPanelState,
+    msg: PrintMsg,
+    source: view image.Image,
+    title: str,
+) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    // Returns true when print settings changed and should be persisted.
+    let changed = false
+    match msg {
+        .Close => ps.open = false,
+        .RefreshPrinters => ps.look_for_printers(),
+        .SelectPrinter { index } => {
+            if index < ps.printers.len() {
+                ps.settings.printer = ps.printers[index].name.clone()
+                changed = true
+            }
+        }
+        .StepCopies { delta } => {
+            let next = ps.settings.copies.to_i32() + delta
+            let clamped = print.clamp_copies(if next < 1i32 { 1u32 } else { next.to_u64().to_u32() })
+            if clamped != ps.settings.copies {
+                ps.settings.copies = clamped
+                changed = true
+            }
+        }
+        .SetPaper { paper } => {
+            if ps.settings.paper_size != paper {
+                ps.settings.paper_size = paper
+                ps.preview_dirty = true
+                changed = true
+            }
+        }
+        .SetOrientation { orientation } => {
+            if ps.settings.orientation != orientation {
+                ps.settings.orientation = orientation
+                ps.preview_dirty = true
+                changed = true
+            }
+        }
+        .StepMargin { delta } => {
+            let next = print.clamp_margin(ps.settings.margin + delta)
+            if next != ps.settings.margin {
+                ps.settings.margin = next
+                ps.preview_dirty = true
+                changed = true
+            }
+        }
+        .ToggleAutoRotate => {
+            ps.settings.auto_rotate_image = !ps.settings.auto_rotate_image
+            ps.preview_dirty = true
+            changed = true
+        }
+        .ToggleAutoScale => {
+            ps.settings.auto_scale_image = !ps.settings.auto_scale_image
+            ps.preview_dirty = true
+            changed = true
+        }
+        .ToggleAllowEnlarge => {
+            if ps.settings.auto_scale_image {
+                ps.settings.allow_enlarge_image = !ps.settings.allow_enlarge_image
+                ps.preview_dirty = true
+                changed = true
+            }
+        }
+        .ToggleCenter => {
+            if ps.settings.auto_scale_image {
+                ps.settings.center_image = !ps.settings.center_image
+                ps.preview_dirty = true
+                changed = true
+            }
+        }
+        .SavePdf => {
+            let default_name = replace_ext(title, "pdf")
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Print to PDF"),
+                default_name: .Some(default_name),
+                allowed_extensions: ["pdf"],
+            }
+            match (try ui.desktop.save_file(opts)) {
+                .Ok(.Some(out_path)) => {
+                    match (try print.write_print_file(out_path, source, ps.settings, title)) {
+                        .Ok(()) => {
+                            ps.status = "Saved PDF: ${image_viewer.core.file_name(out_path)}"
+                            ps.status_err = false
+                        }
+                        .Err(e) => {
+                            ps.status = e.message()
+                            ps.status_err = true
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    ps.status = "Save dialog is unavailable on this desktop."
+                    ps.status_err = true
+                }
+            }
+        }
+        .SavePng => {
+            let default_name = replace_ext(title, "png")
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Save print page as PNG"),
+                default_name: .Some(default_name),
+                allowed_extensions: ["png"],
+            }
+            match (try ui.desktop.save_file(opts)) {
+                .Ok(.Some(out_path)) => {
+                    match (try print.write_print_file(out_path, source, ps.settings, title)) {
+                        .Ok(()) => {
+                            ps.status = "Saved PNG: ${image_viewer.core.file_name(out_path)}"
+                            ps.status_err = false
+                        }
+                        .Err(e) => {
+                            ps.status = e.message()
+                            ps.status_err = true
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    ps.status = "Save dialog is unavailable on this desktop."
+                    ps.status_err = true
+                }
+            }
+        }
+        .PrintNow => {
+            if ps.printing || ps.asked is .Some(_) { return changed }
+            if ps.printers.is_empty() {
+                ps.status = "No printers found in CUPS. Use Save PDF or Save PNG."
+                ps.status_err = true
+                return changed
+            }
+            ps.printing = true
+            ps.asked = .Some(PrinterJob.Print {
+                source: image.Image { w: source.w, h: source.h, pixels: source.pixels.clone() },
+                settings: ps.settings.clone(),
+                title: title.clone(),
+            })
+            ps.status = "Printing..."
+            ps.status_err = false
+        }
+    }
+    changed
+}
+
+priv fn replace_ext(name: str, new_ext: str) -> str {
+    let base = image_viewer.core.file_name(name)
+    if base.is_empty() { return "image-print.$new_ext" }
+    let bs = std.bytes.of_str(base)
+    let dot = bs.len()
+    while dot > 0u64 && bs[dot - 1u64] != '.' { dot -= 1u64 }
+    if dot <= 1u64 { return "$base.$new_ext" }
+    let stem: view str = base[0u64..(dot - 1u64)]
+    "$stem.$new_ext"
+}
+
+/// Draws the Print & Print Preview modal inside `root`.
+pub fn draw_print_overlay<Msg>(
+    mut v: ui.View<Msg>,
+    ps: PrintPanelState,
+    vw: f32,
+    vh: f32,
+    pal: blood_sheet.Palette,
+    wrap: |move PrintMsg| -> Msg,
+) {
+    let scrim_st = v.style(ui.Style { bg: .Some(pal.scrim), corners: .Sharp, overlay: true })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.ground),
+        border_w: 1.0,
+        border: .Some(pal.rule_strong),
+        corners: .Sharp,
+        overlay: true,
+    })
+    let title_st = v.style(ui.Style { font: blood_sheet.ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let sub_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let text_st = v.style(ui.Style { font: blood_sheet.ui_font(12.5, ui.FACE_REGULAR), color: .Some(pal.text) })
+    let sand_st = v.style(ui.Style { font: blood_sheet.tabular_font(12.5), color: .Some(pal.sand) })
+    let dim_bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x696969u32, 1.0)), corners: .Sharp })
+    let status_st = v.style(ui.Style {
+        font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR),
+        color: .Some(if ps.status_err { pal.danger_text } else { pal.quiet }),
+    })
+
+    let modal_w = std.num.min<f32>(vw - 64.0, 980.0)
+    let modal_h = std.num.min<f32>(vh - 80.0, 640.0)
+    let rail_w = if modal_w < 720.0 { 260.0 } else { 300.0 }
+
+    v.col("print_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }, |mut v| {
+        v.col("print_modal", ui.Box { w: .Fixed { pt: modal_w }, h: .Fixed { pt: modal_h }, style: panel_st }, |mut v| {
+            // Header
+            v.row("p_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                v.text("pt", "Print & Preview", title_st)
+                v.text("ps", "CUPS / PDF", sub_st)
+                v.space()
+                blood_sheet.ghost_button(mut v, "p_close", "Close", "Close print preview", 28.0, .Hug, true, pal, wrap(.Close))
+            })
+            blood_sheet.rule_h(mut v, "p_rtop", pal.rule)
+
+            // Body: left rail + right live preview
+            v.row("p_body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                // Left rail (scrollable so small windows never clip or overlap the footer)
+                v.scroll("p_rail_scroll", ui.Box { w: .Fixed { pt: rail_w }, h: .Fill }, |mut v| {
+                v.col("p_rail", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }, |mut v| {
+                    v.row("pr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                        blood_sheet.section_label(mut v, "pr_lbl", "PRINTER", pal)
+                        v.space()
+                        blood_sheet.ghost_button(mut v, "pr_ref", "Refresh", "Refresh CUPS printer list", 24.0, .Hug, true, pal, wrap(.RefreshPrinters))
+                    })
+                    if ps.printers.is_empty() {
+                        v.text("no_pr", if ps.looking { "Looking for printers..." } else { "No printers installed in CUPS. Use Save PDF or Save PNG." }, status_st)
+                    } else {
+                        for i in 0..ps.printers.len() {
+                            let p = ps.printers[i]
+                            let active = ps.settings.printer == p.name
+                            let label = if p.is_default { "${p.name} (default)" } else { p.name.clone() }
+                            let p_st = v.style(ui.Style {
+                                font: ui.Font.aligned(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left),
+                                pad: ui.Insets.xy(8.0, 5.0),
+                                radius: 2.0,
+                                bg: .Some(if active { pal.burgundy } else { pal.s1 }),
+                                hover_bg: .Some(if active { pal.burgundy_2 } else { pal.s2 }),
+                                border_w: 1.0,
+                                border: .Some(if active { pal.red } else { pal.rule }),
+                                color: .Some(if active { pal.ink } else { pal.text }),
+                            })
+                            v.button_box("pr_$i", label, .Fill, .Fixed { pt: 26.0 }, p_st, wrap(.SelectPrinter { index: i }))
+                        }
+                    }
+
+                    blood_sheet.rule_h(mut v, "pr_sep1", pal.rule)
+                    blood_sheet.section_label(mut v, "sz_lbl", "PAPER & ORIENTATION", pal)
+                    v.row("paper_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        paper_btn(mut v, "pp_letter", "Letter", .Letter, ps.settings.paper_size, pal, wrap)
+                        paper_btn(mut v, "pp_a4", "A4", .A4, ps.settings.paper_size, pal, wrap)
+                        paper_btn(mut v, "pp_legal", "Legal", .Legal, ps.settings.paper_size, pal, wrap)
+                        paper_btn(mut v, "pp_a3", "A3", .A3, ps.settings.paper_size, pal, wrap)
+                    })
+                    v.row("ori_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        ori_btn(mut v, "or_auto", "Auto", .Auto, ps.settings.orientation, pal, wrap)
+                        ori_btn(mut v, "or_port", "Portrait", .Portrait, ps.settings.orientation, pal, wrap)
+                        ori_btn(mut v, "or_land", "Landscape", .Landscape, ps.settings.orientation, pal, wrap)
+                    })
+
+                    blood_sheet.rule_h(mut v, "pr_sep2", pal.rule)
+                    // Copies
+                    v.row("copies_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }, |mut v| {
+                        v.text("cp_l", "Copies", text_st)
+                        v.space()
+                        blood_sheet.ghost_button(mut v, "cp_m", "-", "Decrease copies", 26.0, .Fixed { pt: 28.0 }, ps.settings.copies > 1u32, pal, wrap(.StepCopies { delta: -1i32 }))
+                        v.text("cp_v", "${ps.settings.copies}", sand_st)
+                        blood_sheet.ghost_button(mut v, "cp_p", "+", "Increase copies", 26.0, .Fixed { pt: 28.0 }, ps.settings.copies < 999u32, pal, wrap(.StepCopies { delta: 1i32 }))
+                    })
+                    // Margin
+                    v.row("margin_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }, |mut v| {
+                        v.text("mg_l", "Margin (1/100 in)", text_st)
+                        v.space()
+                        blood_sheet.ghost_button(mut v, "mg_m", "-", "Decrease margin by 5", 26.0, .Fixed { pt: 28.0 }, ps.settings.margin > 0i32, pal, wrap(.StepMargin { delta: -5i32 }))
+                        v.text("mg_v", "${ps.settings.margin}", sand_st)
+                        blood_sheet.ghost_button(mut v, "mg_p", "+", "Increase margin by 5", 26.0, .Fixed { pt: 28.0 }, ps.settings.margin < 1000i32, pal, wrap(.StepMargin { delta: 5i32 }))
+                    })
+
+                    blood_sheet.rule_h(mut v, "pr_sep3", pal.rule)
+                    blood_sheet.section_label(mut v, "opt_lbl", "LAYOUT", pal)
+                    blood_sheet.switch_row(mut v, "sw_rot", "Auto rotate image", blood_sheet.SwitchOptions { checked: ps.settings.auto_rotate_image, enabled: true }, pal, wrap(.ToggleAutoRotate))
+                    blood_sheet.switch_row(mut v, "sw_scl", "Auto scale to fit", blood_sheet.SwitchOptions { checked: ps.settings.auto_scale_image, enabled: true }, pal, wrap(.ToggleAutoScale))
+                    blood_sheet.switch_row(mut v, "sw_enl", "Allow image to enlarge", blood_sheet.SwitchOptions { checked: ps.settings.allow_enlarge_image, enabled: ps.settings.auto_scale_image }, pal, wrap(.ToggleAllowEnlarge))
+                    blood_sheet.switch_row(mut v, "sw_ctr", "Center image position", blood_sheet.SwitchOptions { checked: ps.settings.center_image, enabled: ps.settings.auto_scale_image }, pal, wrap(.ToggleCenter))
+                })
+                })
+
+                blood_sheet.rule_v(mut v, "p_rv", pal.rule)
+
+                // Right live preview
+                v.col("p_prev_col", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.row("p_prev_bar", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                        blood_sheet.section_label(mut v, "pv_l", "PREVIEW", pal)
+                        v.space()
+                        v.text("pv_pg", "Page 1 / 1", sand_st)
+                    })
+                    blood_sheet.rule_h(mut v, "p_rprev", pal.rule)
+                    let area_w = std.num.max<f32>(120.0, modal_w - rail_w - 32.0)
+                    let area_h = std.num.max<f32>(120.0, modal_h - 44.0 - 34.0 - 56.0 - 32.0)
+                    v.col("p_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0), style: dim_bg }, |mut v| {
+                        if !ps.preview_tex.is_none() && ps.preview_w > 0u32 && ps.preview_h > 0u32 {
+                            let sx = area_w / ps.preview_w.to_f32()
+                            let sy = area_h / ps.preview_h.to_f32()
+                            let s = if sx < sy { sx } else { sy }
+                            let dw = std.num.max<f32>(16.0, ps.preview_w.to_f32() * s)
+                            let dh = std.num.max<f32>(16.0, ps.preview_h.to_f32() * s)
+                            v.image("pv_img", ui.Size { w: dw, h: dh }, ps.preview_tex)
+                        } else {
+                            v.text("pv_empty", "Rendering preview...", sub_st)
+                        }
+                    })
+                })
+            })
+
+            // Footer
+            blood_sheet.rule_h(mut v, "p_rbot", pal.rule)
+            v.row("p_ftr", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                v.text("p_stat", ps.status, status_st)
+                v.space()
+                blood_sheet.ghost_button(mut v, "p_pdf", "Save PDF", "Print to a PDF file", 30.0, .Hug, true, pal, wrap(.SavePdf))
+                blood_sheet.ghost_button(mut v, "p_png", "Save PNG", "Save print page as PNG", 30.0, .Hug, true, pal, wrap(.SavePng))
+                let can_print = !ps.printers.is_empty()
+                let tip = if can_print { "Send print job to CUPS" } else { "No printers available in CUPS" }
+                blood_sheet.stamp_button(mut v, "p_go", "PRINT", tip, 30.0, can_print, pal, wrap(.PrintNow))
+            })
+        })
+    })
+}
+
+priv fn paper_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, paper: print.PaperSize, current: print.PaperSize, pal: blood_sheet.Palette, wrap: |move PrintMsg| -> Msg) {
+    blood_sheet.tab_button(mut v, key, label, .Fill, .Fixed { pt: 26.0 }, 26.0, pal.s1, paper == current, pal, wrap(.SetPaper { paper }))
+}
+
+priv fn ori_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, ori: print.Orientation, current: print.Orientation, pal: blood_sheet.Palette, wrap: |move PrintMsg| -> Msg) {
+    blood_sheet.tab_button(mut v, key, label, .Fill, .Fixed { pt: 26.0 }, 26.0, pal.s1, ori == current, pal, wrap(.SetOrientation { orientation: ori }))
+}

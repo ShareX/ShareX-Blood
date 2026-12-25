@@ -1,0 +1,545 @@
+/// CLI parsing, `--job` JSON protocol, `--info`, `--print-to-file`, `--version`, and `--help`.
+namespace image_viewer.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+pub const MAX_JOB_BYTES: u64 = 65_536u64
+
+pub struct ViewerRequest {
+    pub job: bool = false,
+    pub files: Vec<str> = Vec.new(),
+    pub selected: u64 = 0u64,
+    pub explicit_list: bool = false,
+    pub fullscreen: bool = false,
+    pub open_print: bool = false,
+    pub settings: image_viewer.core.ViewerSettings = image_viewer.core.ViewerSettings {},
+    pub state_broken: Option<str> = .None,
+}
+
+pub enum Action {
+    Exit { code: u8 },
+    OpenWindow { request: ViewerRequest },
+    OpenClipboard { request: ViewerRequest },
+    GetInfo { file: str, job: bool },
+    PrintToFile { file: str, output: str, settings: print.PrintSettings, job: bool },
+}
+
+pub fn run(raw_args: [std.bytes.Bytes]) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let loaded = image_viewer.core.load_settings()
+    if loaded.broken_reason is .Some(reason) {
+        std.sys.Stdio.eprintln("image-viewer: saved settings cannot be read ($reason); using defaults")
+    }
+    let args: Vec<str> = []
+    for raw in raw_args {
+        let s = try {
+            std.text.from_utf8_slice(raw.view_of())?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("image-viewer: argument is not valid UTF-8")
+                return .Exit { code: EXIT_USAGE }
+            }
+        }
+        args.push(s)
+    }
+
+    if args.len() == 1u64 {
+        let first = args[0u64]
+        if first == "--version" || first == "-V" {
+            return .Exit { code: write_stdout("image-viewer ${image_viewer.VERSION} contract ${image_viewer.CONTRACT}\n") }
+        }
+        if first == "--help" || first == "-h" {
+            return .Exit { code: write_stdout(usage_text()) }
+        }
+        if first == "--job" {
+            return parse_job_stdin(loaded.settings, loaded.broken_reason)
+        }
+    }
+
+    let req = ViewerRequest {
+        settings: loaded.settings,
+        state_broken: loaded.broken_reason,
+    }
+    let print_out: Option<str> = .None
+    let info_mode = false
+    let clipboard_mode = false
+    let idx_set = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--version" | "-V" => {
+                return .Exit { code: write_stdout("image-viewer ${image_viewer.VERSION} contract ${image_viewer.CONTRACT}\n") }
+            }
+            "--help" | "-h" => {
+                return .Exit { code: write_stdout(usage_text()) }
+            }
+            "--job" => {
+                std.sys.Stdio.eprintln("image-viewer: --job takes no other arguments")
+                return .Exit { code: EXIT_USAGE }
+            }
+            "--clipboard" => { clipboard_mode = true }
+            "--fullscreen" => { req.fullscreen = true }
+            "--print" => { req.open_print = true }
+            "--no-auto-rotate" => { req.settings.print_settings.auto_rotate_image = false }
+            "--no-auto-scale" => { req.settings.print_settings.auto_scale_image = false }
+            "--enlarge" => { req.settings.print_settings.allow_enlarge_image = true }
+            "--center" => { req.settings.print_settings.center_image = true }
+            "--file" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--file requires a path")
+                }
+                req.files.push(val)
+            }
+            "--files" => {
+                req.explicit_list = true
+                let got = 0u64
+                while i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                    i += 1u64
+                    req.files.push(args[i].clone())
+                    got += 1u64
+                }
+                if got == 0u64 { return usage_err("--files requires at least one path") }
+            }
+            "--index" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--index requires a number")
+                }
+                let parsed = try { std.num.parse_u64(val)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return usage_err("invalid --index value: $val"),
+                }
+                req.selected = parsed
+                idx_set = true
+            }
+            "--info" => {
+                info_mode = true
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--info requires a path")
+                }
+                req.files.push(val)
+            }
+            "--print-to-file" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--print-to-file requires an output path")
+                }
+                print_out = .Some(val)
+            }
+            "--paper" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--paper requires a size (Letter, A4, Legal, A3, Tabloid)")
+                }
+                let .Some(ps) = print.PaperSize.from_name(val) else {
+                    return usage_err("unknown paper size: $val")
+                }
+                req.settings.print_settings.paper_size = ps
+            }
+            "--orientation" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--orientation requires Auto, Portrait, or Landscape")
+                }
+                let .Some(ori) = print.Orientation.from_name(val) else {
+                    return usage_err("unknown orientation: $val")
+                }
+                req.settings.print_settings.orientation = ori
+            }
+            "--margin" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--margin requires a number (0..1000)")
+                }
+                let m = try { std.num.parse_i64(val)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return usage_err("invalid --margin: $val"),
+                }
+                if m < 0i64 || m > 1000i64 { return usage_err("--margin must be between 0 and 1000") }
+                req.settings.print_settings.margin = m.to_i32()
+            }
+            "--copies" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--copies requires a number (1..999)")
+                }
+                let c = try { std.num.parse_u64(val)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return usage_err("invalid --copies: $val"),
+                }
+                if c < 1u64 || c > 999u64 { return usage_err("--copies must be between 1 and 999") }
+                req.settings.print_settings.copies = c.to_u32()
+            }
+            "--printer" => {
+                let .Some(val) = next_arg(args.view_of(), mut i) else {
+                    return usage_err("--printer requires a printer name")
+                }
+                req.settings.print_settings.printer = val
+            }
+            _ => {
+                if a.starts_with("--") {
+                    return usage_err("unknown flag: $a")
+                }
+                req.files.push(a.clone())
+            }
+        }
+        i += 1u64
+    }
+
+    // Several plain paths, as a file manager passes a selection, are a list too.
+    if req.files.len() > 1u64 { req.explicit_list = true }
+    for k in 0..req.files.len() { req.files[k] = full_path(req.files[k]) }
+
+    if idx_set && !req.explicit_list {
+        return usage_err("--index is only valid with --files")
+    }
+    if clipboard_mode && !req.files.is_empty() {
+        return usage_err("--clipboard cannot be combined with file arguments")
+    }
+    if info_mode {
+        if req.files.is_empty() { return usage_err("--info requires a file path") }
+        return .GetInfo { file: req.files[0u64].clone(), job: false }
+    }
+    if move print_out is .Some(out_path) {
+        if req.files.is_empty() { return usage_err("--print-to-file requires an input image path") }
+        return .PrintToFile {
+            file: req.files[0u64].clone(),
+            output: out_path,
+            settings: req.settings.print_settings,
+            job: false,
+        }
+    }
+    if clipboard_mode {
+        return .OpenClipboard { request: move req }
+    }
+    .OpenWindow { request: move req }
+}
+
+/// The full path of `path`, so that its folder can be listed and "Copy path" is useful elsewhere.
+priv fn full_path(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.starts_with("/") || !(std.os.target() is .Linux | .MacOs) { return path.clone() }
+    let here = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => return path.clone(),
+    }
+    let rest: str = if path.starts_with("./") { path[2u64..path.len()].clone() } else { path.clone() }
+    std.path.join(here, rest)
+}
+
+priv fn next_arg(args: [str], mut i: u64) -> Option<str> {
+    if i + 1u64 >= args.len() { return .None }
+    i += 1u64
+    .Some(args[i].clone())
+}
+
+priv fn usage_err(msg: str) -> Action needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("image-viewer: $msg")
+    .Exit { code: EXIT_USAGE }
+}
+
+pub fn usage_text() -> str {
+    let u = ""
+    u.push("Usage: image-viewer [PATH | --file PATH | --files PATH... [--index N] | --clipboard]\n")
+    u.push("                    [--fullscreen] [--print]\n")
+    u.push("       image-viewer --info PATH\n")
+    u.push("       image-viewer --print-to-file OUT [--paper Letter|A4|Legal|A3|Tabloid]\n")
+    u.push("                    [--orientation Auto|Portrait|Landscape] [--margin 0..1000]\n")
+    u.push("                    [--copies 1..999] [--no-auto-rotate] [--no-auto-scale]\n")
+    u.push("                    [--enlarge] [--center] [--printer NAME] PATH\n")
+    u.push("       image-viewer --job\n")
+    u.push("       image-viewer --version\n")
+    u
+}
+
+priv fn parse_job_stdin(base_settings: image_viewer.core.ViewerSettings, broken: Option<str>) -> Action needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => {
+                return .Exit { code: failed(true, EXIT_FAILED, "io-error", "could not read stdin: $kind") }
+            }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_JOB_BYTES {
+            return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "job request exceeds 64 KiB") }
+        }
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => {
+            return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "job request is not valid UTF-8") }
+        }
+    }
+    parse_job_json(text, base_settings, broken)
+}
+
+/// Pure parser for `--job` JSON requests (contract 1).
+pub fn parse_job_json(text: str, base_settings: image_viewer.core.ViewerSettings, broken: Option<str>) -> Action needs { std.sys.Stdio } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "empty job request") }
+    }
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(trimmed).view_of(), std.json.MAX_DEPTH)? } catch {
+        e => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "invalid JSON: $e") },
+    }
+    if !(root is .Object { .. }) {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "job request must be a JSON object") }
+    }
+    let contract_opt = json_i64(root, "Contract")
+    let .Some(contract) = contract_opt else {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "missing Contract field") }
+    }
+    if contract != 1i64 {
+        return .Exit { code: failed(true, EXIT_USAGE, "unsupported-contract", "unsupported contract version: $contract") }
+    }
+    let .Some(action) = json_str(root, "Action") else {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "missing Action field") }
+    }
+    if check_job_fields(root, action) is .Some(err) {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", err) }
+    }
+
+    let req = ViewerRequest {
+        job: true,
+        fullscreen: json_bool(root, "Fullscreen") ?? false,
+        open_print: json_bool(root, "Print") ?? false,
+        settings: base_settings.clone(),
+        state_broken: broken.clone(),
+    }
+    if apply_print_overrides(mut req.settings.print_settings, root) is .Some(err) {
+        return .Exit { code: failed(true, EXIT_USAGE, "bad-request", err) }
+    }
+
+    match action {
+        "OpenFile" => {
+            let .Some(file) = json_str(root, "File") else {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "OpenFile requires File") }
+            }
+            if file.trim().is_empty() {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "File must not be empty") }
+            }
+            req.files.push(file)
+            .OpenWindow { request: move req }
+        }
+        "OpenFiles" => {
+            let files = match json_str_array(root, "Files") {
+                .Ok(list) => list,
+                .Err(err) => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", err) },
+            }
+            if files.is_empty() {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "OpenFiles requires non-empty Files array") }
+            }
+            req.files = move files
+            req.explicit_list = true
+            let idx = json_i64(root, "Index") ?? 0i64
+            req.selected = if idx < 0i64 { 0u64 } else { idx.to_u64() }
+            .OpenWindow { request: move req }
+        }
+        "OpenClipboard" => {
+            .OpenClipboard { request: move req }
+        }
+        "GetInfo" => {
+            let .Some(file) = json_str(root, "File") else {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "GetInfo requires File") }
+            }
+            if file.trim().is_empty() {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "File must not be empty") }
+            }
+            .GetInfo { file, job: true }
+        }
+        "PrintToFile" => {
+            let .Some(file) = json_str(root, "File") else {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "PrintToFile requires File") }
+            }
+            let .Some(output) = json_str(root, "Output") else {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "PrintToFile requires Output") }
+            }
+            if file.trim().is_empty() || output.trim().is_empty() {
+                return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "File and Output must not be empty") }
+            }
+            .PrintToFile { file, output, settings: req.settings.print_settings, job: true }
+        }
+        _ => .Exit { code: failed(true, EXIT_USAGE, "bad-request", "unknown Action: $action") },
+    }
+}
+
+priv fn is_allowed_job_field(action: str, key: str) -> bool {
+    if key == "Contract" || key == "Action" { return true }
+    match action {
+        "OpenFile" => key == "File" || key == "Fullscreen" || key == "Print",
+        "OpenFiles" => key == "Files" || key == "Index" || key == "Fullscreen",
+        "OpenClipboard" => key == "Fullscreen",
+        "GetInfo" => key == "File",
+        "PrintToFile" => match key {
+            "File" | "Output" | "Printer" | "PaperSize" | "Orientation" | "Margin" | "Copies"
+            | "AutoRotateImage" | "AutoScaleImage" | "AllowEnlargeImage" | "CenterImage" => true,
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+priv fn check_job_fields(root: view std.json.Value, action: str) -> Option<str> {
+    if root is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !is_allowed_job_field(action, k) {
+                return .Some("unknown or disallowed field '$k' for Action '$action'")
+            }
+        }
+    }
+    .None
+}
+
+priv fn apply_print_overrides(mut ps: print.PrintSettings, root: view std.json.Value) -> Option<str> {
+    if root.get_view("Printer") is .Some(v) {
+        let .Str { value } = v else { return .Some("Printer must be a string") }
+        ps.printer = value.clone()
+    }
+    if root.get_view("PaperSize") is .Some(v) {
+        let .Str { value } = v else { return .Some("PaperSize must be a string") }
+        let .Some(sz) = print.PaperSize.from_name(value) else { return .Some("unknown PaperSize: $value") }
+        ps.paper_size = sz
+    }
+    if root.get_view("Orientation") is .Some(v) {
+        let .Str { value } = v else { return .Some("Orientation must be a string") }
+        let .Some(ori) = print.Orientation.from_name(value) else { return .Some("unknown Orientation: $value") }
+        ps.orientation = ori
+    }
+    if root.get_view("Margin") is .Some(v) {
+        let .Some(m) = json_i64(root, "Margin") else { return .Some("Margin must be an integer") }
+        let _ = v
+        ps.margin = print.clamp_margin(m.to_i32())
+    }
+    if root.get_view("Copies") is .Some(v) {
+        let .Some(c) = json_i64(root, "Copies") else { return .Some("Copies must be an integer") }
+        let _ = v
+        ps.copies = print.clamp_copies(if c < 1i64 { 1u32 } else { c.to_u64().to_u32() })
+    }
+    if root.get_view("AutoRotateImage") is .Some(v) {
+        let .Bool { value } = v else { return .Some("AutoRotateImage must be a boolean") }
+        ps.auto_rotate_image = value
+    }
+    if root.get_view("AutoScaleImage") is .Some(v) {
+        let .Bool { value } = v else { return .Some("AutoScaleImage must be a boolean") }
+        ps.auto_scale_image = value
+    }
+    if root.get_view("AllowEnlargeImage") is .Some(v) {
+        let .Bool { value } = v else { return .Some("AllowEnlargeImage must be a boolean") }
+        ps.allow_enlarge_image = value
+    }
+    if root.get_view("CenterImage") is .Some(v) {
+        let .Bool { value } = v else { return .Some("CenterImage must be a boolean") }
+        ps.center_image = value
+    }
+    .None
+}
+
+priv fn json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_bool(obj: view std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn json_i64(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(),
+        _ => .None,
+    }
+}
+
+priv fn json_str_array(obj: view std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = obj.get_view(key) else {
+        return .Err("$key must be an array of strings")
+    }
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else {
+            return .Err("$key must contain only strings")
+        }
+        out.push(value.clone())
+    }
+    .Ok(move out)
+}
+
+/// Runs headless `--info` or `--job GetInfo`.
+pub fn run_info(file: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = match move image_viewer.core.load_image_file(file) {
+        .Ok(img) => img,
+        .Err(msg) => return failed(job, EXIT_FAILED, "load-failed", msg),
+    }
+    let pl = image_viewer.core.playlist_from_file(file)
+    let pos = pl.index + 1u64
+    let total = pl.len()
+    let w = loaded.image.w
+    let h = loaded.image.h
+    let fmt = loaded.meta.format
+    let bytes = loaded.meta.file_bytes
+    if job {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"GetInfo\",\"File\":")
+        push_json_str(mut out, file)
+        out.push_str(",\"Width\":$w,\"Height\":$h,\"Format\":")
+        push_json_str(mut out, image_viewer.core.ascii_lower(fmt))
+        out.push_str(",\"FileBytes\":$bytes,\"Position\":$pos,\"Total\":$total,\"Animated\":")
+        out.push_str(if loaded.meta.animated { "true" } else { "false" })
+        out.push_str("}\n")
+        return write_stdout(out.to_str() ?? "")
+    }
+    let line = "$pos / $total  |  ${image_viewer.core.file_name(file)}  |  $w × $h  |  $fmt  |  ${image_viewer.core.format_bytes(bytes)}\n"
+    write_stdout(line)
+}
+
+/// Runs headless `--print-to-file` or `--job PrintToFile`.
+pub fn run_print_to_file(file: str, output: str, settings: print.PrintSettings, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = match move image_viewer.core.load_image_file(file) {
+        .Ok(img) => img,
+        .Err(msg) => return failed(job, EXIT_FAILED, "load-failed", msg),
+    }
+    let title = image_viewer.core.file_name(file)
+    try {
+        print.write_print_file(output, loaded.image, settings, title)?
+    } catch {
+        e => return failed(job, EXIT_FAILED, "print-failed", e.message()),
+    }
+    if job {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"PrintToFile\",\"Output\":")
+        push_json_str(mut out, output)
+        out.push_str("}\n")
+        return write_stdout(out.to_str() ?? "")
+    }
+    write_stdout("Wrote print file: $output\n")
+}
+
+pub fn reply_window_open(req: ViewerRequest, action_name: str) needs { std.sys.Stdio } {
+    if !req.job { return }
+    let out = "{\"Contract\":1,\"Ok\":true,\"Action\":\"$action_name\"}\n"
+    let _ = write_stdout(out)
+}
+
+pub fn failed(job: bool, code: u8, err_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":")
+        push_json_str(mut out, err_code)
+        out.push_str(",\"Message\":")
+        push_json_str(mut out, message)
+        out.push_str("}}\n")
+        let _ = write_stdout(out.to_str() ?? "")
+    } else {
+        std.sys.Stdio.eprintln("image-viewer: $message")
+    }
+    code
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(_) {
+        return EXIT_FAILED
+    }
+    EXIT_OK
+}

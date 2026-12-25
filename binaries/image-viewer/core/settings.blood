@@ -1,0 +1,185 @@
+/// Persistent viewer and print settings in `$XDG_DATA_HOME/sharex-blood/image-viewer/state.json`.
+/// Preserves unknown JSON fields verbatim and refuses to overwrite a broken file.
+namespace image_viewer.core
+
+pub struct ViewerSettings {
+    pub theme: blood_sheet.ThemeMode = .Dark,
+    pub backdrop: Backdrop = .Checker,
+    pub print_settings: print.PrintSettings = print.PrintSettings {},
+}
+
+pub fn ViewerSettings.default() -> ViewerSettings {
+    ViewerSettings {}
+}
+
+pub struct LoadedSettings {
+    pub settings: ViewerSettings = ViewerSettings {},
+    pub broken_reason: Option<str> = .None,
+}
+
+/// Resolves the settings file path under `$XDG_DATA_HOME` or `$HOME/.local/share`.
+pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return .Some(std.path.join(t, "sharex-blood/image-viewer/state.json"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return .Some(std.path.join(t, ".local/share/sharex-blood/image-viewer/state.json"))
+        }
+    }
+    .None
+}
+
+/// Parses `state.json` text into `ViewerSettings`.
+pub fn parse_settings(text: str) -> Result<ViewerSettings, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err("settings file is empty") }
+    let root = try {
+        std.json.decode_value_bytes(std.bytes.of_str(trimmed).view_of(), std.json.MAX_DEPTH)?
+    } catch {
+        e => return .Err("invalid JSON: $e"),
+    }
+    let s = ViewerSettings.default()
+    if !(root is .Object { .. }) {
+        return .Err("settings root must be a JSON object")
+    }
+    if get_str(root, "Theme") is .Some(t) {
+        s.theme = if ascii_lower(t) == "light" { .Light } else { .Dark }
+    }
+    if get_str(root, "Backdrop") is .Some(b) {
+        s.backdrop = Backdrop.from_name(b)
+    }
+    if get_str(root, "Printer") is .Some(p) { s.print_settings.printer = p }
+    if get_str(root, "DefaultPrinterOverride") is .Some(p) { s.print_settings.default_printer_override = p }
+    if get_i64(root, "Copies") is .Some(c) {
+        s.print_settings.copies = print.clamp_copies(if c < 1i64 { 1u32 } else { c.to_u64().to_u32() })
+    }
+    if get_str(root, "PaperSize") is .Some(p) {
+        if print.PaperSize.from_name(p) is .Some(ps) { s.print_settings.paper_size = ps }
+    }
+    if get_str(root, "Orientation") is .Some(o) {
+        if print.Orientation.from_name(o) is .Some(ori) { s.print_settings.orientation = ori }
+    }
+    if get_i64(root, "Margin") is .Some(m) {
+        s.print_settings.margin = print.clamp_margin(m.to_i32())
+    }
+    if get_bool(root, "AutoRotateImage") is .Some(v) { s.print_settings.auto_rotate_image = v }
+    if get_bool(root, "AutoScaleImage") is .Some(v) { s.print_settings.auto_scale_image = v }
+    if get_bool(root, "AllowEnlargeImage") is .Some(v) { s.print_settings.allow_enlarge_image = v }
+    if get_bool(root, "CenterImage") is .Some(v) { s.print_settings.center_image = v }
+    if get_bool(root, "ShowPrintDialog") is .Some(v) { s.print_settings.show_print_dialog = v }
+    .Ok(move s)
+}
+
+/// Serializes `settings` while preserving any unknown keys present in `existing_json`.
+pub fn encode_settings(settings: ViewerSettings, existing_json: Option<str>) -> str {
+    let base_keys: Vec<str> = []
+    let base_vals: Vec<std.json.Value> = []
+    if existing_json is .Some(raw) {
+        if (try std.json.decode_value_bytes(std.bytes.of_str(raw).view_of(), std.json.MAX_DEPTH)) is .Ok(std.json.Value.Object { keys, values }) {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if !is_known_key(k) {
+                    base_keys.push(k.clone())
+                    base_vals.push(values.get(i).clone())
+                }
+            }
+        }
+    }
+    let ps = print.normalize_settings(settings.print_settings)
+    push_kv(mut base_keys, mut base_vals, "Theme", .Str { value: if settings.theme is .Light { "Light" } else { "Dark" } })
+    push_kv(mut base_keys, mut base_vals, "Backdrop", .Str { value: settings.backdrop.name() })
+    push_kv(mut base_keys, mut base_vals, "Printer", .Str { value: ps.printer })
+    push_kv(mut base_keys, mut base_vals, "DefaultPrinterOverride", .Str { value: ps.default_printer_override })
+    push_kv(mut base_keys, mut base_vals, "Copies", .Number { value: std.json.Number { text: "${ps.copies}" } })
+    push_kv(mut base_keys, mut base_vals, "PaperSize", .Str { value: ps.paper_size.label() })
+    push_kv(mut base_keys, mut base_vals, "Orientation", .Str { value: ps.orientation.label() })
+    push_kv(mut base_keys, mut base_vals, "Margin", .Number { value: std.json.Number { text: "${ps.margin}" } })
+    push_kv(mut base_keys, mut base_vals, "AutoRotateImage", .Bool { value: ps.auto_rotate_image })
+    push_kv(mut base_keys, mut base_vals, "AutoScaleImage", .Bool { value: ps.auto_scale_image })
+    push_kv(mut base_keys, mut base_vals, "AllowEnlargeImage", .Bool { value: ps.allow_enlarge_image })
+    push_kv(mut base_keys, mut base_vals, "CenterImage", .Bool { value: ps.center_image })
+    push_kv(mut base_keys, mut base_vals, "ShowPrintDialog", .Bool { value: ps.show_print_dialog })
+
+    let obj = std.json.Value.Object { keys: base_keys.items, values: base_vals.items }
+    let encoded = std.json.encode<std.json.Value>(obj)
+    try { std.json.format_pretty(encoded)? } catch { std.json.Bad { .. } => encoded }
+}
+
+priv fn push_kv(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, k: str, move v: std.json.Value) {
+    keys.push(k.clone())
+    vals.push(move v)
+}
+
+priv fn is_known_key(k: str) -> bool {
+    match k {
+        "Theme" | "Backdrop" | "Printer" | "DefaultPrinterOverride" | "Copies"
+        | "PaperSize" | "Orientation" | "Margin" | "AutoRotateImage"
+        | "AutoScaleImage" | "AllowEnlargeImage" | "CenterImage" | "ShowPrintDialog" => true,
+        _ => false,
+    }
+}
+
+priv fn get_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn get_bool(obj: view std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn get_i64(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(),
+        _ => .None,
+    }
+}
+
+/// Loads `state.json` if present. A broken file returns defaults plus `broken_reason` and is never overwritten.
+pub fn load_settings() -> LoadedSettings needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = settings_path() else { return LoadedSettings {} }
+    if !(std.sys.Fs.exists(path) ?? false) { return LoadedSettings {} }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return LoadedSettings { broken_reason: .Some("cannot read: $kind") },
+        std.Malformed { .. } => return LoadedSettings { broken_reason: .Some("invalid UTF-8") },
+    }
+    match move parse_settings(text) {
+        .Ok(settings) => LoadedSettings { settings: move settings, broken_reason: .None },
+        .Err(reason) => LoadedSettings { broken_reason: .Some(reason) },
+    }
+}
+
+/// Atomically writes `settings` while preserving unknown keys. Refuses when `broken_reason` is set.
+pub fn save_settings(settings: ViewerSettings, broken_reason: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    if broken_reason is .Some(_) {
+        return .Err("Settings file is unreadable; leaving it untouched.")
+    }
+    let .Some(path) = settings_path() else { return .Ok(()) }
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    let existing: Option<str> = if std.sys.Fs.exists(path) ?? false {
+        (try std.sys.Fs.read_text(path)).ok()
+    } else {
+        .None
+    }
+    let body = encode_settings(settings, existing)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not save settings: $kind"),
+    }
+}

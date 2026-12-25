@@ -1,0 +1,485 @@
+/// Pure image viewer model: playlist ordering, status formatting, zoom-around-pointer,
+/// viewport pan/UV clipping, in-memory view transforms, and bounded LRU pixel cache.
+namespace image_viewer.core
+
+/// Zoom bounds matching ShareX-GPUI (`MinZoom = 0.1`, `MaxZoom = 10.0`, `ZoomFactor = 1.2`).
+pub const MIN_ZOOM: f32 = 0.1
+pub const MAX_ZOOM: f32 = 10.0
+pub const ZOOM_FACTOR: f32 = 1.2
+
+/// `UpdateStatus` shortens file names longer than 128 characters to 125 + "...".
+pub const MAX_NAME_CHARS: u64 = 128u64
+
+/// Maximum total pixel bytes held in the in-memory decoded image cache (192 MiB).
+pub const MAX_CACHE_BYTES: u64 = 192u64 * 1024u64 * 1024u64
+
+/// Maximum texture side uploaded to the GPU (matches `pin-to-screen` portable limit).
+pub const MAX_TEXTURE_SIDE: u32 = 8192u32
+
+/// Extensions recognized in folder playlists (Canary `IMAGE_EXTENSIONS` + TIFF from `pkg/imaging`).
+pub fn is_image_extension(path: str) -> bool {
+    let ext = file_extension_lower(path)
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "ico" | "webp" | "tif" | "tiff" => true,
+        _ => false,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+pub fn file_name(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let cut = bs.len()
+    while cut > 0u64 && bs[cut - 1u64] != '/' && bs[cut - 1u64] != '\\' {
+        cut -= 1u64
+    }
+    if cut >= bs.len() { return path.clone() }
+    let tail: view str = path[cut..bs.len()]
+    tail.to_owned()
+}
+
+pub fn file_extension_lower(path: str) -> str {
+    let name = file_name(path)
+    let bs = std.bytes.of_str(name)
+    let dot = bs.len()
+    while dot > 0u64 && bs[dot - 1u64] != '.' {
+        dot -= 1u64
+    }
+    if dot == 0u64 || dot >= bs.len() { return "" }
+    let ext: view str = name[dot..bs.len()]
+    ascii_lower(ext.to_owned())
+}
+
+/// Deterministic comparison matching NTFS `Directory.GetFiles` order: ASCII case-insensitive,
+/// ordinal tie-break so Linux, Windows, and macOS always step through folders identically.
+pub fn compare_names_ci(a: str, b: str) -> Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = std.num.min<u64>(ab.len(), bb.len())
+    for i in 0..n {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if ab.len() < bb.len() { return .Less }
+    if ab.len() > bb.len() { return .Greater }
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Folder playlist. Stops at first and last image (no wrap, matching Canary/GPUI).
+pub struct Playlist {
+    pub images: Vec<str> = Vec.new(),
+    pub index: u64 = 0u64,
+}
+
+pub fn Playlist.empty() -> Playlist {
+    Playlist {}
+}
+
+/// Builds a playlist from listed folder files, sorted case-insensitively, positioned on `target`.
+/// If `target` is absent from `listed`, falls back to a single-item playlist `[target]`.
+pub fn Playlist.on_file(listed: Vec<str>, target: str) -> Playlist {
+    let filtered: Vec<str> = []
+    for p in listed {
+        if is_image_extension(p) {
+            filtered.push(p.clone())
+        }
+    }
+    filtered.sort_by(|a, b| compare_names_ci(file_name(a), file_name(b)))
+    // Linux keeps "a.png" and "A.png" apart, so the exact name wins.
+    for i in 0..filtered.len() {
+        if file_name(filtered[i]) == file_name(target) {
+            return Playlist { images: move filtered, index: i }
+        }
+    }
+    let target_low = ascii_lower(file_name(target))
+    for i in 0..filtered.len() {
+        if !target_low.is_empty() && ascii_lower(file_name(filtered[i])) == target_low {
+            return Playlist { images: move filtered, index: i }
+        }
+    }
+    Playlist { images: [target.clone()], index: 0u64 }
+}
+
+/// Builds a playlist from an explicit file list, keeping entries where `is_valid(p)` is true.
+pub fn Playlist.from_files(paths: [str], selected: u64, exists: [bool]) -> Option<Playlist> {
+    let images: Vec<str> = []
+    let kept_selected: Option<u64> = .None
+    for i in 0..paths.len() {
+        let ok = i < exists.len() && exists[i]
+        if !ok || !is_image_extension(paths[i]) { continue }
+        if i == selected {
+            kept_selected = .Some(images.len())
+        }
+        images.push(paths[i].clone())
+    }
+    if images.is_empty() { return .None }
+    let idx = match kept_selected {
+        .Some(k) => k,
+        .None => std.num.min<u64>(selected, images.len() - 1u64),
+    }
+    .Some(Playlist { images: move images, index: idx })
+}
+
+/// Reads a folder and builds a sorted playlist positioned on `path`.
+pub fn playlist_from_file(path: str) -> Playlist needs { std.sys.Fs } {
+    let parent = try std.path.parent(path)
+    let listed: Vec<str> = []
+    if parent is .Ok(dir) && !dir.is_empty() {
+        if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+            for e in entries {
+                if !(e.kind is .Dir) && is_image_extension(e.name) {
+                    listed.push(std.path.join(dir, e.name))
+                }
+            }
+        }
+    }
+    Playlist.on_file(listed, path)
+}
+
+pub fn Playlist.current(p: Playlist) -> Option<str> {
+    p.images.get_cloned(p.index)
+}
+
+pub fn Playlist.len(p: Playlist) -> u64 { p.images.len() }
+
+pub fn Playlist.can_navigate(p: Playlist) -> bool { p.images.len() > 1u64 }
+
+pub fn Playlist.can_go_left(p: Playlist) -> bool { p.images.len() > 1u64 && p.index > 0u64 }
+
+pub fn Playlist.can_go_right(p: Playlist) -> bool { p.images.len() > 1u64 && p.index + 1u64 < p.images.len() }
+
+/// Returns the clamped index for a relative step `offset`, or `None` if already at the end.
+pub fn Playlist.target(p: Playlist, offset: i64) -> Option<u64> {
+    if !p.can_navigate() { return .None }
+    let last = (p.images.len() - 1u64).to_i64()
+    let raw = p.index.to_i64() + offset
+    let clamped = std.num.min<i64>(std.num.max<i64>(raw, 0i64), last).to_u64()
+    if clamped == p.index { .None } else { .Some(clamped) }
+}
+
+/// Returns `(1-based index, total)` when the playlist has more than one image.
+pub fn Playlist.position(p: Playlist) -> Option<(u64, u64)> {
+    if p.can_navigate() { .Some((p.index + 1u64, p.images.len())) } else { .None }
+}
+
+/// Truncates a file name longer than `MAX_NAME_CHARS` to 125 characters + `"..."`.
+pub fn shorten_name(name: str) -> str {
+    let base = file_name(name.trim())
+    let count = 0u64
+    let cut_byte = 0u64
+    let keep_limit = MAX_NAME_CHARS - 3u64
+    for ch in base.chars() {
+        let _ = ch
+        count += 1u64
+    }
+    if count <= MAX_NAME_CHARS { return base }
+    let taken = 0u64
+    let pos = 0u64
+    while pos < base.len() && taken < keep_limit {
+        let dec = std.text.decode_char(base, pos)
+        pos += dec.len
+        taken += 1u64
+    }
+    let _ = cut_byte
+    let head: view str = base[0u64..pos]
+    "${head}..."
+}
+
+/// Formats GPUI-compatible status text: `"3 / 10  |  name.png  |  1920 × 1080"`.
+pub fn status_text(position: Option<(u64, u64)>, name: Option<str>, size: Option<(u32, u32)>) -> str {
+    let parts: Vec<str> = []
+    if position is .Some((n, total)) {
+        parts.push("$n / $total")
+    }
+    if name is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            parts.push(shorten_name(trimmed))
+        }
+    }
+    if size is .Some((w, h)) {
+        parts.push("$w × $h")
+    }
+    std.text.join(parts, "  |  ")
+}
+
+/// Human-readable file size (`124 B`, `42.5 KB`, `3.2 MB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "$bytes B"
+    }
+    if bytes < 1024u64 * 1024u64 {
+        let whole = bytes / 1024u64
+        let tenth = ((bytes % 1024u64) * 10u64) / 1024u64
+        return "$whole.$tenth KB"
+    }
+    let mb = bytes / (1024u64 * 1024u64)
+    let tenth = ((bytes % (1024u64 * 1024u64)) * 10u64) / (1024u64 * 1024u64)
+    "$mb.$tenth MB"
+}
+
+/// View scale and pan offset relative to the viewport center.
+/// When `fit_mode` is true, scale is down-only fit and pan is zero.
+@derive(Copy)
+pub struct ZoomState {
+    pub fit_mode: bool = true,
+    /// Relative to 100% actual image pixels (1.0 = 1:1).
+    pub scale: f32 = 1.0,
+    /// Pan offset in logical points from the viewport center.
+    pub pan_x: f32 = 0.0,
+    pub pan_y: f32 = 0.0,
+}
+
+pub fn ZoomState.fit() -> ZoomState {
+    ZoomState { fit_mode: true, scale: 1.0, pan_x: 0.0, pan_y: 0.0 }
+}
+
+pub fn ZoomState.actual() -> ZoomState {
+    ZoomState { fit_mode: false, scale: 1.0, pan_x: 0.0, pan_y: 0.0 }
+}
+
+/// Fit-down-only scale factor (never enlarges smaller images above 100%).
+pub fn fit_scale(img_w: u32, img_h: u32, vp_w: f32, vp_h: f32) -> f32 {
+    if img_w == 0u32 || img_h == 0u32 || vp_w <= 0.0 || vp_h <= 0.0 { return 1.0 }
+    let sx = vp_w / img_w.to_f32()
+    let sy = vp_h / img_h.to_f32()
+    let s = if sx < sy { sx } else { sy }
+    if s > 1.0 { 1.0 } else if s < 0.01 { 0.01 } else { s }
+}
+
+pub fn effective_scale(z: ZoomState, img_w: u32, img_h: u32, vp_w: f32, vp_h: f32) -> f32 {
+    if z.fit_mode {
+        fit_scale(img_w, img_h, vp_w, vp_h)
+    } else {
+        clamp_zoom(z.scale)
+    }
+}
+
+pub fn clamp_zoom(s: f32) -> f32 {
+    if s < MIN_ZOOM { MIN_ZOOM } else if s > MAX_ZOOM { MAX_ZOOM } else { s }
+}
+
+/// Zooms by `notches` (each notch scales by `1.2x`), keeping the image pixel under
+/// `(ptr_x, ptr_y)` (in viewport-local logical points) fixed in place.
+pub fn zoom_at_pointer(
+    z: ZoomState,
+    notches: f32,
+    img_w: u32,
+    img_h: u32,
+    vp_w: f32,
+    vp_h: f32,
+    ptr_x: f32,
+    ptr_y: f32,
+) -> ZoomState {
+    if notches == 0.0 || img_w == 0u32 || img_h == 0u32 { return z }
+    let old_s = effective_scale(z, img_w, img_h, vp_w, vp_h)
+    let factor = std.f64.pow(ZOOM_FACTOR.to_f64(), notches.to_f64()).to_f32()
+    let new_s = clamp_zoom(old_s * factor)
+    if new_s == old_s { return ZoomState { fit_mode: false, scale: old_s, pan_x: z.pan_x, pan_y: z.pan_y } }
+    let cx = vp_w * 0.5
+    let cy = vp_h * 0.5
+    // Pointer position relative to the image center before zooming.
+    let rel_x = ptr_x - (cx + z.pan_x)
+    let rel_y = ptr_y - (cy + z.pan_y)
+    let ratio = new_s / old_s
+    let new_pan_x = z.pan_x + rel_x * (1.0 - ratio)
+    let new_pan_y = z.pan_y + rel_y * (1.0 - ratio)
+    clamp_pan(ZoomState { fit_mode: false, scale: new_s, pan_x: new_pan_x, pan_y: new_pan_y }, img_w, img_h, vp_w, vp_h)
+}
+
+/// Steps zoom in/out centered on the viewport middle.
+pub fn zoom_step(z: ZoomState, notches: f32, img_w: u32, img_h: u32, vp_w: f32, vp_h: f32) -> ZoomState {
+    zoom_at_pointer(z, notches, img_w, img_h, vp_w, vp_h, vp_w * 0.5, vp_h * 0.5)
+}
+
+/// Clamps pan so at least half the viewport stays reachable (or zero when image fits inside viewport).
+pub fn clamp_pan(z: ZoomState, img_w: u32, img_h: u32, vp_w: f32, vp_h: f32) -> ZoomState {
+    if z.fit_mode { return ZoomState.fit() }
+    let dw = img_w.to_f32() * clamp_zoom(z.scale)
+    let dh = img_h.to_f32() * clamp_zoom(z.scale)
+    let max_x = std.num.max<f32>(0.0, (dw - vp_w) * 0.5)
+    let max_y = std.num.max<f32>(0.0, (dh - vp_h) * 0.5)
+    let px = std.num.min<f32>(std.num.max<f32>(z.pan_x, 0.0 - max_x), max_x)
+    let py = std.num.min<f32>(std.num.max<f32>(z.pan_y, 0.0 - max_y), max_y)
+    ZoomState { fit_mode: false, scale: clamp_zoom(z.scale), pan_x: px, pan_y: py }
+}
+
+/// Screen quad and normalized texture UV crop `[u0, v0, u1, v1]` for zero-upload GPU pan/zoom.
+@derive(Copy)
+pub struct ImageQuad {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub u0: f32 = 0.0,
+    pub v0: f32 = 0.0,
+    pub u1: f32 = 1.0,
+    pub v1: f32 = 1.0,
+}
+
+/// Computes the exact clipped screen rect and UV sub-rect of an image drawn inside `(vp_x, vp_y, vp_w, vp_h)`.
+pub fn image_quad_uv(
+    z: ZoomState,
+    img_w: u32,
+    img_h: u32,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> Option<ImageQuad> {
+    if img_w == 0u32 || img_h == 0u32 || vp_w <= 0.0 || vp_h <= 0.0 { return .None }
+    let s = effective_scale(z, img_w, img_h, vp_w, vp_h)
+    let full_w = img_w.to_f32() * s
+    let full_h = img_h.to_f32() * s
+    let full_x = vp_x + (vp_w - full_w) * 0.5 + z.pan_x
+    let full_y = vp_y + (vp_h - full_h) * 0.5 + z.pan_y
+
+    let vis_x0 = std.num.max<f32>(vp_x, full_x)
+    let vis_y0 = std.num.max<f32>(vp_y, full_y)
+    let vis_x1 = std.num.min<f32>(vp_x + vp_w, full_x + full_w)
+    let vis_y1 = std.num.min<f32>(vp_y + vp_h, full_y + full_h)
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 { return .None }
+
+    let u0 = (vis_x0 - full_x) / full_w
+    let v0 = (vis_y0 - full_y) / full_h
+    let u1 = (vis_x1 - full_x) / full_w
+    let v1 = (vis_y1 - full_y) / full_h
+    .Some(ImageQuad { x: vis_x0, y: vis_y0, w: vis_x1 - vis_x0, h: vis_y1 - vis_y0, u0, v0, u1, v1 })
+}
+
+/// Non-destructive in-memory view orientation. Never edits files on disk.
+@derive(Copy, Eq)
+pub struct ViewTransform {
+    /// Quarter turns clockwise (`0..=3`).
+    pub quarters: u8 = 0u8,
+    pub flip_h: bool = false,
+    pub flip_v: bool = false,
+}
+
+pub fn ViewTransform.identity() -> ViewTransform {
+    ViewTransform {}
+}
+
+pub fn ViewTransform.is_identity(t: ViewTransform) -> bool {
+    t.quarters == 0u8 && !t.flip_h && !t.flip_v
+}
+
+pub fn ViewTransform.rotate_cw(t: ViewTransform) -> ViewTransform {
+    ViewTransform { quarters: (t.quarters + 1u8) & 3u8, flip_h: t.flip_h, flip_v: t.flip_v }
+}
+
+pub fn ViewTransform.rotate_ccw(t: ViewTransform) -> ViewTransform {
+    ViewTransform { quarters: (t.quarters + 3u8) & 3u8, flip_h: t.flip_h, flip_v: t.flip_v }
+}
+
+pub fn ViewTransform.toggle_flip_h(t: ViewTransform) -> ViewTransform {
+    ViewTransform { quarters: t.quarters, flip_h: !t.flip_h, flip_v: t.flip_v }
+}
+
+pub fn ViewTransform.toggle_flip_v(t: ViewTransform) -> ViewTransform {
+    ViewTransform { quarters: t.quarters, flip_h: t.flip_h, flip_v: !t.flip_v }
+}
+
+/// Canvas backdrop mode for inspecting transparency.
+@derive(Copy, Eq, Show)
+pub enum Backdrop {
+    Checker,
+    Dark,
+    Light,
+}
+
+pub fn Backdrop.label(b: Backdrop) -> str {
+    match b {
+        .Checker => "Check",
+        .Dark => "Dark",
+        .Light => "Light",
+    }
+}
+
+pub fn Backdrop.next(b: Backdrop) -> Backdrop {
+    match b {
+        .Checker => .Dark,
+        .Dark => .Light,
+        .Light => .Checker,
+    }
+}
+
+pub fn Backdrop.name(b: Backdrop) -> str {
+    match b {
+        .Checker => "Checker",
+        .Dark => "Dark",
+        .Light => "Light",
+    }
+}
+
+pub fn Backdrop.from_name(s: str) -> Backdrop {
+    match ascii_lower(s.trim()) {
+        "dark" => .Dark,
+        "light" => .Light,
+        _ => .Checker,
+    }
+}
+
+/// Metadata summary kept alongside a cached decoded image.
+pub struct ImageMeta {
+    pub path: str = "",
+    pub format: str = "",
+    pub file_bytes: u64 = 0u64,
+    pub exif_orientation: u32 = 1u32,
+    pub has_icc: bool = false,
+    pub animated: bool = false,
+}
+
+/// Cached entry metadata used to test LRU eviction deterministically.
+pub struct CacheSlot {
+    pub index: u64 = 0u64,
+    pub path: str = "",
+    pub bytes: u64 = 0u64,
+}
+
+/// Returns indices of entries to evict so total bytes stays <= `budget`, evicting farthest from
+/// `current_index` first and never evicting `current_index` itself.
+pub fn pick_evictions(slots: [CacheSlot], current_index: u64, budget: u64) -> Vec<u64> {
+    let total = 0u64
+    for s in slots {
+        total += s.bytes
+    }
+    let evicted: Vec<u64> = []
+    if total <= budget { return evicted }
+    let removed: Vec<bool> = Vec.filled(slots.len(), false)
+    while total > budget {
+        let best_pos: Option<u64> = .None
+        let best_dist = 0u64
+        for i in 0..slots.len() {
+            if removed[i] || slots[i].index == current_index { continue }
+            let d = if slots[i].index >= current_index {
+                slots[i].index - current_index
+            } else {
+                current_index - slots[i].index
+            }
+            if best_pos is .None || d >= best_dist {
+                best_pos = .Some(i)
+                best_dist = d
+            }
+        }
+        let .Some(pos) = best_pos else { break }
+        removed[pos] = true
+        evicted.push(pos)
+        total -= slots[pos].bytes
+    }
+    evicted
+}
