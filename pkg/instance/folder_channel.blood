@@ -1,0 +1,131 @@
+/// The single-instance channel of ShareX Blood itself. On Unix it is the socket of `unix.blood`.
+/// On Windows, where Blood has no named pipes yet, it is a private folder: the running program
+/// holds `<key>.lock`, and each later start leaves its request there as a file, which the running
+/// program takes away. A request file that disappears is the answer "taken".
+namespace instance
+
+priv const REQUEST_END: str = ".request"
+priv const FOLDER_STEP_NS: i64 = 20_000_000i64
+/// More waiting requests than this are dropped, not run.
+priv const MAX_WAITING: u64 = 32u64
+
+/// Where ShareX Blood's own programs find each other for `personal_folder`.
+/// Never the channel of ShareX: its pipe has another shape.
+pub fn blood_location_for(personal_folder: str) -> Result<Location, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !std.os.windows() { return location_for(personal_folder, false) }
+    let local: str = match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) if is_absolute_path(v) => v.clone(),
+        _ => return .Err("cannot find the local settings folder (LOCALAPPDATA)"),
+    }
+    .Ok(Location { dir: path_join(local, "sharex-blood/ipc"), key: instance_key("", personal_folder, false) })
+}
+
+/// Whether `name` is a request for the channel `key`.
+pub fn is_request_name(name: str, key: str) -> bool {
+    name.starts_with("$key-") && name.ends_with(REQUEST_END)
+}
+
+/// The parts of `folder_listen` and `folder_send` that touch files, on every system, for tests.
+pub fn folder_listen(loc: Location) -> Result<Listener, ListenError> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.make_dir_all(loc.dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(.Failed { message: "cannot make the folder ${loc.dir}: $kind" }),
+    }
+    try {
+        let lock: std.os.Fd = std.os.lock_file(path_join(loc.dir, "${loc.key}.lock"))?
+        // Senders of the last run have given up by now.
+        drop_requests(loc)
+        .Ok(Listener { lock, socket: .None, path: "", loc: loc.clone() })
+    } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => .Err(.AlreadyRunning),
+        std.os.Errno { code } => .Err(.Failed { message: (std.os.Errno { code }).message() }),
+    }
+}
+
+/// Whether the lock is held.
+pub fn folder_is_running(loc: Location) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let path: str = path_join(loc.dir, "${loc.key}.lock")
+    if !path_exists_following_links(path) { return false }
+    try {
+        std.os.close_quiet(std.os.lock_file(path)?)
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.EAGAIN,
+    }
+}
+
+priv fn waiting(loc: Location) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list_lossless(loc.dir)?.entries } catch { std.sys.IoError { .. } => return [] }
+    for i in 0..entries.len() {
+        if is_request_name(entries[i].name, loc.key) { out.push(entries[i].name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn drop_requests(loc: Location) needs { std.sys.Fs } {
+    let names: Vec<str> = waiting(loc)
+    for i in 0..names.len() { let _ = remove_file(path_join(loc.dir, names[i])) }
+}
+
+priv fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Takes the oldest waiting request. A file that cannot be removed is not run, so that nothing
+/// runs twice. Unusable files are removed.
+pub fn Listener.take_waiting(l: Listener) -> Option<Request> needs { std.sys.Fs } {
+    let names: Vec<str> = waiting(l.loc)
+    if names.len() > MAX_WAITING {
+        drop_requests(l.loc)
+        return .None
+    }
+    for i in 0..names.len() {
+        let path: str = path_join(l.loc.dir, names[i])
+        let text: str = try {
+            if std.sys.Fs.stat(path)?.len > MAX_MESSAGE {
+                ""
+            } else {
+                let bytes: Vec<u8> = std.sys.Fs.read(path)?
+                std.bytes.to_str(bytes.view_of()) ?? ""
+            }
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !remove_file(path) { continue }
+        if parse_request(text) is .Ok(request) { return .Some(request.clone()) }
+    }
+    .None
+}
+
+/// Leaves a request and waits until the running program takes it.
+pub fn folder_send(loc: Location, args: [str]) -> Result<(), SendError> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let line: str = encode_request(args, .None)
+    if line.len() > MAX_MESSAGE { return .Err(failed_err("the command line is too long to forward")) }
+    if !folder_is_running(loc) { return .Err(not_running_err("ShareX is not running (${loc.describe()})")) }
+    let start: u64 = std.sys.Clock.now()
+    let path: str = path_join(loc.dir, "${loc.key}-$start-${std.os.current_pid()}$REQUEST_END")
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    try {
+        std.os.save_atomic(path, bytes.view_of())?
+    } catch {
+        std.os.Errno { code } => return .Err(failed_err("cannot send to the running ShareX: ${(std.os.Errno { code }).message()}")),
+    }
+    let deadline: u64 = add_sat(start, TIMEOUT_NS)
+    while path_exists_following_links(path) {
+        if std.sys.Clock.now() >= deadline {
+            // Taken in this moment after all when there is nothing left to remove.
+            if !remove_file(path) && !path_exists_following_links(path) { return .Ok(()) }
+            return .Err(failed_err("the running ShareX did not answer: timed out"))
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: FOLDER_STEP_NS })
+    }
+    .Ok(())
+}

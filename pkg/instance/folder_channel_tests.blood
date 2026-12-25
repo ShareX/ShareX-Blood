@@ -1,0 +1,80 @@
+/// Tests for the channel that passes requests as files. It works on every system, so the same code
+/// that Windows uses is tested here.
+namespace instance
+
+priv fn fresh(name: str) -> Location needs { std.sys.Clock, std.os.Libc } {
+    Location { dir: "/tmp/sharex-blood-ipc-$name-${std.os.current_pid()}-${std.sys.Clock.now()}", key: "0123456789abcdef" }
+}
+
+priv fn listener_for(loc: Location) -> Listener needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    match move folder_listen(loc) {
+        .Ok(l) => l,
+        .Err(_) => fail std.os.Errno { code: 1i32 },
+    }
+}
+
+/// Leaves a file in the channel's folder, as a sender does.
+priv fn leave(loc: Location, name: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.write(path_join(loc.dir, name), std.bytes.of_str(text))? }
+}
+
+priv fn refused(loc: Location) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match move folder_listen(loc) {
+        .Ok(l) => {
+            let _ = l.close()
+            false
+        },
+        .Err(e) => e is .AlreadyRunning,
+    }
+}
+
+test "request names belong to one channel" {
+    assert is_request_name("abc-12-3.request", "abc")
+    assert !is_request_name("abd-12-3.request", "abc")
+    assert !is_request_name("abc-12-3.request.tmp", "abc")
+    assert !is_request_name("abc.lock", "abc")
+}
+
+test "nobody listens, then one listens, then nobody" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let loc: Location = fresh("one")
+        assert !folder_is_running(loc)
+        assert folder_send(loc, ["--show"]) is .Err(.NotRunning { .. })
+        let l: Listener = listener_for(loc)?
+        assert folder_is_running(loc)
+        assert l.fd() is .None
+        assert l.serve_one() is .None
+        assert refused(loc)
+        assert l.close()
+        assert !folder_is_running(loc)
+        std.sys.Fs.remove_tree(loc.dir)?
+    }
+}
+
+test "waiting requests are taken once, oldest first, and junk is removed" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let loc: Location = fresh("two")
+        let l: Listener = listener_for(loc)?
+        leave(loc, "${loc.key}-1-1.request", "not json")
+        leave(loc, "${loc.key}-2-1.request", encode_request(["--hotkey", "a1"], .None))
+        leave(loc, "${loc.key}-3-1.request", encode_request(["--show"], .None))
+        leave(loc, "other-3-1.request", encode_request(["--no"], .None))
+        assert l.serve_one() is .Some(a) && a.args == ["--hotkey", "a1"]
+        assert l.serve_one() is .Some(b) && b.args == ["--show"]
+        assert l.serve_one() is .None
+        assert path_exists_following_links("${loc.dir}/other-3-1.request")
+        let _ = l.close()
+        std.sys.Fs.remove_tree(loc.dir)?
+    }
+}
+
+test "a sender that nobody answers gives up and cleans up" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let loc: Location = fresh("three")
+        let l: Listener = listener_for(loc)?
+        assert folder_send(loc, ["--show"]) is .Err(.Failed { .. })
+        assert l.serve_one() is .None
+        let _ = l.close()
+        std.sys.Fs.remove_tree(loc.dir)?
+    }
+}

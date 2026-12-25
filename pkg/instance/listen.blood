@@ -9,8 +9,10 @@ priv const SOCKET_MODE: u32 = 0o600u32
 /// The channel held by the running program. The lock stays until the process ends.
 pub struct Listener {
     lock: std.os.Fd
-    socket: std.os.Fd
+    /// `.None` where requests are files (see `folder_channel.blood`).
+    socket: Option<std.os.Fd>
     path: str
+    loc: Location
 }
 
 pub enum ListenError {
@@ -21,7 +23,7 @@ pub enum ListenError {
 /// Whether a program answers at `loc`. Only connects: the lock and the socket stay untouched, so
 /// asking cannot get in the way of a program that starts at the same moment.
 pub fn is_running(loc: Location) -> bool needs { std.sys.Fs, std.os.Libc } {
-    if std.os.windows() { return false }
+    if std.os.windows() { return folder_is_running(loc) }
     match move connect_raw(loc) {
         .Connected { fd } => {
             std.os.close_quiet(move fd)
@@ -36,9 +38,7 @@ pub fn is_running(loc: Location) -> bool needs { std.sys.Fs, std.os.Libc } {
 
 /// Takes the channel at `loc`. A socket left by a killed run is replaced; the lock decides.
 pub fn listen(loc: Location) -> Result<Listener, ListenError> needs { std.sys.Fs, std.os.Libc } {
-    if std.os.windows() {
-        return .Err(.Failed { message: "the single-instance channel is not supported on Windows yet" })
-    }
+    if std.os.windows() { return folder_listen(loc) }
     let uid: u32 = match std.os.current_euid() {
         .Some(u) => u,
         .None => return .Err(.Failed { message: "cannot determine the user id" }),
@@ -68,7 +68,7 @@ pub fn listen(loc: Location) -> Result<Listener, ListenError> needs { std.sys.Fs
     }
     try {
         let socket: std.os.Fd = std.os.unix_listen_with_mode(path, BACKLOG, SOCKET_MODE)?
-        .Ok(Listener { lock, socket, path })
+        .Ok(Listener { lock, socket: .Some(socket), path, loc: loc.clone() })
     } catch {
         std.os.Errno { code } => {
             std.os.close_quiet(move lock)
@@ -77,16 +77,22 @@ pub fn listen(loc: Location) -> Result<Listener, ListenError> needs { std.sys.Fs
     }
 }
 
-/// The descriptor that turns readable when a later start connects.
-pub fn Listener.fd(l: Listener) -> i32 {
-    l.socket.borrow().raw_fd()
+/// The descriptor that turns readable when a later start connects. `.None` where requests are
+/// files: call `serve_one` a few times a second there.
+pub fn Listener.fd(l: Listener) -> Option<i32> {
+    match l.socket {
+        .Some(s) => .Some(s.borrow().raw_fd()),
+        .None => .None,
+    }
 }
 
 /// Takes one waiting connection and answers it. Call only when `fd` is readable: it waits otherwise.
+/// Without an `fd` it never waits.
 /// `.None` when the sender is another user or sent nothing usable.
-pub fn Listener.serve_one(l: Listener) -> Option<Request> needs { std.sys.Clock, std.os.Libc } {
+pub fn Listener.serve_one(l: Listener) -> Option<Request> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let .Some(socket) = l.socket else { return l.take_waiting() }
     try {
-        let conn: std.os.Fd = std.os.unix_accept(l.socket)?
+        let conn: std.os.Fd = std.os.unix_accept(socket)?
         let request: Option<Request> = serve_connection(conn)
         std.os.close_quiet(move conn)
         request
@@ -125,14 +131,14 @@ priv fn serve_connection(conn: std.os.Fd) -> Option<Request> needs { std.sys.Clo
 /// Stops listening and removes the socket. The lock goes with the descriptor.
 /// `false` when the socket file stays; the next `listen` replaces it.
 pub fn Listener.close(move l: Listener) -> bool needs { std.sys.Fs, std.os.Libc } {
-    let Listener { lock, socket, path } = l
-    let removed: bool = try {
+    let Listener { lock, socket, path, loc: _ } = l
+    let removed: bool = if socket is .None { true } else { try {
         std.sys.Fs.remove(path)?
         true
     } catch {
         std.sys.IoError { .. } => false,
-    }
-    std.os.close_quiet(move socket)
+    } }
+    if move socket is .Some(fd) { std.os.close_quiet(move fd) }
     std.os.close_quiet(move lock)
     removed
 }
