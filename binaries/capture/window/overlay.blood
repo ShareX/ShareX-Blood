@@ -1,6 +1,5 @@
 /// The capturing surface over each display: the frozen picture, the shade around the selection,
-/// its outline and handles, the magnifier and the toolbar. Drawing only: `core/session.blood`
-/// says what the input does.
+/// its outline and handles, annotations (`pkg/draw`), ruler stats, magnifier, FPS, and movable toolbar.
 namespace capture.window
 
 @derive(Copy)
@@ -15,17 +14,25 @@ pub enum CapMsg {
     Lost,
     Cancel,
     Confirm,
+    FullScreenNow,
     Space,
     Nudge { dx: f64, dy: f64, resize: bool },
+    NudgeTopLeft { dx: f64, dy: f64 },
     Delete,
     Clear,
     Shape { shape: capture.core.Shape },
     NextShape,
-    Wheel { dy: f32, zoom: bool },
+    NextMode,
+    Wheel { dy: f32, zoom: bool, alt: bool },
     Snap,
     Magnifier,
     Multi,
+    Ruler,
     Toolbar,
+    MoveToolbar { dx: f64, dy: f64, view_w: f64, view_h: f64 },
+    Tool { tool: capture.core.DrawTool },
+    UndoAnn,
+    ClearAnn,
 }
 
 /// The pictures one cover holds on the graphics card.
@@ -52,13 +59,25 @@ pub fn apply_capture(mut s: capture.core.Session, msg: CapMsg) {
         .Lost => { let _ = capture.core.abort_drag(mut s) }
         .Cancel => s.outcome = .Cancelled
         .Confirm => capture.core.confirm(mut s)
+        .FullScreenNow => {
+            s.capture_fullscreen = true
+            s.outcome = .Done
+        }
         .Space => capture.core.press_or_release(mut s)
         .Nudge { dx, dy, resize } => capture.core.nudge(mut s, dx, dy, resize)
+        .NudgeTopLeft { dx, dy } => capture.core.nudge_topleft(mut s, dx, dy)
         .Delete => capture.core.remove_active(mut s)
         .Clear => capture.core.clear_regions(mut s)
         .Shape { shape } => capture.core.set_shape(mut s, shape)
         .NextShape => capture.core.set_shape(mut s, capture.core.next_shape(s.shape))
-        .Wheel { dy, zoom } => {
+        .NextMode => s.opts.region_mode = capture.core.next_region_mode(s.opts.region_mode)
+        .Wheel { dy, zoom, alt } => {
+            if alt {
+                // Alt+wheel adjusts dim strength by 5% per notch.
+                let step = if dy < 0.0 { 5i64 } else { -5i64 }
+                s.opts.dim_strength = capture.core.clamp_dim_strength(s.opts.dim_strength + step)
+                return
+            }
             // The host adds quick notches of 24 points together into one event.
             let notches = std.num.max<f32>(1.0, std.num.min<f32>(20.0, std.f32.round(std.f32.abs(dy) / 24.0))).to_u64()
             for _ in 0..notches { capture.core.turn_wheel(mut s, dy < 0.0, zoom) }
@@ -72,23 +91,35 @@ pub fn apply_capture(mut s: capture.core.Session, msg: CapMsg) {
             s.opts.multi = !s.opts.multi
             if !s.opts.multi && s.regions.len() > 1u64 { capture.core.clear_regions(mut s) }
         }
+        .Ruler => s.opts.ruler_mode = !s.opts.ruler_mode
         .Toolbar => s.toolbar = !s.toolbar
+        .MoveToolbar { dx, dy, view_w, view_h } => {
+            let cur_x = if s.toolbar_pos.custom { s.toolbar_pos.x } else { std.num.max<f64>(4.0, (view_w - 720.0) * 0.5) }
+            let cur_y = s.toolbar_pos.y
+            s.toolbar_pos = capture.core.clamp_toolbar_pos(cur_x + dx, cur_y + dy, 680.0, 74.0, view_w, view_h)
+        }
+        .Tool { tool } => capture.core.set_draw_tool(mut s, tool)
+        .UndoAnn => capture.core.undo_annotation(mut s)
+        .ClearAnn => capture.core.clear_annotations(mut s)
     }
 }
 
-/// The magnifier's side in points.
 priv fn loupe_side(s: capture.core.Session) -> f64 { s.opts.magnifier_size.to_f64() }
 
-priv fn shows_loupe(s: capture.core.Session) -> bool { s.opts.magnifier && !s.magnifier_hidden }
+priv fn shows_loupe(s: capture.core.Session) -> bool {
+    !(s.opts.region_mode is .Light) && s.opts.magnifier && !s.magnifier_hidden
+}
 
-/// What stays bright: the regions, and what a click would take.
+priv fn shows_shade(s: capture.core.Session) -> bool {
+    s.opts.region_mode is .Normal && s.opts.dim_strength > 0i64
+}
+
 priv fn bright(s: capture.core.Session) -> Vec<capture.core.Region> {
     let out = s.shown()
     if s.hover() is .Some(g) { out.push(g.clone()) }
     out
 }
 
-/// Sends the pictures cover `index` needs now to the graphics card.
 pub fn sync_textures(s: capture.core.Session, mut t: Textures, index: u64, handle: u64) needs { ui.WindowHost } {
     if handle == 0u64 || index >= s.desktop.shots.len() { return }
     let shot = s.desktop.shots[index]
@@ -101,6 +132,10 @@ pub fn sync_textures(s: capture.core.Session, mut t: Textures, index: u64, handl
         let px = capture.core.loupe(s.desktop, index, s.pixel(index), count, side, s.opts.square_magnifier, s.opts.center_cross)
         t.loupe = ui.ImageId { raw: ui.WindowHost.image(handle, t.loupe.raw.to_u64(), px.view_of(), side, side).to_u32() }
     }
+    if !shows_shade(s) {
+        t.shade_area = capture.core.Rect {}
+        return
+    }
     let regions = bright(s)
     let area = capture.core.Rect {}
     for g in regions {
@@ -110,7 +145,7 @@ pub fn sync_textures(s: capture.core.Session, mut t: Textures, index: u64, handl
     }
     t.shade_area = area
     if area.is_valid() {
-        let (px, w, h) = capture.core.shade(s.desktop, regions.view_of(), area, shot.scale())
+        let (px, w, h) = capture.core.shade_with_dim(s.desktop, regions.view_of(), area, shot.scale(), s.opts.dim_strength)
         t.shade = ui.ImageId { raw: ui.WindowHost.image(handle, t.shade.raw.to_u64(), px.view_of(), w, h).to_u32() }
     }
 }
@@ -123,23 +158,23 @@ priv fn white(alpha: f32) -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, alpha
 
 priv fn point(x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new(x.to_f32(), y.to_f32()) }
 
-/// `r` of the desktop in the points of display `d`.
 priv fn local(d: capture.core.Shot, r: capture.core.Rect) -> capture.core.Rect {
     r.offset(0.0 - d.origin_x.to_f64(), 0.0 - d.origin_y.to_f64())
 }
 
-/// An empty box whose padding puts the next node at `(x, y)`.
 priv fn spot(x: f64, y: f64) -> ui.Box {
     ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f64>(0.0, x).to_f32(), top: std.num.max<f64>(0.0, y).to_f32() } }
 }
 
 priv fn draw_shade(s: capture.core.Session, t: Textures, shot: capture.core.Shot, mut v: ui.View<Msg>) {
+    if !shows_shade(s) { return }
     let covered: Vec<capture.core.Rect> = Vec.new()
     for g in bright(s) {
         if g.shape is .Rectangle { covered.push(local(shot, s.desktop.shots[g.home].rect_to_desk(g.bounds))) }
     }
     if t.shade_area.is_valid() { covered.push(local(shot, t.shade_area)) }
-    let st = v.style(ui.Style { bg: .Some(black(capture.core.DIM.to_f32())), corners: .Sharp })
+    let alpha = capture.core.dim_factor(s.opts.dim_strength).to_f32()
+    let st = v.style(ui.Style { bg: .Some(black(alpha)), corners: .Sharp })
     let dark = capture.core.uncovered_rects(capture.core.rect(0.0, 0.0, shot.width_pt, shot.height_pt), covered.view_of())
     for i in 0..dark.len() {
         let r = dark[i]
@@ -156,7 +191,6 @@ priv fn draw_shade(s: capture.core.Session, t: Textures, shot: capture.core.Shot
     }
 }
 
-/// The corners of the outline of `g` in the points of display `d`.
 priv fn outline(s: capture.core.Session, g: capture.core.Region, d: capture.core.Shot) -> Vec<capture.core.Point> {
     let home = s.desktop.shots[g.home]
     let out: Vec<capture.core.Point> = Vec.new()
@@ -165,7 +199,6 @@ priv fn outline(s: capture.core.Session, g: capture.core.Region, d: capture.core
             for p in g.points {
                 let desk = home.to_desk(p)
                 let q = capture.core.pt(desk.x - d.origin_x.to_f64(), desk.y - d.origin_y.to_f64())
-                // Closer points cannot be told apart on the screen.
                 if out.len() > 0u64 {
                     let last = out[out.len() - 1u64]
                     if std.f64.abs(last.x - q.x) + std.f64.abs(last.y - q.y) < 2.0 { continue }
@@ -183,7 +216,6 @@ priv fn outline(s: capture.core.Session, g: capture.core.Region, d: capture.core
             }
         }
         .Rectangle => {
-            // Half a pixel outside, so the line covers no selected pixel.
             let half = 0.5 / d.scale()
             let r = local(d, home.rect_to_desk(g.bounds))
             out.push(capture.core.pt(r.x - half, r.y - half))
@@ -195,20 +227,16 @@ priv fn outline(s: capture.core.Session, g: capture.core.Region, d: capture.core
     out
 }
 
-/// Lines in one canvas: a canvas holds 256, and each part of an outline takes up to two.
 priv const LINES: u64 = 120u64
-/// Dashes are this long, and so are the gaps.
 priv const DASH: f64 = 4.0
 
 priv fn dashed(px: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { width: px, ink, dash_period: (DASH * 2.0).to_f32(), dash_duty: 0.5, caps: ui.CAP_DASH }
 }
 
-/// A black line with white dashes: visible on every picture.
 priv fn draw_outline(key: str, corners: [capture.core.Point], rectangle: bool, size: ui.Size, px: f32, mut v: ui.View<Msg>) {
     let n = corners.len()
     let part = 0u64
-    // How far along the outline the next line starts.
     let along = 0.0f64
     while part * LINES < n {
         let from = part * LINES
@@ -221,8 +249,6 @@ priv fn draw_outline(key: str, corners: [capture.core.Point], rectangle: bool, s
                 let a = corners[i]
                 let b = corners[(i + 1u64) % n]
                 c.line(point(a.x, a.y), point(b.x, b.y), ui.canvas.StrokeStyle { width: px, ink: black(1.0) })
-                // The toolkit starts its dashes again on every line, so a curve of short lines is
-                // dashed by leaving lines out.
                 if rectangle {
                     c.line(point(a.x, a.y), point(b.x, b.y), dashed(px, white(1.0)))
                 } else if std.f64.floor(run / DASH).to_i64() % 2i64 == 0i64 {
@@ -238,11 +264,86 @@ priv fn draw_outline(key: str, corners: [capture.core.Point], rectangle: bool, s
 
 priv fn distance(a: capture.core.Point, b: capture.core.Point) -> f64 { std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) }
 
+priv fn draw_ann_item(a: capture.core.Annotation, shot: capture.core.Shot, mut c: ui.canvas.Ctx) {
+    let ox = shot.origin_x.to_f64()
+    let oy = shot.origin_y.to_f64()
+    let sx = a.start.x - ox
+    let sy = a.start.y - oy
+    let ex = a.end.x - ox
+    let ey = a.end.y - oy
+    let ink = match a.tool {
+        .Highlight => ui.Color.srgb(255u8, 235u8, 59u8, 0.5)
+        .Blur | .Pixelate => ui.Color.srgb(56u8, 189u8, 248u8, 0.9)
+        .Eraser => ui.Color.srgb(255u8, 255u8, 255u8, 0.95)
+        _ => ui.Color.srgb(((a.color >> 16u32) & 255u32).to_u8(), ((a.color >> 8u32) & 255u32).to_u8(), (a.color & 255u32).to_u8(), 1.0)
+    }
+    let st = ui.canvas.StrokeStyle { width: a.stroke_w, ink }
+    match a.tool {
+        .None => {}
+        .Rectangle | .Blur | .Pixelate | .Highlight | .Eraser => {
+            c.line(point(sx, sy), point(ex, sy), st)
+            c.line(point(ex, sy), point(ex, ey), st)
+            c.line(point(ex, ey), point(sx, ey), st)
+            c.line(point(sx, ey), point(sx, sy), st)
+        }
+        .Ellipse => {
+            let cx = (sx + ex) * 0.5
+            let cy = (sy + ey) * 0.5
+            let rx = std.f64.abs(ex - sx) * 0.5
+            let ry = std.f64.abs(ey - sy) * 0.5
+            let segs = 24u64
+            for i in 0u64..segs {
+                let a0 = i.to_f64() * 6.283185307179586 / segs.to_f64()
+                let a1 = (i + 1u64).to_f64() * 6.283185307179586 / segs.to_f64()
+                c.line(point(cx + std.f64.cos(a0) * rx, cy + std.f64.sin(a0) * ry), point(cx + std.f64.cos(a1) * rx, cy + std.f64.sin(a1) * ry), st)
+            }
+        }
+        .Line => c.line(point(sx, sy), point(ex, ey), st)
+        .Arrow => {
+            c.line(point(sx, sy), point(ex, ey), st)
+            let ang = std.f64.atan2(ey - sy, ex - sx)
+            let len = 14.0
+            c.line(point(ex, ey), point(ex - len * std.f64.cos(ang - 0.5), ey - len * std.f64.sin(ang - 0.5)), st)
+            c.line(point(ex, ey), point(ex - len * std.f64.cos(ang + 0.5), ey - len * std.f64.sin(ang + 0.5)), st)
+        }
+        .Freehand => {
+            let i = 1u64
+            while i < a.points.len() {
+                let p0 = a.points[i - 1u64]
+                let p1 = a.points[i]
+                c.line(point(p0.x - ox, p0.y - oy), point(p1.x - ox, p1.y - oy), st)
+                i += 1u64
+            }
+        }
+        .Step => {
+            let r = 13.0
+            let segs = 16u64
+            for i in 0u64..segs {
+                let a0 = i.to_f64() * 6.283185307179586 / segs.to_f64()
+                let a1 = (i + 1u64).to_f64() * 6.283185307179586 / segs.to_f64()
+                c.line(point(sx + std.f64.cos(a0) * r, sy + std.f64.sin(a0) * r), point(sx + std.f64.cos(a1) * r, sy + std.f64.sin(a1) * r), st)
+            }
+        }
+    }
+}
+
+priv fn draw_annotations(s: capture.core.Session, shot: capture.core.Shot, size: ui.Size, mut v: ui.View<Msg>) {
+    if s.annotations.is_empty() && s.ann_draft is .None { return }
+    v.canvas_static("anns", size, |mut c| {
+        for i in 0u64..s.annotations.len() {
+            draw_ann_item(s.annotations[i], shot, mut c)
+        }
+        if s.ann_draft is .Some(d) {
+            draw_ann_item(d, shot, mut c)
+        }
+    })
+    v.decorative()
+}
+
 priv fn draw_marks(s: capture.core.Session, index: u64, shot: capture.core.Shot, size: ui.Size, mut v: ui.View<Msg>) {
     let px = (1.0 / shot.scale()).to_f32()
     if s.hover() is .Some(g) && g.home == index {
         let r = local(shot, shot.rect_to_desk(g.bounds))
-        // Drawn inside, so that it also shows around a whole display.
         let st = v.style(ui.Style { border_w: 2.0, border: .Some(ui.Color.srgb(255u8, 48u8, 64u8, 1.0)), corners: .Sharp })
         v.col("hover_at", spot(r.x, r.y), |mut v| {
             v.rect("hover", ui.Box { w: .Fixed { pt: r.w.to_f32() }, h: .Fixed { pt: r.h.to_f32() }, style: st })
@@ -251,7 +352,6 @@ priv fn draw_marks(s: capture.core.Session, index: u64, shot: capture.core.Shot,
     let regions = s.shown()
     for i in 0..regions.len() {
         let desk = s.desktop.shots[regions[i].home].rect_to_desk(regions[i].bounds)
-        // One point of room for the line itself.
         if !capture.core.rect(desk.x - 1.0, desk.y - 1.0, desk.w + 2.0, desk.h + 2.0).intersect(shot.desk_area()).is_valid() { continue }
         let corners = outline(s, regions[i], shot)
         draw_outline("line_$i", corners.view_of(), regions[i].shape is .Rectangle, size, px, mut v)
@@ -269,12 +369,13 @@ priv fn draw_marks(s: capture.core.Session, index: u64, shot: capture.core.Shot,
     let here = s.display() == index
     let cx = s.at.x - shot.origin_x.to_f64()
     let cy = s.at.y - shot.origin_y.to_f64()
+    let draw_cross = here && !(s.opts.region_mode is .Light)
     v.canvas_static("marks", size, |mut c| {
         for p in handles {
             c.line(point(p.x - 4.5, p.y), point(p.x + 4.5, p.y), ui.canvas.StrokeStyle { width: 9.0, ink: black(1.0) })
             c.line(point(p.x - 3.5, p.y), point(p.x + 3.5, p.y), ui.canvas.StrokeStyle { width: 7.0, ink: white(1.0) })
         }
-        if here {
+        if draw_cross {
             if s.opts.screen_cross {
                 let ink = dashed(px, white(0.85))
                 let under = ui.canvas.StrokeStyle { width: px, ink: black(0.85) }
@@ -300,19 +401,27 @@ priv fn draw_marks(s: capture.core.Session, index: u64, shot: capture.core.Shot,
     v.decorative()
 }
 
-/// Where a panel goes: right below the crosshair, on the other side when there is no room.
 pub fn beside(at: f64, size: f64, room: f64) -> f64 {
     if at + 20.0 + size + 4.0 < room { return at + 20.0 }
     std.num.max<f64>(8.0, at - 20.0 - size)
 }
 
-priv const INFO_W: f64 = 176.0
-priv const INFO_H: f64 = 56.0
+priv const INFO_W: f64 = 188.0
 
-/// The text beside the crosshair, one line each.
 pub fn info_lines(s: capture.core.Session, index: u64) -> Vec<str> {
     let p = s.pixel(index)
     let (r, g, b) = s.desktop.color(index, p.x.to_i64(), p.y.to_i64()) ?? (0u8, 0u8, 0u8)
+    let sel: Option<capture.core.Rect> = if s.active is .Some(ai) && ai < s.regions.len() {
+        .Some(s.regions[ai].bounds)
+    } else if s.draft() is .Some(dr) {
+        .Some(dr.bounds)
+    } else {
+        .None
+    }
+    if !s.opts.info_custom_text.trim().is_empty() {
+        let custom = capture.core.format_custom_info(s.opts.info_custom_text, p.x.to_i64(), p.y.to_i64(), r, g, b, sel)
+        if !custom.is_empty() { return custom }
+    }
     ["X: ${p.x.to_i64()}, Y: ${p.y.to_i64()}", "R: $r, G: $g, B: $b", "Hex: #${hex2(r)}${hex2(g)}${hex2(b)}"]
 }
 
@@ -324,11 +433,14 @@ priv fn hex2(v: u8) -> str {
 }
 
 priv fn draw_loupe(s: capture.core.Session, t: Textures, index: u64, shot: capture.core.Shot, mut v: ui.View<Msg>) {
+    if s.opts.region_mode is .Light { return }
     let side = if shows_loupe(s) { loupe_side(s) } else { 0.0 }
     let info = s.opts.info
     if side == 0.0 && !info { return }
+    let lines = if info { info_lines(s, index) } else { Vec.new() }
+    let info_h = if info { std.num.max<f64>(24.0, lines.len().to_f64() * 16.0 + 8.0) } else { 0.0 }
     let w = std.num.max<f64>(side, if info { INFO_W } else { 0.0 })
-    let h = side + if info { INFO_H + 6.0 } else { 0.0 }
+    let h = side + if info { info_h + 6.0 } else { 0.0 }
     let x = beside(s.at.x - shot.origin_x.to_f64(), w, shot.width_pt)
     let y = beside(s.at.y - shot.origin_y.to_f64(), h, shot.height_pt)
     let info_st = v.style(ui.Style { bg: .Some(black(0.97)), radius: 3.0, corners: .Rounded, pad: ui.Insets.xy(8.0, 4.0) })
@@ -340,8 +452,7 @@ priv fn draw_loupe(s: capture.core.Session, t: Textures, index: u64, shot: captu
                 v.describe(0u8, "Magnifier")
             }
             if info {
-                let lines = info_lines(s, index)
-                v.col("info", ui.Box { w: .Fixed { pt: INFO_W.to_f32() }, h: .Fixed { pt: INFO_H.to_f32() }, style: info_st }, |mut v| {
+                v.col("info", ui.Box { w: .Fixed { pt: INFO_W.to_f32() }, h: .Fixed { pt: info_h.to_f32() }, style: info_st }, |mut v| {
                     for i in 0..lines.len() { v.text_box("i$i", lines[i], .Fill, .Fixed { pt: 16.0 }, text_st) }
                 })
             }
@@ -349,7 +460,31 @@ priv fn draw_loupe(s: capture.core.Session, t: Textures, index: u64, shot: captu
     })
 }
 
-/// The size of the picture a region gives, above its top left corner.
+priv fn draw_fps(s: capture.core.Session, mut v: ui.View<Msg>) {
+    if !s.opts.show_fps { return }
+    let st = v.style(ui.Style {
+        bg: .Some(black(0.88)), radius: 3.0, corners: .Rounded,
+        pad: ui.Insets.xy(7.0, 3.0), font: blood_sheet.mono_font(11.0), color: .Some(white(1.0)),
+    })
+    v.col("fps_at", spot(10.0, 10.0), |mut v| {
+        v.text("fps_t", capture.core.format_fps(s.fps), st)
+    })
+}
+
+/// Formats the ruler readout: follows `s.start -> cursor` while dragging, and locks to
+/// `g.bounds` corners once released so moving the pointer does not drift the numbers.
+pub fn ruler_label_for(s: capture.core.Session, g: capture.core.Region) -> str {
+    let (sx, sy, ex, ey) = if s.grab is .Draw {
+        let end_p = s.pixel(g.home)
+        (s.start.x, s.start.y, end_p.x, end_p.y)
+    } else {
+        let b = g.bounds
+        (b.x, b.y, b.right(), b.bottom())
+    }
+    let stats = capture.core.ruler_stats(g.bounds, sx, sy, ex, ey)
+    capture.core.format_ruler_label(stats)
+}
+
 priv fn draw_sizes(s: capture.core.Session, index: u64, shot: capture.core.Shot, mut v: ui.View<Msg>) {
     let regions = s.shown()
     if regions.len() == 0u64 { if s.hover() is .Some(g) { regions.push(g.clone()) } }
@@ -361,33 +496,67 @@ priv fn draw_sizes(s: capture.core.Session, index: u64, shot: capture.core.Shot,
         let corner = s.desktop.nearest(capture.core.pt(desk.x, desk.y)).0
         if corner != index { continue }
         let size = capture.core.cut_size(s.desktop, one.view_of()) ?? (0u64, 0u64)
+        let label = if s.opts.ruler_mode {
+            ruler_label_for(s, one[0u64])
+        } else {
+            "${size.0} x ${size.1}"
+        }
         let r = local(shot, desk)
-        let x = capture.core.clamp(r.x, 4.0, std.num.max<f64>(4.0, shot.width_pt - 130.0))
+        let max_x = std.num.max<f64>(4.0, shot.width_pt - (if s.opts.ruler_mode { 320.0 } else { 130.0 }))
+        let x = capture.core.clamp(r.x, 4.0, max_x)
         let y = if r.y >= 28.0 { r.y - 26.0 } else { capture.core.clamp(r.y + 6.0, 4.0, std.num.max<f64>(4.0, shot.height_pt - 28.0)) }
         v.col("size_$i", spot(x, y), |mut v| {
-            v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, style: box_st }, |mut v| { v.text("t", "${size.0} x ${size.1}", text_st) })
+            v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, style: box_st }, |mut v| { v.text("t", label, text_st) })
         })
     }
 }
 
 priv fn draw_toolbar(s: capture.core.Session, shot: capture.core.Shot, pal: blood_sheet.Palette, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style { bg: .Some(pal.ground), border_w: 1.0, border: .Some(pal.rule_strong), radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 5.0) })
-    v.col("bar_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 32.0 }, align: .Center }, |mut v| {
-        v.row("bar", ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, gap: 4.0, align: .Center, style: bar_st }, |mut v| {
-            tool(mut v, "rectangle", "Rectangle", "Draw a rectangle (Tab changes the shape)", s.shape is .Rectangle, pal, .Shape { shape: .Rectangle })
-            tool(mut v, "ellipse", "Ellipse", "Draw an ellipse (Tab changes the shape)", s.shape is .Ellipse, pal, .Shape { shape: .Ellipse })
-            tool(mut v, "freehand", "Freehand", "Draw a freehand shape (Tab changes the shape)", s.shape is .Freehand, pal, .Shape { shape: .Freehand })
-            blood_sheet.rule_v(mut v, "r1", pal.rule_strong)
-            tool(mut v, "windows", "Snap window", "Click a window to capture it (W)", s.opts.snap, pal, .Snap)
-            tool(mut v, "magnifier", "Magnifier", "Show the magnifier (M)", shows_loupe(s), pal, .Magnifier)
-            tool(mut v, "multi", "Several regions", "Select several regions, Enter captures them (S)", s.opts.multi, pal, .Multi)
-            blood_sheet.rule_v(mut v, "r2", pal.rule_strong)
-            blood_sheet.ghost_button(mut v, "clear", "Clear", "Remove every region", 26.0, .Hug, s.regions.len() > 0u64, pal, .Cap { msg: .Clear })
-            blood_sheet.stamp_button(mut v, "take", "Capture", "Capture the selection (Enter)", 26.0, true, pal, .Cap { msg: .Confirm })
-            blood_sheet.ghost_button(mut v, "cancel", "Cancel", "Cancel the capture (Esc)", 26.0, .Hug, true, pal, .Cap { msg: .Cancel })
-            blood_sheet.ghost_button(mut v, "hide", "Hide (H)", "Hide this bar, H shows it again", 26.0, .Hug, true, pal, .Cap { msg: .Toolbar })
+    let vw = shot.width_pt
+    let vh = shot.height_pt
+    let bx = if s.toolbar_pos.custom { s.toolbar_pos.x } else { std.num.max<f64>(4.0, (vw - 820.0) * 0.5) }
+    let by = s.toolbar_pos.y
+    v.col("bar_at", spot(bx, by), |mut v| {
+        v.col("bar_stack", ui.Box { w: .Hug, h: .Hug, gap: 4.0, style: bar_st }, |mut v| {
+            v.row("bar", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 3.0, align: .Center }, |mut v| {
+                tool(mut v, "rectangle", "Rect", "Rectangle (Tab)", s.shape is .Rectangle && s.draw_tool is .None, pal, .Shape { shape: .Rectangle })
+                tool(mut v, "ellipse", "Oval", "Ellipse (Tab)", s.shape is .Ellipse && s.draw_tool is .None, pal, .Shape { shape: .Ellipse })
+                tool(mut v, "freehand", "Free", "Freehand (Tab)", s.shape is .Freehand && s.draw_tool is .None, pal, .Shape { shape: .Freehand })
+                blood_sheet.rule_v(mut v, "r1", pal.rule_strong)
+                tool(mut v, "windows", "Snap", "Snap to window (W)", s.opts.snap, pal, .Snap)
+                tool(mut v, "magnifier", "Loupe", "Magnifier (M)", shows_loupe(s), pal, .Magnifier)
+                tool(mut v, "multi", "Multi", "Several regions (S)", s.opts.multi, pal, .Multi)
+                tool(mut v, "ruler", "Ruler", "Ruler distance/angle/area (R)", s.opts.ruler_mode, pal, .Ruler)
+                tool(mut v, "mode", capture.core.region_mode_name(s.opts.region_mode), "Cycle Normal / Transparent / Light mode", !(s.opts.region_mode is .Normal), pal, .NextMode)
+                blood_sheet.rule_v(mut v, "r2", pal.rule_strong)
+                blood_sheet.ghost_button(mut v, "fs_now", "Full", "Capture full screen now", 24.0, .Hug, true, pal, .Cap { msg: .FullScreenNow })
+                blood_sheet.ghost_button(mut v, "clear", "Clear", "Remove every region", 24.0, .Hug, s.regions.len() > 0u64, pal, .Cap { msg: .Clear })
+                blood_sheet.stamp_button(mut v, "take", "Capture", "Capture selection (Enter)", 24.0, true, pal, .Cap { msg: .Confirm })
+                blood_sheet.ghost_button(mut v, "cancel", "Cancel", "Cancel capture (Esc)", 24.0, .Hug, true, pal, .Cap { msg: .Cancel })
+                blood_sheet.ghost_button(mut v, "mv_l", "<", "Move toolbar left", 24.0, .Fixed { pt: 22.0 }, true, pal, .Cap { msg: .MoveToolbar { dx: -80.0, dy: 0.0, view_w: vw, view_h: vh } })
+                blood_sheet.ghost_button(mut v, "mv_d", "v", "Move toolbar down", 24.0, .Fixed { pt: 22.0 }, true, pal, .Cap { msg: .MoveToolbar { dx: 0.0, dy: 80.0, view_w: vw, view_h: vh } })
+                blood_sheet.ghost_button(mut v, "mv_u", "^", "Move toolbar up", 24.0, .Fixed { pt: 22.0 }, true, pal, .Cap { msg: .MoveToolbar { dx: 0.0, dy: -80.0, view_w: vw, view_h: vh } })
+                blood_sheet.ghost_button(mut v, "mv_r", ">", "Move toolbar right", 24.0, .Fixed { pt: 22.0 }, true, pal, .Cap { msg: .MoveToolbar { dx: 80.0, dy: 0.0, view_w: vw, view_h: vh } })
+                blood_sheet.ghost_button(mut v, "hide", "H", "Hide bar (H)", 24.0, .Fixed { pt: 24.0 }, true, pal, .Cap { msg: .Toolbar })
+            })
+            v.row("draw_bar", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 3.0, align: .Center }, |mut v| {
+                dtool(mut v, "dt_none", .None, s.draw_tool, pal)
+                dtool(mut v, "dt_rect", .Rectangle, s.draw_tool, pal)
+                dtool(mut v, "dt_ell", .Ellipse, s.draw_tool, pal)
+                dtool(mut v, "dt_line", .Line, s.draw_tool, pal)
+                dtool(mut v, "dt_arr", .Arrow, s.draw_tool, pal)
+                dtool(mut v, "dt_pen", .Freehand, s.draw_tool, pal)
+                dtool(mut v, "dt_step", .Step, s.draw_tool, pal)
+                dtool(mut v, "dt_blur", .Blur, s.draw_tool, pal)
+                dtool(mut v, "dt_pix", .Pixelate, s.draw_tool, pal)
+                dtool(mut v, "dt_hi", .Highlight, s.draw_tool, pal)
+                dtool(mut v, "dt_er", .Eraser, s.draw_tool, pal)
+                blood_sheet.rule_v(mut v, "dr1", pal.rule_strong)
+                blood_sheet.ghost_button(mut v, "ann_undo", "Undo", "Undo last annotation (Ctrl+Z)", 22.0, .Hug, !s.annotations.is_empty(), pal, .Cap { msg: .UndoAnn })
+                blood_sheet.ghost_button(mut v, "ann_clr", "Clr", "Clear annotations", 22.0, .Hug, !s.annotations.is_empty(), pal, .Cap { msg: .ClearAnn })
+            })
         })
-        // The bar is not part of the frozen picture: a press between its buttons selects nothing.
         v.on_input(|move e| {
             match e.kind {
                 .Down { button: .Right, .. } => .Pass
@@ -398,15 +567,19 @@ priv fn draw_toolbar(s: capture.core.Session, shot: capture.core.Shot, pal: bloo
     })
 }
 
+priv fn dtool(mut v: ui.View<Msg>, key: str, t: capture.core.DrawTool, active: capture.core.DrawTool, pal: blood_sheet.Palette) {
+    tool(mut v, key, capture.core.draw_tool_label(t), "Annotation tool", t == active, pal, .Tool { tool: t })
+}
+
 priv fn tool(mut v: ui.View<Msg>, key: str, label: str, help: str, on: bool, pal: blood_sheet.Palette, msg: CapMsg) {
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), pad: ui.Insets.xy(10.0, 6.0), radius: 3.0, corners: .Rounded,
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), pad: ui.Insets.xy(7.0, 4.0), radius: 3.0, corners: .Rounded,
         bg: .Some(if on { pal.burgundy } else { ui.Color.clear() }), hover_bg: .Some(if on { pal.burgundy } else { pal.s2 }), pressed_bg: .Some(pal.s3),
         border_w: 1.0, border: .Some(if on { pal.red } else { pal.rule }), hover_border: .Some(pal.rule_strong),
         color: .Some(if on { pal.ink } else { pal.text }), focus_for: id, focus_ink: .Some(pal.red),
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, .Cap { msg })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, .Cap { msg })
     v.describe(if on { ui.SELECTED } else { 0u8 }, help)
 }
 
@@ -421,7 +594,9 @@ priv fn bind_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'w' }, plain, .Cap { msg: .Snap })
     v.key(.Char { ch: 'm' }, plain, .Cap { msg: .Magnifier })
     v.key(.Char { ch: 's' }, plain, .Cap { msg: .Multi })
+    v.key(.Char { ch: 'r' }, plain, .Cap { msg: .Ruler })
     v.key(.Char { ch: 'h' }, plain, .Cap { msg: .Toolbar })
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Cap { msg: .UndoAnn })
     for k in 0..4u64 {
         let mods = ui.Mods { shift: k % 2u64 == 1u64, cmd: k >= 2u64 }
         let step = if mods.shift { 10.0 } else { 1.0 }
@@ -429,15 +604,22 @@ priv fn bind_keys(mut v: ui.View<Msg>) {
         v.key(.Right, mods, .Cap { msg: .Nudge { dx: step, dy: 0.0, resize: mods.cmd } })
         v.key(.Up, mods, .Cap { msg: .Nudge { dx: 0.0, dy: 0.0 - step, resize: mods.cmd } })
         v.key(.Down, mods, .Cap { msg: .Nudge { dx: 0.0, dy: step, resize: mods.cmd } })
+        // Alt+arrows resize from the top-left corner (Shift = 10 px).
+        let amods = ui.Mods { opt: true, shift: k % 2u64 == 1u64 }
+        if k < 2u64 {
+            v.key(.Left, amods, .Cap { msg: .NudgeTopLeft { dx: 0.0 - step, dy: 0.0 } })
+            v.key(.Right, amods, .Cap { msg: .NudgeTopLeft { dx: step, dy: 0.0 } })
+            v.key(.Up, amods, .Cap { msg: .NudgeTopLeft { dx: 0.0, dy: 0.0 - step } })
+            v.key(.Down, amods, .Cap { msg: .NudgeTopLeft { dx: 0.0, dy: step } })
+        }
     }
 }
 
-/// The whole of display `index`, frozen.
-pub fn draw_cover(s: capture.core.Session, t: Textures, index: u64, mut v: ui.View<Msg>) {
+pub fn draw_cover(s: capture.core.Session, t: Textures, index: u64, theme: blood_sheet.ThemeMode, mut v: ui.View<Msg>) {
     if index >= s.desktop.shots.len() { return }
     let shot = s.desktop.shots[index]
     let size = ui.Size { w: shot.width_pt.to_f32(), h: shot.height_pt.to_f32() }
-    let pal = blood_sheet.palette(.Dark)
+    let pal = blood_sheet.palette(theme)
     v.stack("cover", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         bind_keys(mut v)
         if !t.picture.is_none() {
@@ -445,8 +627,10 @@ pub fn draw_cover(s: capture.core.Session, t: Textures, index: u64, mut v: ui.Vi
             v.describe(0u8, "Frozen screen")
         }
         draw_shade(s, t, shot, mut v)
+        draw_annotations(s, shot, size, mut v)
         draw_marks(s, index, shot, size, mut v)
         draw_sizes(s, index, shot, mut v)
+        draw_fps(s, mut v)
         if s.display() == index {
             draw_loupe(s, t, index, shot, mut v)
             if s.toolbar && !s.is_dragging() { draw_toolbar(s, shot, pal, mut v) }
@@ -466,7 +650,7 @@ pub fn draw_cover(s: capture.core.Session, t: Textures, index: u64, mut v: ui.Vi
             .Down { button: .Right, .. } => .Send(.Cap { msg: .Back })
             .Down { button: .Middle, .. } => .Send(.Cap { msg: .NextShape })
             .Cancel => .Send(.Cap { msg: .Lost })
-            .Wheel { dy, .. } if dy != 0.0 => .Send(.Cap { msg: .Wheel { dy, zoom: e.mods.cmd || e.mods.ctrl || e.mods.shift } })
+            .Wheel { dy, .. } if dy != 0.0 => .Send(.Cap { msg: .Wheel { dy, zoom: e.mods.cmd || e.mods.ctrl || e.mods.shift, alt: e.mods.opt } })
             _ => .Pass
         }
     })

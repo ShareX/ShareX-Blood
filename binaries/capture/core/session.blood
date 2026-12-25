@@ -21,6 +21,15 @@ pub struct Options {
     pub center_cross: bool = true,
     /// Lines across the whole display through the crosshair.
     pub screen_cross: bool = false,
+    pub dim_strength: i64 = DEFAULT_DIM_STRENGTH,
+    pub region_mode: RegionMode = .Normal,
+    pub active_monitor_mode: bool = false,
+    pub detect_controls: bool = false,
+    pub info_custom_text: str = "",
+    pub show_fps: bool = false,
+    pub ruler_mode: bool = false,
+    pub x1_action: ExtraButtonAction = .NextShape,
+    pub x2_action: ExtraButtonAction = .ToggleMagnifier,
 }
 
 @derive(Copy, Eq, Show)
@@ -62,6 +71,17 @@ pub struct Session {
     pressed: Option<Region> = .None,
     /// Where the pointer was last seen, so that a still pointer does not undo the arrow keys.
     seen: Option<Point> = .None,
+    /// Movable toolbar position and drag state.
+    pub toolbar_pos: ToolbarPos = ToolbarPos {},
+    pub fps: FpsMeter = FpsMeter {},
+    /// Pre-capture region editor state.
+    pub draw_tool: DrawTool = .None,
+    pub draw_color: u32 = 0xFFEF4444u32,
+    pub draw_width: f32 = 4.0,
+    pub draw_step: i32 = 1i32,
+    pub annotations: Vec<Annotation> = Vec.new(),
+    pub ann_draft: Option<Annotation> = .None,
+    pub capture_fullscreen: bool = false,
 }
 
 /// A press this close to a handle, in points, takes it.
@@ -89,7 +109,7 @@ pub fn Session.display(s: Session) -> u64 { s.desktop.nearest(s.at).0 }
 /// The crosshair's pixel on display `home`.
 pub fn Session.pixel(s: Session, home: u64) -> Point { s.desktop.pixel_under(home, s.at) }
 
-pub fn Session.is_dragging(s: Session) -> bool { !(s.grab is .None) }
+pub fn Session.is_dragging(s: Session) -> bool { !(s.grab is .None) || s.ann_draft is .Some(_) }
 
 priv fn is_quick(s: Session) -> bool { s.opts.quick && !s.opts.multi }
 
@@ -165,6 +185,20 @@ pub fn point_to(mut s: Session, p: Point, square: bool) {
 
 /// Lets the running drag follow the crosshair.
 priv fn track(mut s: Session) {
+    match move std.mem.replace(mut s.ann_draft, .None) {
+        .Some(draft) => {
+            let d = draft
+            d.end = s.at
+            if d.tool is .Freehand {
+                if d.points.is_empty() || d.points[d.points.len() - 1u64] != s.at {
+                    d.points.push(s.at)
+                }
+            }
+            s.ann_draft = .Some(move d)
+            return
+        }
+        .None => {}
+    }
     match s.grab {
         .None => {}
         .Press => {
@@ -198,6 +232,17 @@ priv fn add_trail(mut s: Session) {
 /// The left button goes down at the crosshair.
 pub fn press(mut s: Session) {
     if !(s.outcome is .Running) || s.is_dragging() { return }
+    if !(s.draw_tool is .None) {
+        if s.draw_tool is .Step {
+            let num = s.draw_step
+            s.draw_step += 1i32
+            s.annotations.push(Annotation { tool: .Step, start: s.at, end: s.at, color: s.draw_color, stroke_w: s.draw_width, step_num: num })
+            return
+        }
+        let pts: Vec<Point> = if s.draw_tool is .Freehand { [s.at] } else { Vec.new() }
+        s.ann_draft = .Some(Annotation { tool: s.draw_tool, start: s.at, end: s.at, points: move pts, color: s.draw_color, stroke_w: s.draw_width })
+        return
+    }
     if !is_quick(s) {
         if handle_under(s) is .Some(handle) {
             hold(mut s, s.active ?? 0u64)
@@ -228,6 +273,15 @@ priv fn hold(mut s: Session, index: u64) {
 /// The left button goes up at the crosshair.
 pub fn release(mut s: Session) {
     if !(s.outcome is .Running) { return }
+    match move std.mem.replace(mut s.ann_draft, .None) {
+        .Some(draft) => {
+            let d = draft
+            d.end = s.at
+            if is_valid_annotation(d) { s.annotations.push(move d) }
+            return
+        }
+        .None => {}
+    }
     match s.grab {
         .None => {}
         .Move { index } => {
@@ -289,6 +343,10 @@ priv fn settle(mut s: Session, index: u64) {
 
 /// Drops the running drag and puts back what it changed. False when there was none.
 pub fn abort_drag(mut s: Session) -> bool {
+    if s.ann_draft is .Some(_) {
+        s.ann_draft = .None
+        return true
+    }
     match s.grab {
         .None => return false
         .Move { index } => s.regions[index] = s.before.clone()
@@ -358,8 +416,52 @@ pub fn nudge(mut s: Session, dx: f64, dy: f64, resize: bool) {
     track(mut s)
 }
 
+/// Resizes the active region from its top-left corner (`Alt`+arrows).
+pub fn nudge_topleft(mut s: Session, dx: f64, dy: f64) {
+    if !(s.outcome is .Running) { return }
+    if s.grab is .None && s.active is .Some(index) && index < s.regions.len() {
+        let g = s.regions[index]
+        let limits = s.desktop.limits(g.home)
+        let b = key_rect_topleft(g.bounds, dx, dy, limits)
+        s.regions[index] = g.fitted(b)
+        settle(mut s, index)
+    }
+}
+
+pub fn undo_annotation(mut s: Session) {
+    if s.ann_draft is .Some(_) {
+        s.ann_draft = .None
+        return
+    }
+    if !s.annotations.is_empty() {
+        let last_idx = s.annotations.len() - 1u64
+        if s.annotations[last_idx].tool is .Step && s.draw_step > 1i32 { s.draw_step -= 1i32 }
+        s.annotations.truncate(last_idx)
+    }
+}
+
+pub fn clear_annotations(mut s: Session) {
+    s.ann_draft = .None
+    s.annotations.clear()
+    s.draw_step = 1i32
+}
+
+pub fn set_draw_tool(mut s: Session, tool: DrawTool) {
+    s.ann_draft = .None
+    s.draw_tool = tool
+}
+
+pub fn next_region_mode(m: RegionMode) -> RegionMode {
+    match m {
+        .Normal => .Transparent
+        .Transparent => .Light
+        .Light => .Normal
+    }
+}
+
 pub fn set_shape(mut s: Session, shape: Shape) {
     let _ = abort_drag(mut s)
+    s.draw_tool = .None
     s.shape = shape
 }
 

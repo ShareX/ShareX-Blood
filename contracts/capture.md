@@ -6,12 +6,12 @@ Reference: ShareX Canary `eeed78a2729cb8668c70b5257b222263434f28da` (`crates/sha
 
 | Started with | What it does |
 |---|---|
-| No arguments | Opens its Blood Sheet window: visible buttons for every capture mode, delay, custom window picker, custom region fields + `Pick`, auto capture, options, and the last capture with `Copy` and `Save` |
+| No arguments | Opens its Blood Sheet window: visible buttons for every capture mode, delay, custom window picker, custom region fields + `Pick`, auto capture, options, Dark/Light header tabs (`Ctrl+Shift+T`), and the last capture with `Copy` and `Save` |
 | `--region` | Freezes the screen, lets the person pick a region, saves `LastRegion`, copies and saves the picture as the window is set to, and prints the saved path |
 | `--full-screen` | Captures every display into one picture (reusing `core/cut.blood`, sharpest scale wins, transparent gaps) |
 | `--active-monitor` | Captures the display with the pointer, or the focused display when the desktop does not report the pointer |
 | `--active-window` | Captures the focused window on Hyprland. Fails with `no-target` (exit `1`) when the desktop cannot report it; never captures something else |
-| `--custom-window TITLE` | Captures the visible window matching `TITLE` (exact match first, then ASCII case-insensitive substring) without focusing it or switching workspaces |
+| `--custom-window TITLE` | Captures the visible window matching `TITLE` (exact match first, then Unicode case-folded exact match, then Unicode case-folded substring) without focusing it or switching workspaces |
 | `--custom-region X,Y,W,H` | Captures the integer logical desktop rectangle `X,Y,W,H` (`W > 0`, `H > 0`) |
 | `--last-region` | Repeats the saved `LastRegion` on the same place of the desktop. If none is saved yet, opens region picking (matching Canary) |
 | `--auto` | Repeats full screen (default), `--custom-region`, or `--last-region` at the saved interval (`AutoCaptureInterval`, default `60` s, minimum `1` s) until interrupted |
@@ -36,7 +36,7 @@ On one display the pixels are copied exactly as they were read. A region (or ful
 | Flag | Meaning |
 |---|---|
 | `--out FILE` | Save the PNG as `FILE` only; `-` writes it to stdout. The clipboard is left alone unless `--copy` is given too. Cannot be combined with `--auto` |
-| `--copy`, `--no-copy` | Copy the picture or not. Copying from the command line needs `wl-copy`, because on Wayland a clipboard entry ends with the program that owns it. It gives up after 5 seconds |
+| `--copy`, `--no-copy` | Copy the picture or not. On Wayland, copying from the command line needs `wl-copy` (because a clipboard entry ends with the program that owns it). On X11-only desktops, it falls back to `xclip -selection clipboard -t image/png`. Gives up after 5 seconds |
 | `--shape NAME` | Start region picking with `rectangle`, `ellipse` or `freehand`. The saved shape stays as it is |
 | `--delay SECONDS` | Wait `SECONDS` (finite, `>= 0`) before reading the screen. Overrides saved `ScreenshotDelay` for this run |
 | `--custom-window TITLE` | Title for custom window capture |
@@ -65,14 +65,16 @@ Without `--out`, a capture is saved as `ShareX/Screenshots/%Y-%m/%Y%m%dT%H%M_` p
 | `Space` | Starts a region at the crosshair, and finishes it |
 | Arrows, `Shift`+arrows | Move the region, or the crosshair when there is none, by 1 or 10 pixels |
 | `Ctrl`+arrows | Resize the region from its bottom right corner |
+| `Alt`+arrows (`Alt+Shift`+arrows) | Resize the region from its top left corner by 1 or 10 pixels |
 | `Tab`, middle click | Next shape |
-| Wheel, `Ctrl`+wheel | Size of the magnifier; how many pixels it shows |
-| `W`, `M`, `S`, `H` | Windows, magnifier, several regions, hide the bar |
+| Wheel, `Ctrl`+wheel, `Alt`+wheel | Size of the magnifier; how many pixels it shows; background dim strength (5% per notch, 0 to 100%) |
+| `W`, `M`, `S`, `R`, `H` | Windows, magnifier, several regions, ruler marks, hide the bar |
+| `Ctrl+Z` | Undo the last pre-capture annotation |
 | `Delete`, `Backspace` | Drops the running drag, else the active region |
 | Right click | Drops the running drag, else the region under the pointer, else the capture |
 | `Escape` | Cancels |
 
-Shapes, windows, magnifier, several regions, clear, capture and cancel are also buttons on the bar at the top, so nothing is hidden behind a key or a right click. The bar sits 32 pt below the top edge so it clears compositor status bars cleanly.
+Shapes, windows, magnifier, several regions, ruler marks, region mode (`Normal`, `Transparent`, `Light`), full screen, clear, capture, cancel, toolbar move buttons (`< v ^ >`), and pre-capture annotation tools (`Select`, `Rect`, `Oval`, `Line`, `Arrow`, `Pen`, `Step`, `Blur`, `Pixel`, `HiLite`, `Erase`, `Undo`, `Clr`) are also buttons on the bar at the top, so nothing is hidden behind a key or a right click. The bar sits 32 pt below the top edge by default and moves freely within display bounds.
 
 ## Canary parity
 
@@ -82,12 +84,16 @@ Shapes, windows, magnifier, several regions, clear, capture and cancel are also 
 - Full screen joins all displays with transparent gaps.
 - Active monitor checks the pointer first, then the focused monitor, then falls back to display 0.
 - Active window captures the whole window on Hyprland and Windows (including overhang onto another monitor) and fails when there is none.
-- Custom window matches exact title first, then case-insensitive substring (ASCII).
+- Custom window matches exact title first, then Unicode case-folded exact match, then Unicode case-folded substring (covering ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic, and Turkish `İ`).
 - Last region repeats the last captured region across starts and falls back to region picking when none is saved yet.
 - Custom region defaults to `0, 0, 0, 0` (nothing set). In the window, the first use of the button asks for the region, saves it and captures it; later uses capture it at once. From the command line and `--job` an unset region stays an error.
-- Delay defaults to `0` seconds, with live countdown and `Cancel` (or `Escape`) in the window.
+- **Delay just once:** `ScreenshotDelayJustOnce` resets saved `ScreenshotDelay` to `0` after one capture.
+- **Mouse pointer (`ShowCursor`):** Defaults to `true` and passes directly into Patch 25 `ui.read_screen(show_cursor)` (Wayland `wlr-screencopy` `overlay_cursor`, X11 XFixes cursor composite, Windows GDI cursor).
 - Auto capture defaults to full screen, `60` s repeat interval (minimum `1` s), hide window while capturing `true`, wait for previous capture `true`.
-- The color is shown as `#RRGGBB` in capitals; everything outside the selection is darkened by 20%.
+- The color is shown as `#RRGGBB` in capitals (customizable via `InfoCustomText` tokens `%x`, `%y`, `%r`, `%g`, `%b`, `%hex`, `%w`, `%h`, `%rx`, `%ry`, `%rw`, `%rh`, `%%`, `\n`). Everything outside the selection is darkened by 39% by default (`BackgroundDimStrength`, adjustable 0 to 100%).
+- Pre-capture annotations render onto the final cut image through `pkg/draw`.
+- When `SaveHistory` is enabled (default `true`), saved captures append an entry to `History.db` in `Documents/ShareX` via `pkg/history`.
+- Optional overlay extras: `RegionCaptureMode` (`Normal`, `Transparent`, `Light`), `RulerMode` (distance, angle, area, perimeter), `ShowFPS`, `ActiveMonitorMode` (limits picking to the display under the pointer), and `DetectControls` (Windows child control bounds).
 - The file name pattern and the `Screenshots` folder.
 
 ## Intentional differences from Canary
@@ -156,19 +162,16 @@ Error:
 
 ## Not here yet
 
-- **Mouse pointer in the picture:** Blood's Linux screencopy backend (`pkg/ui/linux/screen_linux.c:424`) hardcodes `overlay_cursor = 0` in `zwlr_screencopy_manager_v1_capture_output(wl->copy_mgr, 0 /* no pointer */, o->out)`, and `ui.read_screen()` takes no cursor option. Adding pointer capture requires a small Blood fork patch exposing `include_cursor` through `ui.ScreenHost` (Wayland `overlay_cursor`, plus XFixes/DXGI/CoreGraphics on other backends).
-- Drawing on the picture before the capture (Canary's region editor), light and transparent region captures, and scrolling capture.
-- HDR displays, custom position text, the two extra mouse buttons, a frame rate display, and capture history entries.
-- On Windows: custom window, snapping to windows, and the active monitor by pointer (it takes display 0).
-- Active window and custom window on non-Hyprland Wayland compositors (GNOME, KDE) and X11; they return `no-target` instead of capturing something else.
-- Non-ASCII case folding in `CustomWindow` substring matching (exact match works for all UTF-8; substring folding is ASCII-only).
-- On the frozen picture: resizing from the top left corner with `Alt`+arrows, ruler marks with area/perimeter/distance/angle, a full screen button, a movable toolbar, extra mouse/wheel actions, a different dim strength, and touchpad pinch zoom.
-- Finding controls inside a window (`DetectControls`) and limiting region picking to the display with the pointer (`ActiveMonitorMode`).
-- Copying from the command line on X11-only desktops (the window can copy there).
-- `ScreenshotDelayJustOnce` (reset delay to 0 after one capture).
+- **Extra mouse buttons 4 and 5 (`X1`/`X2`):** Action settings (`MouseButton4Action`, `MouseButton5Action`) are built, persisted, and editable in the window, but `pkg/ui`'s `ui.Button` enum currently exposes only `Left`, `Right`, and `Middle`.
+- **Control detection (`DetectControls`) on Linux:** Implemented via Win32 `EnumChildWindows` for Windows; unavailable on Wayland/Hyprland (no portable compositor control-tree protocol).
+- **HDR displays:** Captures are 8-bit SDR sRGB today. 10-bit HDR readback and tone mapping cannot be implemented or tested on this SDR host.
+- **Scrolling capture:** Maintained as its own standalone binary (`scrolling-capture`), not inside `capture`.
+- **Active window and custom window on non-Hyprland Wayland (GNOME, KDE) and X11:** Still return `no-target` instead of capturing the wrong window.
+- **Touchpad pinch zoom:** Wheel zoom (`Ctrl`+wheel) and dim adjustment (`Alt`+wheel) work; pinch gestures are not exposed by `pkg/ui` yet.
+- **Text annotation tool in the frozen overlay:** `Select`, `Rect`, `Oval`, `Line`, `Arrow`, `Pen`, `Step`, `Blur`, `Pixel`, `HiLite`, and `Erase` are wired on the overlay bar; interactive inline text typing over the frozen cover is not added yet (use `image-editor` for text boxes).
 
 ## Platforms
 
-- **Linux:** the compositor's own capture protocol, the desktop portal (which may ask for permission) or X11. Active monitor pointer, active window, custom window list, window snapping, and floating-window restore use Hyprland's local control socket; on other desktops active/custom window return `no-target`.
-- **Windows:** GDI, one picture per display (fork patches 23 and 24). The active window comes from the system, without its invisible resize border.
+- **Linux:** the compositor's own capture protocol, the desktop portal (which may ask for permission) or X11. `ShowCursor` uses Patch 25 `ui.read_screen(pointer)` (`overlay_cursor` verified live on Hyprland 0.57.2). Active monitor pointer, active window, custom window list, window snapping, and floating-window restore use Hyprland's local control socket; on other desktops active/custom window return `no-target`. CLI clipboard copy uses `wl-copy` on Wayland and `xclip -selection clipboard -t image/png` on X11 (`xclip` was not installed on the test host, so X11 CLI copy was not run live).
+- **Windows:** GDI, one picture per display (fork patches 23, 24, and 25 for pointer capture). `win32_capture.c` enables Per-Monitor V2 DPI awareness and converts window bounds, child control bounds (`DetectControls`), and pointer position into `screen_win.c`'s logical desktop point space using `EnumDisplayMonitors`, `GetDpiForMonitor`, and `smallest_scale`. `ActiveMonitorMode` preserves the original display index (`cover_index`) so the cover window opens on the picked display. `pkg/draw/text_win.c` enables Windows ARM64 linking of `capture.exe` (verified live on Windows ARM64 for `--version`, `--job` bad-request, `CustomWindow`, and `ActiveMonitor`; visual inspection of GDI-shaped annotations and live `DetectControls` hover/click were not run).
 - **macOS:** reading the screen answers `unsupported` for now.

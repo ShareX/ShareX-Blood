@@ -50,7 +50,7 @@ priv struct Runtime {
     outcome: capture.core.Captured = .Failed { code: "cancelled", message: "Capture cancelled." },
 }
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, draw.TextSys, capture.core.CapWin, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let rt = Runtime { state_file: capture.core.state_path() }
     match move capture.core.load_saved(rt.state_file) {
         .Ok(saved) => rt.state.saved = move saved
@@ -65,7 +65,7 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock
 }
 
 /// One interactive capture without the main window. `saved` comes back with what was changed on the way.
-pub fn run_region(mut saved: capture.core.Saved) -> capture.core.Captured needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+pub fn run_region(mut saved: capture.core.Saved) -> capture.core.Captured needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, draw.TextSys, capture.core.CapWin, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let rt = Runtime { region_only: true }
     rt.state.saved = saved.clone()
     if begin_capture(mut rt) is .Some((code, message)) { return .Failed { code, message } }
@@ -75,11 +75,15 @@ pub fn run_region(mut saved: capture.core.Saved) -> capture.core.Captured needs 
 }
 
 /// Reads the screen and starts picking, or says why it cannot.
-priv fn begin_capture(mut rt: Runtime) -> Option<(str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost } {
-    match move capture.core.read_desktop() {
+priv fn begin_capture(mut rt: Runtime) -> Option<(str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc, capture.core.CapWin, ui.ScreenHost } {
+    match move capture.core.read_desktop_with_cursor(rt.state.saved.show_cursor) {
         .Failed { code, message } => .Some((code, message))
         .Ok { desktop } => {
-            let targets = capture.core.read_targets(desktop)
+            if rt.state.saved.active_monitor_mode && desktop.shots.len() > 1u64 {
+                let pick = capture.core.read_active_monitor(desktop)
+                desktop = capture.core.desktop_single_monitor(move desktop, pick.index)
+            }
+            let targets = capture.core.read_targets_with_controls(desktop, rt.state.saved.detect_controls)
             let blank: Vec<Textures> = Vec.new()
             for _ in 0..desktop.shots.len() { blank.push(Textures {}) }
             rt.textures = move blank
@@ -92,8 +96,8 @@ priv fn begin_capture(mut rt: Runtime) -> Option<(str, str)> needs { std.sys.Env
 }
 
 /// Runs a non-interactive capture mode from the main window.
-priv fn run_direct_capture(mut rt: Runtime, action: capture.core.CaptureAction) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.desktop.Host } {
-    let desktop = match move capture.core.read_desktop() {
+priv fn run_direct_capture(mut rt: Runtime, action: capture.core.CaptureAction) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, capture.core.CapWin, ui.ScreenHost, ui.desktop.Host } {
+    let desktop = match move capture.core.read_desktop_with_cursor(rt.state.saved.show_cursor) {
         .Ok { desktop } => desktop
         .Failed { code, message } => {
             set_status(mut rt.state, message, code != "cancelled")
@@ -135,7 +139,7 @@ priv fn run_direct_capture(mut rt: Runtime, action: capture.core.CaptureAction) 
 }
 
 /// Takes the covers down and delivers the picture (or saves custom region when `pick_custom`).
-priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
     let s = std.mem.replace<capture.core.Session>(mut rt.session, capture.core.Session {})
     let was_pick_custom = rt.pick_custom
     rt.pick_custom = false
@@ -144,13 +148,22 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     let kept = rt.state.saved.clone()
     capture.core.keep_options(mut kept, s.opts, s.shape)
     rt.state.saved = move kept
-    let done: Option<capture.core.Cut> = if s.outcome is .Done { capture.core.cut(s.desktop, s.regions.view_of()) } else { .None }
-    let .Some(c) = move done else {
+    let done: Option<capture.core.Cut> = if s.outcome is .Done {
+        if s.capture_fullscreen {
+            (capture.core.cut_full_screen(s.desktop)).ok()
+        } else {
+            capture.core.cut(s.desktop, s.regions.view_of())
+        }
+    } else {
+        .None
+    }
+    let .Some(raw_cut) = move done else {
         rt.outcome = .Failed { code: "cancelled", message: "Capture cancelled." }
         set_status(mut rt.state, "Capture cancelled.", false)
         schedule_restore(mut rt)
         return
     }
+    let c = capture.core.apply_annotations(move raw_cut, s.annotations.view_of())
     if rt.region_only {
         rt.outcome = .Ok { cut: move c }
         return
@@ -179,6 +192,11 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 priv fn deliver_cut(mut rt: Runtime, c: capture.core.Cut, label: str, save_last_region: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
     if save_last_region {
         rt.state.saved.last_region = .Some(capture.core.saved_desk_rect(c.desk))
+        if rt.keep { write_options(mut rt) }
+    }
+    if rt.state.saved.delay_just_once && rt.state.saved.delay > 0.0 {
+        rt.state.saved.delay = 0.0
+        rt.state.delay_field.set("0")
         if rt.keep { write_options(mut rt) }
     }
     let .Some(p) = capture.core.picture_of(c, PREVIEW_SIDE) else {
@@ -276,7 +294,12 @@ priv fn save_last(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.
         }
         .None => "There is no capture to save."
     }
-    if problem == "" { s.path = path }
+    if problem == "" {
+        s.path = path
+        if s.saved.save_history {
+            let _ = capture.core.record_capture_history(s.path)
+        }
+    }
     problem
 }
 
@@ -306,7 +329,7 @@ priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
     true
 }
 
-priv fn tick_timers(mut rt: Runtime, mut r: ui.app.Runner<Win, Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.desktop.Host } {
+priv fn tick_timers(mut rt: Runtime, mut r: ui.app.Runner<Win, Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, capture.core.CapWin, ui.ScreenHost, ui.desktop.Host } {
     let now = std.sys.Clock.now()
     if rt.stage is .Delaying {
         if capture.core.delay_due(rt.delay, now) {
@@ -354,7 +377,7 @@ priv fn tick_timers(mut rt: Runtime, mut r: ui.app.Runner<Win, Msg>) needs { std
     r.set_idle_wait_ms(need_ms)
 }
 
-priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, draw.TextSys, capture.core.CapWin, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     let opened = false
@@ -467,8 +490,9 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                             .Cover { index } => {
                                 let i = index.to_u64()
                                 if i < rt.textures.len() {
+                                    if rt.session.opts.show_fps { capture.core.fps_tick(mut rt.session.fps, std.sys.Clock.now()) }
                                     sync_textures(rt.session, mut rt.textures[i], i, lw.sh.host_handle())
-                                    draw_cover(rt.session, rt.textures[i], i, mut lw.session.scene.draft)
+                                    draw_cover(rt.session, rt.textures[i], i, rt.state.theme, mut lw.session.scene.draft)
                                 }
                             }
                         }
@@ -494,6 +518,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
 }
 
 priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
+    let host_th = blood_sheet.host_theme(rt.state.theme)
     if !rt.region_only {
         sh.window_with(.Main, MAIN_TITLE, ui.app.WindowSpec {
             kind: .Standard {
@@ -501,7 +526,7 @@ priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
                 min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }),
                 visible: !(rt.stage is .Hiding) && !(rt.stage is .Picking),
             },
-            theme: blood_sheet.host_theme(.Dark),
+            theme: host_th,
             capacity: 4096u64,
         })
         sh.on_change(|info| .Resize { w: info.w, h: info.h })
@@ -509,11 +534,12 @@ priv fn declare_windows(rt: Runtime, mut sh: ui.app.Shell<Win, Msg>) {
     if !(rt.stage is .Picking) { return }
     for i in 0..rt.session.desktop.shots.len() {
         let index = i.to_u32()
+        let cover = rt.session.desktop.shots[i].cover_index
         sh.window_with(.Cover { index }, "Capture a region", ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } },
-            theme: blood_sheet.host_theme(.Dark),
+            theme: host_th,
             capacity: 1024u64,
-            cover: .Some(index),
+            cover: .Some(cover),
         })
         sh.on_close(.Cap { msg: .Cancel })
     }
@@ -527,7 +553,7 @@ priv fn sync_preview(mut s: State, handle: u64) needs { ui.WindowHost } {
     s.preview_old = false
 }
 
-priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.desktop.Host } {
+priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, capture.core.CapWin, ui.desktop.Host } {
     match move msg {
         .Resize { w, h } => {
             rt.state.w = w
@@ -555,6 +581,36 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.E
         }
         .Shape { shape } => {
             rt.state.saved.shape = capture.core.shape_name(shape)
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .RegionMode { mode } => {
+            rt.state.saved.region_mode = capture.core.region_mode_name(mode)
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .DimText { change } => {
+            let _ = rt.state.dim_field.apply_change(change)
+            if capture.core.parse_i64_trimmed(rt.state.dim_field.value) is .Some(v) {
+                rt.state.saved.dim_strength = capture.core.clamp_dim_strength(v)
+                rt.keep = true
+                store_options(mut rt)
+            }
+        }
+        .CustomInfoText { change } => {
+            let _ = rt.state.custom_info_field.apply_change(change)
+            rt.state.saved.info_custom_text = rt.state.custom_info_field.value.clone()
+            rt.keep = true
+            store_options(mut rt)
+        }
+        .CycleExtra { button } => {
+            if button == 4u8 {
+                let next = capture.core.next_extra_action(capture.core.extra_action_from_name(rt.state.saved.x1_action))
+                rt.state.saved.x1_action = capture.core.extra_action_name(next)
+            } else {
+                let next = capture.core.next_extra_action(capture.core.extra_action_from_name(rt.state.saved.x2_action))
+                rt.state.saved.x2_action = capture.core.extra_action_name(next)
+            }
             rt.keep = true
             store_options(mut rt)
         }
@@ -663,5 +719,6 @@ priv fn handle_msg(mut rt: Runtime, move msg: Msg) needs { std.sys.Fs, std.sys.E
             let said = if problem == "" { "Saved as ${rt.state.path}." } else { problem.clone() }
             set_status(mut rt.state, said, problem != "")
         }
+        .ToggleTheme { mode } => rt.state.theme = mode
     }
 }
