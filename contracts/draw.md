@@ -2,7 +2,7 @@
 
 The marks ShareX puts on a picture: shapes, strokes, text, effects and pictures, drawn on an
 `image.Image` (straight RGBA8). For the image editor, the region editor, image effects and the
-watermark tool. Linux only (text uses Fontconfig, HarfBuzz and FreeType).
+watermark tool. Linux (Fontconfig, HarfBuzz and FreeType) and Windows (Win32 GDI outlines and font enumeration).
 
 ## Using it
 
@@ -74,7 +74,9 @@ Goldens: `fixtures/draw`, checked by `golden_tests.blood`. Of 19 200 pixels:
 
 ## Fonts
 
-`draw.font_families()` lists the font families of the computer. On Linux only so far; the Windows and macOS text files do not have it.
+`draw.font_families()` lists the font families of the computer. Implemented on Linux (`text_linux.c`, Fontconfig) and Windows (`text_win.c`, `EnumFontFamiliesExW`). macOS text backend is not added yet.
+
+On Windows, `text_win.c` uses `CreateFontIndirectW` at a 2048-unit design EM, `GetOutlineTextMetricsW` for metrics, and `GetGlyphOutlineW` (`GGO_NATIVE`) for quadratic/cubic glyph outlines, matching `text_linux.c`'s buffer layout. It shapes per codepoint without HarfBuzz ligatures, kerning, or fallback font switching for missing glyphs.
 
 ## Fork patch
 
