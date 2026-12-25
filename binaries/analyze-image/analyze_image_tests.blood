@@ -1,0 +1,141 @@
+/// Tests for `analyze-image` matching ShareX Canary (`crates/sharex-tools/src/analyze_image.rs`).
+namespace analyze_image
+
+priv fn sample_settings(provider: core.Provider) -> core.Settings {
+    core.Settings {
+        provider
+        openai_api_key: "sk-1"
+        openai_model: "gpt-5-mini"
+        openai_reasoning_effort: "minimal"
+        openai_verbosity: "medium"
+        gemini_api_key: "g k"
+        gemini_model: "gemini-2.0-flash"
+        openrouter_api_key: "or"
+        openrouter_model: "openai/gpt-4o"
+    }
+}
+
+test "URLs, OpenAI Responses gpt-5.x effort mapping, and all 4 provider request payloads match Canary" {
+    assert core.combine_url("https://a.com/", "/v1/models") == "https://a.com/v1/models"
+    assert core.openai_url("", "/v1/responses") == "https://api.openai.com/v1/responses"
+    assert core.openai_url("http://localhost:1234/v1/responses", "/v1/responses") == "http://localhost:1234/v1/responses"
+
+    let r = core.analyze_request(.OpenAI, sample_settings(.OpenAI), "", core.DEFAULT_PROMPT, "data:image/jpeg;base64,AA")
+    assert r.url == "https://api.openai.com/v1/responses"
+    let b = r.body ?? ""
+    assert b.contains("\"effort\":\"minimal\"") && b.contains("\"store\":false") && b.contains("What is in this image?")
+
+    let s2 = sample_settings(.OpenAI)
+    s2.openai_model = "GPT-5.2"
+    let r2 = core.analyze_request(.OpenAI, s2, "hi", "", "x")
+    assert (r2.body ?? "").contains("\"effort\":\"none\"")
+
+    let leg = core.analyze_request(.OpenAILegacy, sample_settings(.OpenAILegacy), "Describe", "", "data:x")
+    assert leg.url == "https://api.openai.com/v1/chat/completions" && (leg.body ?? "").contains("\"url\":\"data:x\"")
+
+    let gem = core.analyze_request(.Gemini, sample_settings(.Gemini), "Describe", "", "QUJD")
+    assert gem.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    assert gem.headers.len() == 1u64 && gem.headers[0].name == "x-goog-api-key" && gem.headers[0].value == "g k"
+    assert (gem.body ?? "").contains("\"mime_type\":\"image/png\"")
+
+    let rtr = core.analyze_request(.OpenRouter, sample_settings(.OpenRouter), "Describe", "", "QUJD")
+    assert (rtr.body ?? "").contains("\"max_tokens\":1024") && (rtr.body ?? "").contains("data:image/png;base64,QUJD")
+}
+
+test "provider answer parsing, model sorting, connection failure cap, and crlf match Canary" {
+    let openai = r#"{"output":[{"type":"reasoning","content":[]},{"type":"message","content":[{"type":"output_text","text":"A cat."}]}]}"#
+    assert core.parse_answer(.OpenAI, 200u16, "OK", openai) == .Ok("A cat.")
+    assert core.parse_answer(.OpenAI, 200u16, "OK", r#"{"output":[]}"#) == .Ok("")
+    assert core.parse_answer(.OpenAI, 401u16, "Unauthorized", "{}") == .Err("Response status code does not indicate success: 401 (Unauthorized).")
+    assert core.parse_answer(.OpenAILegacy, 200u16, "", r#"{"choices":[{"message":{"content":"Dog"}}]}"#) == .Ok("Dog")
+    assert core.parse_answer(.Gemini, 200u16, "", r#"{"candidates":[{"content":{"parts":[{"text":"Sky"}]}}]}"#) == .Ok("Sky")
+    assert core.parse_answer(.Gemini, 400u16, "", "bad key") == .Err("bad key")
+    assert core.parse_answer(.OpenRouter, 200u16, "", r#"{"choices":[{"message":{"content":null}}]}"#) == .Ok("")
+    assert core.parse_answer(.OpenRouter, 200u16, "", r#"{"choices":[]}"#).is_err()
+
+    let body = r#"{"data":[{"id":"gpt-5"},{"id":"GPT-4o"},{"id":""},{"id":"dall-e-3"}]}"#
+    let ms = match core.parse_models(body) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert ms.len() == 3u64 && ms[0] == "dall-e-3" && ms[1] == "GPT-4o" && ms[2] == "gpt-5"
+    assert core.connection_failure(401u16, "Unauthorized", "") == "Unauthorized"
+    assert core.crlf("a\nb\r\nc\rd") == "a\r\nb\r\nc\r\nd"
+}
+
+test "analyze-image --job Analyze, LoadModels, and ConfigStatus against HTTP stub" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("sxb-ai-")?
+            defer { tmp.close() ?? () }
+            let s = sample_settings(.OpenAI)
+            core.save_settings(tmp.path(), s)?
+
+            let (c0, s0) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"ConfigStatus\",\"PersonalFolder\":${std.json.encode(tmp.path())}}")
+            assert c0 == 0u8 && s0.contains("\"HasApiKey\":true") && !s0.contains("sk-1")
+
+            http.ClientStubCtrl.on_get("/v1/models", 200u16, r#"{"data":[{"id":"gpt-5"},{"id":"gpt-4o"}]}"#)
+            let (c1, s1) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"LoadModels\",\"PersonalFolder\":${std.json.encode(tmp.path())}}")
+            assert c1 == 0u8 && s1.contains("gpt-4o") && s1.contains("gpt-5")
+
+            // Create a small 2x2 PNG file and analyze it with OpenAI stub.
+            let pic = imaging.blank(2u32, 2u32)?
+            let img_path = std.path.join(tmp.path(), "tiny.png")
+            imaging.save(img_path, pic, .Png)?
+            http.ClientStubCtrl.on_post("/v1/responses", 200u16, r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Black square."}]}]}"#)
+            let (c2, s2) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"Analyze\",\"File\":${std.json.encode(img_path)},\"Prompt\":\"What?\",\"PersonalFolder\":${std.json.encode(tmp.path())}}")
+            assert c2 == 0u8 && s2.contains("Black square.")
+        }
+    }
+}
+
+test "keys stay out of addresses, odd model names stay inside their path, and types are true" {
+    let s = sample_settings(.Gemini)
+    s.gemini_api_key = " g-key\n"
+    s.gemini_model = "models/../x?y"
+    let r = core.analyze_request(.Gemini, s, "", core.DEFAULT_PROMPT, "/9j/AAAA")
+    assert r.url == "https://generativelanguage.googleapis.com/v1beta/models/..%2Fx%3Fy:generateContent"
+    assert r.headers[0].value == "g-key" && s.active_key() == "g-key"
+    assert (r.body ?? "").contains("image/jpeg") && (r.body ?? "").contains(core.DEFAULT_PROMPT)
+    match core.models_request(s) {
+        .Ok(m) => assert !m.url.contains("key") && m.headers[0].name == "x-goog-api-key"
+        .Err(_) => assert false
+    }
+    let o = sample_settings(.OpenAI)
+    o.openai_custom_url = "http://localhost:1234/v1/chat/completions/"
+    o.openai_model = "gpt-5ż"
+    assert (core.analyze_request(.OpenAI, o, "hi", "", "x").body ?? "").contains("minimal")
+    match core.models_request(o) {
+        .Ok(m) => assert m.url == "http://localhost:1234/v1/models"
+        .Err(_) => assert false
+    }
+    let list = r#"{"models":[{"name":"models/gemini-b","supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]},{"name":"models/gemini-a"}]}"#
+    let ids = match core.parse_models(list) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert ids.len() == 2u64 && ids[0] == "gemini-a" && ids[1] == "gemini-b"
+}
+
+test "an error that repeats the key is cleaned, and settings keep unknown keys and refuse damage" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("sxb-ai-")?
+            defer { tmp.close() ?? () }
+            let path = std.path.join(tmp.path(), core.SETTINGS_FILE)
+            std.sys.write_text(path, "{\"Later\":{\"a\":1}}")?
+            let s = sample_settings(.OpenAI)
+            s.openai_api_key = " sk-secret "
+            core.save_settings(tmp.path(), s)?
+            assert std.sys.Fs.read_text(path)?.contains("Later")
+            assert std.sys.Fs.stat(path)?.mode & 0o777u16 == 0o600u16
+
+            http.ClientStubCtrl.on_get("/v1/models", 401u16, "bad key sk-secret at https://x.test/a?sig=zzz")
+            let (c, text) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"LoadModels\",\"PersonalFolder\":${std.json.encode(tmp.path())}}")
+            assert c != 0u8 && !text.contains("sk-secret") && !text.contains("zzz")
+            let (_, st) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"ConfigStatus\",\"PersonalFolder\":${std.json.encode(tmp.path())}}")
+            assert st.contains("\"Model\":\"gpt-5-mini\"")
+
+            for bad in ["[1]", "{oops"] {
+                std.sys.write_text(path, bad)?
+                let (_, why) = core.load_settings(tmp.path())
+                assert !why.is_empty() && (try core.save_settings(tmp.path(), s)).is_err()
+                assert std.sys.Fs.read_text(path)? == bad
+            }
+        }
+    }
+}

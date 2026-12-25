@@ -1,0 +1,498 @@
+/// Core AI vision request building, image encoding, and response parsing matching ShareX Canary (`analyze_image.rs`).
+namespace analyze_image.core
+
+pub const DEFAULT_PROMPT: str = "What is in this image?"
+pub const SETTINGS_FILE: str = "AnalyzeImage.json"
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    OpenAI
+    Gemini
+    OpenRouter
+    OpenAILegacy
+}
+
+pub fn Provider.name(p: Provider) -> str {
+    match p {
+        .OpenAI => "OpenAI"
+        .Gemini => "Gemini"
+        .OpenRouter => "OpenRouter"
+        .OpenAILegacy => "OpenAILegacy"
+    }
+}
+
+pub fn Provider.label(p: Provider) -> str {
+    match p {
+        .OpenAI => "OpenAI"
+        .Gemini => "Gemini"
+        .OpenRouter => "OpenRouter"
+        .OpenAILegacy => "OpenAI Legacy"
+    }
+}
+
+pub fn parse_provider(raw: str) -> Option<Provider> {
+    let t = raw.trim()
+    if upload.ascii_eq_ignore_case(t, "openai") { return .Some(.OpenAI) }
+    if upload.ascii_eq_ignore_case(t, "gemini") { return .Some(.Gemini) }
+    if upload.ascii_eq_ignore_case(t, "openrouter") { return .Some(.OpenRouter) }
+    if upload.ascii_eq_ignore_case(t, "openai-legacy") || upload.ascii_eq_ignore_case(t, "openailegacy") { return .Some(.OpenAILegacy) }
+    .None
+}
+
+/// Holds saved keys, so it has no text form (`Show`) on purpose.
+@derive(Eq)
+pub struct Settings {
+    pub provider: Provider = .OpenAI
+    pub openai_api_key: str = ""
+    pub openai_model: str = "gpt-5-mini"
+    pub openai_custom_url: str = ""
+    pub openai_reasoning_effort: str = "minimal"
+    pub openai_verbosity: str = "medium"
+    pub gemini_api_key: str = ""
+    pub gemini_model: str = "gemini-2.0-flash"
+    pub openrouter_api_key: str = ""
+    pub openrouter_model: str = "openai/gpt-4o"
+    pub prompt: str = ""
+    pub dark: bool = true
+}
+
+pub fn Settings.has_api_key(s: Settings) -> bool {
+    match s.provider {
+        .OpenAI | .OpenAILegacy => !s.openai_api_key.trim().is_empty()
+        .Gemini => !s.gemini_api_key.trim().is_empty()
+        .OpenRouter => !s.openrouter_api_key.trim().is_empty()
+    }
+}
+
+/// The key of the chosen provider, without the blanks a paste often brings along.
+pub fn Settings.active_key(s: Settings) -> str {
+    match s.provider {
+        .OpenAI | .OpenAILegacy => s.openai_api_key.trim().clone()
+        .Gemini => s.gemini_api_key.trim().clone()
+        .OpenRouter => s.openrouter_api_key.trim().clone()
+    }
+}
+
+pub fn Settings.active_model(s: Settings) -> str {
+    match s.provider {
+        .OpenAI | .OpenAILegacy => s.openai_model.clone()
+        .Gemini => s.gemini_model.clone()
+        .OpenRouter => s.openrouter_model.clone()
+    }
+}
+
+/// Its headers carry a key, so it has no text form (`Show`) on purpose.
+@derive(Eq)
+pub struct AiRequest {
+    pub url: str
+    pub headers: Vec<upload.Header>
+    pub body: Option<str>
+}
+
+pub fn combine_url(a: str, b: str) -> str { upload.combine(a, b) }
+
+pub fn openai_url(custom_url: str, path: str) -> str {
+    let typed = custom_url.trim()
+    let url = if typed.is_empty() { "https://api.openai.com" } else { typed.clone() }
+    if url.ends_with(path) { url.clone() } else { combine_url(url, path) }
+}
+
+/// The server part of a custom address that may already name one of the two answer paths.
+priv fn openai_base(custom_url: str) -> str {
+    let url = upload.trim_slashes_end(custom_url.trim())
+    if url.is_empty() { return "https://api.openai.com" }
+    for path in ["/v1/responses", "/v1/chat/completions"] {
+        if url.ends_with(path) {
+            let head: view str = url[0u64..(url.len() - path.len())]
+            return "$head"
+        }
+    }
+    url
+}
+
+/// The picture type that the first bytes of base64 data name, for the types every provider reads.
+priv fn known_mime(encoded: str) -> Option<str> {
+    if encoded.starts_with("iVBORw0KGgo") { return .Some("image/png") }
+    if encoded.starts_with("/9j/") { return .Some("image/jpeg") }
+    if encoded.starts_with("R0lGOD") { return .Some("image/gif") }
+    if encoded.starts_with("UklGR") { return .Some("image/webp") }
+    .None
+}
+
+priv fn gemini_model_name(typed: str) -> str {
+    let model = typed.trim()
+    upload.strip_prefix_ci(model, "models/") ?? model.clone()
+}
+
+pub fn encode_image_bytes(provider: Provider, picture: view image.Image) -> Result<str, str> {
+    match provider {
+        .OpenAI | .OpenAILegacy => {
+            let flat = imaging.flatten(picture, [0u8, 0u8, 0u8, 255u8]) catch { _ => return .Err("Could not prepare image for JPEG encoding.") }
+            let jpg = imaging.encode(flat, .Jpeg { quality: 90u32 }) catch { _ => return .Err("Could not encode JPEG.") }
+            .Ok("data:image/jpeg;base64,${upload.base64_encode(jpg.view_of())}")
+        }
+        .Gemini | .OpenRouter => {
+            let png = imaging.encode(picture, .Png) catch { _ => return .Err("Could not encode PNG.") }
+            .Ok(upload.base64_encode(png.view_of()))
+        }
+    }
+}
+
+pub fn encode_image_file(provider: Provider, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match provider {
+        .OpenAI | .OpenAILegacy => {
+            let pic = imaging.load(path, imaging.Options {}) catch { _ => return .Err("Could not load image file: $path") }
+            encode_image_bytes(provider, pic)
+        }
+        .Gemini | .OpenRouter => {
+            let raw = std.sys.Fs.read(path) catch { _ => return .Err("Could not read file: $path") }
+            let encoded = upload.base64_encode(raw.view_of())
+            if known_mime(encoded) is .Some(_) { return .Ok(encoded) }
+            // Other formats (BMP, TIFF, ...) travel as PNG, so the declared type is always true.
+            let pic = imaging.load(path, imaging.Options {}) catch { _ => return .Err("Could not load image file: $path") }
+            encode_image_bytes(provider, pic)
+        }
+    }
+}
+
+pub fn analyze_request(provider: Provider, s: Settings, prompt: str, default_prompt: str, encoded_img: str) -> AiRequest {
+    match provider {
+        .OpenAI => {
+            let input = if prompt.is_empty() { default_prompt } else { prompt }
+            let effort = if s.openai_reasoning_effort.is_empty() { "minimal" } else { s.openai_reasoning_effort.clone() }
+            let verbosity = if s.openai_verbosity.is_empty() { "medium" } else { s.openai_verbosity.clone() }
+            if upload.strip_prefix_ci(s.openai_model, "gpt-5.") is .Some(_) && upload.ascii_eq_ignore_case(effort, "minimal") {
+                effort = "none"
+            }
+            let body = "{\"model\":${std.json.encode(s.openai_model)},\"reasoning\":{\"effort\":${std.json.encode(effort)}},\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(input)}},{\"type\":\"input_image\",\"image_url\":${std.json.encode(encoded_img)}}]}],\"text\":{\"verbosity\":${std.json.encode(verbosity)}},\"store\":false}"
+            AiRequest {
+                url: openai_url(s.openai_custom_url, "/v1/responses")
+                headers: [upload.Header { name: "Authorization", value: "Bearer ${s.openai_api_key.trim()}" }]
+                body: .Some(body)
+            }
+        }
+        .OpenAILegacy => {
+            let input = if prompt.is_empty() { default_prompt } else { prompt }
+            let body = "{\"model\":${std.json.encode(s.openai_model)},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(input)}},{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(encoded_img)}}}]}]}"
+            AiRequest {
+                url: openai_url(s.openai_custom_url, "/v1/chat/completions")
+                headers: [upload.Header { name: "Authorization", value: "Bearer ${s.openai_api_key.trim()}" }]
+                body: .Some(body)
+            }
+        }
+        .Gemini => {
+            let input = if prompt.is_empty() { default_prompt } else { prompt }
+            let mime = known_mime(encoded_img) ?? "image/png"
+            let body = "{\"contents\":[{\"parts\":[{\"text\":${std.json.encode(input)}},{\"inline_data\":{\"mime_type\":${std.json.encode(mime)},\"data\":${std.json.encode(encoded_img)}}}]}]}"
+            AiRequest {
+                url: "https://generativelanguage.googleapis.com/v1beta/models/${upload.url_encode(gemini_model_name(s.gemini_model), false)}:generateContent"
+                headers: [upload.Header { name: "x-goog-api-key", value: s.gemini_api_key.trim().clone() }]
+                body: .Some(body)
+            }
+        }
+        .OpenRouter => {
+            let input = if prompt.is_empty() { default_prompt } else { prompt }
+            let data_uri = "data:${known_mime(encoded_img) ?? "image/png"};base64,$encoded_img"
+            let body = "{\"model\":${std.json.encode(s.openrouter_model)},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(input)}},{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(data_uri)}}}]}],\"max_tokens\":1024}"
+            AiRequest {
+                url: "https://openrouter.ai/api/v1/chat/completions"
+                headers: [upload.Header { name: "Authorization", value: "Bearer ${s.openrouter_api_key.trim()}" }]
+                body: .Some(body)
+            }
+        }
+    }
+}
+
+pub fn models_request(s: Settings) -> Result<AiRequest, str> {
+    match s.provider {
+        .OpenAI | .OpenAILegacy => {
+            if s.openai_api_key.trim().is_empty() { return .Err("OpenAI API key is missing.") }
+            .Ok(AiRequest {
+                url: combine_url(openai_base(s.openai_custom_url), "v1/models")
+                headers: [upload.Header { name: "Authorization", value: "Bearer ${s.openai_api_key.trim()}" }]
+                body: .None
+            })
+        }
+        .Gemini => {
+            if s.gemini_api_key.trim().is_empty() { return .Err("Gemini API key is missing.") }
+            .Ok(AiRequest {
+                url: "https://generativelanguage.googleapis.com/v1beta/models"
+                headers: [upload.Header { name: "x-goog-api-key", value: s.gemini_api_key.trim().clone() }]
+                body: .None
+            })
+        }
+        .OpenRouter => {
+            if s.openrouter_api_key.trim().is_empty() { return .Err("OpenRouter API key is missing.") }
+            .Ok(AiRequest {
+                url: "https://openrouter.ai/api/v1/models"
+                headers: [upload.Header { name: "Authorization", value: "Bearer ${s.openrouter_api_key.trim()}" }]
+                body: .None
+            })
+        }
+    }
+}
+
+priv fn walk_path(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let cur = v.clone()
+    for i in 0u64..path.len {
+        let seg = path[i]
+        let next: Option<std.json.Value> = match cur {
+            .List { items } => {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(seg)?) } catch { _ => .None }
+                match parsed {
+                    .Some(idx) if idx < items.len() => .Some(items.get(idx).clone())
+                    _ => .None
+                }
+            }
+            .Object { .. } => match cur.get_view(seg) {
+                .Some(val) => .Some(val.to_owned())
+                .None => .None
+            }
+            _ => .None
+        }
+        match next {
+            .Some(n) => cur = n
+            .None => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn present_text(v: std.json.Value, parents: [str], last: str) -> Result<str, str> {
+    let .Some(parent) = walk_path(v, parents) else { return .Err("The response could not be read.") }
+    if !(parent is .Object { .. }) { return .Err("The response could not be read.") }
+    match parent.get_view(last) {
+        .Some(.Str { value }) => .Ok(value.clone())
+        .Some(.Null) | .None => .Ok("")
+        _ => .Err("The response could not be read.")
+    }
+}
+
+pub fn parse_answer(provider: Provider, status: u16, reason: str, body: str) -> Result<str, str> {
+    let ok = status >= 200u16 && status < 300u16
+    if !ok {
+        return match provider {
+            .OpenAI | .OpenAILegacy => .Err("Response status code does not indicate success: $status ($reason).")
+            .Gemini | .OpenRouter => .Err(body.clone())
+        }
+    }
+    let root = std.json.decode<std.json.Value>(body) catch { _ => return .Err("The response could not be read.") }
+    match provider {
+        .OpenAI => {
+            if root.get_view("output") is .Some(.List { items }) {
+                let p: Vec<str> = ["content", "0", "text"]
+                for i in 0u64..items.len() {
+                    if walk_path(items.get(i).clone(), p.view_of()) is .Some(.Str { value }) && !value.is_empty() {
+                        return .Ok(value)
+                    }
+                }
+            }
+            .Ok("")
+        }
+        .OpenAILegacy => {
+            let p: Vec<str> = ["choices", "0", "message", "content"]
+            match walk_path(root, p.view_of()) {
+                .Some(.Str { value }) => .Ok(value)
+                _ => .Ok("")
+            }
+        }
+        .Gemini => {
+            let p: Vec<str> = ["candidates", "0", "content", "parts", "0"]
+            present_text(root, p.view_of(), "text")
+        }
+        .OpenRouter => {
+            let p: Vec<str> = ["choices", "0", "message"]
+            present_text(root, p.view_of(), "content")
+        }
+    }
+}
+
+pub fn connection_failure(status: u16, reason: str, body: str) -> str {
+    let summary = if reason.trim().is_empty() { "$status" } else { reason.clone() }
+    if !body.trim().is_empty() {
+        let shown: str = if body.len() > 200u64 {
+            let cut = body.floor_char_boundary(200u64)
+            let head: view str = body[0u64..cut]
+            "$head..."
+        } else { body.clone() }
+        return "$summary: $shown"
+    }
+    summary
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> std.Ordering {
+    let la = upload.ascii_lower(a)
+    let lb = upload.ascii_lower(b)
+    let m = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0u64..m {
+        if la.byte(i) < lb.byte(i) { return .Less }
+        if la.byte(i) > lb.byte(i) { return .Greater }
+    }
+    if la.len() < lb.len() { .Less } else if la.len() > lb.len() { .Greater } else { .Equal }
+}
+
+pub fn parse_models(body: str) -> Result<Vec<str>, str> {
+    let root = std.json.decode<std.json.Value>(body) catch { _ => return .Err("Invalid JSON model list.") }
+    let ids: Vec<str> = []
+    match root.get_view("data") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if items.get(i).get_view("id") is .Some(.Str { value }) && !value.trim().is_empty() {
+                    ids.push(value.clone())
+                }
+            }
+        }
+        _ => match root.get_view("models") {
+            // Gemini lists `models/<id>` names, also of models that cannot answer a prompt.
+            .Some(.List { items }) => {
+                for i in 0u64..items.len() {
+                    let answers = match items.get(i).get_view("supportedGenerationMethods") {
+                        .Some(methods) => std.json.encode(methods).contains("\"generateContent\"")
+                        .None => true
+                    }
+                    if answers && items.get(i).get_view("name") is .Some(.Str { value }) && !gemini_model_name(value).is_empty() {
+                        ids.push(gemini_model_name(value))
+                    }
+                }
+            }
+            _ => return .Err("The given key was not present in the dictionary.")
+        }
+    }
+    ids.sort_by({ a, b => cmp_str_ci(a, b) })
+    .Ok(ids)
+}
+
+pub fn api_key_page(provider: Provider) -> str {
+    match provider {
+        .OpenAI | .OpenAILegacy => "https://platform.openai.com/api-keys"
+        .Gemini => "https://aistudio.google.com/app/apikey"
+        .OpenRouter => "https://openrouter.ai/keys"
+    }
+}
+
+pub fn suggested_models(provider: Provider, current: str) -> Vec<str> {
+    let models: Vec<str> = match provider {
+        .OpenAI | .OpenAILegacy => ["gpt-5.2", "gpt-5.1", "gpt-5", "gpt-5-mini", "gpt-5-nano"]
+        .Gemini => ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro"]
+        .OpenRouter => ["openai/gpt-4o", "anthropic/claude-3.5-sonnet", "google/gemini-pro-1.5"]
+    }
+    if !current.trim().is_empty() {
+        let has = false
+        for m in models { if m == current { has = true; break } }
+        if !has { models.push(current.clone()) }
+    }
+    models
+}
+
+/// Normalizes all line endings (`\r\n`, `\r`, `\n`, `\x0C`) to `\r\n` (`string.ReplaceLineEndings`).
+pub fn crlf(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+            out.push_str("\r\n")
+        } else if b == 10u8 || b == 12u8 {
+            out.push_str("\r\n")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn send_request(req: AiRequest, secret: str) -> Result<(u16, str), str> needs { http.Client } {
+    let hreq_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = match req.body {
+            .Some(json_body) => http.ClientRequest.post(req.url).with_json_body(json_body)
+            .None => http.ClientRequest.get(req.url)
+        }
+        for h in req.headers {
+            r = r.with_header(h.name, h.value)?
+        }
+        r
+    }
+    let hreq = match move hreq_res {
+        .Ok(r) => r
+        .Err(_) => return .Err("Invalid HTTP header in provider settings.")
+    }
+    let resp = http.Client.execute(hreq) catch {
+        err => return .Err(upload.scrub_secret(upload.redact_urls(err.describe()), secret))
+    }
+    let body = resp.text() catch { _ => "" }
+    // An error text is shown to the user, and a provider may repeat the key or a signed address in it.
+    let shown = if resp.is_ok() { body } else { upload.scrub_secret(upload.redact_urls(body), secret) }
+    .Ok((resp.status, shown))
+}
+
+pub fn personal_folder(override_dir: str) -> str needs { std.sys.Env } {
+    if !override_dir.trim().is_empty() { return override_dir.trim().clone() }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        return std.path.join(xdg, "sharex-blood/analyze-image")
+    }
+    if std.os.windows() {
+        // The same root as the other ShareX Blood programs. HOME can be set by a shell there, so it is not used.
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && !local.trim().is_empty() {
+            return std.path.join(local, "sharex-blood/analyze-image")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return std.path.join(home, ".local/share/sharex-blood/analyze-image")
+    }
+    "sharex-blood-analyze-image"
+}
+
+priv fn get_s(obj: std.json.Value, k: str, fb: str) -> str {
+    match obj.get_view(k) { .Some(.Str { value }) => value.clone(), _ => fb }
+}
+
+priv fn get_b(obj: std.json.Value, k: str, fb: bool) -> bool {
+    match obj.get_view(k) { .Some(.Bool { value }) => value, _ => fb }
+}
+
+pub fn load_settings(folder: str) -> (Settings, str) needs { std.sys.Fs } {
+    let path = std.path.join(folder, SETTINGS_FILE)
+    if !(std.sys.Fs.exists(path) catch { _ => true }) { return (Settings {}, "") }
+    let text = std.sys.Fs.read_text(path) catch { _ => return (Settings {}, "AnalyzeImage.json could not be read.") }
+    let root = std.json.decode<std.json.Value>(text) catch { _ => return (Settings {}, "AnalyzeImage.json is not valid JSON.") }
+    if !(root is .Object { .. }) { return (Settings {}, "AnalyzeImage.json must be a JSON object.") }
+    let s = Settings {
+        provider: parse_provider(get_s(root, "Provider", "OpenAI")) ?? .OpenAI
+        openai_api_key: get_s(root, "OpenAIAPIKey", "")
+        openai_model: get_s(root, "OpenAIModel", "gpt-5-mini")
+        openai_custom_url: get_s(root, "OpenAICustomURL", "")
+        openai_reasoning_effort: get_s(root, "OpenAIReasoningEffort", "minimal")
+        openai_verbosity: get_s(root, "OpenAIVerbosity", "medium")
+        gemini_api_key: get_s(root, "GeminiAPIKey", "")
+        gemini_model: get_s(root, "GeminiModel", "gemini-2.0-flash")
+        openrouter_api_key: get_s(root, "OpenRouterAPIKey", "")
+        openrouter_model: get_s(root, "OpenRouterModel", "openai/gpt-4o")
+        prompt: get_s(root, "Prompt", "")
+        dark: get_b(root, "DarkTheme", true)
+    }
+    (s, "")
+}
+
+/// Saves for the owner only and keeps unknown keys. A damaged file is left as it is and reported.
+pub fn save_settings(folder: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, SETTINGS_FILE)
+    let old = std.json.Value.Null
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path)
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        if !text.trim().is_empty() {
+            old = std.json.decode<std.json.Value>(text) catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, path) }
+            if !(old is .Object { .. }) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+        }
+    }
+    let raw = "{\"Provider\":${std.json.encode(s.provider.name())},\"OpenAIAPIKey\":${std.json.encode(s.openai_api_key)},\"OpenAIModel\":${std.json.encode(s.openai_model)},\"OpenAICustomURL\":${std.json.encode(s.openai_custom_url)},\"OpenAIReasoningEffort\":${std.json.encode(s.openai_reasoning_effort)},\"OpenAIVerbosity\":${std.json.encode(s.openai_verbosity)},\"GeminiAPIKey\":${std.json.encode(s.gemini_api_key)},\"GeminiModel\":${std.json.encode(s.gemini_model)},\"OpenRouterAPIKey\":${std.json.encode(s.openrouter_api_key)},\"OpenRouterModel\":${std.json.encode(s.openrouter_model)},\"Prompt\":${std.json.encode(s.prompt)},\"DarkTheme\":${if s.dark { "true" } else { "false" }}}"
+    let ours = std.json.decode<std.json.Value>(raw) catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    let merged = std.json.encode(upload.merge_json_objects(old, ours))
+    let pretty = std.json.format_pretty(merged) catch { _ => merged }
+    upload.write_private_file(folder, SETTINGS_FILE, pretty)?
+}

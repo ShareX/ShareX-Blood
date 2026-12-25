@@ -1,0 +1,321 @@
+/// Standalone Blood Sheet window and AI worker thread for `analyze-image`.
+namespace analyze_image.window
+
+@derive(Copy, Eq)
+priv enum Win { Main, Cover { index: u32 } }
+
+priv const PICK_HINT: str = "Drag to select the region to analyze. Esc or right click cancels."
+
+pub fn open_window(q: analyze_image.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let personal = analyze_image.core.personal_folder(q.personal)
+    let (settings, warning) = analyze_image.core.load_settings(personal)
+    let s = State { settings, personal, damaged: !warning.is_empty(), file: q.file.clone(), want_pick: q.pick }
+    s.sync_fields()
+    if !warning.is_empty() { s.wrong(warning) }
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<News>()
+    let code = 0u8
+    scope {
+        let worker = fork { run_worker(asks, news) }
+        code = run_loop(mut s, asks, news)
+        asks.close()
+        let _ = worker.join_ok()
+    }
+    asks.release()
+    news.release()
+    code
+}
+
+priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        loop {
+            let ask = asks.recv() catch { std.sync.ChannelClosed {} => break }
+            match move ask {
+                .Analyze { id, settings, file, picture, prompt } => {
+                    let encoded = if !file.is_empty() {
+                        analyze_image.core.encode_image_file(settings.provider, file)
+                    } else {
+                        analyze_image.core.encode_image_bytes(settings.provider, picture)
+                    }
+                    match encoded {
+                        .Err(e) => { let _ = news.try_send(.Analyzed { id, text: "", error: e }) }
+                        .Ok(img_data) => {
+                            let req = analyze_image.core.analyze_request(settings.provider, settings, prompt, analyze_image.core.DEFAULT_PROMPT, img_data)
+                            match analyze_image.core.send_request(req, settings.active_key()) {
+                                .Ok((st, body)) => match analyze_image.core.parse_answer(settings.provider, st, "", body) {
+                                    .Ok(ans) => { let _ = news.try_send(.Analyzed { id, text: ans, error: "" }) }
+                                    .Err(e) => { let _ = news.try_send(.Analyzed { id, text: "", error: e }) }
+                                }
+                                .Err(e) => { let _ = news.try_send(.Analyzed { id, text: "", error: e }) }
+                            }
+                        }
+                    }
+                }
+                .TestConn { id, settings } => match analyze_image.core.models_request(settings) {
+                    .Err(e) => { let _ = news.try_send(.Tested { id, ok: false, message: e }) }
+                    .Ok(req) => match analyze_image.core.send_request(req, settings.active_key()) {
+                        .Ok((st, body)) => if st >= 200u16 && st < 300u16 {
+                            let _ = news.try_send(.Tested { id, ok: true, message: "Connection OK (HTTP $st)" })
+                        } else {
+                            let msg = analyze_image.core.connection_failure(st, "", body)
+                            let _ = news.try_send(.Tested { id, ok: false, message: msg })
+                        }
+                        .Err(e) => { let _ = news.try_send(.Tested { id, ok: false, message: e }) }
+                    }
+                }
+                .LoadModels { id, settings } => match analyze_image.core.models_request(settings) {
+                    .Err(e) => { let _ = news.try_send(.ModelsLoaded { id, models: [], error: e }) }
+                    .Ok(req) => match analyze_image.core.send_request(req, settings.active_key()) {
+                        .Ok((st, body)) => if st >= 200u16 && st < 300u16 {
+                            match analyze_image.core.parse_models(body) {
+                                .Ok(ms) => { let _ = news.try_send(.ModelsLoaded { id, models: ms, error: "" }) }
+                                .Err(e) => { let _ = news.try_send(.ModelsLoaded { id, models: [], error: e }) }
+                            }
+                        } else {
+                            let msg = analyze_image.core.connection_failure(st, "", body)
+                            let _ = news.try_send(.ModelsLoaded { id, models: [], error: msg })
+                        }
+                        .Err(e) => { let _ = news.try_send(.ModelsLoaded { id, models: [], error: e }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 920.0, h: 640.0 }
+            min: .Some(ui.app.Size { w: 760.0, h: 500.0 })
+        }
+        theme: blood_sheet.host_theme(s.theme())
+        capacity: 8192u64
+    })
+    for i in 0u64..s.picker.count() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "Select region", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } }
+            theme: blood_sheet.host_theme(s.theme())
+            capacity: 1024u64
+            cover: .Some(index)
+        })
+        sh.on_close(.Region { event: .Cancel })
+    }
+}
+
+priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
+    for i in 0u64..count { if !r.is_open(.Cover { index: i.to_u32() }) { return false } }
+    true
+}
+
+priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("analyze-image: the window could not be opened")
+                return analyze_image.cli.EXIT_FAILED
+            }
+            opened = true
+        }
+        if s.want_pick {
+            s.want_pick = false
+            let why = s.picker.begin()
+            if !why.is_empty() { s.wrong(why) }
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        if s.picker.picking() && !covers_open(r, s.picker.count()) {
+            s.picker.end()
+            s.wrong("Could not cover every display for picking.")
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 && s.hear(news) { r.invalidate(.Main) }
+        r.set_idle_wait_ms(if s.busy { 20u64 } else { 200u64 })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        match lw.id {
+                            .Main => draw_window(s, mut lw.session.scene.draft)
+                            .Cover { index } => {
+                                s.picker.upload(index.to_u64(), lw.sh.host_handle())
+                                region_pick.draw(mut lw.session.scene.draft, s.picker, index.to_u64(), PICK_HINT, blood_sheet.palette(s.theme()), |event| .Region { event })
+                            }
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg, handle, asks)
+                    r.invalidate(.Main)
+                    if s.want_pick || s.picker.picking() || s.busy { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn State.hear(mut s: State, news: std.sync.Channel<News>) -> bool {
+    let fresh = false
+    while move news.try_recv() is .Ok(n) {
+        match move n {
+            .Preview { .. } => {}
+            .Analyzed { id, text, error } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() { s.answer = text; s.say("Analysis complete") } else { s.wrong(error) }
+            }
+            .Tested { id, ok, message } => if id == s.last_id {
+                s.busy = false
+                if ok { s.say(message) } else { s.wrong(message) }
+            }
+            .ModelsLoaded { id, models, error } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() {
+                    let cnt = models.len()
+                    s.models = move models
+                    s.say("Loaded $cnt models")
+                } else { s.wrong(error) }
+            }
+        }
+        fresh = true
+    }
+    fresh
+}
+
+priv fn State.save(mut s: State) needs { std.sys.Fs } {
+    if s.damaged { return }
+    try { analyze_image.core.save_settings(s.personal, s.settings)? } catch { std.sys.IoError { .. } => s.wrong("AnalyzeImage.json could not be saved.") }
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    match move msg {
+        .Theme { mode } => { s.settings.dark = mode is .Dark; s.save() }
+        .PickRegion => if !s.busy && !s.picker.picking() { s.want_pick = true }
+        .Region { event } => match move s.picker.handle(event) {
+            .Nothing => {}
+            .Cancelled => s.say("Region capture cancelled.")
+            .Picked { picture } => {
+                s.file = ""
+                s.picture = move picture
+                s.say("Captured ${s.picture.w} x ${s.picture.h} px")
+            }
+        }
+        .OpenImage => if !s.busy {
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Select an image"), allowed_extensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"] })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.file = paths[0].clone(); s.say("Selected ${std.path.file_name(s.file) ?? s.file}") }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("Could not open file dialog.")
+            }
+        }
+        .Dropped { paths } => if !s.busy && !paths.is_empty() {
+            s.file = paths[0].clone()
+            s.say("Selected ${std.path.file_name(s.file) ?? s.file}")
+        }
+        .SelectProvider { provider } => { s.settings.provider = provider; s.show_key = false; s.sync_fields(); s.save() }
+        .ToggleSettings => { s.show_settings = !s.show_settings }
+        .PromptChanged { change } => { let _ = s.f_prompt.apply_change(change); s.settings.prompt = s.f_prompt.value.clone(); s.save() }
+        .ApiKeyChanged { change } => {
+            let _ = s.f_key.apply_change(change)
+            s.show_key = true
+            match s.settings.provider {
+                .OpenAI | .OpenAILegacy => s.settings.openai_api_key = s.f_key.value.clone()
+                .Gemini => s.settings.gemini_api_key = s.f_key.value.clone()
+                .OpenRouter => s.settings.openrouter_api_key = s.f_key.value.clone()
+            }
+            s.save()
+        }
+        .ToggleKey => { s.show_key = !s.show_key }
+        .ModelChanged { change } => {
+            let _ = s.f_model.apply_change(change)
+            match s.settings.provider {
+                .OpenAI | .OpenAILegacy => s.settings.openai_model = s.f_model.value.clone()
+                .Gemini => s.settings.gemini_model = s.f_model.value.clone()
+                .OpenRouter => s.settings.openrouter_model = s.f_model.value.clone()
+            }
+            s.save()
+        }
+        .CustomUrlChanged { change } => { let _ = s.f_custom_url.apply_change(change); s.settings.openai_custom_url = s.f_custom_url.value.clone(); s.save() }
+        .ReasoningEffort { effort } => { s.settings.openai_reasoning_effort = effort; s.save() }
+        .Verbosity { level } => { s.settings.openai_verbosity = level; s.save() }
+        .PickModel { model } => {
+            s.f_model.set(model)
+            match s.settings.provider {
+                .OpenAI | .OpenAILegacy => s.settings.openai_model = model
+                .Gemini => s.settings.gemini_model = model
+                .OpenRouter => s.settings.openrouter_model = model
+            }
+            s.save()
+        }
+        .Analyze => if !s.busy && s.has_image() && s.settings.has_api_key() {
+            s.last_id += 1u64; s.busy = true; s.say("Analyzing...")
+            let _ = asks.try_send(.Analyze { id: s.last_id, settings: s.settings.clone(), file: s.file.clone(), picture: s.picture.clone(), prompt: s.f_prompt.value.clone() })
+        }
+        .TestConnection => if !s.busy {
+            s.last_id += 1u64; s.busy = true; s.say("Testing connection...")
+            let _ = asks.try_send(.TestConn { id: s.last_id, settings: s.settings.clone() })
+        }
+        .LoadModels => if !s.busy {
+            s.last_id += 1u64; s.busy = true; s.say("Loading models...")
+            let _ = asks.try_send(.LoadModels { id: s.last_id, settings: s.settings.clone() })
+        }
+        .OpenKeyPage => {
+            if (try ui.desktop.open_url(analyze_image.core.api_key_page(s.settings.provider))) is .Err(_) {
+                s.wrong("Could not open browser.")
+            }
+        }
+        .CopyAnswer => if !s.answer.is_empty() {
+            if ui.engine.host_clipboard_write(handle, s.answer) { s.say("Copied answer") } else { s.wrong("Could not copy answer.") }
+        }
+        .SaveAnswer => if !s.answer.is_empty() {
+            match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save analysis"), default_name: .Some("analysis.txt") })) {
+                .Ok(.Some(dest)) => match (try std.sys.write_text(dest, s.answer)) {
+                    .Ok(_) => s.say("Saved to $dest")
+                    .Err(_) => s.wrong("Could not save file.")
+                }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("Could not open save dialog.")
+            }
+        }
+    }
+}

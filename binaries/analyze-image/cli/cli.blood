@@ -1,0 +1,232 @@
+/// CLI and `--job` JSON dispatcher for `analyze-image`.
+namespace analyze_image.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_JOB_BYTES: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub file: str = ""
+    pub pick: bool = false
+    pub personal: str = ""
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { ask: WindowRequest }
+}
+
+priv const HELP: str = "analyze-image: analyzes images with OpenAI, Gemini, or OpenRouter\n\nUsage:\n  analyze-image [FILE] [--region] [--personal-folder DIR]\n  analyze-image analyze FILE [--prompt TEXT] [--provider NAME] [--json]\n  analyze-image models [--provider NAME] [--json]\n  analyze-image test-connection [--provider NAME] [--json]\n  analyze-image --job\n  analyze-image --version\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let args: Vec<str> = []
+    for a in raw {
+        if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(a.view_of()))
+    }
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "--version" || first == "-V" {
+        return .Exit { code: if args.len() > 1u64 { refuse("--version takes no extra arguments") } else { say("analyze-image ${analyze_image.VERSION} contract ${analyze_image.CONTRACT}\n") } }
+    }
+    if first == "--help" || first == "-h" { return .Exit { code: say(HELP) } }
+    if first == "--job" {
+        return .Exit { code: if args.len() > 1u64 { refuse("--job takes its request on stdin") } else { run_job() } }
+    }
+    if first == "analyze" { return .Exit { code: cmd_analyze(args) } }
+    if first == "models" { return .Exit { code: cmd_models(args, false) } }
+    if first == "test-connection" { return .Exit { code: cmd_models(args, true) } }
+
+    let ask = WindowRequest {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone(); i += 1u64
+        if a == "--region" { ask.pick = true }
+        else if a == "--personal-folder" {
+            if i >= args.len() { return .Exit { code: refuse("--personal-folder needs a folder") } }
+            ask.personal = args[i].clone(); i += 1u64
+        } else if a.starts_with("-") { return .Exit { code: refuse("unknown option $a") } }
+        else if ask.file.is_empty() { ask.file = a }
+        else { return .Exit { code: refuse("one file at a time") } }
+    }
+    .Window { ask }
+}
+
+priv fn cmd_analyze(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let file = ""
+    let prompt = ""
+    let prov = ""
+    let personal = ""
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone(); i += 1u64
+        if a == "--prompt" { if i >= args.len() { return refuse("--prompt needs text") }; prompt = args[i].clone(); i += 1u64 }
+        else if a == "--provider" { if i >= args.len() { return refuse("--provider needs a provider") }; prov = args[i].clone(); i += 1u64 }
+        else if a == "--personal-folder" { if i >= args.len() { return refuse("--personal-folder needs a folder") }; personal = args[i].clone(); i += 1u64 }
+        else if a == "--json" { as_json = true }
+        else if a.starts_with("-") { return refuse("unknown option $a") }
+        else if file.is_empty() { file = a }
+        else { return refuse("analyze takes one file") }
+    }
+    if file.is_empty() { return refuse("analyze needs an image file") }
+    let (s, warn) = analyze_image.core.load_settings(analyze_image.core.personal_folder(personal))
+    if !warn.is_empty() { return fail_out(as_json, EXIT_FAILED, "invalid-config", warn) }
+    if !prov.is_empty() {
+        let .Some(p) = analyze_image.core.parse_provider(prov) else { return fail_out(as_json, EXIT_USAGE, "bad-request", "Unknown provider '$prov'.") }
+        s.provider = p
+    }
+    if !s.has_api_key() { return fail_out(as_json, EXIT_FAILED, "missing-key", "API key for ${s.provider.label()} is missing.") }
+    let encoded = match analyze_image.core.encode_image_file(s.provider, file) {
+        .Ok(e) => e
+        .Err(why) => return fail_out(as_json, EXIT_FAILED, "io-error", why)
+    }
+    let use_prompt = if prompt.is_empty() { s.prompt.clone() } else { prompt }
+    let req = analyze_image.core.analyze_request(s.provider, s, use_prompt, analyze_image.core.DEFAULT_PROMPT, encoded)
+    match analyze_image.core.send_request(req, s.active_key()) {
+        .Ok((status, body)) => match analyze_image.core.parse_answer(s.provider, status, "", body) {
+            .Ok(ans) => if as_json {
+                say("{\"Contract\":1,\"Ok\":true,\"Action\":\"Analyze\",\"Provider\":${std.json.encode(s.provider.name())},\"Text\":${std.json.encode(ans)}}\n")
+            } else { say("$ans\n") }
+            .Err(why) => fail_out(as_json, EXIT_FAILED, "provider-error", why)
+        }
+        .Err(why) => fail_out(as_json, EXIT_FAILED, "network-error", why)
+    }
+}
+
+priv fn cmd_models(args: Vec<str>, test_only: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let prov = ""
+    let personal = ""
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone(); i += 1u64
+        if a == "--provider" { if i >= args.len() { return refuse("--provider needs a provider") }; prov = args[i].clone(); i += 1u64 }
+        else if a == "--personal-folder" { if i >= args.len() { return refuse("--personal-folder needs a folder") }; personal = args[i].clone(); i += 1u64 }
+        else if a == "--json" { as_json = true }
+        else { return refuse("unknown option $a") }
+    }
+    let (s, warn) = analyze_image.core.load_settings(analyze_image.core.personal_folder(personal))
+    if !warn.is_empty() { return fail_out(as_json, EXIT_FAILED, "invalid-config", warn) }
+    if !prov.is_empty() {
+        let .Some(p) = analyze_image.core.parse_provider(prov) else { return fail_out(as_json, EXIT_USAGE, "bad-request", "Unknown provider '$prov'.") }
+        s.provider = p
+    }
+    let req = match analyze_image.core.models_request(s) { .Ok(r) => r, .Err(e) => return fail_out(as_json, EXIT_FAILED, "missing-key", e) }
+    match analyze_image.core.send_request(req, s.active_key()) {
+        .Ok((status, body)) => {
+            if status < 200u16 || status >= 300u16 {
+                let why = analyze_image.core.connection_failure(status, "", body)
+                return fail_out(as_json, EXIT_FAILED, "provider-error", why)
+            }
+            if test_only {
+                return if as_json { say("{\"Contract\":1,\"Ok\":true,\"Action\":\"TestConnection\",\"Status\":$status}\n") } else { say("OK ($status)\n") }
+            }
+            match analyze_image.core.parse_models(body) {
+                .Ok(ids) => if as_json {
+                    say("{\"Contract\":1,\"Ok\":true,\"Action\":\"LoadModels\",\"Models\":${std.json.encode(ids)}}\n")
+                } else { say("${std.text.join(ids, "\n")}\n") }
+                .Err(e) => fail_out(as_json, EXIT_FAILED, "provider-error", e)
+            }
+        }
+        .Err(why) => fail_out(as_json, EXIT_FAILED, "network-error", why)
+    }
+}
+
+priv fn job_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn job_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) { .Some(.Number { value }) => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None }, _ => .None }
+}
+
+pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, http.Client } {
+    if input.len() > MAX_JOB_BYTES { return (EXIT_USAGE, job_err("bad-request", "Request exceeds 64 KiB limit.")) }
+    let root = std.json.decode<std.json.Value>(input) catch { _ => return (EXIT_USAGE, job_err("bad-request", "Invalid JSON request.")) }
+    if !(root is .Object { .. }) { return (EXIT_USAGE, job_err("bad-request", "Request must be a JSON object.")) }
+    let .Some(contract) = job_i64(root, "Contract") else { return (EXIT_USAGE, job_err("bad-request", "Missing integer field Contract.")) }
+    if contract != 1i64 { return (EXIT_USAGE, job_err("unsupported-contract", "Unsupported Contract $contract (expected 1).")) }
+    let action = job_str(root, "Action")
+    let (s, warn) = analyze_image.core.load_settings(analyze_image.core.personal_folder(job_str(root, "PersonalFolder")))
+    if !warn.is_empty() { return (EXIT_FAILED, job_err("invalid-config", warn)) }
+    let prov = job_str(root, "Provider")
+    if !prov.is_empty() {
+        let .Some(p) = analyze_image.core.parse_provider(prov) else { return (EXIT_USAGE, job_err("bad-request", "Unknown provider '$prov'.")) }
+        s.provider = p
+    }
+    if action == "ConfigStatus" {
+        let has_key = if s.has_api_key() { "true" } else { "false" }
+        return (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"ConfigStatus\",\"Provider\":${std.json.encode(s.provider.name())},\"Model\":${std.json.encode(s.active_model())},\"HasApiKey\":$has_key}")
+    }
+    if action == "TestConnection" || action == "LoadModels" {
+        let req = match analyze_image.core.models_request(s) { .Ok(r) => r, .Err(e) => return (EXIT_FAILED, job_err("missing-key", e)) }
+        return match analyze_image.core.send_request(req, s.active_key()) {
+            .Ok((status, body)) => {
+                if status < 200u16 || status >= 300u16 {
+                    let why = analyze_image.core.connection_failure(status, "", body)
+                    return (EXIT_FAILED, job_err("provider-error", why))
+                }
+                if action == "TestConnection" {
+                    (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"TestConnection\",\"Status\":$status}")
+                } else {
+                    match analyze_image.core.parse_models(body) {
+                        .Ok(ids) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"LoadModels\",\"Models\":${std.json.encode(ids)}}")
+                        .Err(e) => (EXIT_FAILED, job_err("provider-error", e))
+                    }
+                }
+            }
+            .Err(why) => (EXIT_FAILED, job_err("network-error", why))
+        }
+    }
+    if action == "Analyze" {
+        let file = job_str(root, "File")
+        if file.is_empty() { return (EXIT_USAGE, job_err("bad-request", "Analyze requires File.")) }
+        if !s.has_api_key() { return (EXIT_FAILED, job_err("missing-key", "API key for ${s.provider.label()} is missing.")) }
+        let encoded = match analyze_image.core.encode_image_file(s.provider, file) {
+            .Ok(e) => e
+            .Err(why) => return (EXIT_FAILED, job_err("io-error", why))
+        }
+        let prompt = job_str(root, "Prompt")
+        let use_prompt = if prompt.is_empty() { s.prompt.clone() } else { prompt }
+        let req = analyze_image.core.analyze_request(s.provider, s, use_prompt, analyze_image.core.DEFAULT_PROMPT, encoded)
+        return match analyze_image.core.send_request(req, s.active_key()) {
+            .Ok((status, body)) => match analyze_image.core.parse_answer(s.provider, status, "", body) {
+                .Ok(ans) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Analyze\",\"Provider\":${std.json.encode(s.provider.name())},\"Text\":${std.json.encode(ans)}}")
+                .Err(why) => (EXIT_FAILED, job_err("provider-error", why))
+            }
+            .Err(why) => (EXIT_FAILED, job_err("network-error", why))
+        }
+    }
+    (EXIT_USAGE, job_err("bad-request", "Unknown Action '$action'."))
+}
+
+priv fn job_err(code: str, msg: str) -> str {
+    "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${std.json.encode(code)},\"Message\":${std.json.encode(msg)}}}"
+}
+
+priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch { _ => return fail_out(true, EXIT_FAILED, "io-error", "Could not read stdin.") }
+        if n == 0u64 { break }
+        if b.len() > MAX_JOB_BYTES { return fail_out(true, EXIT_USAGE, "bad-request", "Request exceeds 64 KiB limit.") }
+    }
+    let text = b.to_str() catch { _ => return fail_out(true, EXIT_USAGE, "bad-request", "stdin is not valid UTF-8.") }
+    let (code, out) = handle_job_text(text)
+    let _ = say("$out\n")
+    code
+}
+
+priv fn fail_out(as_json: bool, code: u8, err_code: str, msg: str) -> u8 needs { std.sys.Stdio } {
+    if as_json { let _ = say("${job_err(err_code, msg)}\n") } else { std.sys.Stdio.eprintln("analyze-image: $msg") }
+    code
+}
+
+pub fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) { .Ok(_) => 0u8, .Err(_) => EXIT_FAILED }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("analyze-image: $why")
+    EXIT_USAGE
+}
