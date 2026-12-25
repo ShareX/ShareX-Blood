@@ -1,0 +1,255 @@
+/// Joins the pictures of a scrolled view into one long picture, and decides when the end is
+/// reached. The rules and their numbers are those of ShareX (`ScrollingCaptureManager`).
+/// Nothing here reads the screen or waits: the caller does what `Run` asks for.
+namespace scrolling_capture.core
+
+@derive(Copy, Eq, Show)
+pub enum ScrollMethod { MouseWheel, DownArrow, PageDown, ScrollMessage }
+
+@derive(Copy, Eq, Show)
+pub enum Status { Failed, PartiallySuccessful, Successful }
+
+/// One picture, 4 bytes (red, green, blue, alpha) per pixel, rows from the top.
+@derive(Eq)
+pub struct Shot {
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub rgba: Vec<u8> = [],
+}
+
+/// What one capture remembers between two pictures.
+@derive(Copy)
+pub struct Stitcher {
+    pub auto_ignore_bottom: bool = true,
+    pub status: Status = .Failed,
+    best_count: u64 = 0u64,
+    best_index: u64 = 0u64,
+    best_ignore: u64 = 0u64,
+}
+
+/// Columns left out on each side when rows are compared: the edges of a scrolled view are often
+/// fixed (a scroll bar, a border).
+priv fn side_offset(w: u64) -> u64 {
+    std.num.min<u64>(std.num.max<u64>(50u64, w / 20u64), w / 3u64)
+}
+
+/// The part of rows that is compared.
+@derive(Copy)
+priv struct Span { stride: u64, start: u64, len: u64 }
+
+priv fn Span.same(s: Span, a: Shot, ay: u64, b: Shot, by: u64) -> bool {
+    let i = ay * s.stride + s.start
+    let j = by * s.stride + s.start
+    a.rgba[i..i + s.len] == b.rgba[j..j + s.len]
+}
+
+/// Whether the last `n` rows of `result` are the first `n` rows of `current` and show more than one
+/// repeated row, so that a blank margin alone cannot join two unrelated pictures.
+priv fn Span.joins(s: Span, result: Shot, current: Shot, n: u64) -> bool {
+    let start = result.h - n
+    for y in 0..n {
+        if !s.same(result, start + y, current, y) { return false }
+    }
+    for y in 1..n {
+        if !s.same(current, y, current, 0u64) { return true }
+    }
+    false
+}
+
+/// Puts `current` under `result`. False when it cannot be joined (no common part, another width, or
+/// taller than the result), which ends the capture; `result` then stays as it was.
+pub fn Stitcher.add(mut s: Stitcher, mut result: Shot, current: Shot) -> bool {
+    if current.w != result.w || current.h > result.h || current.h == 0u64 || current.w == 0u64 {
+        s.status = .Failed
+        return false
+    }
+    let h = current.h
+    let rh = result.h
+    let limit = h / 2u64
+    let side = side_offset(current.w)
+    let span = Span { stride: current.w * 4u64, start: side * 4u64, len: (current.w - side * 2u64) * 4u64 }
+
+    let ignore_max = h / 3u64
+    let ignore = std.num.max<u64>(50u64, h / 10u64)
+    if s.auto_ignore_bottom {
+        for i in 0..ignore_max + 1u64 {
+            if !span.same(result, rh - 1u64 - i, current, h - 1u64 - i) {
+                ignore += i
+                break
+            }
+        }
+        ignore = std.num.max<u64>(ignore, s.best_ignore)
+    }
+    ignore = std.num.min<u64>(ignore, ignore_max)
+
+    // The longest run of rows that ends above the ignored edge of the result, looked for from the
+    // bottom of the new picture upwards.
+    let bottom = rh - ignore
+    let count = 0u64
+    let index = 0u64
+    let end = h
+    while end > 0u64 && count < limit {
+        let n = 0u64
+        while n < end && n < bottom && n < limit && span.same(result, bottom - 1u64 - n, current, end - 1u64 - n) {
+            n += 1u64
+        }
+        if n > count {
+            count = n
+            index = end - 1u64
+        }
+        end -= 1u64
+    }
+
+    // A page-sized step can leave one line in common, all of it inside the ignored edge.
+    if count == 0u64 || index + 1u64 + ignore >= h {
+        let n = limit
+        while n >= 8u64 {
+            if span.joins(result, current, n) {
+                count = n
+                index = n - 1u64
+                ignore = 0u64
+                break
+            }
+            n -= 1u64
+        }
+    }
+
+    let guess = false
+    if count == 0u64 && s.best_count > 0u64 {
+        count = s.best_count
+        index = s.best_index
+        ignore = s.best_ignore
+        guess = true
+    }
+    if count == 0u64 || index + 1u64 >= h {
+        s.status = .Failed
+        return false
+    }
+    if count > s.best_count {
+        s.best_count = count
+        s.best_index = index
+        s.best_ignore = ignore
+    }
+    let from = (index + 1u64) * span.stride
+    let kept = (rh - ignore) * span.stride
+    let more = h * span.stride - from
+    let rgba = Vec.zeroed_u8(kept + more)
+    rgba.copy_from_slice(0u64, result.rgba.view_of(), 0u64, kept)
+    rgba.copy_from_slice(kept, current.rgba.view_of(), from, more)
+    result.rgba = move rgba
+    result.h = rh - ignore + h - index - 1u64
+    if guess {
+        s.status = .PartiallySuccessful
+    } else if !(s.status is .PartiallySuccessful) {
+        s.status = .Successful
+    }
+    true
+}
+
+/// The pixels that a text cursor may change in one row.
+const CARET_ROW_PIXELS: u64 = 12u64
+
+/// Whether the view stood still between two pictures and only the text cursor moved in it, as when
+/// the Down key moves the cursor down a page that stays put until the cursor leaves it. It takes
+/// few changed rows, each with few changed pixels, and enough unchanged rows that show something.
+pub fn only_the_caret_moved(before: Shot, now: Shot) -> bool {
+    if before.w != now.w || before.h != now.h || now.w == 0u64 { return false }
+    let side = side_offset(now.w)
+    let stride = now.w * 4u64
+    let span = Span { stride, start: side * 4u64, len: (now.w - side * 2u64) * 4u64 }
+    let whole = Span { stride, start: 0u64, len: stride }
+    let changed = 0u64
+    let held = 0u64
+    let above_same = false
+    for y in 0..now.h {
+        if !whole.same(before, y, now, y) {
+            changed += 1u64
+            if changed > now.h / 8u64 { return false }
+            let pixels = 0u64
+            let at = y * stride + span.start
+            for x in 0..span.len / 4u64 {
+                let p = at + x * 4u64
+                if before.rgba[p..p + 4u64] != now.rgba[p..p + 4u64] { pixels += 1u64 }
+            }
+            if pixels > CARET_ROW_PIXELS { return false }
+            above_same = false
+            continue
+        }
+        if above_same && !span.same(before, y - 1u64, before, y) { held += 1u64 }
+        above_same = true
+    }
+    held >= now.h / 4u64
+}
+
+/// What to do after a picture was taken.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// The view may still be repainting: wait and take another picture without scrolling.
+    LookAgain
+    /// Scroll once, then call `Run.join`.
+    Scroll
+    /// The end of the page.
+    Done
+}
+
+/// One scrolling capture.
+pub struct Run {
+    pub stitcher: Stitcher,
+    pub result: Option<Shot> = .None,
+    /// Pictures looked at that became part of the result.
+    pub frames: u64 = 0u64,
+    skip_caret: bool = false,
+    confirming: bool = false,
+    /// The second try for a page that did not move at all was made.
+    nudged: bool = false,
+    previous: Option<Shot> = .None,
+    /// The new picture, until `join` has used it.
+    last: Option<Shot> = .None,
+    /// With the Down key: the last picture that was joined.
+    stitched: Option<Shot> = .None,
+}
+
+pub fn Run.start(method: ScrollMethod, auto_ignore_bottom: bool) -> Run {
+    Run { stitcher: Stitcher { auto_ignore_bottom }, skip_caret: method is .DownArrow }
+}
+
+pub fn Run.status(r: Run) -> Status { r.stitcher.status }
+
+/// Hands over a new picture; `.None` when the screen could not be read this time.
+pub fn Run.look(mut r: Run, move shot: Option<Shot>) -> Next {
+    let same = shot is .Some(now) && r.previous is .Some(before) && now == before
+    if same && r.confirming {
+        // A desktop can swallow the very first scroll. A page that has not moved at all gets one more.
+        if r.frames != 1u64 || r.nudged { return .Done }
+        r.nudged = true
+        r.confirming = false
+        return .Scroll
+    }
+    r.confirming = same
+    if same { return .LookAgain }
+    r.last = move shot
+    .Scroll
+}
+
+/// Joins the picture given to `look`. False ends the capture.
+pub fn Run.join(mut r: Run) -> bool {
+    let taken = std.mem.replace<Option<Shot>>(mut r.last, .None)
+    let .Some(last) = move taken else { return true }
+    let skip = false
+    if r.skip_caret && r.stitched is .Some(before) { skip = only_the_caret_moved(before, last) }
+    if !skip {
+        let so_far = std.mem.replace<Option<Shot>>(mut r.result, .None)
+        if move so_far is .Some(result) {
+            let joined = r.stitcher.add(mut result, last)
+            r.result = .Some(move result)
+            if !joined { return false }
+        } else {
+            r.stitcher.status = .Successful
+            r.result = .Some(last.clone())
+        }
+        r.frames += 1u64
+        if r.skip_caret { r.stitched = .Some(last.clone()) }
+    }
+    r.previous = .Some(move last)
+    true
+}

@@ -1,0 +1,212 @@
+/// What the window knows, and what its controls ask for.
+namespace scrolling_capture.window
+
+pub enum Msg {
+    Capture,
+    Save,
+    SaveAs,
+    Copy,
+    Folder,
+    Help,
+    Options,
+    Theme { mode: blood_sheet.ThemeMode },
+    /// The buttons of the options panel.
+    Accept,
+    Cancel,
+    Flip { which: Switch },
+    Method { method: scrolling_capture.core.ScrollMethod },
+    Step { which: Number, up: bool },
+    Text { which: Number, change: ui.FieldChange },
+    Pan { x: i64, y: i64 },
+}
+
+@derive(Copy, Eq)
+pub enum Switch { ToTop, IgnoreBottom, ShowRegion, AutoSave }
+
+@derive(Copy, Eq)
+pub enum Number { StartDelay, ScrollDelay, Amount }
+
+@derive(Copy, Eq, Show)
+pub enum Headline { Ready, Cancelled, Problem, Failed, Partial, Done }
+
+/// A texture and the tile that is in it.
+@derive(Copy)
+priv struct Slot {
+    id: ui.ImageId,
+    col: u64,
+    row: u64,
+    /// Number of the picture; an old one is free to be used again.
+    of: u64,
+}
+
+@derive(Copy)
+priv enum Drag { None, Picture { x: f32, y: f32 }, BarV { grab: f32 }, BarH { grab: f32 } }
+
+pub struct State {
+    w: f32 = OPEN_W,
+    h: f32 = OPEN_H,
+    /// Screen pixels in one point.
+    scale: f32 = 1.0,
+    theme: blood_sheet.ThemeMode = .Dark,
+    options: scrolling_capture.core.Options = scrolling_capture.core.Options {},
+    /// The settings file could not be read; only OK in the options replaces it.
+    broken: bool = false,
+    headline: Headline = .Ready,
+    note: str = "",
+    note_bad: bool = false,
+    shot: Option<scrolling_capture.core.Shot> = .None,
+    png: Vec<u8> = Vec.new(),
+    saved_as: str = "",
+    number: u64 = 0u64,
+    slots: Vec<Slot> = Vec.new(),
+    pan_x: i64 = 0i64,
+    pan_y: i64 = 0i64,
+    drag: Drag = .None,
+    editing: bool = false,
+    draft: scrolling_capture.core.Options = scrolling_capture.core.Options {},
+    start_f: ui.TextField = ui.TextField {},
+    scroll_f: ui.TextField = ui.TextField {},
+    amount_f: ui.TextField = ui.TextField {},
+    /// A capture is asked for; the loop starts it.
+    wanted: bool = false,
+    /// Where the window was before it was hidden, until it is back there.
+    place: Option<scrolling_capture.core.OwnWindowGeom> = .None,
+    place_tries: u64 = 0u64,
+    redraw: bool = true,
+}
+
+pub fn headline_text(h: Headline) -> str {
+    match h {
+        .Ready => "Select scrollable window"
+        .Cancelled => "Selection cancelled"
+        .Problem => "Capture not possible"
+        .Failed => "Capture failed"
+        .Partial => "Capture partially successful"
+        .Done => "Capture successful"
+    }
+}
+
+pub fn headline_of(s: scrolling_capture.core.Status) -> Headline {
+    match s {
+        .Failed => .Failed
+        .PartiallySuccessful => .Partial
+        .Successful => .Done
+    }
+}
+
+pub fn limits(which: Number) -> (i64, i64, i64) {
+    match which {
+        .Amount => (1i64, scrolling_capture.core.AMOUNT_UI_MAX, 1i64)
+        _ => (scrolling_capture.core.DELAY_UI_MIN, scrolling_capture.core.DELAY_UI_MAX, scrolling_capture.core.DELAY_UI_STEP)
+    }
+}
+
+priv fn number_of(o: scrolling_capture.core.Options, which: Number) -> i64 {
+    match which {
+        .StartDelay => o.start_delay
+        .ScrollDelay => o.scroll_delay
+        .Amount => o.amount
+    }
+}
+
+priv fn put_number(mut o: scrolling_capture.core.Options, which: Number, value: i64) {
+    match which {
+        .StartDelay => o.start_delay = value
+        .ScrollDelay => o.scroll_delay = value
+        .Amount => o.amount = value
+    }
+}
+
+priv fn flip(mut o: scrolling_capture.core.Options, which: Switch) {
+    match which {
+        .ToTop => o.to_top = !o.to_top
+        .IgnoreBottom => o.ignore_bottom = !o.ignore_bottom
+        .ShowRegion => o.show_region = !o.show_region
+        .AutoSave => o.auto_save = !o.auto_save
+    }
+}
+
+priv fn field_text(s: State, which: Number) -> str {
+    match which {
+        .StartDelay => s.start_f.value.clone()
+        .ScrollDelay => s.scroll_f.value.clone()
+        .Amount => s.amount_f.value.clone()
+    }
+}
+
+priv fn set_field(mut s: State, which: Number, value: i64) {
+    match which {
+        .StartDelay => s.start_f.set("$value")
+        .ScrollDelay => s.scroll_f.set("$value")
+        .Amount => s.amount_f.set("$value")
+    }
+}
+
+/// Takes the typed numbers; one that is no number leaves the value as it was.
+priv fn read_fields(mut s: State) {
+    let all: Vec<Number> = [.StartDelay, .ScrollDelay, .Amount]
+    for which in all {
+        let old = number_of(s.draft, which)
+        let text = field_text(s, which)
+        // A saved value outside the limits of this panel stays as long as nobody changes it.
+        if text == "$old" { continue }
+        let (min, max, _) = limits(which)
+        put_number(mut s.draft, which, scrolling_capture.core.typed_number(text, min, max) ?? old)
+    }
+}
+
+priv fn open_options(mut s: State) {
+    s.draft = s.options
+    set_field(mut s, .StartDelay, s.draft.start_delay)
+    set_field(mut s, .ScrollDelay, s.draft.scroll_delay)
+    set_field(mut s, .Amount, s.draft.amount)
+    s.editing = true
+}
+
+priv fn step_number(mut s: State, which: Number, up: bool) {
+    read_fields(mut s)
+    let (min, max, step) = limits(which)
+    let value = std.num.clamp<i64>(number_of(s.draft, which) + (if up { step } else { 0i64 - step }), min, max)
+    put_number(mut s.draft, which, value)
+    set_field(mut s, which, value)
+}
+
+priv fn say(mut s: State, text: str, bad: bool) {
+    s.note = text.clone()
+    s.note_bad = bad
+}
+
+/// The canvas in points: left, top, width, height.
+priv fn canvas_of(s: State) -> (f32, f32, f32, f32) {
+    let top = blood_sheet.TITLE_H + TOOLBAR_H + 2.0
+    (0.0, top, s.w, std.num.max<f32>(40.0, s.h - top - STATUS_H - 1.0))
+}
+
+priv fn pixels(points: f32, scale: f32) -> i64 { std.f32.round(points * scale).to_i64() }
+
+priv fn room(s: State) -> scrolling_capture.core.Room {
+    let (_, _, w, h) = canvas_of(s)
+    let (pw, ph) = match s.shot {
+        .Some(p) => (p.w, p.h)
+        .None => (0u64, 0u64)
+    }
+    scrolling_capture.core.room_of(pw, ph, pixels(w, s.scale), pixels(h, s.scale), pixels(BAR_W, s.scale))
+}
+
+/// Puts the scroll position back inside the picture.
+priv fn hold(mut s: State) {
+    let r = room(s)
+    let (pw, ph) = match s.shot {
+        .Some(p) => (p.w, p.h)
+        .None => (0u64, 0u64)
+    }
+    s.pan_x = std.num.clamp<i64>(s.pan_x, 0i64, scrolling_capture.core.pan_max(pw, r.w))
+    s.pan_y = std.num.clamp<i64>(s.pan_y, 0i64, scrolling_capture.core.pan_max(ph, r.h))
+}
+
+priv fn pan_by(mut s: State, x: i64, y: i64) {
+    s.pan_x += x
+    s.pan_y += y
+    hold(mut s)
+    s.redraw = true
+}

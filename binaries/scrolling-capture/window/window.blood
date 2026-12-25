@@ -1,0 +1,443 @@
+/// The event loop of the window.
+namespace scrolling_capture.window
+
+pub const TITLE: str = "ShareX - Scrolling capture"
+priv const HELP_URL: str = "https://getsharex.com/docs/scrolling-screenshot"
+priv const EV_ASKED: u32 = 0x4301u32
+priv const IDLE_WAIT_MS: u64 = 60_000u64
+priv const CHILD_WAIT_NS: u64 = 40_000_000u64
+/// The compositor needs a moment to take the hidden window off the picture.
+priv const HIDE_WAIT_NS: i64 = 250_000_000i64
+priv const RESTORE_TRIES: u64 = 60u64
+/// Points the picture moves for one point of the wheel; a notch is 24.
+priv const WHEEL_SPEED: f32 = 4.0
+
+/// Opens the window, after a first capture when `start`. A second start tells the first program instead.
+pub fn run_window(start: bool, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    if start && scrolling_capture.core.tell("capture", "STOP") > 0u64 { return 0u8 }
+    if scrolling_capture.core.tell("window", if start { "START" } else { "SHOW" }) > 0u64 {
+        if job { scrolling_capture.cli.opened() }
+        return 0u8
+    }
+    let dir = match scrolling_capture.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(why) => return scrolling_capture.cli.failed(job, scrolling_capture.cli.EXIT_FAILED, "io-error", why)
+    }
+    let listener = match scrolling_capture.core.listen_at(scrolling_capture.core.unique_socket_path(dir, "window")) {
+        .Ok(l) => l
+        .Err(why) => return scrolling_capture.cli.failed(job, scrolling_capture.cli.EXIT_FAILED, "io-error", why)
+    }
+    defer listener.close()
+
+    let s = State {}
+    load_options(mut s)
+    if start {
+        match move begin(s.options) {
+            .Ok(r) => {
+                // The capture answers a second start itself.
+                while !ended(mut r, CHILD_WAIT_NS) { let _ = listener.serve_command() }
+                show_result(mut s, finish(move r))
+            }
+            .Err(why) => show_result(mut s, .Err(("io-error", why)))
+        }
+    }
+
+    let win = ui.Window.open(s.w, s.h, TITLE, blood_sheet.host_theme(s.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() { return scrolling_capture.cli.failed(job, scrolling_capture.cli.EXIT_FAILED, "open-failed", "The window could not be opened") }
+    if job { scrolling_capture.cli.opened() }
+    event_loop(mut s, mut win, listener)
+    if win.is_open() { win.close() }
+    0u8
+}
+
+priv fn event_loop(mut s: State, mut win: ui.Window, listener: scrolling_capture.core.Listener) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    let watch = win.watch_fd(listener.fd(), EV_ASKED)
+    let scene = ui.Scene.new<Msg>(s.w, s.h)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
+    for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let ptr_x: f32 = 0.0
+    let ptr_y: f32 = 0.0
+    let quit = false
+    while !quit && win.is_open() {
+        if s.wanted {
+            s.wanted = false
+            capture_again(mut s, mut win, listener, mut evs)
+        }
+        read_scale(mut s, win)
+        sync_tiles(mut s, win.host_handle())
+        if s.redraw {
+            s.redraw = false
+            scene.invalidate()
+        }
+        let moving = show(s, mut win, mut scene) || s.place is .Some(_)
+        // The desktop knows the window again only once it was drawn.
+        put_back(mut s)
+        let n = win.poll(if moving { 16u64 } else { IDLE_WAIT_MS }, mut evs.slice_mut(0u64, EVENTS))
+        for i in 0..n {
+            let ev = evs[i]
+            if ev.kind == EV_ASKED {
+                while listener.serve_command() is .Some(asked) {
+                    if asked == "START" { s.wanted = true }
+                    if asked == "SHOW" { scrolling_capture.core.focus_own_window(TITLE) }
+                }
+                if watch is .Some(w) { let _ = w.rearm() }
+            } else if ev.kind == ui.engine.EV_QUIT {
+                quit = true
+                break
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                resized(mut s, ev)
+            } else if ev.kind == ui.engine.EV_MOVE {
+                ptr_x = ev.a.to_f32() / 16.0
+                ptr_y = ev.b.to_f32() / 16.0
+                if s.drag is .None { let _ = route(mut s, mut win, mut scene, ev) } else { drag_to(mut s, ptr_x, ptr_y) }
+            } else if ev.kind == ui.engine.EV_DOWN {
+                let free = !route(mut s, mut win, mut scene, ev) && scene.pressed().is_none()
+                if free && !s.editing && ui.engine.button_from_mods(ev.mods) is .Left { drag_from(mut s, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) }
+            } else if ev.kind == ui.engine.EV_UP {
+                s.drag = .None
+                let _ = route(mut s, mut win, mut scene, ev)
+            } else if ev.kind == ui.engine.EV_SCROLL {
+                if !s.editing { wheel(mut s, ev.b.to_f32() / 16.0, (ev.mods & 2u32) != 0u32) }
+            } else {
+                let _ = route(mut s, mut win, mut scene, ev)
+            }
+        }
+    }
+    match move watch {
+        .Some(w) => w.close()
+        .None => {}
+    }
+}
+
+priv fn show(s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = s.w
+    scene.slab.v.vh = s.h
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_window(s, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) { place_pieces(s, mut win) }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+/// Hands one event to the controls; true when one of them took it.
+priv fn route(mut s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let taken = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_window(s, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                taken = true
+                handle(mut s, mut win, move msg)
+                s.redraw = true
+                pump = .Draw
+            }
+        }
+    }
+    taken
+}
+
+priv fn handle(mut s: State, mut win: ui.Window, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    match move msg {
+        .Capture => s.wanted = true
+        .Save => save(mut s)
+        .SaveAs => save_as(mut s)
+        .Copy => copy(mut s)
+        .Folder => {
+            if (try ui.desktop.reveal_file(s.saved_as)) is .Err(_) { say(mut s, "The folder could not be opened", true) }
+        }
+        .Help => {
+            if (try ui.desktop.open_url(HELP_URL)) is .Err(_) { say(mut s, "The help page could not be opened", true) }
+        }
+        .Options => open_options(mut s)
+        .Theme { mode } => {
+            s.theme = mode
+            let _ = win.set_theme(blood_sheet.host_theme(mode))
+            if !s.broken { store(mut s) }
+        }
+        .Accept => {
+            read_fields(mut s)
+            s.options = s.draft
+            s.editing = false
+            s.broken = false
+            say(mut s, "", false)
+            store(mut s)
+        }
+        .Cancel => s.editing = false
+        .Flip { which } => flip(mut s.draft, which)
+        .Method { method } => {
+            read_fields(mut s)
+            s.draft.method = method
+        }
+        .Step { which, up } => step_number(mut s, which, up)
+        .Text { which, change } => match which {
+            .StartDelay => { let _ = s.start_f.apply_change(change) }
+            .ScrollDelay => { let _ = s.scroll_f.apply_change(change) }
+            .Amount => { let _ = s.amount_f.apply_change(change) }
+        }
+        .Pan { x, y } => pan_by(mut s, x, y)
+    }
+}
+
+priv fn load_options(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    match scrolling_capture.core.load_saved(scrolling_capture.core.state_path()) {
+        .Ok(saved) => {
+            if saved.theme == "Light" { s.theme = .Light }
+            if scrolling_capture.core.options_of(saved) is .Ok(o) { s.options = o }
+        }
+        .Err(why) => {
+            s.broken = true
+            say(mut s, "Saved options cannot be read ($why). OK in Options replaces them.", true)
+        }
+    }
+}
+
+priv fn store(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let saved = scrolling_capture.core.saved_of(s.options, if s.theme is .Light { "Light" } else { "Dark" })
+    if (try scrolling_capture.core.store_saved(scrolling_capture.core.state_path(), saved)) is .Err(e) { say(mut s, "The options could not be saved: ${e.kind}", true) }
+}
+
+/// Hides the window, captures in another process, and shows the window again where it was.
+priv fn capture_again(mut s: State, mut win: ui.Window, listener: scrolling_capture.core.Listener, mut evs: Vec<ui.engine.HostEvent>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    s.editing = false
+    s.drag = .None
+    let place = scrolling_capture.core.read_own_window(TITLE)
+    win.set_visible(false)
+    std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
+    match move begin(s.options) {
+        .Ok(r) => {
+            while !ended(mut r, CHILD_WAIT_NS) {
+                let _ = listener.serve_command()
+                let n = win.poll(0u64, mut evs.slice_mut(0u64, EVENTS))
+                for i in 0..n { if evs[i].kind == ui.engine.EV_RESIZE { resized(mut s, evs[i]) } }
+            }
+            show_result(mut s, finish(move r))
+        }
+        .Err(why) => show_result(mut s, .Err(("io-error", why)))
+    }
+    win.set_visible(true)
+    s.place = move place
+    s.place_tries = RESTORE_TRIES
+    s.redraw = true
+}
+
+/// One try to put the window where it was before it was hidden.
+priv fn put_back(mut s: State) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let done = if s.place is .Some(at) { scrolling_capture.core.restore_own_window(at, TITLE) } else { return }
+    s.place_tries -= 1u64
+    if done || s.place_tries == 0u64 { s.place = .None }
+}
+
+/// Shows what a capture gave. The picture before it stays when there is no new one.
+priv fn show_result(mut s: State, move result: Result<Taken, (str, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.broken { say(mut s, "", false) }
+    s.redraw = true
+    match move result {
+        .Ok(t) => {
+            s.headline = headline_of(t.status)
+            s.number += 1u64
+            s.shot = .Some(move t.shot)
+            s.png = move t.png
+            s.saved_as = ""
+            s.pan_x = 0i64
+            s.pan_y = 0i64
+            if s.options.auto_save { save(mut s) }
+        }
+        .Err((code, message)) => {
+            if code == "cancelled" {
+                s.headline = .Cancelled
+            } else {
+                s.headline = .Problem
+                say(mut s, message, true)
+            }
+        }
+    }
+}
+
+priv fn save(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.shot is .None { return }
+    save_to(mut s, scrolling_capture.core.default_file())
+}
+
+priv fn save_to(mut s: State, path: str) needs { std.sys.Fs } {
+    match (try scrolling_capture.core.write_file(path, s.png.view_of())) {
+        .Ok(_) => {
+            s.saved_as = path.clone()
+            say(mut s, "Saved as $path", false)
+        }
+        .Err(e) => say(mut s, "The picture could not be saved: ${e.kind}", true)
+    }
+}
+
+priv fn save_as(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.shot is .None { return }
+    let ask = ui.desktop.SaveFileOptions { title: .Some("Save the scrolling capture"), default_name: .Some("scrolling-capture.png"), allowed_extensions: ["png"] }
+    match (try ui.desktop.save_file(ask)) {
+        .Ok(.Some(path)) => save_to(mut s, if path.ends_with(".png") || path.ends_with(".PNG") { path } else { "$path.png" })
+        .Ok(.None) => {}
+        .Err(_) => say(mut s, "The save dialog could not be opened", true)
+    }
+}
+
+/// `wl-copy` keeps the picture after this program ends; without it the window offers it while it is open.
+priv fn copy(mut s: State) needs { std.sys.Process, ui.desktop.Host } {
+    if s.shot is .None { return }
+    if std.os.linux() && scrolling_capture.cli.copy_png(s.png.view_of()) == "" {
+        say(mut s, "Copied", false)
+        return
+    }
+    match (try ui.desktop.clipboard_write_png(s.png.view_of())) {
+        .Ok(_) => say(mut s, "Copied", false)
+        .Err(_) => say(mut s, "The picture could not be copied", true)
+    }
+}
+
+priv fn resized(mut s: State, ev: ui.engine.HostEvent) {
+    let w = ev.a.to_f32() / 16.0
+    let h = ev.b.to_f32() / 16.0
+    if w <= 10.0 || h <= 10.0 { return }
+    s.w = w
+    s.h = h
+    hold(mut s)
+    s.redraw = true
+}
+
+priv fn read_scale(mut s: State, win: ui.Window) needs { ui.WindowHost } {
+    // The scale of the display, not of the window's own buffer, which is a whole number on Wayland.
+    let .Some(d) = win.window_display() else { return }
+    let scale = d.scale
+    if scale < 0.5 || scale > 8.0 || std.f32.abs(scale - s.scale) < 0.01 { return }
+    s.scale = scale
+    hold(mut s)
+    s.redraw = true
+}
+
+priv fn in_sight(s: State, slot: Slot) -> bool {
+    let .Some(p) = s.shot else { return false }
+    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y) {
+        if piece.col == slot.col && piece.row == slot.row { return true }
+    }
+    false
+}
+
+/// Puts every piece in sight in a texture, in place of one that is out of sight.
+priv fn sync_tiles(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let .Some(p) = s.shot else { return }
+    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y) {
+        let there = false
+        let spare: Option<u64> = .None
+        for i in 0..s.slots.len() {
+            if s.slots[i].of == s.number && s.slots[i].col == piece.col && s.slots[i].row == piece.row { there = true }
+            if s.slots[i].of != s.number || !in_sight(s, s.slots[i]) { spare = .Some(i) }
+        }
+        if there { continue }
+        let old = match spare {
+            .Some(i) => s.slots[i].id.raw.to_u64()
+            .None => ui.ImageId.none().raw.to_u64()
+        }
+        let w = scrolling_capture.core.tile_side(p.w, piece.col)
+        let h = scrolling_capture.core.tile_side(p.h, piece.row)
+        let raw = ui.WindowHost.image(handle, old, scrolling_capture.core.tile_pixels(p, piece.col, piece.row).view_of(), w, h)
+        let slot = Slot { id: ui.ImageId { raw: raw.to_u32() }, col: piece.col, row: piece.row, of: s.number }
+        if spare is .Some(i) { s.slots[i] = slot } else { s.slots.push(slot) }
+        s.redraw = true
+    }
+}
+
+/// Moves the drawn pieces to their exact pixels.
+priv fn place_pieces(s: State, mut win: ui.Window) {
+    let .Some(p) = s.shot else { return }
+    let (left, top, _, _) = canvas_of(s)
+    let r = room(s)
+    let clip = std.simd.f32x4.from_array([left, top, r.w.to_f32() / s.scale, r.h.to_f32() / s.scale])
+    let seen = scrolling_capture.core.pieces(p.w, p.h, r, s.pan_x, s.pan_y)
+    for i in 0..win.core.fb.images.len() {
+        let im = win.core.fb.images[i]
+        for slot in s.slots {
+            if slot.of != s.number || slot.id.raw != im.image { continue }
+            for q in seen {
+                if q.col != slot.col || q.row != slot.row { continue }
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([left + q.x.to_f32() / s.scale, top + q.y.to_f32() / s.scale, q.w.to_f32() / s.scale, q.h.to_f32() / s.scale]),
+                    clip,
+                    uv: std.simd.f32x4.from_array([q.u0, q.v0, q.u1, q.v1]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            }
+        }
+    }
+}
+
+/// A press on a scroll bar takes its handle, or moves it there first; elsewhere it takes the picture.
+priv fn drag_from(mut s: State, x: f32, y: f32) {
+    let .Some(p) = s.shot else { return }
+    let (left, top, w, h) = canvas_of(s)
+    let at_x = x - left
+    let at_y = y - top
+    if at_x < 0.0 || at_y < 0.0 || at_x >= w || at_y >= h { return }
+    let r = room(s)
+    let len_x = r.w.to_f32() / s.scale
+    let len_y = r.h.to_f32() / s.scale
+    if r.bar_v && at_x >= len_x {
+        let (from, size) = scrolling_capture.core.thumb_of(p.h, r.h, s.pan_y, len_y)
+        s.drag = .BarV { grab: if at_y >= from && at_y < from + size { at_y - from } else { size / 2.0 } }
+    } else if r.bar_h && at_y >= len_y {
+        let (from, size) = scrolling_capture.core.thumb_of(p.w, r.w, s.pan_x, len_x)
+        s.drag = .BarH { grab: if at_x >= from && at_x < from + size { at_x - from } else { size / 2.0 } }
+    } else {
+        s.drag = .Picture { x, y }
+    }
+    drag_to(mut s, x, y)
+}
+
+priv fn drag_to(mut s: State, x: f32, y: f32) {
+    let .Some(p) = s.shot else { return }
+    let pic_w = p.w
+    let pic_h = p.h
+    let (left, top, _, _) = canvas_of(s)
+    let r = room(s)
+    match s.drag {
+        .None => {}
+        .Picture { x: from_x, y: from_y } => {
+            s.drag = .Picture { x, y }
+            pan_by(mut s, pixels(from_x - x, s.scale), pixels(from_y - y, s.scale))
+        }
+        .BarV { grab } => {
+            s.pan_y = scrolling_capture.core.pan_at(pic_h, r.h, y - top - grab, r.h.to_f32() / s.scale)
+            s.redraw = true
+        }
+        .BarH { grab } => {
+            s.pan_x = scrolling_capture.core.pan_at(pic_w, r.w, x - left - grab, r.w.to_f32() / s.scale)
+            s.redraw = true
+        }
+    }
+}
+
+/// The wheel scrolls down the picture, with Shift to the side.
+priv fn wheel(mut s: State, turned: f32, sideways: bool) {
+    let by = 0i64 - pixels(turned * WHEEL_SPEED, s.scale)
+    if sideways { pan_by(mut s, by, 0i64) } else { pan_by(mut s, 0i64, by) }
+}

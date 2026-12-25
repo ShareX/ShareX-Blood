@@ -1,0 +1,94 @@
+/// The scrolling itself, on its own thread: look, scroll, join, wait.
+namespace scrolling_capture.window
+
+/// Takes the pictures and joins them until the page ends or `p.stop` is set.
+/// `.None` when the screen could never be read.
+priv fn work(o: scrolling_capture.core.Options, area: scrolling_capture.core.Area, desktop: Option<str>, p: Progress) -> Option<scrolling_capture.cli.Outcome> needs { std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.InputHost } {
+    let out = scroll_and_join(o, area, desktop, p)
+    p.done.store(true, std.sync.Ordering.Release)
+    out
+}
+
+priv fn scroll_and_join(o: scrolling_capture.core.Options, area: scrolling_capture.core.Area, desktop: Option<str>, p: Progress) -> Option<scrolling_capture.cli.Outcome> needs { std.sys.Clock, std.os.Libc, ui.ScreenHost, ui.InputHost } {
+    let mid_x = area.x.to_f64() + area.w.to_f64() / 2.0
+    let mid_y = area.y.to_f64() + area.h.to_f64() / 2.0
+    // The wheel goes to the window under the pointer, keys go to the active window.
+    let _ = ui.input_move(mid_x, mid_y)
+    if desktop is .Some(path) { let _ = scrolling_capture.core.focus_window_at(path, mid_x, mid_y) }
+    rest(o.start_delay, p)
+    if o.to_top && !stopped(p) {
+        let _ = ui.input_key(.Home)
+        rest(o.scroll_delay, p)
+    }
+    let run = scrolling_capture.core.Run.start(o.method, o.ignore_bottom)
+    let missed = 0u64
+    let full = false
+    while !stopped(p) {
+        let shot = take(area)
+        if shot is .None {
+            missed += 1u64
+            if missed >= READ_TRIES { break }
+        } else {
+            missed = 0u64
+        }
+        match run.look(move shot) {
+            .Done => break
+            .LookAgain => {
+                rest(std.num.clamp<i64>(o.scroll_delay, 50i64, 300i64), p)
+                continue
+            }
+            .Scroll => {}
+        }
+        scroll(o)
+        let since = std.sys.Clock.now()
+        if !run.join() { break }
+        p.frames.store(run.frames, std.sync.Ordering.Relaxed)
+        if run.result is .Some(r) {
+            p.height.store(r.h, std.sync.Ordering.Relaxed)
+            full = r.w * r.h >= scrolling_capture.core.MAX_PIXELS
+        }
+        if full || stopped(p) { break }
+        let used = ((std.sys.Clock.now() - since) / 1_000_000u64).to_i64()
+        rest(o.scroll_delay - used, p)
+    }
+    let status = run.status()
+    // The rest of the page is missing.
+    if full && status is .Successful { status = .PartiallySuccessful }
+    let frames = run.frames
+    let result = std.mem.replace<Option<scrolling_capture.core.Shot>>(mut run.result, .None)
+    let .Some(shot) = move result else { return .None }
+    .Some(scrolling_capture.cli.Outcome { shot: move shot, status, frames })
+}
+
+priv fn stopped(p: Progress) -> bool { p.stop.load(std.sync.Ordering.Relaxed) }
+
+/// Waits `ms`, or until the capture is stopped.
+priv fn rest(ms: i64, p: Progress) needs { std.sys.Clock } {
+    if ms <= 0i64 { return }
+    let end = std.sys.Clock.now() + ms.to_u64() * 1_000_000u64
+    while !stopped(p) {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min<u64>(end - now, 20_000_000u64).to_i64() })
+    }
+}
+
+/// One step of `amount` notches or key presses. Page Down is always one page, as in ShareX.
+priv fn scroll(o: scrolling_capture.core.Options) needs { ui.InputHost } {
+    match o.method {
+        .MouseWheel => { let _ = ui.input_wheel(o.amount.to_i32()) }
+        .DownArrow => {
+            for _ in 0..o.amount { let _ = ui.input_key(.Down) }
+        }
+        .PageDown => { let _ = ui.input_key(.PageDown) }
+        .ScrollMessage => {}
+    }
+}
+
+priv fn take(area: scrolling_capture.core.Area) -> Option<scrolling_capture.core.Shot> needs { ui.ScreenHost } {
+    let .Ok { displays } = ui.read_screen_area(area.x, area.y, area.w.to_u32(), area.h.to_u32()) else { return .None }
+    for d in displays {
+        return .Some(scrolling_capture.core.Shot { w: d.pixel_w.to_u64(), h: d.pixel_h.to_u64(), rgba: d.rgba.clone() })
+    }
+    .None
+}

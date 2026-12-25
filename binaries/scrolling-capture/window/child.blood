@@ -1,0 +1,64 @@
+/// The window never captures itself: it starts this program again with `--job`, so the window, the
+/// command line and other programs all use the same capture.
+namespace scrolling_capture.window
+
+priv struct Running {
+    child: std.sys.IoChild,
+    file: str,
+}
+
+/// A finished capture.
+pub struct Taken {
+    shot: scrolling_capture.core.Shot,
+    png: Vec<u8>,
+    status: scrolling_capture.core.Status,
+}
+
+priv fn begin(o: scrolling_capture.core.Options) -> Result<Running, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let dir = match scrolling_capture.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(why) => return .Err(why)
+    }
+    let file = std.path.join(dir, "result-${std.os.current_pid()}.png")
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args.push("--job")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let question = std.bytes.of_str(scrolling_capture.cli.request_json(o, file))
+        if (try std.sys.IoChild.write_all(mut child, question.view_of())) is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            return .Err("The capture could not be asked: ${e.kind}")
+        }
+        std.sys.IoChild.close_stdin(mut child)
+        .Ok(Running { child: move child, file })
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("The capture could not be started: $kind")
+    }
+}
+
+/// Waits up to `ns`; true when the capture has ended.
+priv fn ended(mut r: Running, ns: u64) -> bool {
+    !((try std.sys.IoChild.wait_within(mut r.child, ns)) is .Ok(.None))
+}
+
+/// Takes the picture of a capture that has ended. The error is `(code, message)`.
+priv fn finish(move r: Running) -> Result<Taken, (str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let answer = read_answer(mut r.child)
+    std.sys.IoChild.abort(move r.child)
+    let png = try std.sys.Fs.read(r.file)
+    let _ = try std.sys.Fs.remove(r.file)
+    let status = match told(answer) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let .Ok(bytes) = move png else { return .Err(("io-error", "The picture could not be read")) }
+    let .Some(shot) = scrolling_capture.core.decode(bytes.view_of()) else { return .Err(("io-error", "The picture could not be read")) }
+    .Ok(Taken { shot, png: bytes, status })
+}
+
+/// The answer of the capture process.
+pub fn told(answer: str) -> Result<scrolling_capture.core.Status, (str, str)> {
+    if (try std.json.decode<scrolling_capture.cli.CaptureResp>(answer)) is .Ok(a) && a.ok { return .Ok(scrolling_capture.core.status_from(a.status)) }
+    if (try std.json.decode<scrolling_capture.cli.FailedResp>(answer)) is .Ok(f) { return .Err((f.error.code.clone(), f.error.message.clone())) }
+    .Err(("capture-failed", "The capture ended without an answer"))
+}

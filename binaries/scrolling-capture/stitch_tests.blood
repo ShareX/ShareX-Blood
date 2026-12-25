@@ -1,0 +1,314 @@
+namespace scrolling_capture
+
+/// A page whose rows all differ, with a pattern across each.
+priv fn page(w: u64, h: u64) -> core.Shot {
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let v = (y * 2654435761u64 % 4294967296u64 + x / 7u64) % 4294967296u64
+            rgba.push((v % 256u64).to_u8())
+            rgba.push((v / 256u64 % 256u64).to_u8())
+            rgba.push((v / 65536u64 % 256u64).to_u8())
+            rgba.push(255u8)
+        }
+    }
+    core.Shot { w, h, rgba }
+}
+
+priv fn paint(mut s: core.Shot, x: u64, y: u64, w: u64, h: u64, c: [u8; 4]) {
+    for py in y..y + h {
+        for px in x..x + w {
+            let at = (py * s.w + px) * 4u64
+            for i in 0..4u64 { s.rgba[at + i] = c[i] }
+        }
+    }
+}
+
+priv fn filled(w: u64, h: u64, c: [u8; 4]) -> core.Shot {
+    let s = core.Shot { w, h, rgba: Vec.filled<u8>(w * h * 4u64, 0u8) }
+    paint(mut s, 0u64, 0u64, w, h, c)
+    s
+}
+
+priv fn rows(s: core.Shot, top: u64, h: u64) -> core.Shot {
+    core.Shot { w: s.w, h, rgba: s.rgba.slice(top * s.w * 4u64, (top + h) * s.w * 4u64) }
+}
+
+/// `h` rows of the page from `top`, the last `footer` of them a fixed footer.
+priv fn view(s: core.Shot, top: u64, h: u64, footer: u64) -> core.Shot {
+    let out = rows(s, top, h)
+    paint(mut out, 0u64, h - footer, s.w, footer, [10u8, 20u8, 30u8, 255u8])
+    out
+}
+
+const WHITE: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+const BLACK: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+
+test "scrolled pictures join into the page" {
+    let full = page(300u64, 1000u64)
+    let s = core.Stitcher { auto_ignore_bottom: false }
+    let out = view(full, 0u64, 400u64, 0u64)
+    assert s.add(mut out, view(full, 150u64, 400u64, 0u64))
+    assert s.add(mut out, view(full, 300u64, 400u64, 0u64))
+    assert s.status == .Successful
+    assert out.h == 700u64
+    assert out == rows(full, 0u64, 700u64)
+}
+
+test "a fixed footer is cut from every picture but the last" {
+    let full = page(300u64, 1000u64)
+    let s = core.Stitcher {}
+    let out = view(full, 0u64, 400u64, 30u64)
+    assert s.add(mut out, view(full, 120u64, 400u64, 30u64))
+    assert s.add(mut out, view(full, 240u64, 400u64, 30u64))
+    assert s.status == .Successful
+    assert out.h == 640u64
+    assert rows(out, 0u64, 610u64) == rows(full, 0u64, 610u64)
+}
+
+test "a picture without a common part is a best guess after a match and a failure before one" {
+    let full = page(300u64, 2000u64)
+    let s = core.Stitcher { auto_ignore_bottom: false }
+    let out = view(full, 0u64, 400u64, 0u64)
+    assert s.add(mut out, view(full, 100u64, 400u64, 0u64))
+    let before = out.h
+    assert s.add(mut out, view(full, 1500u64, 400u64, 0u64))
+    assert s.status == .PartiallySuccessful && out.h > before
+
+    let t = core.Stitcher { auto_ignore_bottom: false }
+    let one = view(full, 0u64, 400u64, 0u64)
+    assert !t.add(mut one, view(full, 1500u64, 400u64, 0u64))
+    assert t.status == .Failed
+    assert one == view(full, 0u64, 400u64, 0u64)
+}
+
+test "another width or a taller picture fails, and tiny ones do not trap" {
+    let s = core.Stitcher {}
+    let out = page(300u64, 400u64)
+    assert !s.add(mut out, page(301u64, 400u64))
+    assert !s.add(mut out, page(300u64, 401u64))
+    assert s.status == .Failed
+    let sizes: [(u64, u64); 5] = [(1u64, 1u64), (2u64, 3u64), (3u64, 2u64), (10u64, 10u64), (60u64, 4u64)]
+    for i in 0..5u64 {
+        let (w, h) = sizes[i]
+        let t = core.Stitcher {}
+        let a = page(w, h)
+        let _ = t.add(mut a, page(w, h))
+    }
+}
+
+/// A window to scroll. `caret` moves by 30 rows a step and turns the page by half a view.
+priv struct Fake {
+    page: core.Shot,
+    top: u64 = 0u64,
+    h: u64,
+    step: u64 = 0u64,
+    caret: Option<u64> = .None,
+    /// The view shows the last scroll only after one more look.
+    late: bool = false,
+    pending: bool = false,
+    scrolls: u64 = 0u64,
+    /// The first scroll never arrives.
+    deaf: bool = false,
+}
+
+priv fn Fake.advance(mut f: Fake) {
+    let last_top = f.page.h - f.h
+    if f.caret is .Some(at) {
+        if f.top == last_top && at + 30u64 >= f.h { return }
+        let next = at + 30u64
+        if next + 10u64 > f.h {
+            let turn = std.num.min<u64>(f.h / 2u64, last_top - f.top)
+            f.top += turn
+            next -= turn
+        }
+        f.caret = .Some(next)
+        return
+    }
+    f.top = std.num.min<u64>(f.top + f.step, last_top)
+}
+
+priv fn Fake.scroll(mut f: Fake) {
+    f.scrolls += 1u64
+    if f.deaf && f.scrolls == 1u64 { return }
+    if f.late { f.pending = true } else { f.advance() }
+}
+
+priv fn Fake.look(mut f: Fake) -> core.Shot {
+    let out = rows(f.page, f.top, f.h)
+    if f.caret is .Some(at) {
+        paint(mut out, 100u64, at, 4u64, std.num.min<u64>(10u64, f.h - at), [0u8, 0u8, 255u8, 255u8])
+    }
+    if f.pending {
+        f.pending = false
+        f.advance()
+    }
+    out
+}
+
+/// Plays a capture to its end; the heights are those of the result after each picture.
+priv fn play(mut f: Fake, method: core.ScrollMethod, auto_ignore: bool) -> (core.Run, Vec<u64>) {
+    let run = core.Run.start(method, auto_ignore)
+    let heights: Vec<u64> = []
+    for _ in 0..500u64 {
+        match run.look(.Some(f.look())) {
+            .Done => break
+            .LookAgain => continue
+            .Scroll => {}
+        }
+        f.scroll()
+        let before = run.frames
+        if !run.join() { break }
+        if run.frames != before && run.result is .Some(r) { heights.push(r.h) }
+    }
+    (run, heights)
+}
+
+test "a run reaches the end of the page" {
+    let full = page(300u64, 1000u64)
+    let f = Fake { page: full.clone(), h: 400u64, step: 170u64 }
+    let (run, heights) = play(mut f, .MouseWheel, false)
+    assert run.status() == .Successful && heights.len() >= 4u64
+    let .Some(out) = run.result else { assert false; return }
+    assert out == full
+}
+
+test "a late repaint is looked at again without another scroll" {
+    let full = page(300u64, 1000u64)
+    let f = Fake { page: full.clone(), h: 400u64, step: 170u64, late: true }
+    let (run, _) = play(mut f, .MouseWheel, true)
+    assert run.status() == .Successful
+    let .Some(out) = run.result else { assert false; return }
+    assert out == full
+}
+
+test "a lost first scroll is made again, and a page without more to show ends after two" {
+    let full = page(300u64, 1000u64)
+    let f = Fake { page: full.clone(), h: 400u64, step: 170u64, deaf: true }
+    let (run, _) = play(mut f, .MouseWheel, true)
+    let .Some(out) = run.result else { assert false; return }
+    assert run.status() == .Successful && out == full
+    let short = Fake { page: page(300u64, 400u64), h: 400u64, step: 170u64 }
+    let (run, _) = play(mut short, .MouseWheel, true)
+    assert run.status() == .Successful && run.frames == 1u64 && short.scrolls == 2u64
+}
+
+test "pictures in which only the text cursor moved are left out" {
+    let full = page(300u64, 2000u64)
+    let f = Fake { page: full.clone(), h: 400u64, caret: .Some(0u64) }
+    let (run, _) = play(mut f, .DownArrow, true)
+    assert run.status() == .Successful
+    let .Some(got) = run.result else { assert false; return }
+    let out = got.clone()
+    assert out.h == 2000u64
+    paint(mut out, 100u64, 0u64, 4u64, 2000u64, BLACK)
+    paint(mut full, 100u64, 0u64, 4u64, 2000u64, BLACK)
+    assert out == full
+}
+
+test "a moved text cursor changes few rows on a page that stands still" {
+    let a = page(300u64, 400u64)
+    let b = a.clone()
+    paint(mut b, 150u64, 0u64, 1u64, 50u64, [1u8, 2u8, 3u8, 255u8])
+    assert core.only_the_caret_moved(a, b)
+    paint(mut b, 150u64, 50u64, 1u64, 1u64, [1u8, 2u8, 3u8, 255u8])
+    assert !core.only_the_caret_moved(a, b)
+    assert !core.only_the_caret_moved(a, page(300u64, 401u64))
+    assert core.only_the_caret_moved(a, a)
+
+    // A blank page with columns down the whole view says nothing about whether it moved.
+    let blank = filled(300u64, 400u64, WHITE)
+    paint(mut blank, 290u64, 0u64, 10u64, 400u64, [200u8, 200u8, 200u8, 255u8])
+    paint(mut blank, 150u64, 0u64, 1u64, 400u64, [200u8, 200u8, 200u8, 255u8])
+    let moved = blank.clone()
+    paint(mut moved, 150u64, 10u64, 1u64, 1u64, BLACK)
+    assert !core.only_the_caret_moved(blank, moved)
+
+    // A fixed side pane beside a page that scrolled.
+    let before = page(300u64, 400u64)
+    paint(mut before, 120u64, 0u64, 180u64, 400u64, WHITE)
+    let after = before.clone()
+    paint(mut before, 150u64, 200u64, 100u64, 20u64, BLACK)
+    paint(mut before, 150u64, 230u64, 100u64, 20u64, BLACK)
+    paint(mut after, 150u64, 190u64, 100u64, 20u64, BLACK)
+    paint(mut after, 150u64, 220u64, 100u64, 20u64, BLACK)
+    assert !core.only_the_caret_moved(before, after)
+}
+
+test "a text cursor is at most twelve pixels wide, and a scroll bar knob beside it is fine" {
+    let a = page(300u64, 400u64)
+    let c: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+    let twelve = a.clone()
+    paint(mut twelve, 150u64, 100u64, 12u64, 40u64, c)
+    assert core.only_the_caret_moved(a, twelve)
+    paint(mut twelve, 162u64, 100u64, 1u64, 40u64, c)
+    assert !core.only_the_caret_moved(a, twelve)
+    let knob = a.clone()
+    paint(mut knob, 150u64, 100u64, 5u64, 40u64, c)
+    paint(mut knob, 286u64, 0u64, 14u64, 10u64, [90u8, 90u8, 90u8, 255u8])
+    assert core.only_the_caret_moved(a, knob)
+    paint(mut knob, 286u64, 10u64, 14u64, 1u64, [90u8, 90u8, 90u8, 255u8])
+    assert !core.only_the_caret_moved(a, knob)
+}
+
+test "a mostly blank page gives the same with the Down key as with the wheel" {
+    let full = filled(300u64, 1300u64, WHITE)
+    let text = page(300u64, 1300u64)
+    let parts: [(u64, u64); 2] = [(600u64, 640u64), (1260u64, 1280u64)]
+    for i in 0..2u64 {
+        let (from, to) = parts[i]
+        for y in from..to {
+            for b in (y * 300u64 + 20u64) * 4u64..(y * 300u64 + 280u64) * 4u64 { full.rgba[b] = text.rgba[b] }
+        }
+    }
+    for bar in 0..2u64 {
+        // The second time with a scroll bar track down the whole view.
+        if bar == 1u64 { paint(mut full, 295u64, 0u64, 5u64, 1300u64, [200u8, 200u8, 200u8, 255u8]) }
+        let one = Fake { page: full.clone(), h: 1000u64, step: 270u64 }
+        let two = Fake { page: full.clone(), h: 1000u64, step: 270u64 }
+        let (wheel, wheel_heights) = play(mut one, .MouseWheel, false)
+        let (down, down_heights) = play(mut two, .DownArrow, false)
+        assert wheel_heights.len() == 3u64
+        assert wheel_heights == down_heights
+        assert wheel.status() == down.status()
+        let .Some(a) = wheel.result else { assert false; return }
+        let .Some(b) = down.result else { assert false; return }
+        assert a == b
+    }
+}
+
+/// Nearly identical lines of 28 rows that differ in a small block with the line's number.
+priv fn text_document(w: u64, lines: u64) -> core.Shot {
+    let s = filled(w, lines * 28u64, WHITE)
+    for y in 0..lines * 28u64 {
+        let line = y / 28u64
+        let r = y % 28u64
+        for x in 52..700u64 {
+            let ink = r < 20u64 && x >= 60u64 && (x / 3u64 + r) % 5u64 == 0u64
+            let number = r >= 4u64 && r < 16u64 && x < 106u64 && (line >> ((x - 52u64) / 6u64)) & 1u64 == 1u64
+            if ink || number {
+                let at = (y * w + x) * 4u64
+                for i in 0..3u64 { s.rgba[at + i] = 0u8 }
+            }
+        }
+    }
+    s
+}
+
+test "Page Down joins pictures with one line in common" {
+    let doc = text_document(900u64, 150u64)
+    for lines in 20..30u64 {
+        let f = Fake { page: doc.clone(), h: 30u64 * 28u64 + 2u64, step: lines * 28u64 }
+        let (run, _) = play(mut f, .PageDown, true)
+        assert run.status() == .Successful
+        let .Some(out) = run.result else { assert false; return }
+        assert out == doc
+    }
+}
+
+test "a run without any picture has no result" {
+    let run = core.Run.start(.MouseWheel, true)
+    assert run.look(.None) == .Scroll
+    assert run.join()
+    assert run.result is .None && run.status() == .Failed
+}

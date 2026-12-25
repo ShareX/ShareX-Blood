@@ -1,0 +1,230 @@
+/// How a second start reaches the program that is already there: every capture and every window
+/// listens on `capture-<pid>-<time>.sock` or `window-<pid>-<time>.sock` in a private folder.
+namespace scrolling_capture.core
+
+priv const DIR_MODE: u32 = 0o700u32
+priv const SOCK_MODE: u32 = 0o600u32
+priv const BACKLOG: i32 = 8i32
+priv const MAX_LINE: u64 = 4096u64
+priv const IO_TIMEOUT_NS: u64 = 500_000_000u64
+priv const ANSWER_TIMEOUT_NS: u64 = 1_000_000_000u64
+priv const FILE_TYPE_MASK: u16 = 0o170000u16
+priv const TYPE_DIR: u16 = 0o040000u16
+priv const OTHER_BITS: u16 = 0o077u16
+
+pub struct Listener {
+    pub socket: std.os.Fd,
+    pub path: str,
+}
+
+/// Private runtime folder for the sockets, and for the picture on its way to the window.
+/// Falls back when the candidate path would exceed the POSIX `sun_path` limit (108 bytes).
+pub fn runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
+    if std.os.windows() {
+        return .Err("not supported on Windows yet")
+    }
+    let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
+    let max_dir = 70u64
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) && v.starts_with("/") {
+        let candidate = std.path.join(v, "sharex-blood/scroll")
+        if candidate.len() <= max_dir { return .Ok(candidate) }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(c) && c.starts_with("/") {
+        let candidate = std.path.join(c, "sharex-blood/scroll")
+        if candidate.len() <= max_dir { return .Ok(candidate) }
+    }
+    .Ok("/tmp/sxb-scroll-${std.text.show(uid)}")
+}
+
+pub fn ensure_runtime_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let dir = runtime_dir()?
+    let uid = std.os.current_euid() ?? return .Err("cannot determine user id")
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(dir)?)?
+    } catch {
+        std.NotFound { .. } => return .Err("cannot create runtime dir: no parent folder")
+        std.sys.IoError { kind, .. } => return .Err("cannot create runtime dir: $kind")
+    }
+    // Private from the start: `make_dir_all` would leave it open to others under a usual umask.
+    try {
+        std.os.mkdir_bytes(std.bytes.of_str(dir).view_of(), DIR_MODE)?
+    } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { return .Err("cannot create runtime dir: ${(std.os.Errno { code }).message()}") }
+    }
+    let st = try { std.os.lstat(dir)? } catch {
+        std.os.Errno { code } => return .Err((std.os.Errno { code }).message())
+    }
+    let mode = std.sys.stat_mode(st)
+    if (mode & FILE_TYPE_MASK) != TYPE_DIR {
+        return .Err("runtime path is not a directory")
+    }
+    if std.sys.stat_uid(st) != uid {
+        return .Err("runtime directory belongs to another user")
+    }
+    if (mode & OTHER_BITS) != 0u16 {
+        return .Err("runtime directory is accessible to other users")
+    }
+    .Ok(dir)
+}
+
+pub fn unique_socket_path(dir: str, prefix: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    std.path.join(dir, "$prefix-$pid-$now.sock")
+}
+
+pub fn listen_at(path: str) -> Result<Listener, str> needs { std.sys.Fs, std.os.Libc } {
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    try {
+        let socket = std.os.unix_listen_with_mode(path, BACKLOG, SOCK_MODE)?
+        // Waiting for a connection must not outlast the deadline or stop a window.
+        if (try std.os.set_nonblocking(socket)) is .Err(e) {
+            std.os.close_quiet(move socket)
+            let _ = try std.sys.Fs.remove(path)
+            return .Err(e.message())
+        }
+        .Ok(Listener { socket, path: path.clone() })
+    } catch {
+        std.os.Errno { code } => .Err((std.os.Errno { code }).message())
+    }
+}
+
+pub fn Listener.fd(l: Listener) -> i32 { l.socket.borrow().raw_fd() }
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.os.Libc } {
+    let Listener { socket, path } = l
+    let _ = try std.sys.Fs.remove(path)
+    std.os.close_quiet(move socket)
+}
+
+/// Accepts one connection from the same user, reads one command line, answers, and returns the command.
+pub fn Listener.serve_command(l: Listener) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let mine = std.os.current_euid() ?? return .None
+    let conn = try { std.os.unix_accept(l.socket)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    // Without this a silent local client blocks recv() forever and freezes the window or capture.
+    if (try std.os.set_nonblocking(conn)) is .Err(_) {
+        std.os.close_quiet(move conn)
+        return .None
+    }
+    let peer_ok = try {
+        let peer = std.os.unix_peer(conn)?
+        peer.uid() == mine
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !peer_ok {
+        std.os.close_quiet(move conn)
+        return .None
+    }
+    let deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+    let cmd = read_line_deadline(conn, deadline) ?? ""
+    let trimmed = cmd.trim()
+    let reply = if trimmed == "STOP" || trimmed == "START" || trimmed == "SHOW" {
+        "OK\n"
+    } else {
+        "ERR unknown\n"
+    }
+    let bytes = std.bytes.of_str(reply)
+    let _ = write_all_deadline(conn, bytes.view_of(), deadline)
+    std.os.close_quiet(move conn)
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn talk(move fd: std.os.Fd, line: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Clock, std.os.Libc } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let payload = std.bytes.of_str("$line\n")
+    let wrote = write_all_deadline(fd, payload.view_of(), deadline)
+    if !wrote {
+        std.os.close_quiet(move fd)
+        return .Err("could not send command")
+    }
+    let reply = read_line_deadline(fd, deadline)
+    std.os.close_quiet(move fd)
+    match reply {
+        .Some(r) => .Ok(r.trim().clone())
+        .None => .Err("no reply from socket")
+    }
+}
+
+priv fn dir_is_private(dir: str) -> bool needs { std.os.Libc } {
+    let uid = std.os.current_euid() ?? return false
+    let st = try { std.os.lstat(dir)? } catch { std.os.Errno { .. } => return false }
+    let mode = std.sys.stat_mode(st)
+    (mode & FILE_TYPE_MASK) == TYPE_DIR && std.sys.stat_uid(st) == uid && (mode & OTHER_BITS) == 0u16
+}
+
+/// Tells every live program of this kind (`capture` or `window`) of this user `command`, and removes
+/// the sockets of programs that ended without cleaning up. Returns how many took the command.
+pub fn tell(kind: str, command: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Ok(dir) = runtime_dir() else { return 0u64 }
+    if !dir_is_private(dir) { return 0u64 }
+    tell_in(dir, kind, command, ANSWER_TIMEOUT_NS)
+}
+
+pub fn tell_in(dir: str, kind: str, command: str, timeout_ns: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let told = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with("$kind-") || !name.ends_with(".sock") { continue }
+        let path = std.path.join(dir, name)
+        let fd = try { std.os.unix_connect_nonblocking(path)? } catch {
+            std.os.Errno { code } => {
+                // Nobody listens any more.
+                if code == std.os.ECONNREFUSED { let _ = try std.sys.Fs.remove(path) }
+                continue
+            }
+        }
+        match talk(move fd, command, timeout_ns) {
+            .Ok(reply) if reply.starts_with("OK") => told += 1u64
+            // It was just ending, or it hangs; either way it did not take the command.
+            _ => {}
+        }
+    }
+    told
+}
+
+priv fn write_all_deadline(fd: std.os.Fd, data: [u8], deadline: u64) -> bool needs { std.sys.Clock, std.os.Libc } {
+    let off = 0u64
+    while off < data.len {
+        let chunk: [u8] = data[off..data.len]
+        match (try std.os.send(fd, chunk)) {
+            .Ok(n) if n > 0u64 => off += n
+            .Ok(_) => return false
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                if std.sys.Clock.now() >= deadline { return false }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+priv fn read_line_deadline(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let tmp: [u8; 1] = [0u8; 1]
+    while buf.len() < MAX_LINE {
+        match (try std.os.recv(fd, mut tmp)) {
+            .Ok(0u64) => break
+            .Ok(_) => {
+                let b = tmp[0u64]
+                if b == '\n' { break }
+                buf.push_byte(b)
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                if std.sys.Clock.now() >= deadline { return .None }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+            }
+            .Err(_) => return .None
+        }
+    }
+    if buf.is_empty() { return .None }
+    .Some(buf.to_str() ?? "")
+}

@@ -1,0 +1,226 @@
+/// The windows of Hyprland, through its local control socket: which one to scroll, how to focus it,
+/// and where the program's own window was. On other desktops there is no socket and nothing is done.
+namespace scrolling_capture.core
+
+@derive(std.Json)
+pub struct HyprSpace {
+    pub id: i64 = 0i64,
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct HyprMonitor {
+    pub id: i64 = 0i64,
+    pub name: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub transform: i64 = 0i64,
+    pub focused: bool = false,
+    @std.Json(rename: "activeWorkspace")
+    pub active: HyprSpace = HyprSpace {},
+    @std.Json(rename: "specialWorkspace")
+    pub special: HyprSpace = HyprSpace {},
+}
+
+@derive(std.Json)
+pub struct HyprClient {
+    pub address: str = "",
+    pub mapped: bool = false,
+    pub hidden: bool = false,
+    pub at: Vec<f64> = Vec.new(),
+    pub size: Vec<f64> = Vec.new(),
+    pub workspace: HyprSpace = HyprSpace {},
+    pub floating: bool = false,
+    pub pinned: bool = false,
+    pub monitor: i64 = 0i64,
+    pub pid: i64 = 0i64,
+    pub class: str = "",
+    pub title: str = "",
+    @std.Json(rename: "focusHistoryID")
+    pub focus: i64 = 0i64,
+}
+
+/// Geometry and floating state of the program's own window, to restore after hiding on Wayland.
+@derive(Eq, Show)
+pub struct OwnWindowGeom {
+    pub address: str = "",
+    pub floating: bool = false,
+    pub x: i64 = 0i64,
+    pub y: i64 = 0i64,
+    pub w: i64 = 0i64,
+    pub h: i64 = 0i64,
+}
+
+priv fn same_space(a: HyprSpace, b: HyprSpace) -> bool {
+    if a.id != 0i64 && b.id != 0i64 { return a.id == b.id }
+    a.name.len() > 0u64 && a.name == b.name
+}
+
+/// The address of the window in front at the desktop point `(x, y)`: pinned first, then floating,
+/// then the last used.
+pub fn window_at(monitors_json: str, clients_json: str, x: f64, y: f64) -> Option<str> {
+    let monitors = try { std.json.decode<Vec<HyprMonitor>>(monitors_json)? } catch { std.json.Bad { .. } => return .None }
+    let clients = try { std.json.decode<Vec<HyprClient>>(clients_json)? } catch { std.json.Bad { .. } => return .None }
+    let best: Option<str> = .None
+    let best_rank = 0i64
+    for c in clients {
+        if !c.mapped || c.hidden || c.at.len() < 2u64 || c.size.len() < 2u64 || !is_hex_address(c.address) { continue }
+        if x < c.at[0u64] || y < c.at[1u64] || x >= c.at[0u64] + c.size[0u64] || y >= c.at[1u64] + c.size[1u64] { continue }
+        for m in monitors {
+            if m.id != c.monitor { continue }
+            let special = same_space(c.workspace, m.special)
+            if !c.pinned && !special && !same_space(c.workspace, m.active) { break }
+            let layer = if c.pinned { 0i64 } else if c.floating || special { 1i64 } else { 2i64 }
+            // A window that never had the focus has a negative number and comes last.
+            let order = if c.focus < 0i64 { 999_999i64 } else { std.num.min<i64>(999_999i64, c.focus) }
+            let rank = layer * 1_000_000i64 + order
+            if best is .None || rank < best_rank {
+                best = .Some(c.address.clone())
+                best_rank = rank
+            }
+            break
+        }
+    }
+    best
+}
+
+/// Gives the focus to the window in front at `(x, y)`. False when this desktop has no such window.
+/// `path` is `hypr_socket_path`, read before a second thread starts: a worker cannot read the environment.
+pub fn focus_window_at(path: str, x: f64, y: f64) -> bool needs { std.sys.Clock, std.os.Libc } {
+    let monitors = ask(path, "j/monitors") ?? ""
+    let clients = ask(path, "j/clients") ?? ""
+    let .Some(addr) = window_at(monitors, clients, x, y) else { return false }
+    let reply = (ask(path, "/eval hl.dispatch(hl.dsp.focus({ window = \"address:$addr\" }))") ?? "").trim()
+    if reply == "ok" { return true }
+    (ask(path, "/dispatch focuswindow address:$addr") ?? "").trim() == "ok"
+}
+
+/// Brings the program's own window to the front, where the desktop allows it.
+pub fn focus_own_window(title: str) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = hypr_socket_path() ?? return
+    let own = read_own_window(title) ?? return
+    if !is_hex_address(own.address) { return }
+    let reply = (ask(path, "/eval hl.dispatch(hl.dsp.focus({ window = \"address:${own.address}\" }))") ?? "").trim()
+    if reply != "ok" { let _ = ask(path, "/dispatch focuswindow address:${own.address}") }
+}
+
+/// Finds the program's own window in `j/clients`.
+pub fn find_own_window(clients_json: str, pid: i64, title: str) -> Option<OwnWindowGeom> {
+    let clients = try { std.json.decode<Vec<HyprClient>>(clients_json)? } catch { std.json.Bad { .. } => return .None }
+    for c in clients {
+        if c.pid == pid && c.title == title && c.at.len() >= 2u64 && c.size.len() >= 2u64 && c.size[0u64] > 0.0 && c.size[1u64] > 0.0 {
+            return .Some(OwnWindowGeom {
+                address: c.address.clone(),
+                floating: c.floating,
+                x: std.f64.round(c.at[0u64]).to_i64(),
+                y: std.f64.round(c.at[1u64]).to_i64(),
+                w: std.f64.round(c.size[0u64]).to_i64(),
+                h: std.f64.round(c.size[1u64]).to_i64(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn is_hex_address(addr: str) -> bool {
+    if !addr.starts_with("0x") || addr.len() <= 2u64 { return false }
+    for i in 2..addr.len() {
+        let b = addr.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Builds `(lua_eval, classic_dispatch)` Hyprland IPC command pairs to restore a floating window's
+/// state and geometry (Lua first for Hyprland 0.57+/Omarchy, classic fallback for older Hyprland).
+pub fn restore_own_window_commands(saved: OwnWindowGeom, current: OwnWindowGeom) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if !saved.floating || !is_hex_address(current.address) { return out }
+    let addr = current.address
+    if !current.floating {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:$addr\", action = \"toggle\" }))",
+            "/dispatch setfloating address:$addr",
+        ))
+    }
+    if !current.floating || current.w != saved.w || current.h != saved.h {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.resize({ window = \"address:$addr\", x = ${saved.w}, y = ${saved.h} }))",
+            "/dispatch resizewindowpixel exact ${saved.w} ${saved.h},address:$addr",
+        ))
+    }
+    if !current.floating || current.x != saved.x || current.y != saved.y {
+        out.push((
+            "/eval hl.dispatch(hl.dsp.window.move({ window = \"address:$addr\", x = ${saved.x}, y = ${saved.y} }))",
+            "/dispatch movewindowpixel exact ${saved.x} ${saved.y},address:$addr",
+        ))
+    }
+    out
+}
+
+/// Where Hyprland listens for questions, or `.None` on another desktop.
+pub fn hypr_socket_path() -> Option<str> needs { std.sys.Env } {
+    if !std.os.linux() { return .None }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if !dir.starts_with("/") || signature.len() == 0u64 || signature == ".." || signature.contains("/") { return .None }
+    .Some("$dir/hypr/$signature/.socket.sock")
+}
+
+/// Saves the program's own window's floating state and geometry before hiding.
+pub fn read_own_window(title: str) -> Option<OwnWindowGeom> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(path) = hypr_socket_path() else { return .None }
+    let clients = ask(path, "j/clients") ?? ""
+    find_own_window(clients, std.os.current_pid().to_i64(), title)
+}
+
+/// Restores the program's own window's floating state and geometry after re-showing on Hyprland.
+/// Returns `true` when restored (or nothing to do), `false` if the window is not mapped yet.
+pub fn restore_own_window(saved: OwnWindowGeom, title: str) -> bool needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !saved.floating { return true }
+    let .Some(path) = hypr_socket_path() else { return true }
+    let clients = ask(path, "j/clients") ?? ""
+    let .Some(current) = find_own_window(clients, std.os.current_pid().to_i64(), title) else { return false }
+    let cmds = restore_own_window_commands(saved, current)
+    for (lua_cmd, classic_cmd) in cmds {
+        let reply = (ask(path, lua_cmd) ?? "").trim()
+        if reply != "ok" { let _ = ask(path, classic_cmd) }
+    }
+    true
+}
+
+priv const ASK_NS: u64 = 100_000_000u64
+priv const REPLY_MAX: u64 = 8_388_608u64
+
+/// One question and its answer, within a tenth of a second.
+priv fn ask(path: str, question: str) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let until = std.sys.Clock.now() + ASK_NS
+    try { std.os.send_all(fd, std.bytes.of_str(question).view_of())? } catch { std.os.Errno { .. } => return .None }
+    let reply = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0u8; 4096]
+    loop {
+        match (try std.os.recv(fd, mut part)) {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                reply.push_bytes(part[0..n])
+                if reply.len() > REPLY_MAX { return .None }
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => {}
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let now = std.sys.Clock.now()
+                if now >= until { return .None }
+                let left = ((until - now) / 1_000_000u64 + 1u64).to_i32()
+                let batch: std.os.PollBatch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+                let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), left)
+            }
+            .Err(_) => return .None
+        }
+    }
+    .Some(std.text.from_utf8_lossy(reply.view_of()))
+}

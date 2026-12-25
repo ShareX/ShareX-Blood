@@ -1,0 +1,438 @@
+/// The command line and the `--job` interface of `scrolling-capture`.
+namespace scrolling_capture.cli
+
+priv const HELP: str = "scrolling-capture: ShareX Blood scrolling capture\n\nUsage:\n  scrolling-capture                 Pick an area, scroll it, and show the long picture\n  scrolling-capture --window        Open the window without capturing\n  scrolling-capture --capture       Capture without the window; prints the path of the file\n  scrolling-capture --stop          Stop the capture that is running and keep what it has\n  scrolling-capture --job           Read one JSON request on stdin, answer on stdout\n  scrolling-capture --version       Print 'scrolling-capture 0.1.0 contract 1'\n\nWith --capture:\n  --region X,Y,W,H                  The area in logical desktop points, instead of picking it\n  --out FILE                        Where to save it ('-' for stdout; default: the ShareX screenshots folder)\n  --copy, --no-copy                 Also copy the picture (default: no)\n\nOptions for this capture only (the saved ones are not changed):\n  --start-delay MS                  Wait before the first picture (0..60000)\n  --scroll-delay MS                 Wait after each scroll (0..60000)\n  --method NAME                     MouseWheel, DownArrow or PageDown\n  --amount N                        Wheel notches or key presses per step (1..100)\n  --top, --no-top                   Scroll to the top first\n  --ignore-bottom, --no-ignore-bottom  Leave out a bar that stays at the bottom edge\n  --outline, --no-outline           Show a frame around the area\n  -h, --help                        Show this help\n  -V, --version                     Print the version line\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+priv const COPY_LIMIT_NS: u64 = 5_000_000_000u64
+
+/// An area as it was asked for, in logical desktop points.
+@derive(Copy, Eq, Show)
+pub struct Asked {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+}
+
+pub struct CaptureRequest {
+    pub options: scrolling_capture.core.Options = scrolling_capture.core.Options {},
+    /// `.None` picks the area on the screen.
+    pub area: Option<Asked> = .None,
+    pub out: Option<str> = .None,
+    pub copy: bool = false,
+    pub job: bool = false,
+}
+
+pub enum Next {
+    Exit { code: u8 },
+    /// `start` captures first and opens the window with the result.
+    Window { start: bool, job: bool },
+    Capture { request: CaptureRequest },
+    Stop { job: bool },
+}
+
+/// What a finished capture hands over.
+pub struct Outcome {
+    pub shot: scrolling_capture.core.Shot = scrolling_capture.core.Shot {},
+    pub status: scrolling_capture.core.Status = .Failed,
+    pub frames: u64 = 0u64,
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid text") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.is_empty() { return .Window { start: true, job: false } }
+    let first = args[0u64].clone()
+    if args.len() == 1u64 {
+        match first {
+            "-h" => return .Exit { code: write_out(HELP) }
+            "--help" => return .Exit { code: write_out(HELP) }
+            "-V" => return .Exit { code: version() }
+            "--version" => return .Exit { code: version() }
+            "--window" => return .Window { start: false, job: false }
+            "--stop" => return .Stop { job: false }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of(), saved_options()) {
+        .Ok(r) => .Capture { request: move r }
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+priv fn version() -> u8 needs { std.sys.Stdio } { write_out("scrolling-capture ${scrolling_capture.VERSION} contract ${scrolling_capture.CONTRACT}\n") }
+
+/// The saved options, or the defaults when they cannot be read.
+priv fn saved_options() -> scrolling_capture.core.Options needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match scrolling_capture.core.load_saved(scrolling_capture.core.state_path()) {
+        .Ok(saved) => match scrolling_capture.core.options_of(saved) {
+            .Ok(o) => o
+            .Err(_) => scrolling_capture.core.Options {}
+        }
+        .Err(why) => {
+            std.sys.Stdio.eprintln("scrolling-capture: saved options cannot be read ($why), using the defaults")
+            scrolling_capture.core.Options {}
+        }
+    }
+}
+
+/// Pure command line parser for unit tests.
+pub fn parse_cli_args(args: [str], base: scrolling_capture.core.Options) -> Result<CaptureRequest, str> {
+    let r = CaptureRequest { options: base }
+    let capture = false
+    let i = 0u64
+    while i < args.len() {
+        let f = args[i]
+        i += 1u64
+        match f {
+            "--capture" => capture = true
+            "--copy" => r.copy = true
+            "--no-copy" => r.copy = false
+            "--top" => r.options.to_top = true
+            "--no-top" => r.options.to_top = false
+            "--ignore-bottom" => r.options.ignore_bottom = true
+            "--no-ignore-bottom" => r.options.ignore_bottom = false
+            "--outline" => r.options.show_region = true
+            "--no-outline" => r.options.show_region = false
+            "--window" => return .Err("--window takes no other option")
+            "--stop" => return .Err("--stop takes no other option")
+            "--job" => return .Err("--job takes no other option")
+            "--region" => {
+                let .Some(a) = parse_area(value_at(args, i)) else { return .Err("--region must be X,Y,W,H with W and H above 0") }
+                r.area = .Some(a)
+                i += 1u64
+            }
+            "--out" => {
+                let v = value_at(args, i)
+                if v.is_empty() { return .Err("--out requires a value") }
+                r.out = .Some(v.clone())
+                i += 1u64
+            }
+            "--start-delay" => {
+                let .Some(n) = whole(value_at(args, i), 0i64, scrolling_capture.core.DELAY_MAX) else { return .Err("--start-delay must be 0 to 60000 milliseconds") }
+                r.options.start_delay = n
+                i += 1u64
+            }
+            "--scroll-delay" => {
+                let .Some(n) = whole(value_at(args, i), 0i64, scrolling_capture.core.DELAY_MAX) else { return .Err("--scroll-delay must be 0 to 60000 milliseconds") }
+                r.options.scroll_delay = n
+                i += 1u64
+            }
+            "--amount" => {
+                let .Some(n) = whole(value_at(args, i), 1i64, scrolling_capture.core.AMOUNT_MAX) else { return .Err("--amount must be 1 to 100") }
+                r.options.amount = n
+                i += 1u64
+            }
+            "--method" => {
+                let .Some(m) = scrolling_capture.core.method_from(value_at(args, i)) else { return .Err("--method must be MouseWheel, DownArrow or PageDown") }
+                r.options.method = m
+                i += 1u64
+            }
+            _ => return .Err("unknown option '$f' (try --help)")
+        }
+    }
+    if !capture { return .Err("these options need --capture (try --help)") }
+    .Ok(r)
+}
+
+priv fn value_at(args: [str], i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+
+priv fn whole(text: str, min: i64, max: i64) -> Option<i64> {
+    let n = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n < min || n > max { .None } else { .Some(n) }
+}
+
+priv fn parse_area(text: str) -> Option<Asked> {
+    let n: Vec<f64> = Vec.new()
+    for part in text.split(",") {
+        n.push(try { std.num.parse_f64(part.trim())? } catch { std.Malformed { .. } => return .None })
+    }
+    if n.len() != 4u64 { return .None }
+    checked_area(n[0u64], n[1u64], n[2u64], n[3u64])
+}
+
+priv fn checked_area(x: f64, y: f64, w: f64, h: f64) -> Option<Asked> {
+    if scrolling_capture.core.area_of(x, y, w, h) is .None { return .None }
+    .Some(Asked { x, y, w, h })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "File")
+    file: Option<str> = .None
+    @std.Json(rename: "Copy")
+    copy: Option<bool> = .None
+    @std.Json(rename: "X")
+    x: Option<f64> = .None
+    @std.Json(rename: "Y")
+    y: Option<f64> = .None
+    @std.Json(rename: "Width")
+    width: Option<f64> = .None
+    @std.Json(rename: "Height")
+    height: Option<f64> = .None
+    @std.Json(rename: "StartDelay")
+    start_delay: Option<i64> = .None
+    @std.Json(rename: "AutoScrollTop")
+    to_top: Option<bool> = .None
+    @std.Json(rename: "ScrollDelay")
+    scroll_delay: Option<i64> = .None
+    @std.Json(rename: "ScrollMethod")
+    method: Option<str> = .None
+    @std.Json(rename: "ScrollAmount")
+    amount: Option<i64> = .None
+    @std.Json(rename: "AutoIgnoreBottomEdge")
+    ignore_bottom: Option<bool> = .None
+    @std.Json(rename: "ShowRegion")
+    show_region: Option<bool> = .None
+}
+
+/// The answer to `Capture`. The window reads it too.
+@derive(std.Json)
+pub struct CaptureResp {
+    @std.Json(rename: "Contract")
+    pub contract: u32
+    @std.Json(rename: "Ok")
+    pub ok: bool
+    @std.Json(rename: "Action")
+    pub action: str
+    @std.Json(rename: "Status")
+    pub status: str
+    @std.Json(rename: "Width")
+    pub width: u64
+    @std.Json(rename: "Height")
+    pub height: u64
+    @std.Json(rename: "Frames")
+    pub frames: u64
+    @std.Json(rename: "File")
+    pub file: Option<str>
+    @std.Json(rename: "Copied")
+    pub copied: bool
+}
+
+@derive(std.Json)
+priv struct StopResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Stopped")
+    stopped: u64
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    @std.Json(rename: "Code")
+    pub code: str
+    @std.Json(rename: "Message")
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct FailedResp {
+    @std.Json(rename: "Contract")
+    pub contract: u32
+    @std.Json(rename: "Ok")
+    pub ok: bool
+    @std.Json(rename: "Error")
+    pub error: ErrorBody
+}
+
+priv fn run_job() -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "The request could not be read") }
+    }
+    match move parse_job(raw.view_of(), saved_options()) {
+        .Ok(next) => next
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
+}
+
+/// Pure `--job` parser for unit tests.
+pub fn parse_job(raw: [u8], base: scrolling_capture.core.Options) -> Result<Next, (str, str)> {
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = value.get("Contract")?
+        if !(asked is .Number { .. }) { return .Err(("bad-request", "Contract must be a number")) }
+        let number = std.json.encode<std.json.Value>(asked.clone())
+        if number != "${scrolling_capture.CONTRACT}" {
+            return .Err(("unsupported-contract", "This program speaks contract ${scrolling_capture.CONTRACT}"))
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "The request is not a JSON object"))
+        std.NotFound { .. } => return .Err(("bad-request", "The request has no Contract"))
+    }
+    let q = try { std.json.decode_bytes<JobRequest>(raw)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "The request has a missing, unknown or mistyped field"))
+    }
+    match q.action {
+        "Open" => return if bare(q) { .Ok(.Window { start: false, job: true }) } else { .Err(("bad-request", "Open takes no other field")) }
+        "Stop" => return if bare(q) { .Ok(.Stop { job: true }) } else { .Err(("bad-request", "Stop takes no other field")) }
+        "Capture" => {}
+        _ => return .Err(("bad-request", "Action must be Capture, Open or Stop"))
+    }
+    let r = CaptureRequest { options: base, job: true }
+    if q.file is .Some(f) {
+        if !f.starts_with("/") { return .Err(("bad-request", "File must be a full path")) }
+        r.out = .Some(f.clone())
+    }
+    r.copy = q.copy ?? false
+    if q.x is .Some(_) || q.y is .Some(_) || q.width is .Some(_) || q.height is .Some(_) {
+        let a = match (q.x, q.y, q.width, q.height) {
+            (.Some(x), .Some(y), .Some(w), .Some(h)) => checked_area(x, y, w, h)
+            _ => return .Err(("bad-request", "An area needs X, Y, Width and Height together"))
+        }
+        if a is .None { return .Err(("bad-request", "Width and Height must be above 0, and the area on a desktop")) }
+        r.area = a
+    }
+    if q.start_delay is .Some(n) {
+        if n < 0i64 || n > scrolling_capture.core.DELAY_MAX { return .Err(("bad-request", "StartDelay must be 0 to 60000")) }
+        r.options.start_delay = n
+    }
+    if q.scroll_delay is .Some(n) {
+        if n < 0i64 || n > scrolling_capture.core.DELAY_MAX { return .Err(("bad-request", "ScrollDelay must be 0 to 60000")) }
+        r.options.scroll_delay = n
+    }
+    if q.amount is .Some(n) {
+        if n < 1i64 || n > scrolling_capture.core.AMOUNT_MAX { return .Err(("bad-request", "ScrollAmount must be 1 to 100")) }
+        r.options.amount = n
+    }
+    if q.method is .Some(name) {
+        let .Some(m) = scrolling_capture.core.method_from(name) else { return .Err(("bad-request", "ScrollMethod must be MouseWheel, DownArrow, PageDown or ScrollMessage")) }
+        r.options.method = m
+    }
+    r.options.to_top = q.to_top ?? r.options.to_top
+    r.options.ignore_bottom = q.ignore_bottom ?? r.options.ignore_bottom
+    r.options.show_region = q.show_region ?? r.options.show_region
+    .Ok(.Capture { request: move r })
+}
+
+priv fn bare(q: JobRequest) -> bool {
+    q.file is .None && q.copy is .None && q.x is .None && q.y is .None && q.width is .None && q.height is .None
+        && q.start_delay is .None && q.scroll_delay is .None && q.amount is .None && q.method is .None
+        && q.to_top is .None && q.ignore_bottom is .None && q.show_region is .None
+}
+
+/// The request the window sends to its capture process.
+pub fn request_json(o: scrolling_capture.core.Options, file: str) -> str {
+    std.json.encode<JobRequest>(JobRequest {
+        contract: scrolling_capture.CONTRACT, action: "Capture", file: .Some(file.clone()), copy: .Some(false),
+        start_delay: .Some(o.start_delay), to_top: .Some(o.to_top), scroll_delay: .Some(o.scroll_delay),
+        method: .Some(scrolling_capture.core.method_name(o.method)), amount: .Some(o.amount),
+        ignore_bottom: .Some(o.ignore_bottom), show_region: .Some(o.show_region),
+    })
+}
+
+@derive(std.Json)
+priv struct OpenResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+}
+
+/// Answers an `Open` job once the window is there.
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenResp>(OpenResp { contract: scrolling_capture.CONTRACT, ok: true, action: "Open" })}\n")
+}
+
+/// Tells a running capture to stop.
+pub fn stop(job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let n = scrolling_capture.core.tell("capture", "STOP")
+    if job { return write_out("${std.json.encode<StopResp>(StopResp { contract: scrolling_capture.CONTRACT, ok: true, action: "Stop", stopped: n })}\n") }
+    if n > 0u64 { return 0u8 }
+    std.sys.Stdio.eprintln("scrolling-capture: no capture is running")
+    EXIT_FAILED
+}
+
+/// Saves and copies a finished capture and prints the answer.
+pub fn deliver(r: CaptureRequest, o: Outcome) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let .Some(png) = scrolling_capture.core.encode(o.shot) else { return failed(r.job, EXIT_FAILED, "encode-failed", "The picture could not be made into a PNG file") }
+    let path = r.out ?? scrolling_capture.core.default_file()
+    if path == "-" {
+        if (try std.sys.Stdio.write_out_or_broken_pipe(png.view_of())) is .Err(e) { return failed(false, EXIT_FAILED, "io-error", "Could not write to stdout: ${e.kind}") }
+    } else if (try scrolling_capture.core.write_file(path, png.view_of())) is .Err(e) {
+        return failed(r.job, EXIT_FAILED, "io-error", "Could not save '$path': ${e.kind}")
+    }
+    if r.copy {
+        let problem = copy_png(png.view_of())
+        if problem != "" { return failed(r.job, EXIT_FAILED, "copy-failed", if path == "-" { problem.clone() } else { "$problem. The picture is saved as $path" }) }
+    }
+    if r.job {
+        return write_out("${std.json.encode<CaptureResp>(CaptureResp {
+            contract: scrolling_capture.CONTRACT, ok: true, action: "Capture", status: scrolling_capture.core.status_name(o.status),
+            width: o.shot.w, height: o.shot.h, frames: o.frames, file: .Some(path.clone()), copied: r.copy,
+        })}\n")
+    }
+    match o.status {
+        .Successful => {}
+        .PartiallySuccessful => std.sys.Stdio.eprintln("scrolling-capture: capture partially successful, check the joins in the picture")
+        .Failed => std.sys.Stdio.eprintln("scrolling-capture: the pictures could not be joined, only a part is saved")
+    }
+    if path == "-" { 0u8 } else { write_out("$path\n") }
+}
+
+/// Hands the picture to `wl-copy`, which keeps offering it after this program has ended.
+/// Returns what went wrong, or nothing.
+pub fn copy_png(png: [u8]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-copy")
+    cmd.args.push("--type")
+    cmd.args.push("image/png")
+    std.sys.timeout(mut cmd, COPY_LIMIT_NS)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        if (try std.sys.IoChild.write_all(mut child, png)) is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            return "The picture could not be copied: ${e.kind}"
+        }
+        std.sys.IoChild.close_stdin(mut child)
+        match std.sys.IoChild.wait(move child)? {
+            .Code { code: 0u8 } => ""
+            _ => "wl-copy could not copy the picture"
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => "wl-copy did not answer in time"
+        std.sys.IoError { kind: .NotFound, .. } => "Copying needs wl-copy (package wl-clipboard)"
+        std.sys.IoError { kind, .. } => "The picture could not be copied: $kind"
+    }
+}
+
+pub fn failed(job: bool, code: u8, error_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if !job {
+        std.sys.Stdio.eprintln("scrolling-capture: $message")
+        return code
+    }
+    let json = std.json.encode<FailedResp>(FailedResp { contract: scrolling_capture.CONTRACT, ok: false, error: ErrorBody { code: error_code.clone(), message: message.clone() } })
+    let _ = write_out("$json\n")
+    code
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(e) {
+        std.sys.Stdio.eprintln("scrolling-capture: could not write to stdout: ${e.kind}")
+        return EXIT_FAILED
+    }
+    0u8
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("scrolling-capture: $message")
+    EXIT_USAGE
+}

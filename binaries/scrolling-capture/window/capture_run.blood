@@ -1,0 +1,252 @@
+/// One capture from start to end: pick the area, frame it, scroll and join it on a second thread,
+/// and offer a Stop button the whole time.
+namespace scrolling_capture.window
+
+priv const PICK_WAIT_NS: u64 = 40_000_000u64
+priv const TICK_MS: u64 = 40u64
+/// Pictures of the screen that may fail in a row before the capture ends.
+priv const READ_TRIES: u64 = 10u64
+/// Free space between the area and its frame, so the frame is in no picture.
+priv const FRAME_GAP: i32 = 1i32
+priv const FRAME_W: i32 = 2i32
+priv const EVENTS: u64 = 32u64
+
+/// What the two threads tell each other.
+priv struct Progress {
+    stop: std.sync.Atomic<bool>,
+    done: std.sync.Atomic<bool>,
+    frames: std.sync.Atomic<u64>,
+    height: std.sync.Atomic<u64>,
+}
+
+@derive(Copy, Eq)
+priv enum StripMsg { Stop }
+
+/// Runs the capture. The error is `(code, message)` of the contract.
+pub fn run_capture(r: scrolling_capture.cli.CaptureRequest) -> Result<scrolling_capture.cli.Outcome, (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost, ui.ScreenHost, ui.InputHost } {
+    if r.options.method is .ScrollMessage { return .Err(("unsupported", "Scroll messages exist only on Windows. Choose the mouse wheel, Down arrow or Page Down")) }
+    if scrolling_capture.core.tell("capture", "STOP") > 0u64 {
+        return .Err(("busy", "A scrolling capture was running. It has been told to stop"))
+    }
+    let dir = match scrolling_capture.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(why) => return .Err(("io-error", why))
+    }
+    let listener = match scrolling_capture.core.listen_at(scrolling_capture.core.unique_socket_path(dir, "capture")) {
+        .Ok(l) => l
+        .Err(why) => return .Err(("io-error", why))
+    }
+    defer listener.close()
+    match ui.input_open() {
+        .Ok => {}
+        .Unsupported => return .Err(("unsupported", "This desktop does not let programs scroll other windows"))
+        .Unavailable { reason } => return .Err(("unsupported", "The desktop refused scrolling: $reason"))
+    }
+    defer ui.input_close()
+    let needs_keys = r.options.to_top || !(r.options.method is .MouseWheel)
+    if needs_keys && !ui.input_has_keys() { return .Err(("unsupported", "This desktop does not let programs press keys in other windows. Choose the mouse wheel, without scrolling to the top")) }
+
+    let asked = match r.area {
+        .Some(a) => a
+        .None => match pick(listener) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+    }
+    let .Some(wanted) = scrolling_capture.core.area_of(asked.x, asked.y, asked.w, asked.h) else { return .Err(("bad-request", "The area is empty")) }
+    let displays = read_displays()
+    if displays.is_empty() { return .Err(("open-failed", "The displays could not be read")) }
+    let .Some((home, area)) = scrolling_capture.core.home_of(wanted, displays.view_of()) else { return .Err(("no-target", "The area is on no display")) }
+    capture_area(r.options, area, home, displays.view_of(), listener)
+}
+
+@derive(std.Json)
+priv struct PickAnswer {
+    @std.Json(rename: "Ok")
+    ok: bool = false,
+    @std.Json(rename: "X")
+    x: f64 = 0.0,
+    @std.Json(rename: "Y")
+    y: f64 = 0.0,
+    @std.Json(rename: "Width")
+    w: f64 = 0.0,
+    @std.Json(rename: "Height")
+    h: f64 = 0.0,
+    @std.Json(rename: "Error")
+    error: Option<PickError> = .None,
+}
+
+@derive(std.Json)
+priv struct PickError {
+    @std.Json(rename: "Code")
+    code: str = "",
+    @std.Json(rename: "Message")
+    message: str = "",
+}
+
+/// Lets `capture` pick the area. A second start, or `--stop`, ends the picking.
+priv fn pick(listener: scrolling_capture.core.Listener) -> Result<scrolling_capture.cli.Asked, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let program = sibling("capture") ?? return .Err(("missing-tool", "Picking an area needs the capture program next to this one"))
+    try {
+        let cmd = std.sys.command(program)
+        cmd.args.push("--job")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let question = std.bytes.of_str("{\"Contract\":1,\"Action\":\"PickRegion\"}")
+        if (try std.sys.IoChild.write_all(mut child, question.view_of())) is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            return .Err(("missing-tool", "The capture program could not be asked: ${e.kind}"))
+        }
+        std.sys.IoChild.close_stdin(mut child)
+        loop {
+            match (try std.sys.IoChild.wait_within(mut child, PICK_WAIT_NS)) {
+                .Ok(.Some(_)) => break
+                .Ok(.None) => {}
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    return .Err(("missing-tool", "The capture program failed: ${e.kind}"))
+                }
+            }
+            if listener.serve_command() is .Some(cmd) && cmd == "STOP" {
+                std.sys.IoChild.abort(move child)
+                return .Err(("cancelled", "Selection cancelled"))
+            }
+        }
+        let answer = read_answer(mut child)
+        std.sys.IoChild.abort(move child)
+        picked(answer)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(("missing-tool", "The capture program could not be started: $kind"))
+    }
+}
+
+/// What a finished child wrote on stdout, up to 64 KiB.
+pub fn read_answer(mut child: std.sys.IoChild) -> str {
+    let into = std.bytes.Bytes.new()
+    while into.len() < 65_536u64 {
+        let n = match (try std.sys.IoChild.read_stdout_some(mut child, mut into)) {
+            .Ok(n) => n
+            .Err(_) => break
+        }
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(into.view_of())
+}
+
+/// The area in the answer of a `PickRegion` job.
+pub fn picked(answer: str) -> Result<scrolling_capture.cli.Asked, (str, str)> {
+    let a = try { std.json.decode<PickAnswer>(answer)? } catch { std.json.Bad { .. } => return .Err(("missing-tool", "The capture program gave no usable answer")) }
+    if a.ok { return .Ok(scrolling_capture.cli.Asked { x: a.x, y: a.y, w: a.w, h: a.h }) }
+    match a.error {
+        .Some(e) if e.code == "cancelled" => .Err(("cancelled", "Selection cancelled"))
+        .Some(e) => .Err(("pick-failed", e.message.clone()))
+        .None => .Err(("missing-tool", "The capture program gave no usable answer"))
+    }
+}
+
+/// A program in the folder of this one.
+pub fn sibling(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return .None }
+    let dir = try { std.path.parent(me)? } catch { std.NotFound { .. } => return .None }
+    let path = std.path.join(dir, if std.os.windows() { "$name.exe" } else { name.clone() })
+    if std.sys.Fs.exists(path) ?? false { .Some(path) } else { .None }
+}
+
+/// The displays are known only to a window, so this opens one that is never drawn.
+priv fn read_displays() -> Vec<scrolling_capture.core.Display> needs { ui.WindowHost, ui.WaylandHost } {
+    let out: Vec<scrolling_capture.core.Display> = []
+    let mode: ui.SurfaceMode = .FloatingPanel { focus: .NonActivating }
+    let win = ui.Window.open_layer(8.0, 8.0, "ShareX - Scrolling capture", .Dark, mode, ui.WaylandOptions { layer: .Some(.Background), keyboard: .None, top: .Some(0i32), left: .Some(0i32) })
+    let h = win.host_handle()
+    if win.is_open() && h != 0u64 {
+        let empty: Vec<ui.DisplayMetrics> = []
+        let count = ui.WindowHost.displays(h, mut empty.slice_mut(0u64, 0u64))
+        let raw: Vec<ui.DisplayMetrics> = Vec.with_capacity(count)
+        for _ in 0..count { raw.push(ui.DisplayMetrics.zero()) }
+        let got = ui.WindowHost.displays(h, mut raw.slice_mut(0u64, count))
+        for i in 0..got {
+            let f = raw[i].frame_rect()
+            let .Some(area) = scrolling_capture.core.area_of(f.x.to_f64(), f.y.to_f64(), f.w.to_f64(), f.h.to_f64()) else { continue }
+            out.push(scrolling_capture.core.Display { index: i.to_u32(), area })
+        }
+    }
+    win.close()
+    out
+}
+
+priv fn open_at(place: scrolling_capture.core.Area, on: scrolling_capture.core.Display, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let x = place.x - on.area.x
+    let y = place.y - on.area.y
+    let win = ui.Window.open_layer(place.w.to_f32(), place.h.to_f32(), "ShareX - Scrolling capture", .Dark, mode, ui.WaylandOptions {
+        layer: .Some(.Overlay), top: .Some(y), left: .Some(x), exclusive_zone: -1i32, keyboard: .None, output: .Some(on.index),
+    })
+    if win.is_open() { let _ = win.set_panel_origin(x.to_f32(), y.to_f32()) }
+    win
+}
+
+/// The frame around `area`, on the display that shows it. It may stick out of the display.
+priv fn frame_area(area: scrolling_capture.core.Area) -> scrolling_capture.core.Area {
+    let m = FRAME_GAP + FRAME_W
+    scrolling_capture.core.Area { x: area.x - m, y: area.y - m, w: area.w + m * 2i32, h: area.h + m * 2i32 }
+}
+
+priv fn capture_area(o: scrolling_capture.core.Options, area: scrolling_capture.core.Area, home: scrolling_capture.core.Display, displays: [scrolling_capture.core.Display], listener: scrolling_capture.core.Listener) -> Result<scrolling_capture.cli.Outcome, (str, str)> needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost, ui.ScreenHost, ui.InputHost } {
+    let fr_w = frame_area(area).w.to_f32()
+    let fr_h = frame_area(area).h.to_f32()
+    let frame: Option<ui.Window> = .None
+    if o.show_region {
+        let win = open_at(frame_area(area), home, .OverlayHud { ignores_mouse: true })
+        if win.is_open() { frame = .Some(win) }
+    }
+    let strip: Option<ui.Window> = .None
+    if scrolling_capture.core.strip_place(area, home, displays) is .Some((on, place)) {
+        let win = open_at(place, on, .FloatingPanel { focus: .NonActivating })
+        if win.is_open() { strip = .Some(win) }
+    }
+    let p = Progress { stop: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), frames: std.sync.Atomic.new(0u64), height: std.sync.Atomic.new(0u64) }
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
+    for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let frame_scene = ui.Scene.new<StripMsg>(fr_w, fr_h)
+    let strip_scene = ui.Scene.new<StripMsg>(scrolling_capture.core.STRIP_W.to_f32(), scrolling_capture.core.STRIP_H.to_f32())
+    frame_scene.invalidate()
+    let outcome: Option<scrolling_capture.cli.Outcome> = .None
+    let desktop = scrolling_capture.core.hypr_socket_path()
+    scope {
+        let worker = fork { work(o, area, desktop, p) }
+        let shown = Shown {}
+        strip_scene.invalidate()
+        while !p.done.load(std.sync.Ordering.Acquire) {
+            let stopping = p.stop.load(std.sync.Ordering.Relaxed)
+            let now = Shown { frames: p.frames.load(std.sync.Ordering.Relaxed), height: p.height.load(std.sync.Ordering.Relaxed), stopping }
+            if now != shown {
+                shown = now
+                strip_scene.invalidate()
+            }
+            let taken = std.mem.replace<Option<ui.Window>>(mut frame, .None)
+            if move taken is .Some(win) {
+                let _ = present<StripMsg>(mut win, mut frame_scene, fr_w, fr_h, |mut v| { draw_frame(fr_w, fr_h, mut v) })
+                let _ = win.poll(0u64, mut evs.slice_mut(0u64, EVENTS))
+                frame = .Some(win)
+            }
+            let taken = std.mem.replace<Option<ui.Window>>(mut strip, .None)
+            if move taken is .Some(win) {
+                let _ = present<StripMsg>(mut win, mut strip_scene, scrolling_capture.core.STRIP_W.to_f32(), scrolling_capture.core.STRIP_H.to_f32(), |mut v| { draw_strip(now, mut v) })
+                let n = win.poll(TICK_MS, mut evs.slice_mut(0u64, EVENTS))
+                for i in 0..n {
+                    if evs[i].kind == ui.engine.EV_QUIT { p.stop.store(true, std.sync.Ordering.Relaxed) }
+                    if strip_event(now, mut win, mut strip_scene, evs[i]) { p.stop.store(true, std.sync.Ordering.Relaxed) }
+                }
+                strip = .Some(win)
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: TICK_MS.to_i64() * 1_000_000i64 })
+            }
+            if listener.serve_command() is .Some(cmd) && cmd == "STOP" { p.stop.store(true, std.sync.Ordering.Relaxed) }
+        }
+        outcome = worker.join_ok()
+    }
+    if move frame is .Some(win) { win.close() }
+    if move strip is .Some(win) { win.close() }
+    match move outcome {
+        .Some(out) => .Ok(out)
+        .None => .Err(("capture-failed", "The screen could not be read"))
+    }
+}
