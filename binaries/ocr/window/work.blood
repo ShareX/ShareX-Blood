@@ -1,0 +1,46 @@
+/// The worker: it owns the models and reads one picture after the other, so that the window never waits.
+namespace ocr.window
+
+/// Largest side of the picture that the window shows.
+priv const SHOWN_SIDE: u32 = 2048u32
+
+/// A picture to read: a file, or pixels when `file` is empty.
+pub struct Ask { pub id: u64, pub file: str = "", pub picture: image.Image }
+
+/// First what the picture looks like, then what is written in it.
+pub enum News {
+    Shown { id: u64, picture: image.Image, w: u32, h: u32 }
+    Read { id: u64, found: ocr.engine.Found }
+    Failed { id: u64, why: str }
+}
+
+priv fn news_text(why: ocr.engine.Fault) -> str { ocr.engine.fault_text(why) }
+
+pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, onnx.OnnxSys } {
+    let engine: Option<ocr.engine.Engine> = .None
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
+        let Ask { id, file, picture } = move ask
+        if !file.is_empty() {
+            match move ocr.engine.load_picture(file) {
+                .Ok(p) => { picture = move p }
+                .Err(why) => { let _ = news.try_send(.Failed { id, why }); continue }
+            }
+        }
+        let small = try { imaging.thumbnail(picture, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(picture) }
+        let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
+        if engine is .None {
+            match move try ocr.engine.open(at.library, at.models) {
+                .Ok(e) => { engine = .Some(move e) }
+                .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }); continue }
+            }
+        }
+        if engine is .Some(e) {
+            match move try ocr.engine.read(e, picture) {
+                .Ok(found) => { let _ = news.try_send(.Read { id, found }) }
+                .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }) }
+            }
+        }
+    }
+    if move engine is .Some(e) { ocr.engine.close(move e) }
+}

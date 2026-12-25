@@ -1,0 +1,92 @@
+/// The two models and the whole run: find the text, read it, join it. Everything stays on this computer.
+namespace ocr.engine
+
+/// Text read with less certainty than this is usually an icon.
+pub const MIN_SCORE: f32 = 0.5
+
+/// The loaded models. `close` frees them.
+pub struct Engine {
+    detector: onnx.Session
+    rules: Rules
+    recognizer: onnx.Session
+    reader: Reader
+    pub detection_model: str
+    pub recognition_model: str
+}
+
+pub enum Fault {
+    /// A model file is not there, or its configuration is damaged. The text is for people.
+    Models { reason: str },
+    /// The library or a model failed. The text is for people.
+    Run { reason: str },
+}
+
+pub fn fault_text(f: Fault) -> str { match f { .Models { reason } => "$reason", .Run { reason } => "$reason" } }
+
+pub fn fault_code(f: Fault) -> str { match f { .Models { .. } => "models-missing", .Run { .. } => "engine-failed" } }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The first model with both files, the most exact one first. `kind` is `det` or `rec`. With none, the one ShareX ships.
+pub fn find_model(models: str, kind: str) -> str needs { std.sys.Fs } {
+    let sizes: [str; 3] = ["medium", "small", "tiny"]
+    let endings: [str; 2] = ["", "_onnx"]
+    for i in 0..3u64 {
+        for j in 0..2u64 {
+            let folder = "$models/PP-OCRv6_${sizes[i]}_$kind${endings[j]}"
+            if is_file("$folder/inference.onnx") && is_file("$folder/inference.yml") { return folder }
+        }
+    }
+    "$models/PP-OCRv6_small_$kind"
+}
+
+priv fn config_of(folder: str) -> Config needs { std.sys.Fs } fails { Fault } {
+    if !is_file("$folder/inference.yml") { fail Fault.Models { reason: "The OCR model configuration file is missing." } }
+    let text = try { std.sys.Fs.read_text("$folder/inference.yml")? } catch { _ => fail Fault.Models { reason: "The OCR model configuration file could not be read." } }
+    if !is_file("$folder/inference.onnx") { fail Fault.Models { reason: "The OCR model file is missing." } }
+    parse_config(text)
+}
+
+/// Loads the library and both models. Takes a moment.
+pub fn open(library: str, models: str) -> Engine needs { std.sys.Fs, onnx.OnnxSys } fails { Fault } {
+    let detection_model = find_model(models, "det")
+    let recognition_model = find_model(models, "rec")
+    let rules = rules_of(config_of(detection_model)?)
+    let reader = match move reader_of(config_of(recognition_model)?) {
+        .Some(r) => r
+        .None => fail Fault.Models { reason: "The OCR recognition model configuration has no character dictionary." }
+    }
+    try {
+        onnx.load(library)?
+        let detector = onnx.open("$detection_model/inference.onnx")?
+        let recognizer = try { onnx.open("$recognition_model/inference.onnx")? } catch { e => { onnx.close(detector); fail e } }
+        Engine { detector, rules, recognizer, reader, detection_model, recognition_model }
+    } catch {
+        onnx.Error.Missing { path } => fail Fault.Models { reason: onnx.message(onnx.Error.Missing { path }) }
+        e => fail Fault.Run { reason: onnx.message(e) }
+    }
+}
+
+pub fn close(move e: Engine) needs { onnx.OnnxSys } {
+    onnx.close(e.detector)
+    onnx.close(e.recognizer)
+}
+
+/// Reads the text of a picture.
+pub fn read(e: Engine, img: image.Image) -> Found needs { onnx.OnnxSys } fails { Fault } {
+    if img.w == 0u32 || img.h == 0u32 { return Found {} }
+    try {
+        let src = source(to_opaque(img))
+        let boxes = detect(e.detector, e.rules, src)?
+        if boxes.len() == 0 { return Found {} }
+        let texts = recognize(e.recognizer, e.reader, src, boxes)?
+        let regions: Vec<TextRegion> = Vec.new()
+        for i in 0..boxes.len() {
+            let text = trim(texts[i].text)
+            if text.len > 0 && texts[i].score >= MIN_SCORE { regions.push(piece(boxes[i], text, texts[i].score)) }
+        }
+        found_of(move regions)
+    } catch { e2 => fail Fault.Run { reason: onnx.message(e2) } }
+}

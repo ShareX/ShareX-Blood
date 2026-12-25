@@ -1,0 +1,266 @@
+/// Pixels into model inputs: the picture drawn on white, scaled and cropped with the sampling ShareX's engine uses
+/// (Catmull-Rom when enlarging; bilinear with blended half-size levels when shrinking), and written as B, G, R planes.
+namespace ocr.engine
+
+/// An opaque picture, three bytes a pixel in B, G, R order.
+pub struct Bgr { pub w: u64, pub h: u64, pub data: Vec<u8> }
+
+/// A picture and its half-size levels, built once and used by every shrink of it.
+pub struct Source { pub base: Bgr, pub levels: Vec<Bgr> }
+
+pub fn blank(w: u64, h: u64) -> Bgr { Bgr { w, h, data: Vec.zeroed_u8(w * h * 3) } }
+
+priv fn over_white(c: u8, a: u32) -> u8 { ((c.to_u32() * a + 255u32 * (255u32 - a) + 127u32) / 255u32).to_u8() }
+
+/// Draws the picture on white, so clear pixels read as background.
+pub fn to_opaque(img: image.Image) -> Bgr {
+    let out = blank(img.w.to_u64(), img.h.to_u64())
+    for i in 0..out.w * out.h {
+        let a = img.pixels[i * 4 + 3].to_u32()
+        for c in 0..3u64 { out.data[i * 3 + c] = over_white(img.pixels[i * 4 + 2 - c], a) }
+    }
+    out
+}
+
+pub fn source(move base: Bgr) -> Source {
+    let levels = halves(base)
+    Source { base, levels }
+}
+
+priv fn to_byte(v: f32) -> u8 { std.f32.clamp(std.f32.round(v), 0.0, 255.0).to_u8() }
+
+/// One source pixel of a tap list and its weight.
+@derive(Copy)
+priv struct Tap { at: u64, weight: f32 }
+
+/// The source pixels and weights that make each target pixel along one axis when enlarging.
+priv fn axis_taps(from: u64, to: u64) -> Vec<Vec<Tap>> {
+    let scale = from.to_f32() / to.to_f32()
+    let out: Vec<Vec<Tap>> = Vec.new()
+    for i in 0..to {
+        let p = (i.to_f32() + 0.5) * scale - 0.5
+        let f = std.f32.floor(p)
+        let (w0, w1, w2, w3) = onnx.catmull_rom_weights(p - f)
+        let weights: [f32; 4] = [w0, w1, w2, w3]
+        let taps: Vec<Tap> = Vec.new()
+        for k in 0..4u64 {
+            let at = clamp_at(f.to_i64() - 1 + k.to_i64(), from)
+            let seen = false
+            for j in 0..taps.len() {
+                if taps[j].at == at { taps[j].weight += weights[k]; seen = true; break }
+            }
+            if !seen { taps.push(Tap { at, weight: weights[k] }) }
+        }
+        out.push(move taps)
+    }
+    out
+}
+
+priv fn clamp_at(i: i64, n: u64) -> u64 {
+    if i < 0 { 0u64 } else { std.num.min<u64>(i.to_u64(), n - 1) }
+}
+
+/// Scales the whole picture to `w` x `h`.
+pub fn resize(src: Source, w: u64, h: u64) -> Bgr {
+    let base: view Bgr = src.base
+    if w < base.w || h < base.h {
+        let map = Affine { a: 1.0f32 / (w.to_f32() / base.w.to_f32()), e: 1.0f32 / (h.to_f32() / base.h.to_f32()) }
+        return shrink(src, map, w, h)
+    }
+    let columns = axis_taps(base.w, w)
+    let rows = axis_taps(base.h, h)
+    let wide: Vec<f32> = Vec.filled(w * base.h * 3, 0.0f32)
+    for y in 0..base.h {
+        for x in 0..w {
+            let taps: view Vec<Tap> = columns[x]
+            for c in 0..3u64 {
+                let sum = 0.0f32
+                for t in 0..taps.len() { sum += base.data[(y * base.w + taps[t].at) * 3 + c].to_f32() * taps[t].weight }
+                wide[(y * w + x) * 3 + c] = sum
+            }
+        }
+    }
+    let out = blank(w, h)
+    for y in 0..h {
+        let taps: view Vec<Tap> = rows[y]
+        for x in 0..w * 3 {
+            let sum = 0.0f32
+            for t in 0..taps.len() { sum += wide[taps[t].at * w * 3 + x] * taps[t].weight }
+            out.data[y * w * 3 + x] = to_byte(sum)
+        }
+    }
+    out
+}
+
+/// Draws the rectangle that starts at `origin` and has these two edges as an upright `w` x `h` picture. Pixels outside
+/// the source repeat its edge.
+pub fn crop(src: Source, origin: Point, across: Point, down: Point, w: u64, h: u64) -> Bgr {
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let xs = Point { x: across.x / fw, y: across.y / fw }
+    let ys = Point { x: down.x / fh, y: down.y / fh }
+    if length(across.x, across.y) > fw * 1.01 || length(down.x, down.y) > fh * 1.01 {
+        return shrink(src, Affine { a: xs.x, b: ys.x, c: origin.x, d: xs.y, e: ys.y, f: origin.y }, w, h)
+    }
+    let base: view Bgr = src.base
+    let out = blank(w, h)
+    for j in 0..h {
+        for i in 0..w {
+            let (u, v) = (i.to_f32() + 0.5, j.to_f32() + 0.5)
+            let px = origin.x + xs.x * u + ys.x * v - 0.5
+            let py = origin.y + xs.y * u + ys.y * v - 0.5
+            let (fx, fy) = (std.f32.floor(px), std.f32.floor(py))
+            let (x0, x1, x2, x3) = onnx.catmull_rom_weights(px - fx)
+            let (y0, y1, y2, y3) = onnx.catmull_rom_weights(py - fy)
+            let wx: [f32; 4] = [x0, x1, x2, x3]
+            let wy: [f32; 4] = [y0, y1, y2, y3]
+            let (ix, iy) = (fx.to_i64() - 1, fy.to_i64() - 1)
+            let (s0, s1, s2) = (0.0f32, 0.0f32, 0.0f32)
+            for dy in 0..4u64 {
+                let row = clamp_at(iy + dy.to_i64(), base.h) * base.w
+                for dx in 0..4u64 {
+                    let at = (row + clamp_at(ix + dx.to_i64(), base.w)) * 3
+                    s0 += base.data[at].to_f32() * wx[dx] * wy[dy]
+                    s1 += base.data[at + 1].to_f32() * wx[dx] * wy[dy]
+                    s2 += base.data[at + 2].to_f32() * wx[dx] * wy[dy]
+                }
+            }
+            let o = (j * w + i) * 3
+            out.data[o] = to_byte(s0)
+            out.data[o + 1] = to_byte(s1)
+            out.data[o + 2] = to_byte(s2)
+        }
+    }
+    out
+}
+
+/// A target pixel's place in the source: `x * a + (y * b + c)`, `x * d + (y * e + f)`.
+@derive(Copy)
+pub struct Affine { pub a: f32 = 0.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 0.0, pub e: f32 = 0.0, pub f: f32 = 0.0 }
+
+/// Which half-size level a shrink reads: 0 for the picture itself.
+pub fn level_for(m: Affine) -> f32 {
+    let (sx, sy) = (length(m.a, m.d), length(m.b, m.e))
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || sx <= 1.0f32 / 4096.0 || sy <= 1.0f32 / 4096.0 { return 0.0 }
+    let scale = std.f32.min(1.0f32 / sx, 1.0f32 / sy)
+    if scale >= 1.0 || scale <= 0.0 { return 0.0 }
+    std.f32.max(-std.f32.log2(scale) - 0.5, 0.0)
+}
+
+priv fn shrink(src: Source, inverse: Affine, w: u64, h: u64) -> Bgr {
+    let base: view Bgr = src.base
+    let level = level_for(inverse)
+    let num = std.f32.floor(level).to_u64()
+    // Levels are counted from 1, so 0 is the picture itself.
+    let upper = 0u64
+    let lower = 0u64
+    let weight = 0.0f32
+    if level > 0.0 && num <= src.levels.len() {
+        upper = num
+        weight = level - num.to_f32()
+        if weight > 0.0 && num < src.levels.len() { lower = num + 1 }
+    }
+    let top: view Bgr = if upper == 0 { base } else { src.levels[upper - 1] }
+    let (kx, ky) = (top.w.to_f32() / base.w.to_f32(), top.h.to_f32() / base.h.to_f32())
+    let m = if upper == 0 && lower == 0 { inverse } else {
+        Affine { a: kx * inverse.a, b: kx * inverse.b, c: kx * inverse.c, d: ky * inverse.d, e: ky * inverse.e, f: ky * inverse.f }
+    }
+    let low: view Bgr = if lower == 0 { base } else { src.levels[lower - 1] }
+    let (lx, ly) = (low.w.to_f32() / top.w.to_f32(), low.h.to_f32() / top.h.to_f32())
+    let out = blank(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let ux = px * m.a + (py * m.b + m.c)
+            let uy = px * m.d + (py * m.e + m.f)
+            let (t0, t1, t2) = bilinear(top, ux, uy)
+            if lower != 0 {
+                let (b0, b1, b2) = bilinear(low, ux * lx, uy * ly)
+                t0 = (b0 - t0) * weight + t0
+                t1 = (b1 - t1) * weight + t1
+                t2 = (b2 - t2) * weight + t2
+            }
+            let o = (y * w + x) * 3
+            out.data[o] = store(t0)
+            out.data[o + 1] = store(t1)
+            out.data[o + 2] = store(t2)
+        }
+    }
+    out
+}
+
+priv fn store(v: f32) -> u8 { std.f32.round_ties_even(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
+
+const PER_BYTE: f32 = 1.0f32 / 255.0f32
+
+/// The four pixels around the point, blended, in 0 to 1. The edge repeats.
+priv fn bilinear(img: Bgr, cx: f32, cy: f32) -> (f32, f32, f32) {
+    let (gx, gy) = (cx + 0.5, cy + 0.5)
+    let (fx, fy) = (gx - std.f32.floor(gx), gy - std.f32.floor(gy))
+    let (x0, x1) = (inside(cx - 0.5, img.w), inside(cx + 0.5, img.w))
+    let (r0, r1) = (inside(cy - 0.5, img.h) * img.w, inside(cy + 0.5, img.h) * img.w)
+    let (ax, ay) = (1.0f32 - fx, 1.0f32 - fy)
+    let (w00, w10, w01, w11) = (ax * ay, fx * ay, ax * fy, fx * fy)
+    let (p, q, r, s) = ((r0 + x0) * 3, (r0 + x1) * 3, (r1 + x0) * 3, (r1 + x1) * 3)
+    let d: view Vec<u8> = img.data
+    (
+        w00 * (d[p].to_f32() * PER_BYTE) + w10 * (d[q].to_f32() * PER_BYTE) + w01 * (d[r].to_f32() * PER_BYTE) + w11 * (d[s].to_f32() * PER_BYTE),
+        w00 * (d[p + 1].to_f32() * PER_BYTE) + w10 * (d[q + 1].to_f32() * PER_BYTE) + w01 * (d[r + 1].to_f32() * PER_BYTE) + w11 * (d[s + 1].to_f32() * PER_BYTE),
+        w00 * (d[p + 2].to_f32() * PER_BYTE) + w10 * (d[q + 2].to_f32() * PER_BYTE) + w01 * (d[r + 2].to_f32() * PER_BYTE) + w11 * (d[s + 2].to_f32() * PER_BYTE),
+    )
+}
+
+/// A coordinate cut to whole pixels and kept inside `0..n`.
+priv fn inside(v: f32, n: u64) -> u64 {
+    if std.f32.is_nan(v) || v >= n.to_f32() { n - 1 } else if v <= 0.0 { 0u64 } else { v.to_u64() }
+}
+
+priv fn taps(n: u64) -> u64 { if n == 1 { 1u64 } else if n % 2 == 1 { 3u64 } else { 2u64 } }
+
+/// Each level is half the one before (at least 1), from two pixels a side, or three weighted 1-2-1 where it is odd.
+pub fn halves(base: Bgr) -> Vec<Bgr> {
+    let out: Vec<Bgr> = Vec.new()
+    let (w, h) = (base.w, base.h)
+    while w > 1 || h > 1 {
+        let (tx, ty) = (taps(w), taps(h))
+        let sum_x = if tx == 3 { 4u32 } else { tx.to_u32() }
+        let sum_y = if ty == 3 { 4u32 } else { ty.to_u32() }
+        let next = blank(std.num.max<u64>(w / 2, 1), std.num.max<u64>(h / 2, 1))
+        let from: view Bgr = if out.len() == 0 { base } else { out[out.len() - 1] }
+        for y in 0..next.h {
+            for x in 0..next.w {
+                for k in 0..3u64 {
+                    let sum = 0u32
+                    for j in 0..ty {
+                        for i in 0..tx {
+                            let twice = (if tx == 3 && i == 1 { 2u32 } else { 1u32 }) * (if ty == 3 && j == 1 { 2u32 } else { 1u32 })
+                            sum += twice * from.data[((2 * y + j) * w + 2 * x + i) * 3 + k].to_u32()
+                        }
+                    }
+                    next.data[(y * next.w + x) * 3 + k] = (sum / (sum_x * sum_y)).to_u8()
+                }
+            }
+        }
+        w = next.w
+        h = next.h
+        out.push(move next)
+    }
+    out
+}
+
+/// How a model wants its colours: `(v / 255 - mean) / std` for each of B, G, R.
+@derive(Copy)
+pub struct Norm { pub mean: [f32; 3], pub std: [f32; 3] }
+
+/// Writes a picture as picture `index` of a batch of `w` x `h` ones. Columns past the picture stay as they are (zero).
+pub fn fill(mut tensor: Vec<f32>, index: u64, w: u64, h: u64, img: Bgr, norm: Norm) {
+    let plane = w * h
+    let (cols, rows) = (std.num.min<u64>(img.w, w), std.num.min<u64>(img.h, h))
+    for c in 0..3u64 {
+        let scale = 1.0f32 / (255.0f32 * norm.std[c])
+        let offset = norm.mean[c] / norm.std[c]
+        let start = index * plane * 3 + plane * c
+        for y in 0..rows {
+            for x in 0..cols { tensor[start + y * w + x] = img.data[(y * img.w + x) * 3 + c].to_f32() * scale - offset }
+        }
+    }
+}

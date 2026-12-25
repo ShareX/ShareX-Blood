@@ -1,0 +1,119 @@
+/// The command line: `--version`, `--job`, `read`, or a window.
+namespace ocr.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+pub struct WindowRequest {
+    /// A picture to read at once, or empty.
+    pub file: str = ""
+    /// Start by picking a region of the screen.
+    pub pick: bool = false
+    pub personal: str = ""
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { ask: WindowRequest }
+}
+
+/// What to read and how to write it down, for `read` and `--job` alike.
+pub struct ReadRequest {
+    pub file: str = ""
+    pub single_line: bool = false
+    pub paragraphs: bool = true
+    /// Also write the text to a `.txt` file beside the picture.
+    pub save: bool = false
+}
+
+pub struct Answer { pub found: ocr.engine.Found, pub text: str, pub saved: str }
+
+pub struct Failure { pub code: str, pub message: str }
+
+priv const HELP: str = "ocr: reads the text in pictures and on the screen, on this computer\n\nUsage:\n  ocr [FILE]                 Open the window, and read FILE\n  ocr --region               Open the window and pick a region of the screen\n  ocr read FILE [options]    Print the text of a picture\n  ocr --job                  Read one JSON request on stdin, answer on stdout\n  ocr --version              Print the version\n\nOptions of read:\n  --single-line              Everything on one line\n  --no-paragraphs            No blank line between paragraphs\n  --json                     The text with its regions, as JSON\n  --save                     Also save the text as a .txt file beside the picture\n\nOptions of the window:\n  --personal-folder DIR      Folder for OCR.json\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, onnx.OnnxSys } {
+    let args: Vec<str> = Vec.new()
+    for a in raw {
+        if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("a name that is not UTF-8 can't be used") } }
+        args.push(std.text.from_utf8_lossy(a.view_of()))
+    }
+    let first = if args.is_empty() { "" } else { "${args[0]}" }
+    if first == "--version" || first == "-V" { return .Exit { code: if args.len() > 1u64 { refuse("--version takes nothing else") } else { say("ocr ${ocr.VERSION} contract ${ocr.CONTRACT}\n") } } }
+    if first == "--help" || first == "-h" { return .Exit { code: say(HELP) } }
+    if first == "--job" { return .Exit { code: if args.len() > 1u64 { refuse("--job takes its request on stdin") } else { job() } } }
+    if first == "read" { return .Exit { code: read_command(args) } }
+    let ask = WindowRequest {}
+    let i = 0u64
+    let plain = false
+    while i < args.len() {
+        let a = "${args[i]}"
+        i += 1u64
+        if !plain && a == "--" { plain = true }
+        else if !plain && a == "--region" { ask.pick = true }
+        else if !plain && a == "--personal-folder" {
+            if i >= args.len() || args[i].is_empty() { return .Exit { code: refuse("--personal-folder needs a folder") } }
+            ask.personal = args[i].clone()
+            i += 1u64
+        }
+        else if !plain && a.starts_with("-") { return .Exit { code: refuse("unknown option $a (see --help)") } }
+        else if a.is_empty() || !ask.file.is_empty() { return .Exit { code: refuse("one picture file at a time (see --help)") } }
+        else { ask.file = a }
+    }
+    if ask.pick && !ask.file.is_empty() { return .Exit { code: refuse("--region and a file don't go together") } }
+    .Window { ask }
+}
+
+priv fn read_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, onnx.OnnxSys } {
+    let q = ReadRequest {}
+    let json = false
+    let plain = false
+    for i in 1..args.len() {
+        let a = "${args[i]}"
+        if !plain && a == "--" { plain = true }
+        else if !plain && a == "--single-line" { q.single_line = true }
+        else if !plain && a == "--no-paragraphs" { q.paragraphs = false }
+        else if !plain && a == "--json" { json = true }
+        else if !plain && a == "--save" { q.save = true }
+        else if !plain && a.starts_with("-") { return refuse("unknown option $a (see --help)") }
+        else if a.is_empty() || !q.file.is_empty() { return refuse("read takes one picture file") }
+        else { q.file = a }
+    }
+    if q.file.is_empty() { return refuse("read needs a picture file") }
+    match move read_file(q) {
+        .Ok(done) => if json { say("${answer_text(done)}\n") } else if done.text.is_empty() { 0u8 } else { say("${done.text}\n") }
+        .Err(why) => {
+            if json { return failed(EXIT_FAILED, why.code, why.message) }
+            std.sys.Stdio.eprintln("ocr: ${why.message}")
+            EXIT_FAILED
+        }
+    }
+}
+
+/// Reads one picture file with the models that belong to the program.
+pub fn read_file(q: ReadRequest) -> Result<Answer, Failure> needs { std.sys.Fs, std.sys.Env, std.sys.Process, onnx.OnnxSys } {
+    let picture = match move ocr.engine.load_picture(q.file) { .Ok(p) => p, .Err(why) => return .Err(Failure { code: "bad-file", message: why }) }
+    let at = ocr.engine.places()
+    let found = try {
+        let e = ocr.engine.open(at.library, at.models)?
+        let out = try ocr.engine.read(e, picture)
+        ocr.engine.close(move e)
+        match move out { .Ok(f) => f, .Err(why) => fail why }
+    } catch { why => return .Err(Failure { code: ocr.engine.fault_code(why), message: ocr.engine.fault_text(why) }) }
+    let text = ocr.engine.text_of(found, q.single_line, q.paragraphs, "\n")
+    let saved = ""
+    if q.save {
+        saved = ocr.engine.text_file(q.file)
+        try { ocr.engine.save_text(saved, text)? } catch { std.sys.IoError { .. } => return .Err(Failure { code: "io-error", message: "The text could not be saved to $saved." }) }
+    }
+    .Ok(Answer { found, text, saved })
+}
+
+pub fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) { .Ok(_) => 0u8, .Err(_) => EXIT_FAILED }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ocr: $why")
+    EXIT_USAGE
+}

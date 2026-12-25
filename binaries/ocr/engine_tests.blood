@@ -1,0 +1,51 @@
+namespace ocr.tests
+
+test "trims white space of any script" {
+    assert ocr.engine.trim("\u{3000} a b \u{a0}\n") == "a b"
+    assert ocr.engine.trim(" \u{3000}") == ""
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Needs the library and the models; see `fixtures/ocr/README.md`.
+test "reads the fixture as Canary does" {
+    provide { onnx.OnnxSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let want = std.sys.Fs.read_text("fixtures/ocr/paragraphs.txt")?
+        assert !want.is_empty()
+        if variable("SHAREX_ONNX_LIB") != "" {
+            let got = match move ocr.cli.read_file(ocr.cli.ReadRequest { file: "fixtures/ocr/paragraphs.png" }) { .Ok(a) => "${a.text}\n", .Err(f) => f.message.clone() }
+            assert got == want
+        }
+    }
+}
+
+test "regression: config unescape handles non-ASCII after hex escape and missing runtime returns models-missing" {
+    // Non-ASCII after \u or \x must not trap utf8_boundary.
+    let cfg = ocr.engine.parse_config("key: \"\\ué\"\nother: \"\\u0041\"\n")
+    assert ocr.engine.scalar(cfg, "key") is .Some(_)
+    assert ocr.engine.scalar(cfg, "other") == .Some("A")
+
+    // Missing ONNX Runtime library maps to models-missing (Fault.Models), not engine-failed.
+    provide { onnx.OnnxSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = try { std.r#test.TempDir.with_prefix("sxb-ocr-miss-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let det = std.path.join(td.path(), "PP-OCRv6_small_det")
+        let rec = std.path.join(td.path(), "PP-OCRv6_small_rec")
+        let ok1 = try { std.sys.Fs.make_dir_all(det)?; std.sys.Fs.make_dir_all(rec)?; true } catch { std.sys.IoError { .. } => false }
+        assert ok1
+        let ok2 = try {
+            std.sys.write_text("$det/inference.onnx", "x")?
+            std.sys.write_text("$det/inference.yml", "limit_side_len: 960\n")?
+            std.sys.write_text("$rec/inference.onnx", "x")?
+            std.sys.write_text("$rec/inference.yml", "character_dict:\n- a\n")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok2
+        let code = try {
+            let e = ocr.engine.open("/no/such/libonnxruntime.so", td.path())?
+            ocr.engine.close(move e)
+            "ok"
+        } catch { f => ocr.engine.fault_code(f) }
+        let _ = try td.close()
+        std.test.assert_eq("missing_rt", code, "models-missing")
+    }
+}

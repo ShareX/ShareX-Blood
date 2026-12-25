@@ -1,0 +1,99 @@
+/// Reads the text of each line. Lines are scaled to the model's height, and the model gives a likelihood for every
+/// character at every step along the line.
+namespace ocr.engine
+
+const BATCH: u64 = 6
+const MAX_LINE: u64 = 3200
+/// Lines this much taller than wide are vertical and are turned to read left to right.
+const VERTICAL: f32 = 1.5
+const HALF: Norm = Norm { mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5] }
+
+pub struct Reader {
+    pub height: u64
+    pub min_width: u64
+    /// Entry 0 is "nothing", then the dictionary and a space.
+    pub characters: Vec<str>
+}
+
+pub struct Reading { pub text: str, pub score: f32 }
+
+/// Where to draw a line from: its first corner and the edges that become its x and y axes.
+@derive(Copy)
+pub struct Line { pub origin: Point, pub across: Point, pub down: Point, pub ratio: f32 }
+
+/// `None` when the configuration has no dictionary.
+pub fn reader_of(c: Config) -> Option<Reader> {
+    let dictionary = list(c, "character_dict")
+    if dictionary.len() == 0 { return .None }
+    let characters: Vec<str> = [""]
+    characters.append_cloned(dictionary)
+    characters.push(" ")
+    let shape = list(c, "image_shape")
+    .Some(Reader { height: dimension(shape, 1, 48), min_width: dimension(shape, 2, 320), characters })
+}
+
+/// A damaged configuration keeps the usual size.
+priv fn dimension(shape: Vec<str>, i: u64, fallback: u64) -> u64 {
+    let v = if shape.len() == 3 { whole(shape[i], fallback) } else { fallback }
+    if v >= 1 && v <= MAX_LINE { v } else { fallback }
+}
+
+pub fn line_of(q: Corners) -> Line {
+    let w = std.f32.max(std.f32.max(distance(q.a, q.b), distance(q.d, q.c)), 1.0)
+    let h = std.f32.max(std.f32.max(distance(q.a, q.d), distance(q.b, q.c)), 1.0)
+    if h / w >= VERTICAL { return Line { origin: q.b, across: minus(q.c, q.b), down: minus(q.a, q.b), ratio: h / w } }
+    Line { origin: q.a, across: minus(q.b, q.a), down: minus(q.d, q.a), ratio: w / h }
+}
+
+/// One reading for each box, in the same order.
+pub fn recognize(session: onnx.Session, reader: Reader, src: Source, boxes: Vec<Corners>) -> Vec<Reading> needs { onnx.OnnxSys } fails { onnx.Error } {
+    let lines: Vec<Line> = boxes.map(|q| line_of(q))
+    let results: Vec<Reading> = Vec.from_fn(boxes.len(), |_| Reading { text: "", score: 0.0 })
+    // Lines of similar width go together, so less of each batch is padding.
+    let order: Vec<u64> = Vec.from_fn(boxes.len(), |i| i)
+    order.sort_by(|a, b| ocr.engine.order(lines[a].ratio, lines[b].ratio))
+    let from = 0u64
+    while from < order.len() {
+        let to = std.num.min<u64>(from + BATCH, order.len())
+        let n = to - from
+        let h = reader.height
+        let widest = reader.min_width.to_f32() / h.to_f32()
+        for i in from..to { widest = std.f32.max(widest, lines[order[i]].ratio) }
+        let w = std.num.min<u64>((h.to_f32() * widest).to_u64(), MAX_LINE)
+        let input: Vec<f32> = Vec.filled(n * 3 * h * w, 0.0f32)
+        for i in 0..n {
+            let l = lines[order[from + i]]
+            let cw = std.num.clamp<u64>(std.f32.ceil(h.to_f32() * l.ratio).to_u64(), 1, w)
+            fill(mut input, i, w, h, crop(src, l.origin, l.across, l.down, cw, h), HALF)
+        }
+        let size: Vec<i64> = [n.to_i64(), 3, h.to_i64(), w.to_i64()]
+        let out = onnx.run(session, input, size.view_of())?
+        if out.shape.len() != 3 || out.shape[1] < 0 || out.shape[2] <= 0 { fail bad_output("recognition", "class scores") }
+        let (steps, classes) = (out.shape[1].to_u64(), out.shape[2].to_u64())
+        if steps > out.values.len() / classes / n { fail bad_output("recognition", "class scores") }
+        for i in 0..n { results[order[from + i]] = decode(reader.characters, out.values, i * steps * classes, steps, classes) }
+        from = to
+    }
+    results
+}
+
+/// Takes the likeliest character at each step, merges repeats and drops "nothing".
+pub fn decode(characters: Vec<str>, values: Vec<f32>, start: u64, steps: u64, classes: u64) -> Reading {
+    let text = ""
+    let (sum, count) = (0.0f32, 0u64)
+    let previous = classes
+    for s in 0..steps {
+        let row = start + s * classes
+        let best = 0u64
+        for c in 1..classes {
+            if values[row + c] > values[row + best] { best = c }
+        }
+        if best != 0 && best != previous && best < characters.len() {
+            text.push(characters[best])
+            sum += values[row + best]
+            count += 1
+        }
+        previous = best
+    }
+    Reading { text, score: if count > 0 { sum / count.to_f32() } else { 0.0 } }
+}

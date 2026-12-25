@@ -1,0 +1,290 @@
+/// The window's loop: messages in, pictures and text out. A worker beside it holds the models.
+namespace ocr.window
+
+@derive(Copy, Eq)
+priv enum Win { Main, Cover { index: u32 } }
+
+priv const PICK_HINT: str = "Drag to select the text to read. Esc or right click cancels."
+
+pub fn State.theme(s: State) -> blood_sheet.ThemeMode { if s.settings.dark { .Dark } else { .Light } }
+
+pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let personal = ocr.engine.personal_folder(q.personal)
+    let claimed: Option<std.os.Fd> = try { .Some(claim(personal)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Stdio.eprintln("ocr: the window is already open")
+            return 0u8
+        }
+        std.sys.IoError { .. } => .None
+    }
+    let (settings, warning) = ocr.engine.load_settings(personal)
+    let s = State { settings, personal, damaged: !warning.is_empty(), want_pick: q.pick }
+    if !warning.is_empty() { s.wrong(warning) }
+    s.show_service()
+    s.settle()
+    // Read before the worker starts: the environment is not for two threads.
+    let at = ocr.engine.places()
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<News>()
+    if !q.file.is_empty() { s.read_file(asks, q.file) }
+    let code = 0u8
+    scope {
+        let worker = fork { work(at, asks, news) }
+        code = run_loop(mut s, asks, news)
+        asks.close()
+        let _ = worker.join_ok()
+    }
+    asks.release()
+    news.release()
+    if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    code
+}
+
+/// One window for a personal folder.
+priv fn claim(personal: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(personal)?
+    let fd = std.sys.Fs.open(std.path.join(personal, ocr.engine.WINDOW_LOCK_FILE), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let refused: Option<std.sys.IoError> = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; .None } catch { e => .Some(e) }
+    if refused is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1060.0, h: 660.0 }
+            min: .Some(ui.app.Size { w: 800.0, h: 540.0 })
+        }
+        theme: blood_sheet.host_theme(s.theme())
+        capacity: 8192u64
+    })
+    for i in 0..s.picker.count() {
+        let index = i.to_u32()
+        sh.window_with(.Cover { index }, "Select region", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 640.0, h: 480.0 } }
+            theme: blood_sheet.host_theme(s.theme())
+            capacity: 1024u64
+            cover: .Some(index)
+        })
+        sh.on_close(.Region { event: .Cancel })
+    }
+}
+
+priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
+    for i in 0..count { if !r.is_open(.Cover { index: i.to_u32() }) { return false } }
+    true
+}
+
+priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() && !s.closing {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("ocr: the window could not be opened")
+                return ocr.cli.EXIT_FAILED
+            }
+            opened = true
+        }
+        if s.want_pick {
+            s.want_pick = false
+            let why = s.picker.begin()
+            if !why.is_empty() { s.wrong(why) }
+            // No message carries this, so nothing else would repaint it.
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        if s.picker.picking() && !covers_open(r, s.picker.count()) {
+            // One display left uncovered would look like a frozen screen: give all of them back.
+            s.picker.end()
+            s.wrong("Could not cover every display for picking.")
+            r.invalidate_all()
+            clean = true
+            continue
+        }
+        if r.window(.Main) is .Some(info) && info.w > 0.0 && info.h > 0.0 && (info.w != s.win_w || info.h != s.win_h) {
+            s.win_w = info.w
+            s.win_h = info.h
+            r.invalidate(.Main)
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 && s.hear(handle, news) { r.invalidate(.Main) }
+        s.settle()
+        r.set_idle_wait_ms(if s.busy { 15u64 } else { 200u64 })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        match lw.id {
+                            .Main => draw_window(s, mut lw.session.scene.draft)
+                            .Cover { index } => {
+                                s.picker.upload(index.to_u64(), lw.sh.host_handle())
+                                region_pick.draw(mut lw.session.scene.draft, s.picker, index.to_u64(), PICK_HINT, blood_sheet.palette(s.theme()), |event| .Region { event })
+                            }
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg, handle, asks)
+                    s.settle()
+                    r.invalidate(.Main)
+                    if s.want_pick || s.picker.picking() || s.busy { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Takes what the worker says. True when there is something new to show.
+priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> bool needs { ui.WindowHost } {
+    let fresh = false
+    while move news.try_recv() is .Ok(n) {
+        match move n {
+            .Shown { id, picture, w, h } => if id == s.last {
+                let raw = ui.WindowHost.image(handle, s.image.raw.to_u64(), picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+                s.image = ui.ImageId { raw: raw.to_u32() }
+                s.image_w = w
+                s.image_h = h
+                s.file = s.asked_file.clone()
+                s.found = .None
+            }
+            .Read { id, found } => if id == s.last {
+                s.busy = false
+                s.found = .Some(found)
+                s.reformat()
+                if s.settings.auto_copy && s.has_text() { s.copy_out(handle, s.editor.value.clone()) } else { s.say("") }
+            }
+            .Failed { id, why } => if id == s.last {
+                s.busy = false
+                s.found = .None
+                s.editor.set("")
+                s.wrong(why)
+            }
+        }
+        fresh = true
+    }
+    fresh
+}
+
+priv fn State.start(mut s: State, asks: std.sync.Channel<Ask>, file: str, move picture: image.Image) {
+    s.last += 1u64
+    s.busy = true
+    s.asked_file = "$file"
+    s.say("")
+    let _ = asks.try_send(Ask { id: s.last, file: "$file", picture })
+}
+
+priv fn State.read_file(mut s: State, asks: std.sync.Channel<Ask>, file: str) { s.start(asks, file, image.Image { w: 0u32, h: 0u32, pixels: Vec.new() }) }
+
+priv fn State.copy_out(mut s: State, handle: u64, text: str) needs { ui.WindowHost } {
+    if ui.engine.host_clipboard_write(handle, text) { s.say("Copied to clipboard") } else { s.wrong("The text could not be copied.") }
+}
+
+priv fn State.keep(mut s: State) needs { std.sys.Fs } {
+    if s.damaged { return }
+    try { ocr.engine.save_settings(s.personal, s.settings)? } catch { std.sys.IoError { .. } => s.wrong("The settings could not be saved.") }
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    match move msg {
+        .Theme { mode } => { s.settings.dark = mode is .Dark; s.keep() }
+        .PickRegion => if !s.busy && !s.picker.picking() { s.want_pick = true }
+        .Region { event } => match move s.picker.handle(event) {
+            .Nothing => {}
+            .Cancelled => s.say("Screen capture cancelled.")
+            .Picked { picture } => s.start(asks, "", move picture)
+        }
+        .OpenImage => {
+            if s.busy { return }
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Select an image"), allowed_extensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"] })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.read_file(asks, paths[0]) }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("The file dialog could not be opened.")
+            }
+        }
+        .Dropped { paths } => if !s.busy && !paths.is_empty() { s.read_file(asks, paths[0]) }
+        .Service { index } => { s.settings.selected = index; s.show_service(); s.keep() }
+        .OpenService => s.open_service()
+        .EditServices => { s.editing = !s.editing; s.show_service() }
+        .AddService => { s.add_service(); s.keep() }
+        .RemoveService => { s.remove_service(); s.keep() }
+        .ResetServices => { s.reset_services(); s.keep() }
+        .NameChanged { change } => {
+            let _ = s.name.apply_change(change)
+            if s.service() is .Some(i) { s.settings.links[i].name = s.name.value.clone(); s.keep() }
+        }
+        .UrlChanged { change } => {
+            let _ = s.url.apply_change(change)
+            if s.service() is .Some(i) { s.settings.links[i].url = s.url.value.clone(); s.keep() }
+        }
+        .CloseAfter => { s.settings.close_after_opening = !s.settings.close_after_opening; s.keep() }
+        .SingleLine => { s.settings.single_line = !s.settings.single_line; s.reformat(); s.keep() }
+        .Paragraphs => { s.settings.separate_paragraphs = !s.settings.separate_paragraphs; s.reformat(); s.keep() }
+        .AutoCopy => { s.settings.auto_copy = !s.settings.auto_copy; s.keep() }
+        .Editor { event } => {
+            let done = s.editor.handle(move event, handle)
+            if done.changed { s.error = "" }
+            if !done.error.is_empty() { s.wrong(done.error) }
+        }
+        .CopyAll => if s.can_use() { s.copy_out(handle, s.editor.value.clone()) }
+        .CopyRegion { index } => {
+            let text = match s.found { .Some(f) if index < f.regions.len() => f.regions[index].text.clone(), _ => "" }
+            if !text.is_empty() { s.copy_out(handle, text) }
+        }
+        .SaveText => if s.can_use() && !s.file.is_empty() {
+            let to = ocr.engine.text_file(s.file)
+            match (try ocr.engine.save_text(to, s.editor.value)) { .Ok(_) => s.say("Saved ${std.path.file_name(to) ?? to}"), .Err(_) => s.wrong("The text could not be saved.") }
+        }
+    }
+}
+
+priv fn State.open_service(mut s: State) needs { ui.desktop.Host } {
+    if !s.can_use() { return }
+    let .Some(i) = s.service() else { return }
+    let .Some(address) = ocr.engine.service_address(s.settings.links[i].url, s.editor.value) else { s.wrong("This service has no usable address."); return }
+    if !ocr.engine.is_web(address) { s.wrong("Only http and https addresses are opened."); return }
+    if (try ui.desktop.open_url(address)) is .Err(_) { s.wrong("The browser could not be opened."); return }
+    if s.settings.close_after_opening { s.closing = true }
+}

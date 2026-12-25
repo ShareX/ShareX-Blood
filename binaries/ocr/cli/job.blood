@@ -1,0 +1,85 @@
+/// `--job`: one JSON request on stdin, one JSON answer on stdout.
+namespace ocr.cli
+
+priv const MAX_REQUEST: u64 = 1048576u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "File") file: str = ""
+    @std.Json(rename: "SingleLine") single_line: bool = false
+    @std.Json(rename: "SeparateParagraphs") paragraphs: bool = true
+    @std.Json(rename: "SaveText") save: bool = false
+}
+
+@derive(std.Json)
+priv struct JobPoint { @std.Json(rename: "X") x: f32, @std.Json(rename: "Y") y: f32 }
+
+@derive(std.Json)
+priv struct JobRegion {
+    @std.Json(rename: "Text") text: str
+    @std.Json(rename: "Score") score: f32
+    /// Upper left, upper right, lower right, lower left, as the text runs.
+    @std.Json(rename: "Points") points: Vec<JobPoint>
+}
+
+@derive(std.Json)
+priv struct JobDone {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Action") action: str
+    @std.Json(rename: "Text") text: str
+    @std.Json(rename: "Regions") regions: Vec<JobRegion>
+    @std.Json(rename: "SavedAs", omit_empty) saved: str
+}
+
+@derive(std.Json)
+priv struct JobFailure { @std.Json(rename: "Code") code: str, @std.Json(rename: "Message") message: str }
+
+@derive(std.Json)
+priv struct JobFailed {
+    @std.Json(rename: "Contract") contract: u32
+    @std.Json(rename: "Ok") ok: bool
+    @std.Json(rename: "Error") error: JobFailure
+}
+
+pub fn answer_text(a: Answer) -> str {
+    let regions: Vec<JobRegion> = Vec.new()
+    for r in a.found.regions {
+        let q = r.corners
+        regions.push(JobRegion {
+            text: r.text.clone()
+            score: r.score
+            points: [JobPoint { x: q.a.x, y: q.a.y }, JobPoint { x: q.b.x, y: q.b.y }, JobPoint { x: q.c.x, y: q.c.y }, JobPoint { x: q.d.x, y: q.d.y }]
+        })
+    }
+    std.json.encode<JobDone>(JobDone { contract: ocr.CONTRACT, ok: true, action: "Read", text: a.text.clone(), regions, saved: a.saved.clone() })
+}
+
+pub fn failed(exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ocr: $message")
+    let text = std.json.encode<JobFailed>(JobFailed { contract: ocr.CONTRACT, ok: false, error: JobFailure { code: code.clone(), message: message.clone() } })
+    let _ = say("$text\n")
+    exit
+}
+
+priv fn job() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, onnx.OnnxSys } {
+    let raw: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch { std.sys.IoError { .. } => return failed(EXIT_USAGE, "bad-request", "The request could not be read.") }
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = std.json.encode<std.json.Value>(value.get("Contract")?.clone())
+        if asked != "${ocr.CONTRACT}" { return failed(EXIT_USAGE, "unsupported-contract", "This program speaks contract ${ocr.CONTRACT}, not $asked.") }
+    } catch {
+        std.json.Bad { .. } => return failed(EXIT_USAGE, "bad-request", "The request is not a JSON object.")
+        std.NotFound { .. } => return failed(EXIT_USAGE, "bad-request", "The request has no Contract.")
+    }
+    let q: JobRequest = try { std.json.decode_bytes<JobRequest>(raw)? } catch { std.json.Bad { .. } => return failed(EXIT_USAGE, "bad-request", "The request has a missing, unknown or mistyped field.") }
+    if q.action != "Read" { return failed(EXIT_USAGE, "unsupported-action", "Unknown action ${q.action}. There is Read.") }
+    if q.file.is_empty() { return failed(EXIT_USAGE, "bad-request", "Read needs a File.") }
+    match move read_file(ReadRequest { file: q.file.clone(), single_line: q.single_line, paragraphs: q.paragraphs, save: q.save }) {
+        .Ok(done) => say("${answer_text(done)}\n")
+        .Err(why) => failed(EXIT_FAILED, why.code, why.message)
+    }
+}

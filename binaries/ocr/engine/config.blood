@@ -1,0 +1,136 @@
+/// Reads the few values the engine needs from a PaddleOCR `inference.yml`: `key: value` lines and `- item` lists.
+namespace ocr.engine
+
+pub struct Config { priv lines: Vec<str> }
+
+pub fn parse_config(text: str) -> Config {
+    let lines: Vec<str> = Vec.new()
+    let at = 0u64
+    while at < text.len {
+        let end = at
+        while end < text.len && text.byte(end) != '\n' { end += 1 }
+        let stop = if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        lines.push("${text[at..stop]}")
+        at = end + 1
+    }
+    Config { lines }
+}
+
+/// The first `key: value` line with a value, at any depth.
+pub fn scalar(c: Config, key: str) -> Option<str> {
+    let prefix = "$key:"
+    for i in 0..c.lines.len() {
+        let line = trim(c.lines[i])
+        if !line.starts_with(prefix) { continue }
+        let value = trim(line[prefix.len..line.len])
+        if value.len > 0 { return .Some(unquote(value)) }
+    }
+    .None
+}
+
+/// The `- item` lines after the first `key:` line, which stand at the indentation of the key.
+pub fn list(c: Config, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let head = "$key:"
+    let start = 0u64
+    while start < c.lines.len() && trim(c.lines[start]) != head { start += 1 }
+    if start >= c.lines.len() { return out }
+    let indent = indent_of(c.lines[start])
+    for i in start + 1..c.lines.len() {
+        let line: view str = c.lines[i]
+        let n = indent_of(line)
+        let rest = line[n..line.len]
+        if n < indent || !rest.starts_with("- ") { break }
+        out.push(unquote(rest[2..rest.len]))
+    }
+    out
+}
+
+pub fn number(c: Config, key: str, fallback: f32) -> f32 {
+    match scalar(c, key) { .Some(v) => try { std.num.parse_f32(v)? } catch { std.Malformed { .. } => fallback }, .None => fallback }
+}
+
+pub fn whole(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+pub fn three(c: Config, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    let items = list(c, key)
+    if items.len() != 3 { return fallback }
+    let out = fallback
+    for i in 0..3u64 {
+        match (try std.num.parse_f32(items[i])) { .Ok(v) => out[i] = v, .Err(_) => return fallback }
+    }
+    out
+}
+
+priv fn indent_of(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn unquote(value: str) -> str {
+    let n = value.len
+    if n >= 2 && value.byte(0) == 39u8 && value.byte(n - 1) == 39u8 {
+        let inner = "${value[1..n - 1]}"
+        return std.text.replace(inner, "''", "'")
+    }
+    if n >= 2 && value.byte(0) == '"' && value.byte(n - 1) == '"' { return unescape(value[1..n - 1]) }
+    // A plain value cannot end with spaces.
+    "${value.trim_end()}"
+}
+
+/// The escapes of a double-quoted YAML text.
+priv fn unescape(value: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < value.len {
+        let b = value.byte(i)
+        i += 1
+        if b != '\\' { out.push(b); continue }
+        if i >= value.len { out.push('\\'); break }
+        let e = value.byte(i)
+        i += 1
+        let digits = match e { 'x' => 2u64, 'u' => 4u64, 'U' => 8u64, _ => 0u64 }
+        if digits > 0 {
+            let end = std.num.min<u64>(i + digits, value.len)
+            let code = 0u64
+            let ok = (end - i) == digits
+            let k = i
+            while ok && k < end {
+                let hb = value.byte(k)
+                if hb >= '0' && hb <= '9' { code = (code << 4u64) | (hb - '0').to_u64() }
+                else if hb >= 'a' && hb <= 'f' { code = (code << 4u64) | (hb - 'a' + 10u8).to_u64() }
+                else if hb >= 'A' && hb <= 'F' { code = (code << 4u64) | (hb - 'A' + 10u8).to_u64() }
+                else { ok = false }
+                k += 1u64
+            }
+            if ok && code < 0x110000u64 && (code < 0xd800u64 || code > 0xdfffu64) { let _ = out.push_scalar(code.to_u32()) }
+            i = if ok { end } else { k }
+            continue
+        }
+        out.push(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', '0' => 0u8, _ => e })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether a character counts as white space in any script.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || c == 0x20u32 || c == 0x85u32 || c == 0xa0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200au32)
+        || c == 0x2028u32 || c == 0x2029u32 || c == 0x202fu32 || c == 0x205fu32 || c == 0x3000u32
+}
+
+priv fn width(c: u32) -> u64 { if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 } }
+
+/// Without white space of any script at both ends.
+pub fn trim(text: str) -> str {
+    let from = text.len
+    let to = 0u64
+    for (at, c) in std.text.char_indices(text) {
+        if is_space(c) { continue }
+        if from == text.len { from = at }
+        to = at + width(c)
+    }
+    if to <= from { "" } else { "${text[from..to]}" }
+}
