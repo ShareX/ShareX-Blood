@@ -1,0 +1,468 @@
+/// Command line and `--job` interface for `window-tools`.
+namespace window_tools.cli
+
+priv const HELP: str = "window-tools: ShareX Blood Inspect Window, TopMost, Opacity and Borderless Window\n\nUsage:\n  window-tools                                 Open the Window Tools window\n  window-tools --inspect                       Open on Inspect Window\n  window-tools --borderless                    Open focused on Borderless Window\n  window-tools list                            List visible top-level windows\n  window-tools active                          Inspect the currently active window\n  window-tools inspect TARGET                  Inspect a window by handle (0x...) or title\n  window-tools topmost TARGET on|off|toggle    Set or toggle Always on top\n  window-tools opacity TARGET PERCENT          Set window opacity (10..100)\n  window-tools borderless TARGET [--working-area]\n  window-tools styles VALUE                    Format a Win32 WindowStyles bitmask\n  window-tools --job                           Read one JSON request on stdin, write JSON on stdout\n  window-tools --version                       Print 'window-tools 0.1.0 contract 1'\n\nOptions:\n  -h, --help                                   Show this help\n  -V, --version                                Print the version line\n\nExit codes: 0 done, 1 failed, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum TopMostMode {
+    On
+    Off
+    Toggle
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowRequest {
+    pub borderless: bool = false
+    pub job: bool = false
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { request: WindowRequest }
+    List { job: bool }
+    Active { job: bool }
+    Inspect { target: str, job: bool }
+    TopMost { target: str, mode: TopMostMode, job: bool }
+    Opacity { target: str, percent: i32, job: bool }
+    Borderless { target: str, working_area: bool, job: bool }
+    Styles { value: u32, job: bool }
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("window-tools ${window_tools.VERSION} contract ${window_tools.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    match args[0u64] {
+        "--inspect" => {
+            if args.len() != 1u64 { return .Err("unexpected arguments after --inspect") }
+            .Ok(.Window { request: WindowRequest {} })
+        }
+        "--borderless" => {
+            if args.len() != 1u64 { return .Err("unexpected arguments after --borderless") }
+            .Ok(.Window { request: WindowRequest { borderless: true } })
+        }
+        "list" => {
+            if args.len() != 1u64 { return .Err("list takes no arguments") }
+            .Ok(.List { job: false })
+        }
+        "active" => {
+            if args.len() != 1u64 { return .Err("active takes no arguments") }
+            .Ok(.Active { job: false })
+        }
+        "inspect" => {
+            if args.len() != 2u64 { return .Err("inspect requires TARGET (handle or title)") }
+            .Ok(.Inspect { target: args[1u64].clone(), job: false })
+        }
+        "topmost" => {
+            if args.len() != 3u64 { return .Err("topmost requires TARGET and on|off|toggle") }
+            let mode: TopMostMode = match args[2u64] {
+                "on" | "true" | "1" => .On
+                "off" | "false" | "0" => .Off
+                "toggle" => .Toggle
+                _ => return .Err("topmost mode must be on, off, or toggle")
+            }
+            .Ok(.TopMost { target: args[1u64].clone(), mode, job: false })
+        }
+        "opacity" => {
+            if args.len() != 3u64 { return .Err("opacity requires TARGET and PERCENT (10..100)") }
+            let pct = try { std.num.parse_i64(args[2u64])? } catch { _ => return .Err("percent must be an integer 10..100") }
+            if pct < 10i64 || pct > 100i64 { return .Err("percent must be between 10 and 100") }
+            .Ok(.Opacity { target: args[1u64].clone(), percent: pct.to_i32(), job: false })
+        }
+        "borderless" => {
+            if args.len() < 2u64 || args.len() > 3u64 { return .Err("borderless requires TARGET [--working-area]") }
+            let wa = if args.len() == 3u64 {
+                if args[2u64] == "--working-area" { true } else { return .Err("unknown option '${args[2u64]}'") }
+            } else {
+                false
+            }
+            .Ok(.Borderless { target: args[1u64].clone(), working_area: wa, job: false })
+        }
+        "styles" => {
+            if args.len() != 2u64 { return .Err("styles requires a hex (0x...) or decimal value") }
+            let .Some(h) = window_tools.core.parse_handle(args[1u64]) else { return .Err("invalid style value '${args[1u64]}'") }
+            if h < 0i64 || h > 0xFFFF_FFFFi64 { return .Err("style value out of u32 range") }
+            .Ok(.Styles { value: h.to_u32(), job: false })
+        }
+        _ => .Err("unknown command '${args[0u64]}' (try --help)")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Target")
+    target: Option<str> = .None
+    @std.Json(rename: "TopMost")
+    top_most: Option<bool> = .None
+    @std.Json(rename: "Percent")
+    percent: Option<i32> = .None
+    @std.Json(rename: "WorkingArea")
+    working_area: bool = false
+    @std.Json(rename: "Value")
+    value: Option<u32> = .None
+    @std.Json(rename: "Borderless")
+    borderless: bool = false
+}
+
+@derive(std.Json)
+priv struct JobErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct JobErrorReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = false
+    @std.Json(rename: "Error")
+    error: JobErrorBody
+}
+
+@derive(std.Json)
+priv struct ListedEntryJson {
+    @std.Json(rename: "Handle")
+    handle: str
+    @std.Json(rename: "Title")
+    title: str
+    @std.Json(rename: "ClassName")
+    class_name: str
+    @std.Json(rename: "ProcessName")
+    process_name: str
+    @std.Json(rename: "DisplayName")
+    display_name: str
+}
+
+@derive(std.Json)
+priv struct ListReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "List"
+    @std.Json(rename: "Windows")
+    windows: Vec<ListedEntryJson>
+}
+
+@derive(std.Json)
+priv struct PropJson {
+    @std.Json(rename: "Name")
+    name: str
+    @std.Json(rename: "Value")
+    value: str
+}
+
+@derive(std.Json)
+priv struct InspectReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Handle")
+    handle: str
+    @std.Json(rename: "Title")
+    title: str
+    @std.Json(rename: "TopMost")
+    top_most: bool
+    @std.Json(rename: "OpacityPercent")
+    opacity_percent: i32
+    @std.Json(rename: "Properties")
+    properties: Vec<PropJson>
+}
+
+@derive(std.Json)
+priv struct BoolActionReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Handle")
+    handle: str
+    @std.Json(rename: "Value")
+    value: bool
+}
+
+@derive(std.Json)
+priv struct OpacityReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "SetOpacity"
+    @std.Json(rename: "Handle")
+    handle: str
+    @std.Json(rename: "Percent")
+    percent: i32
+    @std.Json(rename: "Alpha")
+    alpha: u8
+}
+
+@derive(std.Json)
+priv struct StylesReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "FormatStyles"
+    @std.Json(rename: "Value")
+    value: u32
+    @std.Json(rename: "Formatted")
+    formatted: str
+}
+
+@derive(std.Json)
+priv struct OpenReply {
+    @std.Json(rename: "Contract")
+    contract: u32 = window_tools.CONTRACT
+    @std.Json(rename: "Ok")
+    ok: bool = true
+    @std.Json(rename: "Action")
+    action: str = "Open"
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let req = try { std.json.decode<JobRequest>(text)? } catch {
+        std.json.Bad { .. } => return .Err(("bad-request", "Invalid JSON job request"))
+    }
+    if req.contract != window_tools.CONTRACT {
+        return .Err(("unsupported-contract", "Unsupported contract version ${req.contract}; expected ${window_tools.CONTRACT}"))
+    }
+    match req.action {
+        "List" => .Ok(.List { job: true })
+        "Active" => .Ok(.Active { job: true })
+        "Inspect" => {
+            let .Some(t) = req.target else { return .Err(("bad-request", "Inspect requires Target")) }
+            .Ok(.Inspect { target: t, job: true })
+        }
+        "SetTopMost" => {
+            let .Some(t) = req.target else { return .Err(("bad-request", "SetTopMost requires Target")) }
+            let .Some(v) = req.top_most else { return .Err(("bad-request", "SetTopMost requires TopMost")) }
+            .Ok(.TopMost { target: t, mode: if v { .On } else { .Off }, job: true })
+        }
+        "SetOpacity" => {
+            let .Some(t) = req.target else { return .Err(("bad-request", "SetOpacity requires Target")) }
+            let .Some(p) = req.percent else { return .Err(("bad-request", "SetOpacity requires Percent")) }
+            if p < 10i32 || p > 100i32 { return .Err(("bad-request", "Percent must be between 10 and 100")) }
+            .Ok(.Opacity { target: t, percent: p, job: true })
+        }
+        "ToggleBorderless" => {
+            let .Some(t) = req.target else { return .Err(("bad-request", "ToggleBorderless requires Target")) }
+            .Ok(.Borderless { target: t, working_area: req.working_area, job: true })
+        }
+        "FormatStyles" => {
+            let .Some(v) = req.value else { return .Err(("bad-request", "FormatStyles requires Value")) }
+            .Ok(.Styles { value: v, job: true })
+        }
+        "Open" => .Ok(.Window { request: WindowRequest { borderless: req.borderless, job: true } })
+        _ => .Err(("bad-request", "Unknown action '${req.action}'"))
+    }
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "Could not read stdin: ${kind}") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST {
+            return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request exceeds 64 KiB limit") }
+        }
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "Job request is not valid UTF-8") }
+    }
+    match move parse_job_json(text) {
+        .Ok(next) => next
+        .Err((code, msg)) => .Exit { code: failed(true, EXIT_USAGE, code, msg) }
+    }
+}
+
+pub fn cmd_list(job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let items = window_tools.core.list_windows(0i64)
+    if job {
+        let out: Vec<ListedEntryJson> = Vec.with_capacity(items.len())
+        for w in items {
+            out.push(ListedEntryJson {
+                handle: window_tools.core.format_handle(w.handle)
+                title: w.title.clone()
+                class_name: w.class_name.clone()
+                process_name: w.process_name.clone()
+                display_name: window_tools.core.display_name(w.title, w.process_name)
+            })
+        }
+        return write_out("${std.json.encode<ListReply>(ListReply { windows: move out })}\n")
+    }
+    if items.is_empty() {
+        return write_out("No visible windows found.\n")
+    }
+    let lines: Vec<str> = Vec.with_capacity(items.len())
+    for w in items {
+        lines.push("${window_tools.core.format_handle(w.handle)}  ${window_tools.core.display_name(w.title, w.process_name)}")
+    }
+    write_out("${std.text.join(lines, "\n")}\n")
+}
+
+priv fn emit_details(action: str, d: window_tools.core.WindowDetails, job: bool) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let props = window_tools.core.properties_for(d, window_tools.core.desktop_kind())
+    if job {
+        let pj: Vec<PropJson> = Vec.with_capacity(props.len())
+        for p in props { pj.push(PropJson { name: p.name.clone(), value: p.value.clone() }) }
+        let reply = InspectReply {
+            action: action.clone()
+            handle: window_tools.core.format_handle(d.handle)
+            title: d.title.clone()
+            top_most: d.top_most
+            opacity_percent: window_tools.core.opacity_percent(d.opacity)
+            properties: move pj
+        }
+        return write_out("${std.json.encode<InspectReply>(reply)}\n")
+    }
+    write_out("${window_tools.core.clipboard_text(props.view_of())}\n")
+}
+
+pub fn cmd_active(job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    match move window_tools.core.active_window() {
+        .Ok(d) => emit_details("Active", d, job)
+        .Err(m) => failed(job, EXIT_FAILED, "not-found", m)
+    }
+}
+
+pub fn cmd_inspect(target: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    match move window_tools.core.find_window(target) {
+        .Ok(d) => emit_details("Inspect", d, job)
+        .Err(m) => failed(job, EXIT_FAILED, "not-found", m)
+    }
+}
+
+pub fn cmd_topmost(target: str, mode: TopMostMode, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let d = match move window_tools.core.find_window(target) {
+        .Ok(v) => move v
+        .Err(m) => return failed(job, EXIT_FAILED, "not-found", m)
+    }
+    let want = match mode {
+        .On => true
+        .Off => false
+        .Toggle => !d.top_most
+    }
+    match window_tools.core.set_top_most_hypr(d, want) {
+        .Ok(v) => {
+            let h = window_tools.core.format_handle(d.handle)
+            if job {
+                write_out("${std.json.encode<BoolActionReply>(BoolActionReply { action: "SetTopMost", handle: h, value: v })}\n")
+            } else {
+                write_out("${h} topmost=${if v { "on" } else { "off" }}\n")
+            }
+        }
+        .Err(m) => failed(job, EXIT_FAILED, "unsupported", m)
+    }
+}
+
+pub fn cmd_opacity(target: str, percent: i32, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let d = match move window_tools.core.find_window(target) {
+        .Ok(v) => move v
+        .Err(m) => return failed(job, EXIT_FAILED, "not-found", m)
+    }
+    match window_tools.core.set_opacity_hypr(d, percent) {
+        .Ok(alpha) => {
+            let h = window_tools.core.format_handle(d.handle)
+            if job {
+                write_out("${std.json.encode<OpacityReply>(OpacityReply { handle: h, percent, alpha })}\n")
+            } else {
+                write_out("${h} opacity=${percent}% (alpha ${alpha})\n")
+            }
+        }
+        .Err(m) => failed(job, EXIT_FAILED, "unsupported", m)
+    }
+}
+
+pub fn cmd_borderless(target: str, working_area: bool, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let _ = working_area
+    let d = match move window_tools.core.find_window(target) {
+        .Ok(v) => move v
+        .Err(m) => return failed(job, EXIT_FAILED, "not-found", m)
+    }
+    match window_tools.core.toggle_borderless_hypr(d) {
+        .Ok(v) => {
+            let h = window_tools.core.format_handle(d.handle)
+            if job {
+                write_out("${std.json.encode<BoolActionReply>(BoolActionReply { action: "ToggleBorderless", handle: h, value: v })}\n")
+            } else {
+                write_out("${h} borderless=${if v { "on" } else { "off" }}\n")
+            }
+        }
+        .Err(m) => failed(job, EXIT_FAILED, "unsupported", m)
+    }
+}
+
+pub fn cmd_styles(value: u32, job: bool) -> u8 needs { std.sys.Stdio } {
+    let fmt = window_tools.core.format_window_styles(value)
+    if job {
+        write_out("${std.json.encode<StylesReply>(StylesReply { value, formatted: fmt })}\n")
+    } else {
+        write_out("${fmt}\n")
+    }
+}
+
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenReply>(OpenReply {})}\n")
+}
+
+pub fn failed(job: bool, exit_code: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let reply = JobErrorReply { error: JobErrorBody { code: code.clone(), message: message.clone() } }
+        let _ = write_out("${std.json.encode<JobErrorReply>(reply)}\n")
+    } else {
+        std.sys.Stdio.eprintln("window-tools: $message")
+    }
+    exit_code
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("window-tools: $why")
+    EXIT_USAGE
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())) {
+        .Ok(_) => 0u8
+        .Err(_) => EXIT_FAILED
+    }
+}

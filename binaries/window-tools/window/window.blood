@@ -1,0 +1,297 @@
+/// Window runner for `window-tools`.
+namespace window_tools.window
+
+pub const TITLE: str = "ShareX - Window tools"
+priv const DEFAULT_W: f32 = 960.0
+priv const DEFAULT_H: f32 = 650.0
+priv const MIN_W: f32 = 740.0
+priv const MIN_H: f32 = 540.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Main
+}
+
+pub struct SavedOpacity {
+    pub handle: i64 = 0i64
+    pub pct: i32 = 100i32
+}
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub borderless_tab: bool = false
+    pub supported: bool = false
+    pub own_pid: i64 = 0i64
+    pub windows: Vec<window_tools.core.ListedWindow> = Vec.new()
+    pub target: Option<window_tools.core.WindowDetails> = .None
+    pub props: Vec<window_tools.core.Property> = Vec.new()
+    pub opacity_pct: i32 = 100i32
+    pub opacity_known: Vec<SavedOpacity> = Vec.new()
+    pub borderless: window_tools.core.BorderlessManager = window_tools.core.BorderlessManager {}
+    pub note: str = "Ready."
+    pub note_bad: bool = false
+    pub settings_file: str = ""
+    pub settings_broken: bool = false
+}
+
+@derive(Copy)
+pub enum Msg {
+    Theme { mode: blood_sheet.ThemeMode }
+    Tab { borderless: bool }
+    ReloadList
+    PickActive
+    SelectWindow { index: u64 }
+    RefreshTarget
+    CopyAll
+    ToggleTopMost
+    StepOpacity { delta: i32 }
+    ToggleBorderless
+}
+
+pub fn run_window(req: window_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    let s = State {
+        borderless_tab: req.borderless
+        supported: window_tools.core.can_list_windows()
+        own_pid: std.os.current_pid().to_i64()
+        settings_file: window_tools.core.settings_path()
+    }
+    match window_tools.core.load_settings(s.settings_file) {
+        .Ok(saved) => { s.theme = if saved.theme == "Light" { .Light } else { .Dark } }
+        .Err(m) => {
+            s.settings_broken = true
+            s.note = m
+            s.note_bad = true
+        }
+    }
+    reload_windows(mut s)
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                return window_tools.cli.failed(req.job, window_tools.cli.EXIT_FAILED, "open-failed", "Could not open Window tools window")
+            }
+            if req.job { window_tools.cli.opened() }
+            opened = true
+        }
+        r.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        persist(s)
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let handle = r.window_handle(.Main)
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, handle, move msg)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    persist(s)
+    0u8
+}
+
+priv fn persist(s: State) needs { std.sys.Fs } {
+    if s.settings_broken || s.settings_file == "" { return }
+    let _ = window_tools.core.save_settings(s.settings_file, window_tools.core.SavedSettings {
+        theme: if s.theme is .Light { "Light" } else { "Dark" }
+    })
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+            visible: true
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    })
+}
+
+priv fn reload_windows(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    s.windows = window_tools.core.list_windows(s.own_pid)
+    if !s.settings_broken {
+        s.note = if s.supported { "Loaded ${s.windows.len()} open windows." } else { "Window listing is unavailable on this compositor." }
+        s.note_bad = false
+    }
+}
+
+priv fn lookup_opacity(items: [SavedOpacity], handle: i64, fallback: i32) -> i32 {
+    for entry in items {
+        if entry.handle == handle { return entry.pct }
+    }
+    fallback
+}
+
+priv fn remember_opacity(mut items: Vec<SavedOpacity>, handle: i64, pct: i32) {
+    for i in 0..items.len() {
+        if items[i].handle == handle {
+            items[i].pct = pct
+            return
+        }
+    }
+    items.push(SavedOpacity { handle, pct })
+}
+
+priv fn set_target(mut s: State, move d: window_tools.core.WindowDetails) needs { std.sys.Env } {
+    let pct = lookup_opacity(s.opacity_known.view_of(), d.handle, window_tools.core.opacity_percent(d.opacity))
+    s.opacity_pct = pct
+    let copy_d = d
+    copy_d.opacity = window_tools.core.opacity_alpha(pct.to_f64())
+    s.props = window_tools.core.properties_for(copy_d, window_tools.core.desktop_kind())
+    s.note = "Inspecting ${window_tools.core.selected_title(copy_d)}"
+    s.note_bad = false
+    s.target = .Some(move copy_d)
+}
+
+priv fn handle_msg(mut s: State, handle: u64, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    match move msg {
+        .Theme { mode } => { s.theme = mode }
+        .Tab { borderless } => { s.borderless_tab = borderless }
+        .ReloadList => reload_windows(mut s)
+        .PickActive => match move window_tools.core.active_window() {
+            .Ok(d) => set_target(mut s, move d)
+            .Err(m) => {
+                s.note = m
+                s.note_bad = true
+            }
+        }
+        .SelectWindow { index } => {
+            if index < s.windows.len() {
+                let addr = s.windows[index].address.clone()
+                match move window_tools.core.find_window(addr) {
+                    .Ok(d) => set_target(mut s, move d)
+                    .Err(m) => {
+                        s.note = m
+                        s.note_bad = true
+                    }
+                }
+            }
+        }
+        .RefreshTarget => {
+            if s.target is .Some(t) {
+                let addr = t.address.clone()
+                match move window_tools.core.find_window(addr) {
+                    .Ok(d) => set_target(mut s, move d)
+                    .Err(m) => {
+                        s.note = m
+                        s.note_bad = true
+                    }
+                }
+            }
+        }
+        .CopyAll => {
+            if !s.props.is_empty() {
+                let body = window_tools.core.clipboard_text(s.props.view_of())
+                if handle != 0u64 && ui.engine.host_clipboard_write(handle, body) {
+                    s.note = "Copied all window properties to clipboard."
+                    s.note_bad = false
+                } else {
+                    s.note = "Could not write to clipboard."
+                    s.note_bad = true
+                }
+            }
+        }
+        .ToggleTopMost => {
+            if s.target is .Some(t) {
+                let want = !t.top_most
+                match window_tools.core.set_top_most_hypr(t, want) {
+                    .Ok(_) => {
+                        let addr = t.address.clone()
+                        if move window_tools.core.find_window(addr) is .Ok(updated) {
+                            set_target(mut s, move updated)
+                        }
+                        s.note = if want { "Window pinned always on top." } else { "Window unpinned." }
+                        s.note_bad = false
+                    }
+                    .Err(m) => {
+                        s.note = m
+                        s.note_bad = true
+                    }
+                }
+            }
+        }
+        .StepOpacity { delta } => {
+            if s.target is .Some(t) {
+                let next = s.opacity_pct + delta
+                let clamped = if next < 10i32 { 10i32 } else if next > 100i32 { 100i32 } else { next }
+                match window_tools.core.set_opacity_hypr(t, clamped) {
+                    .Ok(alpha) => {
+                        s.opacity_pct = clamped
+                        remember_opacity(mut s.opacity_known, t.handle, clamped)
+                        s.note = "Opacity set to ${clamped}% (alpha ${alpha})."
+                        s.note_bad = false
+                    }
+                    .Err(m) => {
+                        s.note = m
+                        s.note_bad = true
+                    }
+                }
+            }
+        }
+        .ToggleBorderless => {
+            if s.target is .Some(t) {
+                match window_tools.core.toggle_borderless_hypr(t) {
+                    .Ok(now_bd) => {
+                        let _ = s.borderless.toggle_pure(t.handle, t.style, t.ex_style, t.rectangle, t.rectangle)
+                        let tracked = s.borderless.is_borderless(t.handle)
+                        let addr = t.address.clone()
+                        if move window_tools.core.find_window(addr) is .Ok(updated) {
+                            set_target(mut s, move updated)
+                        }
+                        s.note = if now_bd || tracked { "Borderless fullscreen enabled." } else { "Window restored." }
+                        s.note_bad = false
+                    }
+                    .Err(m) => {
+                        s.note = m
+                        s.note_bad = true
+                    }
+                }
+            }
+        }
+    }
+}

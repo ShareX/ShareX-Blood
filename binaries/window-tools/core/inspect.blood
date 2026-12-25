@@ -1,0 +1,617 @@
+/// Core logic for `window-tools`: exact ShareX Canary parity for `inspect_window.rs`
+/// and `borderless_window.rs`, plus live Hyprland IPC inspection and control.
+namespace window_tools.core
+
+pub const REMOVED_STYLE: u32 = 0x00CD_0000u32
+pub const REMOVED_EX_STYLE: u32 = 0x0002_0201u32
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.x == 0i32 && r.y == 0i32 && r.w == 0i32 && r.h == 0i32 }
+
+@derive(Copy, Eq, Show)
+pub enum StyleRows {
+    Win32
+    X11
+    Hyprland
+    None
+}
+
+pub struct ListedWindow {
+    pub handle: i64 = 0i64
+    pub address: str = ""
+    pub title: str = ""
+    pub class_name: str = ""
+    pub process_name: str = ""
+}
+
+pub struct WindowDetails {
+    pub handle: i64 = 0i64
+    pub address: str = ""
+    pub title: str = ""
+    pub class_name: str = ""
+    pub instance_name: str = ""
+    pub process_name: str = ""
+    pub process_file_name: str = ""
+    pub process_id: Option<u32> = .None
+    pub rectangle: Rect = Rect {}
+    pub client_rectangle: Rect = Rect {}
+    pub style: u32 = 0u32
+    pub ex_style: u32 = 0u32
+    pub window_types: Vec<str> = Vec.new()
+    pub window_states: Vec<str> = Vec.new()
+    pub top_most: bool = false
+    pub floating: bool = false
+    pub fullscreen: bool = false
+    pub opacity: u8 = 255u8
+}
+
+pub struct Property {
+    pub name: str = ""
+    pub value: str = ""
+    pub multiline: bool = false
+}
+
+pub fn round_ties_even(v: f64) -> i32 {
+    let f = std.f64.floor(v)
+    let diff = v - f
+    let n = f.to_i32()
+    if diff < 0.5 { n } else if diff > 0.5 { n + 1i32 } else if (n % 2i32) == 0i32 { n } else { n + 1i32 }
+}
+
+/// Exact ShareX Canary `display_name`.
+pub fn display_name(title: str, process_name: str) -> str {
+    if process_name.trim().is_empty() { title.clone() } else { "${title}  \u{2014}  ${process_name}" }
+}
+
+/// Exact ShareX Canary `format_handle`: `"0x{:08X}"`.
+pub fn format_handle(handle: i64) -> str {
+    let v = handle.to_u64()
+    let digits: Vec<u8> = Vec.new()
+    let cur = v
+    loop {
+        let nib = (cur & 0xFu64).to_u8()
+        let ch = if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
+        digits.push(ch)
+        cur = cur >> 4u64
+        if cur == 0u64 && digits.len() >= 8u64 { break }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    out.to_str() ?? "0x00000000"
+}
+
+/// Parses a hex (`0x...`) or decimal handle.
+pub fn parse_handle(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.starts_with("0x") || t.starts_with("0X") {
+        if t.len() <= 2u64 { return .None }
+        let acc = 0u64
+        for i in 2u64..t.len() {
+            let b = t.byte(i)
+            let d = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u64()
+            } else {
+                return .None
+            }
+            if acc > (std.u64.MAX >> 4u64) { return .None }
+            acc = (acc << 4u64) | d
+        }
+        return .Some(acc.to_i64())
+    }
+    try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Exact ShareX Canary `format_rectangle`.
+pub fn format_rectangle(r: Rect) -> str {
+    if r.is_empty() { return "" }
+    "X: ${r.x}  Y: ${r.y}  |  Width: ${r.w}  Height: ${r.h}"
+}
+
+/// Exact ShareX Canary `opacity_percent`.
+pub fn opacity_percent(alpha: u8) -> i32 {
+    round_ties_even(alpha.to_f64() / 255.0 * 100.0)
+}
+
+/// Exact ShareX Canary `opacity_alpha` (clamped to 10..=100, round ties even).
+pub fn opacity_alpha(percent: f64) -> u8 {
+    let clamped = if percent < 10.0 { 10.0 } else if percent > 100.0 { 100.0 } else { percent }
+    round_ties_even(clamped / 100.0 * 255.0).to_u8()
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Exact ShareX Canary `covers_monitor`.
+pub fn covers_monitor(class_name: str, window: Rect, monitor: Rect) -> bool {
+    if ascii_eq_ignore_case(class_name, "Progman") || ascii_eq_ignore_case(class_name, "WorkerW") {
+        return false
+    }
+    window.x <= monitor.x
+        && monitor.x + monitor.w <= window.x + window.w
+        && window.y <= monitor.y
+        && monitor.y + monitor.h <= window.y + window.h
+}
+
+/// Exact ShareX Canary `.NET 11 WindowStyles` `[Flags]` table and decomposition.
+pub fn format_window_styles(value: u32) -> str {
+    let names: Vec<str> = [
+        "WS_OVERLAPPED",
+        "WS_EX_DLGMODALFRAME",
+        "WS_EX_NOPARENTNOTIFY",
+        "WS_EX_TOPMOST",
+        "WS_EX_ACCEPTFILES",
+        "WS_EX_TRANSPARENT",
+        "WS_EX_MDICHILD",
+        "WS_EX_TOOLWINDOW",
+        "WS_EX_WINDOWEDGE",
+        "WS_EX_PALETTEWINDOW",
+        "WS_EX_CLIENTEDGE",
+        "WS_EX_OVERLAPPEDWINDOW",
+        "WS_EX_CONTEXTHELP",
+        "WS_EX_RIGHT",
+        "WS_EX_RTLREADING",
+        "WS_EX_LEFTSCROLLBAR",
+        "WS_TABSTOP",
+        "WS_MINIMIZEBOX",
+        "WS_SIZEBOX",
+        "WS_EX_LAYERED",
+        "WS_HSCROLL",
+        "WS_VSCROLL",
+        "WS_EX_LAYOUTRTL",
+        "WS_BORDER",
+        "WS_CAPTION",
+        "WS_TILEDWINDOW",
+        "WS_MAXIMIZE",
+        "WS_EX_COMPOSITED",
+        "WS_CLIPSIBLINGS",
+        "WS_DISABLED",
+        "WS_VISIBLE",
+        "WS_MINIMIZE",
+        "WS_CHILDWINDOW",
+        "WS_POPUP",
+        "WS_POPUPWINDOW",
+    ]
+    let vals: Vec<u32> = [
+        0x0000_0000u32,
+        0x0000_0001u32,
+        0x0000_0004u32,
+        0x0000_0008u32,
+        0x0000_0010u32,
+        0x0000_0020u32,
+        0x0000_0040u32,
+        0x0000_0080u32,
+        0x0000_0100u32,
+        0x0000_0188u32,
+        0x0000_0200u32,
+        0x0000_0300u32,
+        0x0000_0400u32,
+        0x0000_1000u32,
+        0x0000_2000u32,
+        0x0000_4000u32,
+        0x0001_0000u32,
+        0x0002_0000u32,
+        0x0004_0000u32,
+        0x0008_0000u32,
+        0x0010_0000u32,
+        0x0020_0000u32,
+        0x0040_0000u32,
+        0x0080_0000u32,
+        0x00C0_0000u32,
+        0x00CF_0000u32,
+        0x0100_0000u32,
+        0x0200_0000u32,
+        0x0400_0000u32,
+        0x0800_0000u32,
+        0x1000_0000u32,
+        0x2000_0000u32,
+        0x4000_0000u32,
+        0x8000_0000u32,
+        0x8088_0000u32,
+    ]
+    for i in 0..vals.len() {
+        if vals[i] == value { return names[i].clone() }
+    }
+    let rest = value
+    let found: Vec<str> = Vec.new()
+    let idx = vals.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let v = vals[idx]
+        if v != 0u32 && (rest & v) == v {
+            rest = rest & (0xFFFF_FFFFu32 ^ v)
+            found.push(names[idx].clone())
+            if rest == 0u32 { break }
+        }
+    }
+    if rest != 0u32 { return "${value}" }
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    let j = found.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(found[j].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn selected_title(d: WindowDetails) -> str {
+    if d.title.trim().is_empty() { "Untitled window" } else { d.title.clone() }
+}
+
+pub fn selected_subtitle(d: WindowDetails) -> str {
+    let p_empty = d.process_name.trim().is_empty()
+    let c_empty = d.class_name.trim().is_empty()
+    if p_empty {
+        d.class_name.clone()
+    } else if c_empty {
+        d.process_name.clone()
+    } else {
+        "${d.process_name}  |  ${d.class_name}"
+    }
+}
+
+pub fn properties_for(d: WindowDetails, rows: StyleRows) -> Vec<Property> {
+    let list: Vec<Property> = Vec.new()
+    list.push(Property { name: "Window handle", value: format_handle(d.handle), multiline: false })
+    list.push(Property { name: "Window title", value: d.title.clone(), multiline: false })
+    list.push(Property { name: "Class name", value: d.class_name.clone(), multiline: false })
+    if rows is .X11 || rows is .Hyprland {
+        list.push(Property { name: if rows is .Hyprland { "Workspace" } else { "Instance name" }, value: d.instance_name.clone(), multiline: false })
+    }
+    list.push(Property { name: "Process name", value: d.process_name.clone(), multiline: false })
+    list.push(Property { name: "Process file name", value: d.process_file_name.clone(), multiline: false })
+    let pid_str = match d.process_id { .Some(p) => "${p}", .None => "" }
+    list.push(Property { name: "Process identifier", value: pid_str, multiline: false })
+    list.push(Property { name: "Window rectangle", value: format_rectangle(d.rectangle), multiline: false })
+    list.push(Property { name: "Client rectangle", value: format_rectangle(d.client_rectangle), multiline: false })
+    match rows {
+        .Win32 => {
+            list.push(Property { name: "Window styles", value: format_window_styles(d.style), multiline: true })
+            list.push(Property { name: "Extended window styles", value: format_window_styles(d.ex_style), multiline: true })
+        }
+        .X11 | .Hyprland => {
+            list.push(Property { name: "Window type", value: std.text.join(d.window_types, "\n"), multiline: true })
+            list.push(Property { name: "Window state", value: std.text.join(d.window_states, "\n"), multiline: true })
+        }
+        .None => {}
+    }
+    list
+}
+
+/// Exact ShareX Canary `clipboard_text`: name and value on two lines, blank line between properties.
+pub fn clipboard_text(props: [Property]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(props.len())
+    for p in props {
+        parts.push("${p.name}\n${p.value}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Pure Borderless Window state machine (`sharex-tools/src/borderless_window.rs`).
+@derive(Copy, Eq, Show)
+pub struct BorderlessSaved {
+    pub handle: i64 = 0i64
+    pub rect: Rect = Rect {}
+    pub style: u32 = 0u32
+    pub ex_style: u32 = 0u32
+}
+
+pub struct BorderlessManager {
+    pub saved: Vec<BorderlessSaved> = Vec.new()
+}
+
+pub fn BorderlessManager.is_borderless(m: BorderlessManager, handle: i64) -> bool {
+    for item in m.saved {
+        if item.handle == handle { return true }
+    }
+    false
+}
+
+/// Pure toggle transition: returns `(new_style, new_ex_style, new_rect, now_borderless)`.
+pub fn BorderlessManager.toggle_pure(
+    mut m: BorderlessManager,
+    handle: i64,
+    cur_style: u32,
+    cur_ex_style: u32,
+    cur_rect: Rect,
+    monitor_rect: Rect,
+) -> (u32, u32, Rect, bool) {
+    for i in 0..m.saved.len() {
+        if m.saved[i].handle == handle {
+            let prev = m.saved[i]
+            let _ = try m.saved.remove(i)
+            return (prev.style, prev.ex_style, prev.rect, false)
+        }
+    }
+    m.saved.push(BorderlessSaved { handle, rect: cur_rect, style: cur_style, ex_style: cur_ex_style })
+    let stripped_style = cur_style & (0xFFFF_FFFFu32 ^ REMOVED_STYLE)
+    let stripped_ex = cur_ex_style & (0xFFFF_FFFFu32 ^ REMOVED_EX_STYLE)
+    let target_rect = if monitor_rect.is_empty() { cur_rect } else { monitor_rect }
+    (stripped_style, stripped_ex, target_rect, true)
+}
+
+// --- Live Hyprland IPC backend ---
+
+@derive(std.Json)
+priv struct HyprSpace {
+    id: i64 = 0i64
+    name: str = ""
+}
+
+@derive(std.Json)
+priv struct HyprClient {
+    address: str = ""
+    mapped: bool = false
+    hidden: bool = false
+    at: Vec<f64> = Vec.new()
+    size: Vec<f64> = Vec.new()
+    workspace: HyprSpace = HyprSpace {}
+    floating: bool = false
+    pinned: bool = false
+    fullscreen: i64 = 0i64
+    pid: i64 = 0i64
+    class: str = ""
+    initialClass: str = ""
+    title: str = ""
+    xwayland: bool = false
+}
+
+priv fn hypr_socket_path() -> Option<str> needs { std.sys.Env } {
+    if !std.os.linux() { return .None }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if !dir.starts_with("/") || sig.is_empty() || sig == ".." || sig.contains("/") { return .None }
+    .Some("$dir/hypr/$sig/.socket.sock")
+}
+
+pub fn desktop_kind() -> StyleRows needs { std.sys.Env } {
+    if hypr_socket_path() is .Some(_) { return .Hyprland }
+    .None
+}
+
+pub fn can_list_windows() -> bool needs { std.sys.Env } {
+    hypr_socket_path() is .Some(_)
+}
+
+priv const ASK_NS: u64 = 150_000_000u64
+priv const REPLY_MAX: u64 = 8_388_608u64
+
+priv fn hypr_ask(path: str, question: str) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let until = std.sys.Clock.now() + ASK_NS
+    try { std.os.send_all(fd, std.bytes.of_str(question).view_of())? } catch { std.os.Errno { .. } => return .None }
+    let reply = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0u8; 4096]
+    loop {
+        match (try std.os.recv(fd, mut part)) {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                reply.push_bytes(part[0..n])
+                if reply.len() > REPLY_MAX { return .None }
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => {}
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => {
+                let now = std.sys.Clock.now()
+                if now >= until { return .None }
+                let left = ((until - now) / 1_000_000u64 + 1u64).to_i32()
+                let batch: std.os.PollBatch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+                let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), left)
+            }
+            .Err(_) => return .None
+        }
+    }
+    .Some(std.text.from_utf8_lossy(reply.view_of()))
+}
+
+priv fn proc_info(pid: i64) -> (str, str) needs { std.sys.Fs } {
+    if pid <= 0i64 { return ("", "") }
+    let comm = match (try std.sys.Fs.read("/proc/${pid}/comm")) {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of()).trim()
+        .Err(_) => ""
+    }
+    let exe = match (try std.sys.Fs.read_link("/proc/${pid}/exe")) {
+        .Ok(p) => p
+        .Err(_) => match (try std.sys.Fs.read("/proc/${pid}/cmdline")) {
+            .Ok(raw) => {
+                let end = 0u64
+                while end < raw.len() && raw[end] != 0u8 { end += 1u64 }
+                std.text.from_utf8_lossy(raw.view_of()[0..end])
+            }
+            .Err(_) => ""
+        }
+    }
+    (comm, exe)
+}
+
+priv fn details_from_hypr(c: HyprClient) -> WindowDetails needs { std.sys.Fs } {
+    let handle = parse_handle(c.address) ?? 0i64
+    let (pname, pfile) = proc_info(c.pid)
+    let r = if c.at.len() >= 2u64 && c.size.len() >= 2u64 {
+        Rect {
+            x: std.f64.round(c.at[0u64]).to_i32()
+            y: std.f64.round(c.at[1u64]).to_i32()
+            w: std.f64.round(c.size[0u64]).to_i32()
+            h: std.f64.round(c.size[1u64]).to_i32()
+        }
+    } else {
+        Rect {}
+    }
+    let types: Vec<str> = Vec.new()
+    types.push(if c.xwayland { "XWayland" } else { "Wayland" })
+    if c.floating { types.push("Floating") } else { types.push("Tiled") }
+    let states: Vec<str> = Vec.new()
+    if c.pinned { states.push("PINNED (Always on top)") }
+    if c.fullscreen != 0i64 { states.push("FULLSCREEN (${c.fullscreen})") }
+    if c.hidden { states.push("HIDDEN") }
+    if states.is_empty() { states.push("NORMAL") }
+    let ws = if !c.workspace.name.is_empty() { c.workspace.name.clone() } else { "${c.workspace.id}" }
+    let cls = if !c.class.is_empty() { c.class.clone() } else { c.initialClass.clone() }
+    let full = c.fullscreen != 0i64
+    WindowDetails {
+        handle
+        address: c.address.clone()
+        title: c.title.clone()
+        class_name: cls
+        instance_name: ws
+        process_name: pname
+        process_file_name: pfile
+        process_id: if c.pid > 0i64 { .Some(c.pid.to_u32()) } else { .None }
+        rectangle: r
+        client_rectangle: r
+        window_types: move types
+        window_states: move states
+        top_most: c.pinned
+        floating: c.floating
+        fullscreen: full
+        opacity: 255u8
+    }
+}
+
+pub fn list_windows(ignore_pid: i64) -> Vec<ListedWindow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let out: Vec<ListedWindow> = Vec.new()
+    let .Some(sock) = hypr_socket_path() else { return out }
+    let .Some(raw) = hypr_ask(sock, "j/clients") else { return out }
+    let clients = try { std.json.decode<Vec<HyprClient>>(raw)? } catch { std.json.Bad { .. } => return out }
+    for c in clients {
+        if !c.mapped || c.hidden || c.title.trim().is_empty() { continue }
+        if ignore_pid > 0i64 && c.pid == ignore_pid { continue }
+        let handle = parse_handle(c.address) ?? 0i64
+        let (pname, _) = proc_info(c.pid)
+        out.push(ListedWindow {
+            handle
+            address: c.address.clone()
+            title: c.title.clone()
+            class_name: c.class.clone()
+            process_name: pname
+        })
+    }
+    out.sort_by_key(|w| ascii_lower(w.title))
+    out
+}
+
+pub fn active_window() -> Result<WindowDetails, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(sock) = hypr_socket_path() else {
+        return .Err("This desktop does not expose window inspection (supported on Hyprland)")
+    }
+    let .Some(raw) = hypr_ask(sock, "j/activewindow") else {
+        return .Err("Could not query active window from Hyprland")
+    }
+    let c = try { std.json.decode<HyprClient>(raw)? } catch {
+        std.json.Bad { .. } => return .Err("No active window")
+    }
+    if c.address.is_empty() { return .Err("No active window") }
+    .Ok(details_from_hypr(c))
+}
+
+pub fn find_window(target: str) -> Result<WindowDetails, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if target.trim().is_empty() {
+        return .Err("Window target is empty")
+    }
+    let .Some(sock) = hypr_socket_path() else {
+        return .Err("This desktop does not expose window inspection (supported on Hyprland)")
+    }
+    let .Some(raw) = hypr_ask(sock, "j/clients") else {
+        return .Err("Could not query windows from Hyprland")
+    }
+    let clients = try { std.json.decode<Vec<HyprClient>>(raw)? } catch {
+        std.json.Bad { .. } => return .Err("Could not parse Hyprland clients")
+    }
+    let wanted_handle = parse_handle(target)
+    for c in clients {
+        if !c.mapped { continue }
+        if wanted_handle is .Some(h) && parse_handle(c.address) == .Some(h) {
+            return .Ok(details_from_hypr(c))
+        }
+        if c.title == target { return .Ok(details_from_hypr(c)) }
+    }
+    let needle = ascii_lower(target)
+    for c in clients {
+        if !c.mapped { continue }
+        if ascii_lower(c.title).contains(needle) || ascii_lower(c.class).contains(needle) {
+            return .Ok(details_from_hypr(c))
+        }
+    }
+    .Err("Window '${target}' not found")
+}
+
+priv fn hypr_is_hex_addr(addr: str) -> bool {
+    if !addr.starts_with("0x") || addr.len() <= 2u64 { return false }
+    for i in 2u64..addr.len() {
+        let b = addr.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn set_top_most_hypr(d: WindowDetails, want: bool) -> Result<bool, str> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(sock) = hypr_socket_path() else { return .Err("TopMost requires Hyprland on Wayland") }
+    if !hypr_is_hex_addr(d.address) { return .Err("Invalid window address") }
+    if d.top_most == want { return .Ok(want) }
+    if want && !d.floating {
+        let _ = hypr_ask(sock, "/dispatch setfloating address:${d.address}")
+    }
+    let reply = (hypr_ask(sock, "/dispatch pin address:${d.address}") ?? "").trim()
+    if reply != "ok" { return .Err("Hyprland refused pin: ${reply}") }
+    .Ok(want)
+}
+
+pub fn set_opacity_hypr(d: WindowDetails, percent: i32) -> Result<u8, str> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(sock) = hypr_socket_path() else { return .Err("Opacity requires Hyprland on Wayland") }
+    if !hypr_is_hex_addr(d.address) { return .Err("Invalid window address") }
+    let pct = if percent < 10i32 { 10i32 } else if percent > 100i32 { 100i32 } else { percent }
+    let alpha = opacity_alpha(pct.to_f64())
+    let tenths = pct / 10i32
+    let rem = pct % 10i32
+    let frac = if pct == 100i32 { "1.0" } else { "0.${tenths}${rem}" }
+    let reply = (hypr_ask(sock, "/dispatch setprop address:${d.address} alpha ${frac} lock") ?? "").trim()
+    if reply != "ok" { return .Err("Hyprland refused opacity: ${reply}") }
+    .Ok(alpha)
+}
+
+pub fn toggle_borderless_hypr(d: WindowDetails) -> Result<bool, str> needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(sock) = hypr_socket_path() else { return .Err("Borderless toggle requires Windows or Hyprland") }
+    if !hypr_is_hex_addr(d.address) { return .Err("Invalid window address") }
+    let focus_reply = (hypr_ask(sock, "/dispatch focuswindow address:${d.address}") ?? "").trim()
+    if focus_reply != "ok" { return .Err("Hyprland refused focuswindow: ${focus_reply}") }
+    let reply = (hypr_ask(sock, "/dispatch fullscreen 0") ?? "").trim()
+    if reply != "ok" { return .Err("Hyprland refused fullscreen toggle: ${reply}") }
+    .Ok(!d.fullscreen)
+}
