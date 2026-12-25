@@ -1,0 +1,1054 @@
+/// Amazon S3 (and S3-compatible) SigV4 signing, single & multipart upload, list, download, copy, delete.
+/// Matches ShareX Canary (`crates/sharex-uploaders/src/s3.rs`).
+namespace upload
+
+pub const DEFAULT_REGION: str = "us-east-1"
+pub const SIGNATURE_ALGORITHM: str = "AWS4-HMAC-SHA256"
+pub const UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+pub const DEFAULT_PART_SIZE: u64 = 104_857_600u64
+pub const MAXIMUM_PART_COUNT: u64 = 10_000u64
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct RequestData {
+    pub scheme: str
+    pub host: str
+    pub canonical_uri: str
+}
+
+@derive(Eq, Show)
+pub struct S3ObjectInfo {
+    pub key: str
+    pub is_folder: bool
+    pub size: Option<u64>
+    pub last_modified: str
+}
+
+@derive(Eq, Show)
+pub struct S3ListPage {
+    pub objects: Vec<S3ObjectInfo>
+    pub is_truncated: bool
+    pub next_continuation_token: str
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_lower(digest[0..32])
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(data)
+    m.finish()
+}
+
+pub fn unix_now_secs() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    t.ns / 1_000_000_000i64
+}
+
+pub fn resolve_region(settings: AmazonS3Settings) -> str {
+    let explicit = settings.aws_region.trim()
+    if !explicit.is_empty() { return explicit }
+    let (_, without_scheme) = endpoint_scheme_and_host(settings.endpoint)
+    let aws_idx = without_scheme.find(".amazonaws.com") catch { std.NotFound {} => return DEFAULT_REGION }
+    let prefix_v: view str = without_scheme[0u64..aws_idx]
+    let sr = "$prefix_v"
+    if sr.starts_with("s3-") {
+        let rest_v: view str = sr[3u64..]
+        sr = "s3.$rest_v"
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0u64..sr.len() {
+        if sr.byte(i) == 46u8 { last_dot = .Some(i) }
+    }
+    match last_dot {
+        .Some(sep) => {
+            let r: view str = sr[(sep + 1u64)..]
+            "$r"
+        }
+        .None => DEFAULT_REGION
+    }
+}
+
+pub fn create_request_data(settings: AmazonS3Settings, upload_path: str) -> RequestData {
+    let bucket = settings.bucket.clone()
+    let is_path_style = settings.use_path_style || bucket.contains(".")
+    let (scheme, typed) = endpoint_scheme_and_host(settings.endpoint)
+    let endpoint = strip_default_port(scheme, typed)
+    let host = if is_path_style { endpoint } else { "$bucket.$endpoint" }
+    let path = if is_path_style { combine(bucket, upload_path) } else { upload_path.clone() }
+    let path_with_slash = if path.starts_with("/") { path } else { "/$path" }
+    let canonical_uri = url_encode(path_with_slash, true)
+    RequestData { scheme, host, canonical_uri }
+}
+
+pub fn request_url(data: RequestData, canonical_query: str) -> str {
+    let base = fix_prefix(combine("${data.scheme}${data.host}", data.canonical_uri))
+    if canonical_query.is_empty() { base } else { "$base?$canonical_query" }
+}
+
+/// Expands ShareX date placeholders (`%y`, `%yy`, `%mo`, `%d`, `%h`, `%mi`, `%s`, `%unix`) in `object_prefix`.
+pub fn expand_prefix(prefix: str, utc_secs: i64) -> str {
+    if !prefix.contains("%") { return prefix.clone() }
+    let p = utc_parts(utc_secs)
+    let y4 = pad4(p.year)
+    let y2 = pad2((if p.year >= 0i64 { p.year % 100i64 } else { 0i64 }).to_u64())
+    let mo = pad2(p.month.to_u64())
+    let d = pad2(p.day.to_u64())
+    let h = pad2(p.hour.to_u64())
+    let mi = pad2(p.minute.to_u64())
+    let s = pad2(p.second.to_u64())
+    let out = prefix.replace("%unix", "$utc_secs")
+    out = out.replace("%yy", y2)
+    out = out.replace("%y", y4)
+    out = out.replace("%mo", mo)
+    out = out.replace("%d", d)
+    out = out.replace("%h", h)
+    out = out.replace("%mi", mi)
+    out = out.replace("%s", s)
+    out
+}
+
+pub fn get_upload_path_at(settings: AmazonS3Settings, file_name: str, utc_secs: i64) -> str {
+    let raw_prefix = trim_slashes(settings.object_prefix)
+    let parsed_prefix = expand_prefix(raw_prefix, utc_secs)
+    let strip_ext = (settings.remove_extension_image && is_image_ext(file_name))
+        || (settings.remove_extension_text && is_text_ext(file_name))
+        || (settings.remove_extension_video && is_video_ext(file_name))
+    let final_name = if strip_ext {
+        let st = file_stem(file_name)
+        if st.is_empty() { file_name.clone() } else { st }
+    } else {
+        file_name.clone()
+    }
+    combine(parsed_prefix, final_name)
+}
+
+pub fn get_upload_path(settings: AmazonS3Settings, file_name: str) -> str needs { std.sys.Clock } {
+    get_upload_path_at(settings, file_name, unix_now_secs())
+}
+
+pub fn generate_url(settings: AmazonS3Settings, upload_path: str) -> str {
+    if settings.endpoint.is_empty() || settings.bucket.is_empty() { return "" }
+    let encoded_path = url_encode(upload_path, true)
+    let base = if settings.use_custom_cname && !settings.custom_domain.is_empty() {
+        fix_prefix(settings.custom_domain)
+    } else {
+        fix_prefix(combine(settings.endpoint, settings.bucket))
+    }
+    combine(base, encoded_path)
+}
+
+pub fn preview_url_at(settings: AmazonS3Settings, utc_secs: i64) -> str {
+    let path = get_upload_path_at(settings, "example.png", utc_secs)
+    generate_url(settings, path)
+}
+
+pub fn preview_url(settings: AmazonS3Settings) -> str needs { std.sys.Clock } {
+    preview_url_at(settings, unix_now_secs())
+}
+
+priv fn object_base_url(settings: AmazonS3Settings) -> str {
+    let raw = if settings.use_custom_cname && !settings.custom_domain.is_empty() {
+        settings.custom_domain.clone()
+    } else {
+        combine(settings.endpoint, settings.bucket)
+    }
+    fix_prefix(raw)
+}
+
+priv struct UrlParts {
+    priv scheme: str
+    priv host: str
+    priv port: u16
+    priv path: str
+}
+
+priv fn split_url_parts(url: str) -> Option<UrlParts> {
+    let trimmed = url.trim()
+    let idx = trimmed.find("://") catch { std.NotFound {} => return .None }
+    if idx == 0u64 { return .None }
+    let scheme_v: view str = trimmed[0u64..idx]
+    let scheme = ascii_lower("$scheme_v")
+    let rest_v: view str = trimmed[(idx + 3u64)..]
+    let rest = "$rest_v"
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { end = i; break }
+    }
+    let auth_v: view str = rest[0u64..end]
+    let auth = "$auth_v"
+    let at_pos: Option<u64> = .None
+    for i in 0u64..auth.len() {
+        if auth.byte(i) == 64u8 { at_pos = .Some(i) }
+    }
+    let host_port = match at_pos {
+        .Some(at) => {
+            let hp: view str = auth[(at + 1u64)..]
+            "$hp"
+        }
+        .None => auth
+    }
+    let host: str = ""
+    let port_str: str = ""
+    if host_port.starts_with("[") {
+        let close = host_port.find("]") catch { std.NotFound {} => return .None }
+        let hv: view str = host_port[1u64..close]
+        host = "$hv"
+        if close + 1u64 < host_port.len() && host_port.byte(close + 1u64) == 58u8 {
+            let pv: view str = host_port[(close + 2u64)..]
+            port_str = "$pv"
+        }
+    } else {
+        let last_colon: Option<u64> = .None
+        for i in 0u64..host_port.len() {
+            if host_port.byte(i) == 58u8 { last_colon = .Some(i) }
+        }
+        match last_colon {
+            .Some(c) => {
+                let hv: view str = host_port[0u64..c]
+                host = "$hv"
+                let pv: view str = host_port[(c + 1u64)..]
+                port_str = "$pv"
+            }
+            .None => host = host_port
+        }
+    }
+    if host.is_empty() { return .None }
+    let port: u16 = if !port_str.is_empty() {
+        let p = std.num.parse_u64(port_str) catch { _ => return .None }
+        if p > 65535u64 { return .None }
+        p.to_u16()
+    } else if scheme == "http" {
+        80u16
+    } else if scheme == "https" {
+        443u16
+    } else {
+        0u16
+    }
+    let after_v: view str = rest[end..]
+    let after = "$after_v"
+    let path_end = after.len()
+    for i in 0u64..after.len() {
+        let b = after.byte(i)
+        if b == 63u8 || b == 35u8 { path_end = i; break }
+    }
+    let path_v: view str = after[0u64..path_end]
+    let path = if path_v.is_empty() { "/" } else { "$path_v" }
+    .Some(UrlParts { scheme, host: ascii_lower(host), port, path })
+}
+
+pub fn try_get_object_key(settings: AmazonS3Settings, url: str) -> Option<str> {
+    let .Some(obj) = split_url_parts(url) else { return .None }
+    let .Some(base) = split_url_parts(object_base_url(settings)) else { return .None }
+    if obj.scheme != base.scheme || obj.host != base.host || obj.port != base.port { return .None }
+    let bp = trim_slashes_end(base.path)
+    if !obj.path.starts_with(bp) { return .None }
+    let after_bp_v: view str = obj.path[bp.len()..]
+    let after_bp = "$after_bp_v"
+    if !after_bp.starts_with("/") { return .None }
+    let escaped_v: view str = after_bp[1u64..]
+    let key = unescape_data_string("$escaped_v")
+    if key.is_empty() { .None } else { .Some(key) }
+}
+
+/// The most `s3_download_object` accepts; the object is held in memory while it is saved.
+pub const S3_MAX_DOWNLOAD_BYTES: u64 = 536870912u64
+/// Bounds for one listing, so a faulty server cannot keep it going forever.
+pub const S3_MAX_LIST_PAGES: u64 = 1000u64
+pub const S3_MAX_LIST_OBJECTS: u64 = 100000u64
+
+priv fn is_host_text(text: str, more: str) -> bool {
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8
+        let extra = false
+        for j in 0u64..more.len() { if more.byte(j) == b { extra = true } }
+        if !plain && !extra { return false }
+    }
+    !text.is_empty()
+}
+
+/// Drops the port that a scheme already implies: HTTP clients leave it out of `Host`, which is signed.
+priv fn strip_default_port(scheme: str, host: str) -> str {
+    let port = if scheme == "http://" { ":80" } else { ":443" }
+    if !host.ends_with(port) { return host.clone() }
+    let head: view str = host[0u64..(host.len() - port.len())]
+    "$head"
+}
+
+/// All four values are present, and the bucket and endpoint can only name a host, never a path or query.
+pub fn is_valid_s3_config(settings: AmazonS3Settings) -> bool {
+    let (_, host) = endpoint_scheme_and_host(settings.endpoint)
+    if !is_host_text(settings.bucket, "") || !is_host_text(host, ":[]") || host.starts_with(":") || host.ends_with(":") { return false }
+    !settings.access_key_id.is_empty()
+        && !settings.secret_access_key.is_empty()
+}
+
+pub fn normalize_object_key(key: str) -> str {
+    trim_slashes_start(key.replace("\\", "/"))
+}
+
+priv fn compare_header_names(a: Header, b: Header) -> std.Ordering {
+    let min_len = if a.name.len() < b.name.len() { a.name.len() } else { b.name.len() }
+    for i in 0u64..min_len {
+        let ca = a.name.byte(i)
+        let cb = b.name.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.name.len() < b.name.len() { .Less } else if a.name.len() > b.name.len() { .Greater } else { .Equal }
+}
+
+priv fn header_upsert(mut list: Vec<Header>, name: str, value: str) {
+    let low = ascii_lower(name)
+    let trimmed = value.trim()
+    for i in 0u64..list.len() {
+        if list[i].name == low {
+            list[i].value = trimmed
+            return
+        }
+    }
+    list.push(Header { name: low, value: trimmed })
+}
+
+/// Computes AWS Signature Version 4 headers (`AmazonS3.CreateSignedRequestHeaders`).
+pub fn create_signed_headers(
+    method: http.Method,
+    data: RequestData,
+    canonical_query: str,
+    hashed_payload: str,
+    content_type: str,
+    extra_headers: [Header],
+    access_key: str,
+    secret_key: str,
+    aws_region: str,
+    utc_secs: i64,
+) -> Vec<Header> {
+    let p = utc_parts(utc_secs)
+    let cred_date = "${pad4(p.year)}${pad2(p.month.to_u64())}${pad2(p.day.to_u64())}"
+    let timestamp = "${cred_date}T${pad2(p.hour.to_u64())}${pad2(p.minute.to_u64())}${pad2(p.second.to_u64())}Z"
+    let scope = "$cred_date/$aws_region/s3/aws4_request"
+    let credential = "$access_key/$scope"
+
+    let headers: Vec<Header> = []
+    for i in 0u64..extra_headers.len {
+        header_upsert(mut headers, extra_headers[i].name, extra_headers[i].value)
+    }
+    header_upsert(mut headers, "host", data.host)
+    if !content_type.is_empty() {
+        header_upsert(mut headers, "content-type", content_type)
+    }
+    header_upsert(mut headers, "x-amz-date", timestamp)
+    header_upsert(mut headers, "x-amz-content-sha256", hashed_payload)
+    headers.sort_by({ a, b => compare_header_names(a, b) })
+
+    let canon_h = std.bytes.Bytes.new()
+    let signed_h = std.bytes.Bytes.new()
+    for i in 0u64..headers.len() {
+        canon_h.push_str(headers[i].name)
+        canon_h.push_byte(58u8)
+        canon_h.push_str(headers[i].value)
+        canon_h.push_byte(10u8)
+        if i > 0u64 { signed_h.push_byte(59u8) }
+        signed_h.push_str(headers[i].name)
+    }
+    let canon_h_str = canon_h.to_str() ?? ""
+    let signed_h_str = signed_h.to_str() ?? ""
+
+    let method_str = http.method_name(method)
+    let canon_req = "$method_str\n${data.canonical_uri}\n$canonical_query\n$canon_h_str\n$signed_h_str\n$hashed_payload"
+    let canon_req_bytes = std.bytes.of_str(canon_req)
+    let canon_hash = sha256_hex(canon_req_bytes.view_of())
+    let string_to_sign = "$SIGNATURE_ALGORITHM\n$timestamp\n$scope\n$canon_hash"
+
+    let k_secret = std.bytes.of_str("AWS4$secret_key")
+    let k_date_in = std.bytes.of_str(cred_date)
+    let k_date = hmac_sha256(k_secret.view_of(), k_date_in.view_of())
+    let k_region_in = std.bytes.of_str(aws_region)
+    let k_region = hmac_sha256(k_date[0..32], k_region_in.view_of())
+    let k_service_in = std.bytes.of_str("s3")
+    let k_service = hmac_sha256(k_region[0..32], k_service_in.view_of())
+    let k_req_in = std.bytes.of_str("aws4_request")
+    let signing_key = hmac_sha256(k_service[0..32], k_req_in.view_of())
+    let sts_bytes = std.bytes.of_str(string_to_sign)
+    let sig_raw = hmac_sha256(signing_key[0..32], sts_bytes.view_of())
+    let signature = hex_lower(sig_raw[0..32])
+
+    let auth = "$SIGNATURE_ALGORITHM Credential=$credential,SignedHeaders=$signed_h_str,Signature=$signature"
+    let out: Vec<Header> = []
+    for h in headers {
+        if h.name != "host" && h.name != "content-type" {
+            out.push(h.clone())
+        }
+    }
+    out.push(Header { name: "Authorization", value: auth })
+    out
+}
+
+priv fn object_headers(settings: AmazonS3Settings) -> Vec<Header> {
+    let hs: Vec<Header> = [Header { name: "x-amz-storage-class", value: settings.storage_class.name() }]
+    if settings.set_public_acl {
+        hs.push(Header { name: "x-amz-acl", value: "public-read" })
+    }
+    hs
+}
+
+priv fn payload_hash(settings: AmazonS3Settings, data: [u8]) -> str {
+    if settings.signed_payload { sha256_hex(data) } else { UNSIGNED_PAYLOAD }
+}
+
+priv fn scrub_s3_error(msg: str, settings: AmazonS3Settings) -> str {
+    let s = redact_urls(msg)
+    s = scrub_secret(s, settings.secret_access_key)
+    scrub_secret(s, settings.access_key_id)
+}
+
+/// Finds the first element with local name `local_name` in `xml_text` and returns its decoded text.
+pub fn xml_element_text(xml_text: str, local_name: str) -> Option<str> {
+    let sc = xml.Scanner.new()
+    let raw = std.bytes.of_str(xml_text)
+    sc.push(raw.view_of())
+    sc.finish()
+    let inside = false
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let step = sc.next() catch { _ => return .None }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let sbuf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(sbuf, local_name) {
+                            inside = true
+                            buf.clear()
+                        }
+                    }
+                    .EndTag => {
+                        if inside && token.named(sbuf, local_name) {
+                            let text = buf.to_str() ?? ""
+                            return .Some(text.trim())
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if inside {
+                            xml.decode_into(token.content(sbuf), mut buf)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_s3_error_xml(xml_text: str) -> bool {
+    if xml_text.trim().is_empty() { return false }
+    let sc = xml.Scanner.new()
+    let raw = std.bytes.of_str(xml_text)
+    sc.push(raw.view_of())
+    sc.finish()
+    loop {
+        let step = sc.next() catch { _ => return true }
+        match step {
+            .Eof | .NeedMore => return false
+            .Token { token } => {
+                if (token.kind == .StartTag || token.kind == .EmptyTag) && token.named(sc.buffer(), "Error") {
+                    return true
+                }
+            }
+        }
+    }
+}
+
+/// Parses an S3 `ListObjectsV2` `ListBucketResult` XML document, prefixes first then objects.
+pub fn parse_list_objects_response(xml_text: str) -> Option<S3ListPage> {
+    let sc = xml.Scanner.new()
+    let raw = std.bytes.of_str(xml_text)
+    sc.push(raw.view_of())
+    sc.finish()
+
+    let saw_root = false
+    let depth: u64 = 0u64
+    let in_common_prefixes = false
+    let in_contents = false
+    let cur_field: str = ""
+    let field_buf = std.bytes.Bytes.new()
+
+    let is_truncated = false
+    let next_token: str = ""
+    let folders: Vec<S3ObjectInfo> = []
+    let files: Vec<S3ObjectInfo> = []
+
+    let c_key: str = ""
+    let c_size: Option<u64> = .None
+    let c_mod: str = ""
+    let p_prefix: str = ""
+
+    loop {
+        let step = sc.next() catch { _ => return .None }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let sbuf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = std.text.from_utf8_slice(token.local(sbuf)) catch { _ => "" }
+                        if !saw_root {
+                            if name != "ListBucketResult" { return .None }
+                            saw_root = true
+                            depth = 1u64
+                            continue
+                        }
+                        depth += 1u64
+                        if depth == 2u64 {
+                            if name == "CommonPrefixes" {
+                                in_common_prefixes = true
+                                p_prefix = ""
+                            } else if name == "Contents" {
+                                in_contents = true
+                                c_key = ""
+                                c_size = .None
+                                c_mod = ""
+                            } else if name == "IsTruncated" || name == "NextContinuationToken" {
+                                cur_field = name
+                                field_buf.clear()
+                            }
+                        } else if depth == 3u64 && (in_common_prefixes || in_contents) {
+                            cur_field = name
+                            field_buf.clear()
+                        }
+                    }
+                    .EmptyTag => {
+                        if !saw_root {
+                            if !token.named(sbuf, "ListBucketResult") { return .None }
+                            return .Some(S3ListPage { objects: [], is_truncated: false, next_continuation_token: "" })
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if !cur_field.is_empty() {
+                            xml.decode_into(token.content(sbuf), mut field_buf)
+                        }
+                    }
+                    .EndTag => {
+                        let text = field_buf.to_str() ?? ""
+                        if depth == 3u64 && in_common_prefixes && cur_field == "Prefix" {
+                            p_prefix = url_decode(text)
+                        } else if depth == 3u64 && in_contents {
+                            if cur_field == "Key" { c_key = url_decode(text) }
+                            else if cur_field == "Size" {
+                                let parsed = std.num.parse_u64(text.trim()) catch { _ => 0u64 }
+                                if !text.trim().is_empty() { c_size = .Some(parsed) }
+                            } else if cur_field == "LastModified" {
+                                c_mod = text.clone()
+                            }
+                        } else if depth == 2u64 {
+                            if cur_field == "IsTruncated" {
+                                is_truncated = ascii_eq_ignore_case(text.trim(), "true")
+                            } else if cur_field == "NextContinuationToken" {
+                                next_token = text.clone()
+                            } else if in_common_prefixes {
+                                if !p_prefix.is_empty() {
+                                    folders.push(S3ObjectInfo { key: p_prefix.clone(), is_folder: true, size: .None, last_modified: "" })
+                                }
+                                in_common_prefixes = false
+                            } else if in_contents {
+                                if !c_key.is_empty() {
+                                    files.push(S3ObjectInfo { key: c_key.clone(), is_folder: false, size: c_size, last_modified: c_mod.clone() })
+                                }
+                                in_contents = false
+                            }
+                        }
+                        cur_field = ""
+                        field_buf.clear()
+                        if depth > 0u64 { depth -= 1u64 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !saw_root { return .None }
+    let objects: Vec<S3ObjectInfo> = []
+    for f in folders { objects.push(f.clone()) }
+    for f in files { objects.push(f.clone()) }
+    .Some(S3ListPage { objects, is_truncated, next_continuation_token: next_token })
+}
+
+priv fn build_s3_request(
+    method: http.Method,
+    url: str,
+    headers: [Header],
+    content_type: str,
+    move body_bytes: Vec<u8>,
+) -> Result<http.ClientRequest, str> {
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.new(method, url)
+        if !content_type.is_empty() {
+            r = r.with_header("Content-Type", content_type)?
+        }
+        for i in 0u64..headers.len {
+            r = r.with_header(headers[i].name, headers[i].value)?
+        }
+        if !body_bytes.is_empty() {
+            r = r.with_bytes_body(move body_bytes)
+        }
+        r
+    }
+    match move req_res {
+        .Ok(r) => .Ok(r)
+        .Err(_) => .Err("Invalid HTTP header for S3 request.")
+    }
+}
+
+priv fn s3_upload_single(
+    settings: AmazonS3Settings,
+    req_data: RequestData,
+    aws_region: str,
+    content_type: str,
+    data: [u8],
+    mut result: UploadResult,
+) -> bool needs { http.Client, std.sys.Clock } {
+    let hashed = payload_hash(settings, data)
+    let extra = object_headers(settings)
+    let headers = create_signed_headers(
+        .Put,
+        req_data,
+        "",
+        hashed,
+        content_type,
+        extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let url = request_url(req_data, "")
+    let body_vec: Vec<u8> = []
+    body_vec.push_bytes(data)
+    let req = match build_s3_request(.Put, url, headers.view_of(), content_type, move body_vec) {
+        .Ok(r) => r
+        .Err(e) => { result.errors.push(e); return false }
+    }
+    let resp = http.Client.execute(req) catch {
+        err => {
+            result.errors.push(scrub_s3_error(err.describe(), settings))
+            return false
+        }
+    }
+    result.status = resp.status
+    result.response = resp.text() catch { _ => "" }
+    if resp.is_ok() {
+        true
+    } else {
+        result.errors.push("Amazon S3 returned HTTP ${resp.status}")
+        false
+    }
+}
+
+priv fn s3_upload_multipart(
+    settings: AmazonS3Settings,
+    req_data: RequestData,
+    aws_region: str,
+    content_type: str,
+    data: [u8],
+    default_part_size: u64,
+    mut result: UploadResult,
+) -> bool needs { http.Client, std.sys.Clock } {
+    let min_for_count = (data.len + MAXIMUM_PART_COUNT - 1u64) / MAXIMUM_PART_COUNT
+    let part_size = if default_part_size > min_for_count { default_part_size } else { min_for_count }
+    if part_size == 0u64 { part_size = 1u64 }
+
+    let empty_slice: Vec<u8> = []
+    let empty_hash = payload_hash(settings, empty_slice.view_of())
+    let extra = object_headers(settings)
+    let init_headers = create_signed_headers(
+        .Post,
+        req_data,
+        "uploads=",
+        empty_hash,
+        content_type,
+        extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let init_url = request_url(req_data, "uploads=")
+    let init_req = match build_s3_request(.Post, init_url, init_headers.view_of(), content_type, []) {
+        .Ok(r) => r
+        .Err(e) => { result.errors.push(e); return false }
+    }
+    let init_resp = http.Client.execute(init_req) catch {
+        err => { result.errors.push(scrub_s3_error(err.describe(), settings)); return false }
+    }
+    if !init_resp.is_ok() {
+        result.status = init_resp.status
+        result.errors.push("Amazon S3 multipart initiate failed with HTTP ${init_resp.status}")
+        return false
+    }
+    let init_text = init_resp.text() catch { _ => "" }
+    let .Some(upload_id) = xml_element_text(init_text, "UploadId") else {
+        result.errors.push("Amazon S3 multipart initiate response had no UploadId.")
+        return false
+    }
+    if upload_id.is_empty() {
+        result.errors.push("Amazon S3 multipart initiate response had empty UploadId.")
+        return false
+    }
+
+    let part_nums: Vec<u64> = []
+    let part_etags: Vec<str> = []
+    let failed = false
+    let offset: u64 = 0u64
+    let part_num: u64 = 1u64
+    let no_extra: Vec<Header> = []
+
+    while offset < data.len {
+        let end = if offset + part_size < data.len { offset + part_size } else { data.len }
+        let chunk = data[offset..end]
+        let query = "partNumber=$part_num&uploadId=${url_encode(upload_id, false)}"
+        let part_hash = payload_hash(settings, chunk)
+        let part_headers = create_signed_headers(
+            .Put,
+            req_data,
+            query,
+            part_hash,
+            content_type,
+            no_extra.view_of(),
+            settings.access_key_id,
+            settings.secret_access_key,
+            aws_region,
+            unix_now_secs(),
+        )
+        let part_url = request_url(req_data, query)
+        let chunk_vec: Vec<u8> = []
+        chunk_vec.push_bytes(chunk)
+        let part_req = match build_s3_request(.Put, part_url, part_headers.view_of(), content_type, move chunk_vec) {
+            .Ok(r) => r
+            .Err(e) => { result.errors.push(e); failed = true; break }
+        }
+        let part_resp = http.Client.execute(part_req) catch {
+            err => { result.errors.push(scrub_s3_error(err.describe(), settings)); failed = true; break }
+        }
+        if !part_resp.is_ok() {
+            result.status = part_resp.status
+            result.errors.push("Amazon S3 part $part_num failed with HTTP ${part_resp.status}")
+            failed = true
+            break
+        }
+        let etag = (part_resp.header("ETag") ?? "").trim()
+        if etag.is_empty() {
+            result.errors.push("Amazon S3 part $part_num returned no ETag.")
+            failed = true
+            break
+        }
+        part_nums.push(part_num)
+        part_etags.push(etag)
+        offset = end
+        part_num += 1u64
+    }
+
+    if !failed {
+        let xml_b = std.bytes.Bytes.new()
+        xml_b.push_str("<CompleteMultipartUpload>")
+        for i in 0u64..part_nums.len() {
+            xml_b.push_str("<Part><PartNumber>")
+            xml_b.push_u64(part_nums[i])
+            xml_b.push_str("</PartNumber><ETag>")
+            xml_b.push_str(xml_encode(part_etags[i]))
+            xml_b.push_str("</ETag></Part>")
+        }
+        xml_b.push_str("</CompleteMultipartUpload>")
+        let complete_vec = std.bytes.Bytes.into_vec(move xml_b)
+        let complete_hash = payload_hash(settings, complete_vec.view_of())
+        let query = "uploadId=${url_encode(upload_id, false)}"
+        let complete_headers = create_signed_headers(
+            .Post,
+            req_data,
+            query,
+            complete_hash,
+            "application/xml",
+            no_extra.view_of(),
+            settings.access_key_id,
+            settings.secret_access_key,
+            aws_region,
+            unix_now_secs(),
+        )
+        let complete_url = request_url(req_data, query)
+        if build_s3_request(.Post, complete_url, complete_headers.view_of(), "application/xml", move complete_vec) is .Ok(creq) {
+            match (try http.Client.execute(creq)) {
+                .Ok(cresp) => {
+                    result.status = cresp.status
+                    let ctext = cresp.text() catch { _ => "" }
+                    result.response = ctext.clone()
+                    if cresp.is_ok() && !is_s3_error_xml(ctext) {
+                        return true
+                    }
+                    let code = scrub_s3_error(xml_element_text(ctext, "Code") ?? "", settings)
+                    let why = if code.is_empty() { "" } else { " ($code)" }
+                    result.errors.push("Amazon S3 multipart complete failed with HTTP ${cresp.status}$why")
+                }
+                .Err(err) => result.errors.push(scrub_s3_error(err.describe(), settings))
+            }
+        }
+    }
+
+    // Abort incomplete multipart upload so parts are not billed.
+    let abort_query = "uploadId=${url_encode(upload_id, false)}"
+    let abort_headers = create_signed_headers(
+        .Delete,
+        req_data,
+        abort_query,
+        empty_hash,
+        "",
+        no_extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let abort_url = request_url(req_data, abort_query)
+    if build_s3_request(.Delete, abort_url, abort_headers.view_of(), "", []) is .Ok(areq) {
+        let _ = try http.Client.execute(areq)
+    }
+    false
+}
+
+pub fn s3_upload(
+    settings: AmazonS3Settings,
+    data: [u8],
+    file_name: str,
+    part_size: u64 = DEFAULT_PART_SIZE,
+) -> UploadResult needs { http.Client, std.sys.Clock } {
+    let result = UploadResult {}
+    if !is_valid_s3_config(settings) {
+        result.errors.push("Invalid configuration for Amazon S3: AccessKeyID, SecretAccessKey, Endpoint, and Bucket are required.")
+        return result
+    }
+    let ct = mime_type(file_name)
+    let upload_path = get_upload_path(settings, file_name)
+    let result_url = generate_url(settings, upload_path)
+    let req_data = create_request_data(settings, upload_path)
+    let aws_region = resolve_region(settings)
+    let ok = if settings.use_multipart_upload && data.len > 0u64 {
+        s3_upload_multipart(settings, req_data, aws_region, ct, data, part_size, mut result)
+    } else {
+        s3_upload_single(settings, req_data, aws_region, ct, data, mut result)
+    }
+    if ok {
+        result.is_success = true
+        result.url = result_url
+    } else if result.errors.is_empty() {
+        result.errors.push("Amazon S3 upload failed.")
+    }
+    result
+}
+
+pub fn s3_upload_object(settings: AmazonS3Settings, object_key: str, data: [u8]) -> UploadResult needs { http.Client, std.sys.Clock } {
+    let result = UploadResult {}
+    if !is_valid_s3_config(settings) {
+        result.errors.push("Invalid configuration for Amazon S3.")
+        return result
+    }
+    let norm = normalize_object_key(object_key)
+    let ct = mime_type(norm)
+    let req_data = create_request_data(settings, norm)
+    let aws_region = resolve_region(settings)
+    let ok = if settings.use_multipart_upload && data.len > 0u64 {
+        s3_upload_multipart(settings, req_data, aws_region, ct, data, DEFAULT_PART_SIZE, mut result)
+    } else {
+        s3_upload_single(settings, req_data, aws_region, ct, data, mut result)
+    }
+    if ok {
+        result.is_success = true
+        result.url = generate_url(settings, norm)
+    }
+    result
+}
+
+pub fn s3_delete_object(settings: AmazonS3Settings, object_key: str) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    if !is_valid_s3_config(settings) { return .Err("Invalid configuration for Amazon S3.") }
+    let req_data = create_request_data(settings, normalize_object_key(object_key))
+    let aws_region = resolve_region(settings)
+    let empty: Vec<u8> = []
+    let no_extra: Vec<Header> = []
+    let headers = create_signed_headers(
+        .Delete,
+        req_data,
+        "",
+        payload_hash(settings, empty.view_of()),
+        "",
+        no_extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let req = match build_s3_request(.Delete, request_url(req_data, ""), headers.view_of(), "", []) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = http.Client.execute(req) catch {
+        err => return .Err(scrub_s3_error(err.describe(), settings))
+    }
+    if resp.is_ok() { .Ok(()) } else { .Err("Amazon S3 delete failed with HTTP ${resp.status}") }
+}
+
+pub fn s3_list_objects_max(
+    settings: AmazonS3Settings,
+    prefix: str,
+    delimiter: str,
+    max_keys: u32,
+) -> Result<Vec<S3ObjectInfo>, str> needs { http.Client, std.sys.Clock } {
+    if !is_valid_s3_config(settings) { return .Err("Invalid configuration for Amazon S3.") }
+    let norm_prefix = normalize_object_key(prefix)
+    let req_data = create_request_data(settings, "")
+    let aws_region = resolve_region(settings)
+    let empty: Vec<u8> = []
+    let empty_hash = payload_hash(settings, empty.view_of())
+    let no_extra: Vec<Header> = []
+    let objects: Vec<S3ObjectInfo> = []
+    let continuation: str = ""
+    let seen: Vec<str> = []
+
+    loop {
+        // Canonical query parameters sorted alphabetically by parameter name.
+        let parts: Vec<str> = []
+        if !continuation.is_empty() {
+            parts.push("continuation-token=${url_encode(continuation, false)}")
+        }
+        if !delimiter.is_empty() {
+            parts.push("delimiter=${url_encode(delimiter, false)}")
+        }
+        parts.push("encoding-type=url")
+        parts.push("list-type=2")
+        if max_keys > 0u32 {
+            parts.push("max-keys=$max_keys")
+        }
+        if !norm_prefix.is_empty() {
+            parts.push("prefix=${url_encode(norm_prefix, false)}")
+        }
+        let query = std.text.join(parts, "&")
+        let headers = create_signed_headers(
+            .Get,
+            req_data,
+            query,
+            empty_hash,
+            "",
+            no_extra.view_of(),
+            settings.access_key_id,
+            settings.secret_access_key,
+            aws_region,
+            unix_now_secs(),
+        )
+        let req = match build_s3_request(.Get, request_url(req_data, query), headers.view_of(), "", []) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let resp = http.Client.execute(req) catch {
+            err => return .Err(scrub_s3_error(err.describe(), settings))
+        }
+        if !resp.is_ok() {
+            return .Err("Amazon S3 list failed with HTTP ${resp.status}")
+        }
+        let text = resp.text() catch { _ => "" }
+        let .Some(page) = parse_list_objects_response(text) else {
+            return .Err("The server's ListBucketResult could not be read.")
+        }
+        for o in page.objects { objects.push(o.clone()) }
+        if (max_keys > 0u32 && objects.len() >= max_keys.to_u64()) || !page.is_truncated {
+            break
+        }
+        if page.next_continuation_token.is_empty() {
+            return .Err("The server cut the listing short without a continuation token.")
+        }
+        for old in seen {
+            if old == page.next_continuation_token { return .Err("The server repeated a listing page.") }
+        }
+        if seen.len() + 1u64 >= S3_MAX_LIST_PAGES || objects.len() >= S3_MAX_LIST_OBJECTS {
+            return .Err("The listing is too long: more than $S3_MAX_LIST_OBJECTS objects or $S3_MAX_LIST_PAGES pages.")
+        }
+        continuation = page.next_continuation_token.clone()
+        seen.push(continuation.clone())
+    }
+    .Ok(objects)
+}
+
+pub fn s3_download_object(settings: AmazonS3Settings, object_key: str) -> Result<Vec<u8>, str> needs { http.Client, std.sys.Clock } {
+    if !is_valid_s3_config(settings) { return .Err("Invalid configuration for Amazon S3.") }
+    let req_data = create_request_data(settings, normalize_object_key(object_key))
+    let aws_region = resolve_region(settings)
+    let empty: Vec<u8> = []
+    let no_extra: Vec<Header> = []
+    let headers = create_signed_headers(
+        .Get,
+        req_data,
+        "",
+        payload_hash(settings, empty.view_of()),
+        "",
+        no_extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let req = match build_s3_request(.Get, request_url(req_data, ""), headers.view_of(), "", []) {
+        .Ok(r) => r.with_max_response_bytes(S3_MAX_DOWNLOAD_BYTES)
+        .Err(e) => return .Err(e)
+    }
+    let resp = http.Client.execute(req) catch {
+        err => return .Err(scrub_s3_error(err.describe(), settings))
+    }
+    if !resp.is_ok() {
+        return .Err("Amazon S3 download failed with HTTP ${resp.status}")
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(resp.bytes())
+    .Ok(out)
+}
+
+pub fn s3_copy_object(settings: AmazonS3Settings, source_key: str, destination_key: str) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    if !is_valid_s3_config(settings) { return .Err("Invalid configuration for Amazon S3.") }
+    let src = normalize_object_key(source_key)
+    let dst = normalize_object_key(destination_key)
+    let req_data = create_request_data(settings, dst)
+    let aws_region = resolve_region(settings)
+    let extra = object_headers(settings)
+    extra.push(Header { name: "x-amz-copy-source", value: "/${url_encode(combine(settings.bucket, src), true)}" })
+    let empty: Vec<u8> = []
+    let headers = create_signed_headers(
+        .Put,
+        req_data,
+        "",
+        payload_hash(settings, empty.view_of()),
+        "",
+        extra.view_of(),
+        settings.access_key_id,
+        settings.secret_access_key,
+        aws_region,
+        unix_now_secs(),
+    )
+    let req = match build_s3_request(.Put, request_url(req_data, ""), headers.view_of(), "", []) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = http.Client.execute(req) catch {
+        err => return .Err(scrub_s3_error(err.describe(), settings))
+    }
+    let text = resp.text() catch { _ => "" }
+    if resp.is_ok() && !is_s3_error_xml(text) {
+        .Ok(())
+    } else {
+        .Err("Amazon S3 copy failed with HTTP ${resp.status}")
+    }
+}

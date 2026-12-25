@@ -1,0 +1,252 @@
+/// Tests for `pkg/upload`: official AWS SigV4 vector, S3 URL/XML/storage, img.fish, redaction, config preservation.
+namespace upload
+
+test "official AWS SigV4 PUT Object test vector matches byte for byte" {
+    let req_data = RequestData {
+        scheme: "https://"
+        host: "examplebucket.s3.amazonaws.com"
+        canonical_uri: "/test%24file.text"
+    }
+    let body = std.bytes.of_str("Welcome to Amazon S3.")
+    let ph = sha256_hex(body.view_of())
+    assert ph == "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    let extra: Vec<Header> = [
+        Header { name: "date", value: "Fri, 24 May 2013 00:00:00 GMT" },
+        Header { name: "x-amz-storage-class", value: "REDUCED_REDUNDANCY" },
+    ]
+    let headers = create_signed_headers(
+        .Put,
+        req_data,
+        "",
+        ph,
+        "",
+        extra.view_of(),
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "us-east-1",
+        1_369_353_600i64,
+    )
+    let auth: str = ""
+    for h in headers {
+        if h.name == "Authorization" { auth = h.value.clone() }
+    }
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+}
+
+test "S3 endpoints, region resolution, URLs, prefix expansion, and object key recovery match Canary" {
+    let eps = s3_endpoints()
+    assert eps.len() == 26u64
+    assert eps[0].name == "Asia Pacific (Hong Kong)"
+    assert eps[16].endpoint == "s3.amazonaws.com"
+    assert s3_endpoint_for("S3.AP-EAST-1.AMAZONAWS.COM") is .Some(found) && found.aws_region == "ap-east-1"
+
+    let s = AmazonS3Settings { endpoint: "https://s3.eu-central-1.amazonaws.com", bucket: "my-bucket" }
+    assert resolve_region(s) == "eu-central-1"
+    assert generate_url(s, "shots/a b.png") == "https://s3.eu-central-1.amazonaws.com/my-bucket/shots/a%20b.png"
+    assert try_get_object_key(s, "https://s3.eu-central-1.amazonaws.com/my-bucket/shots/a%20b.png") == .Some("shots/a b.png")
+
+    let dash = AmazonS3Settings { endpoint: "s3-ap-southeast-2.amazonaws.com" }
+    assert resolve_region(dash) == "ap-southeast-2"
+
+    let custom = AmazonS3Settings {
+        endpoint: "s3.amazonaws.com"
+        bucket: "bkt"
+        use_custom_cname: true
+        custom_domain: "cdn.example.com"
+        object_prefix: "ShareX/%y/%mo"
+        remove_extension_image: true
+    }
+    // 2026-12-25T00:00:00Z = 1798156800
+    assert get_upload_path_at(custom, "shot.png", 1_798_156_800i64) == "ShareX/2026/12/shot"
+    assert preview_url_at(custom, 1_798_156_800i64) == "https://cdn.example.com/ShareX/2026/12/example"
+    let dot_bkt = AmazonS3Settings { endpoint: "s3.amazonaws.com", bucket: "my.dotted.bucket" }
+    let rd = create_request_data(dot_bkt, "a/b.png")
+    assert rd.host == "s3.amazonaws.com" && rd.canonical_uri == "/my.dotted.bucket/a/b.png"
+}
+
+test "ListObjectsV2 XML parser and S3 storage listing match Canary" {
+    let xml_doc = r#"<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextContinuationToken>tok/1</NextContinuationToken><Contents><Key>a%2Fb+c.png</Key><Size>12</Size><LastModified>2026-11-20T10:00:00.000Z</LastModified></Contents><Contents><Key></Key></Contents><CommonPrefixes><Prefix>a%2Fd%2F</Prefix></CommonPrefixes></ListBucketResult>"#
+    let .Some(page) = parse_list_objects_response(xml_doc) else { assert false; return }
+    assert page.is_truncated && page.next_continuation_token == "tok/1"
+    assert page.objects.len() == 2u64
+    assert page.objects[0].key == "a/d/" && page.objects[0].is_folder
+    assert page.objects[1].key == "a/b c.png" && !page.objects[1].is_folder && page.objects[1].size == .Some(12u64)
+    assert parse_list_objects_response("<Error><Code>AccessDenied</Code></Error>").is_none()
+
+    let objs: Vec<S3ObjectInfo> = [
+        S3ObjectInfo { key: "shots/2026/", is_folder: true, size: .None, last_modified: "" },
+        S3ObjectInfo { key: "shots/", is_folder: false, size: .Some(0u64), last_modified: "" },
+        S3ObjectInfo { key: "shots/old/", is_folder: false, size: .Some(0u64), last_modified: "" },
+        S3ObjectInfo { key: "shots/b.png", is_folder: false, size: .Some(7u64), last_modified: "2026-11-20T10:00:00Z" },
+        S3ObjectInfo { key: "shots/A.png", is_folder: false, size: .Some(7u64), last_modified: "" },
+        S3ObjectInfo { key: "shots/2026/deep.png", is_folder: false, size: .Some(7u64), last_modified: "" },
+    ]
+    let items = items_from_listing("shots/", objs.view_of())
+    assert items.len() == 4u64
+    assert items[0].name == "2026" && items[0].is_folder
+    assert items[1].name == "old" && items[1].is_folder
+    assert items[2].name == "A.png" && !items[2].is_folder
+    assert items[3].name == "b.png" && items[3].size == .Some(7u64)
+    assert validate_name("a/b").is_err() && validate_name("..").is_err() && validate_name("good.png").is_ok()
+    assert parent_path("a/b/") == .Some("a/") && parent_path("") == .None
+}
+
+test "URL redaction, base64, and config unknown-key preservation" {
+    assert redact_url("https://api.example.com/v1?key=SECRET") == "https://api.example.com/..."
+    assert redact_url("https://user:pass@host.test:8443/up") == "https://host.test/..."
+    assert redact_urls("failed https://x.test/a?key=SECRET now") == "failed https://x.test/... now"
+    let raw = std.bytes.of_str("Man")
+    assert base64_encode(raw.view_of()) == "TWFu"
+    let raw2 = std.bytes.of_str("Ma")
+    assert base64_encode(raw2.view_of()) == "TWE="
+
+    let existing = r#"{"ImgurAccountType":"Anonymous","CustomUploadersList":[{"Name":"keep-me"}],"ImgFishSettings":{"APIKey":"old","FileIDLength":10,"Later":"nested-keep"}}"#
+    let parsed = match parse_config_json(existing) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    assert parsed.img_fish.api_key == "old" && parsed.img_fish.file_id_length == 10i64
+    parsed.img_fish.file_id_length = 16i64
+    let merged = match merge_config_json(existing, parsed) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert merged.contains("ImgurAccountType") && merged.contains("keep-me") && merged.contains("16") && merged.contains("nested-keep")
+    assert merge_config_json("{broken", parsed).is_err() && merge_config_json("[1]", parsed).is_err()
+}
+
+test "img.fish and S3 single/multipart upload against stub HTTP client" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"https://img.fish/abcdefgh","destroy":"https://img.fish/d/xyz"}"#)
+        let payload = std.bytes.of_str("png-bytes")
+        let ok = imgfish_upload(ImgFishSettings { api_key: "secret-k", file_id_length: 8i64 }, payload.view_of(), "shot.png")
+        assert ok.is_success && ok.url == "https://img.fish/abcdefgh" && ok.deletion_url == "https://img.fish/d/xyz"
+
+        let bad_len = imgfish_upload(ImgFishSettings { api_key: "", file_id_length: 4i64 }, payload.view_of(), "shot.png")
+        assert !bad_len.is_success && !bad_len.errors.is_empty()
+
+        http.ClientStubCtrl.on_put("/ShareX/1970/01/pic.png", 200u16, "")
+        let s3cfg = AmazonS3Settings {
+            access_key_id: "AKIA"
+            secret_access_key: "SECRET"
+            endpoint: "s3.amazonaws.com"
+            bucket: "mybkt"
+        }
+        let s3ok = s3_upload(s3cfg, payload.view_of(), "pic.png")
+        assert s3ok.is_success && s3ok.url == "https://s3.amazonaws.com/mybkt/ShareX/1970/01/pic.png"
+    }
+}
+
+priv fn why(r: Result<(), str>) -> str {
+    match r { .Ok(_) => "", .Err(e) => e.clone() }
+}
+
+priv fn s3_test_settings() -> AmazonS3Settings {
+    AmazonS3Settings {
+        access_key_id: "AKIA"
+        secret_access_key: "SECRET"
+        endpoint: "s3.amazonaws.com"
+        bucket: "mybkt"
+        use_path_style: true
+    }
+}
+
+test "rename and delete never lose data: same name, bucket root, and odd keys" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let s = s3_test_settings()
+        // Nothing is stubbed, so any request at all would come back as an error.
+        let file = RemoteItem { name: "a.png", path: "shots/a.png", is_folder: false, size: .None, modified: "" }
+        assert storage_rename(s, file, "a.png").is_ok()
+        assert storage_rename(s, file, "b.png").is_err()
+        let folder = RemoteItem { name: "shots", path: "shots/", is_folder: true, size: .None, modified: "" }
+        assert storage_rename(s, folder, "shots").is_ok()
+        for p in ["", "/", "\\"] {
+            let root = RemoteItem { name: "", path: p.clone(), is_folder: true, size: .None, modified: "" }
+            assert why(storage_delete(s, root)) == "The bucket root cannot be renamed or deleted."
+            assert why(storage_rename(s, root, "x")) == "The bucket root cannot be renamed or deleted."
+            let blank = RemoteItem { name: "", path: p.clone(), is_folder: false, size: .None, modified: "" }
+            assert why(storage_delete(s, blank)) == "Select a file."
+        }
+        http.ClientStubCtrl.on_get("/mybkt", 200u16, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>shots/a%5Cb.png</Key><Size>1</Size></Contents></ListBucketResult>")
+        http.ClientStubCtrl.on_get("/mybkt/", 200u16, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>shots/a%5Cb.png</Key><Size>1</Size></Contents></ListBucketResult>")
+        assert why(storage_delete(s, folder)) == "The folder holds an object whose name cannot be handled safely. Nothing was changed."
+    }
+}
+
+test "a listing that repeats its continuation token stops with an error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let page = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>again</NextContinuationToken></ListBucketResult>"
+        for p in ["/mybkt", "/mybkt/"] { http.ClientStubCtrl.on_get(p, 200u16, page) }
+        match s3_list_objects_max(s3_test_settings(), "", "", 0u32) {
+            .Ok(_) => assert false
+            .Err(why) => assert why == "The server repeated a listing page."
+        }
+    }
+}
+
+test "remote names that could leave the chosen folder are not listed" {
+    let objs: Vec<S3ObjectInfo> = [
+        S3ObjectInfo { key: "p/..", is_folder: false, size: .None, last_modified: "" },
+        S3ObjectInfo { key: "p/a\\b", is_folder: false, size: .None, last_modified: "" },
+        S3ObjectInfo { key: "p/new\nline", is_folder: false, size: .None, last_modified: "" },
+        S3ObjectInfo { key: "p/zażółć.png", is_folder: false, size: .None, last_modified: "" },
+        S3ObjectInfo { key: "ż", is_folder: false, size: .None, last_modified: "" },
+    ]
+    let items = items_from_listing("p/", objs.view_of())
+    assert items.len() == 1u64 && items[0].name == "zażółć.png"
+}
+
+test "S3 settings must name a plain host and bucket, and a default port is not signed" {
+    let s = s3_test_settings()
+    assert is_valid_s3_config(s)
+    for bad in ["b/../x", "b?x", "b c", "b@evil"] { assert !is_valid_s3_config(AmazonS3Settings { bucket: bad.clone(), ..s3_test_settings() }) }
+    for bad in ["host/path", "user@host", "ho st", "https://", "h#x"] { assert !is_valid_s3_config(AmazonS3Settings { endpoint: bad.clone(), ..s3_test_settings() }) }
+    assert create_request_data(AmazonS3Settings { endpoint: "https://minio.test:443", ..s3_test_settings() }, "k").host == "minio.test"
+    assert create_request_data(AmazonS3Settings { endpoint: "http://minio.test:80", ..s3_test_settings() }, "k").host == "minio.test"
+    assert create_request_data(AmazonS3Settings { endpoint: "http://minio.test:9000", ..s3_test_settings() }, "k").host == "minio.test:9000"
+}
+
+test "multipart boundary avoids the data and header text cannot break out" {
+    let fields: Vec<FormField> = [FormField { name: "length", value: "8" }]
+    let data = std.bytes.of_str("x\r\n--BB\r\n and BB1")
+    let b = pick_boundary("BB", fields.view_of(), "a.png", data.view_of())
+    assert b == "BB2"
+    let body = build_multipart(b, fields.view_of(), "file", "a.png", "image/png\r\nX: y", data.view_of())
+    let shown = std.bytes.Bytes.new()
+    shown.push_bytes(body.view_of())
+    let text = shown.to_str() ?? ""
+    assert text.contains("Content-Type: image/png__X: y\r\n")
+}
+
+test "img.fish links that are not web addresses are refused" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let payload = std.bytes.of_str("x")
+        http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"file:///etc/passwd"}"#)
+        let r = imgfish_upload(ImgFishSettings {}, payload.view_of(), "a.png")
+        assert !r.is_success && r.url.is_empty()
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let payload = std.bytes.of_str("x")
+        http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"https://img.fish/a","destroy":"javascript:x"}"#)
+        let r = imgfish_upload(ImgFishSettings {}, payload.view_of(), "a.png")
+        assert r.is_success && r.deletion_url.is_empty()
+    }
+}
+
+test "settings are saved for the owner only and a damaged file is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-upload-")?
+        defer { tmp.close() ?? () }
+        let folder = std.path.join(tmp.path(), "new/uploader")
+        let cfg = UploadersConfig {}
+        cfg.img_fish.api_key = "k"
+        save_config(folder, cfg)?
+        let path = std.path.join(folder, CONFIG_FILE_NAME)
+        assert std.sys.Fs.stat(path)?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.stat(folder)?.mode & 0o777u16 == 0o700u16
+        std.sys.write_text(path, "{damaged")?
+        assert (try save_config(folder, cfg)).is_err()
+        assert std.sys.Fs.read_text(path)? == "{damaged"
+    }
+}
+
+test "local_file_name_in extracts only the base file name on Windows and POSIX paths" {
+    assert local_file_name_in(.Windows, "C:\\Users\\famil\\Documents\\ShareX\\Screenshots\\2026-12\\shot.png") == "shot.png"
+    assert local_file_name_in(.Windows, "C:/Users/famil/shot.png") == "shot.png"
+    assert local_file_name_in(.Posix, "/tmp/shots/shot.png") == "shot.png"
+    assert local_file_name_in(.Windows, "C:\\") == "upload.bin"
+}

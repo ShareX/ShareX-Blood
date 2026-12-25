@@ -1,0 +1,278 @@
+/// Amazon S3 remote storage operations matching ShareX Canary (`remote_storage_s3.rs` and `remote_storage.rs`).
+namespace upload
+
+@derive(Eq, Show)
+pub struct RemoteItem {
+    pub name: str
+    pub path: str
+    pub is_folder: bool
+    pub size: Option<u64>
+    pub modified: str
+}
+
+/// `NormalizeDirectoryPath`: `\` as `/`, without a leading `/`, and with one trailing `/` unless root.
+pub fn normalize_directory_path(path: str) -> str {
+    let cleaned = trim_slashes(path.replace("\\", "/"))
+    if cleaned.is_empty() { "" } else { "$cleaned/" }
+}
+
+pub fn file_parent_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(i) => {
+            let head: view str = path[0u64..(i + 1u64)]
+            "$head"
+        }
+        .None => ""
+    }
+}
+
+pub fn parent_path(path: str) -> Option<str> {
+    let norm = normalize_directory_path(path)
+    if norm.is_empty() { return .None }
+    let without = trim_slashes_end(norm)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..without.len() {
+        if without.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(i) => {
+            let head: view str = without[0u64..(i + 1u64)]
+            .Some("$head")
+        }
+        .None => .Some("")
+    }
+}
+
+pub fn display_path(settings: AmazonS3Settings, path: str) -> str {
+    "s3://${settings.bucket}/${normalize_directory_path(path)}"
+}
+
+/// `ValidateName`: refuses blank, `.`, `..`, any slash, and control characters.
+pub fn validate_name(name: str) -> Result<(), str> {
+    if name.trim().is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        return .Err("The name is not valid.")
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) < 32u8 || name.byte(i) == 127u8 { return .Err("The name is not valid.") }
+    }
+    .Ok(())
+}
+
+priv fn compare_str_lex(a: str, b: str) -> std.Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn compare_items(a: RemoteItem, b: RemoteItem) -> std.Ordering {
+    if a.is_folder != b.is_folder {
+        return if a.is_folder { .Less } else { .Greater }
+    }
+    let ci = compare_str_lex(ascii_lower(a.name), ascii_lower(b.name))
+    if ci != .Equal { return ci }
+    compare_str_lex(a.name, b.name)
+}
+
+/// `OrderByDescending(IsFolder).ThenBy(Name, IgnoreCase)`.
+pub fn sort_items(mut items: Vec<RemoteItem>) {
+    items.sort_by({ a, b => compare_items(a, b) })
+}
+
+/// The part of `key` behind `prefix`; `starts_with` guarantees the cut is a character boundary.
+priv fn after_prefix(key: str, prefix: str) -> Option<str> {
+    if !key.starts_with(prefix) { return .None }
+    let rest: view str = key[prefix.len()..]
+    .Some("$rest")
+}
+
+/// Every object under a folder, for a change to all of them. Refuses the bucket root, and refuses the
+/// whole folder when a key could not be addressed exactly (`normalize_object_key` would change it).
+priv fn folder_keys(settings: AmazonS3Settings, folder_prefix: str) -> Result<Vec<str>, str> needs { http.Client, std.sys.Clock } {
+    if folder_prefix.is_empty() { return .Err("The bucket root cannot be renamed or deleted.") }
+    let all = match s3_list_objects_max(settings, folder_prefix, "", 0u32) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let keys: Vec<str> = []
+    for o in all {
+        if o.is_folder { continue }
+        if !o.key.starts_with(folder_prefix) || normalize_object_key(o.key) != o.key {
+            return .Err("The folder holds an object whose name cannot be handled safely. Nothing was changed.")
+        }
+        keys.push(o.key.clone())
+    }
+    .Ok(keys)
+}
+
+/// Direct children of `prefix` from a `ListObjectsV2` result (`items_from_listing`), folders first.
+pub fn items_from_listing(prefix: str, objects: [S3ObjectInfo]) -> Vec<RemoteItem> {
+    let out: Vec<RemoteItem> = []
+    for i in 0u64..objects.len {
+        let obj = objects[i]
+        let rel = after_prefix(obj.key, prefix) ?? ""
+        if rel.is_empty() { continue }
+        let name = trim_slashes_end(rel)
+        // Names that no local file or later request could carry safely stay out of the list.
+        if name.contains("/") || validate_name(name).is_err() { continue }
+        let is_folder = obj.is_folder || obj.key.ends_with("/")
+        let item_path = if is_folder { normalize_directory_path(obj.key) } else { obj.key.clone() }
+        let modified = if is_folder { "" } else { obj.last_modified.clone() }
+        let size: Option<u64> = if is_folder { .None } else { obj.size }
+        let item = RemoteItem { name, path: item_path.clone(), is_folder, size, modified }
+        let replaced = false
+        for j in 0u64..out.len() {
+            if out[j].path == item_path {
+                if out[j].modified.is_empty() && !item.modified.is_empty() {
+                    let _ = std.mem.replace(mut out[j], item.clone())
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(move item)
+        }
+    }
+    sort_items(mut out)
+    out
+}
+
+pub fn storage_list(settings: AmazonS3Settings, path: str) -> Result<Vec<RemoteItem>, str> needs { http.Client, std.sys.Clock } {
+    let prefix = normalize_directory_path(path)
+    match s3_list_objects_max(settings, prefix, "/", 0u32) {
+        .Ok(objects) => .Ok(items_from_listing(prefix, objects.view_of()))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn storage_download(settings: AmazonS3Settings, item: RemoteItem) -> Result<Vec<u8>, str> needs { http.Client, std.sys.Clock } {
+    if item.is_folder { return .Err("Cannot download a folder; select a file.") }
+    s3_download_object(settings, item.path)
+}
+
+pub fn storage_upload(settings: AmazonS3Settings, directory_path: str, file_name: str, data: [u8]) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    match validate_name(file_name) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    let key = "${normalize_directory_path(directory_path)}$file_name"
+    let r = s3_upload_object(settings, key, data)
+    if r.is_success { .Ok(()) } else { .Err(if r.errors.is_empty() { "Uploading object failed." } else { std.text.join(r.errors, "\n") }) }
+}
+
+pub fn storage_create_folder(settings: AmazonS3Settings, directory_path: str, folder_name: str) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    match validate_name(folder_name) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    let key = "${normalize_directory_path(directory_path)}$folder_name/"
+    let empty: Vec<u8> = []
+    let r = s3_upload_object(settings, key, empty.view_of())
+    if r.is_success { .Ok(()) } else { .Err(if r.errors.is_empty() { "Creating folder failed." } else { std.text.join(r.errors, "\n") }) }
+}
+
+priv fn undo_copies(settings: AmazonS3Settings, keys: [str]) needs { http.Client, std.sys.Clock } {
+    for i in 0u64..keys.len {
+        let _ = s3_delete_object(settings, keys[i])
+    }
+}
+
+pub fn storage_rename(settings: AmazonS3Settings, item: RemoteItem, new_name: str) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    match validate_name(new_name) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    if item.is_folder {
+        let src_prefix = normalize_directory_path(item.path)
+        let parent = parent_path(item.path) ?? ""
+        let dst_prefix = normalize_directory_path("$parent$new_name")
+        if !src_prefix.is_empty() && dst_prefix == src_prefix { return .Ok(()) }
+        let keys = match folder_keys(settings, src_prefix) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let copied: Vec<str> = []
+        for k in keys {
+            let rest = after_prefix(k, src_prefix) ?? ""
+            let dst = "$dst_prefix$rest"
+            match s3_copy_object(settings, k, dst) {
+                .Ok(_) => copied.push(dst)
+                .Err(e) => {
+                    undo_copies(settings, copied.view_of())
+                    return .Err(e)
+                }
+            }
+        }
+        for k in keys {
+            match s3_delete_object(settings, k) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    let src = normalize_object_key(item.path)
+    if src.is_empty() || src.ends_with("/") { return .Err("Select a file.") }
+    let dst = "${file_parent_path(src)}$new_name"
+    // Copying a file onto itself and then deleting it would lose it.
+    if dst == src { return .Ok(()) }
+    match s3_copy_object(settings, src, dst) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match s3_delete_object(settings, src) {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            let one: Vec<str> = [dst]
+            undo_copies(settings, one.view_of())
+            .Err(e)
+        }
+    }
+}
+
+pub fn storage_has_children(settings: AmazonS3Settings, folder: RemoteItem) -> Result<bool, str> needs { http.Client, std.sys.Clock } {
+    if !folder.is_folder { return .Err("Requires a folder.") }
+    let prefix = normalize_directory_path(folder.path)
+    match s3_list_objects_max(settings, prefix, "", 2u32) {
+        .Ok(objs) => {
+            for o in objs {
+                if o.key != prefix { return .Ok(true) }
+            }
+            .Ok(false)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn storage_delete(settings: AmazonS3Settings, item: RemoteItem) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    if !item.is_folder {
+        if normalize_object_key(item.path).is_empty() { return .Err("Select a file.") }
+        return s3_delete_object(settings, item.path)
+    }
+    let keys = match folder_keys(settings, normalize_directory_path(item.path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    for k in keys {
+        match s3_delete_object(settings, k) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+pub fn storage_url(settings: AmazonS3Settings, item: RemoteItem) -> Option<str> {
+    if item.is_folder { return .None }
+    let u = generate_url(settings, item.path)
+    if u.is_empty() { .None } else { .Some(u) }
+}

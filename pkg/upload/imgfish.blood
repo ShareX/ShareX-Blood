@@ -1,0 +1,126 @@
+/// img.fish uploader matching ShareX Canary (`file_hosts.rs` `imgfish_at`).
+namespace upload
+
+pub const IMGFISH_UPLOAD_URL: str = "https://img.fish/up"
+
+@derive(Eq, Show)
+pub struct UploadResult {
+    pub is_success: bool = false
+    pub url: str = ""
+    pub deletion_url: str = ""
+    pub status: u16 = 0u16
+    pub response: str = ""
+    pub errors: Vec<str> = []
+}
+
+priv fn json_str_ci(obj: std.json.Value, name: str) -> Option<str> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if ascii_eq_ignore_case(keys.get(i), name) {
+                    if values.get(i) is .Str { value } && !value.is_empty() {
+                        return .Some(value.clone())
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// `http(s)://` with something after it and no blanks or control characters: safe to copy and open.
+priv fn is_web_url(url: str) -> bool {
+    let rest = strip_prefix_ci(url, "https://") ?? (strip_prefix_ci(url, "http://") ?? "")
+    if rest.is_empty() || rest.starts_with("/") { return false }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn redact_error(msg: str, secret: str) -> str {
+    scrub_secret(redact_urls(msg), secret)
+}
+
+pub fn imgfish_upload(settings: ImgFishSettings, data: [u8], file_name: str) -> UploadResult needs { http.Client } {
+    imgfish_upload_at(settings, data, file_name, IMGFISH_UPLOAD_URL)
+}
+
+pub fn imgfish_upload_at(
+    settings: ImgFishSettings,
+    data: [u8],
+    file_name: str,
+    upload_url: str,
+) -> UploadResult needs { http.Client } {
+    let result = UploadResult {}
+    if settings.file_id_length < MIN_IMGFISH_ID_LEN || settings.file_id_length > MAX_IMGFISH_ID_LEN {
+        result.errors.push("Invalid configuration for img.fish: file ID length must be between 8 and 32.")
+        return result
+    }
+    let fields: Vec<FormField> = [FormField { name: "length", value: "${settings.file_id_length}" }]
+    let ct = mime_type(file_name)
+    let boundary = pick_boundary("----ShareXBloodBoundary7e2a9c41f0b8", fields.view_of(), file_name, data)
+    let api_key = settings.api_key.trim().clone()
+    let body = build_multipart(boundary, fields.view_of(), "file", file_name, ct, data)
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(upload_url)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
+            .with_bytes_body(move body)
+        if !api_key.is_empty() {
+            r = r.with_header("x-api-key", api_key.clone())?
+        }
+        r
+    }
+    let req = match move req_res {
+        .Ok(r) => r
+        .Err(_) => {
+            result.errors.push("Invalid HTTP header in img.fish settings.")
+            return result
+        }
+    }
+    let resp = http.Client.execute(req) catch {
+        err => {
+            result.errors.push(redact_error(err.describe(), api_key))
+            return result
+        }
+    }
+    result.status = resp.status
+    let text = resp.text() catch { _ => "" }
+    result.response = text.clone()
+    if !resp.is_ok() {
+        let parsed_err = std.json.decode<std.json.Value>(text) catch { _ => std.json.Value.Null }
+        if json_str_ci(parsed_err, "error") is .Some(msg) {
+            result.errors.push(redact_error(msg, api_key))
+        } else {
+            result.errors.push("HTTP ${resp.status} from ${redact_url(upload_url)}")
+        }
+        return result
+    }
+    let parsed = std.json.decode<std.json.Value>(text) catch {
+        _ => {
+            result.errors.push("Unknown error: response was not valid JSON.")
+            return result
+        }
+    }
+    if json_str_ci(parsed, "error") is .Some(msg) {
+        result.errors.push(redact_error(msg, api_key))
+        return result
+    }
+    if json_str_ci(parsed, "link") is .Some(link) {
+        if !is_web_url(link) {
+            result.errors.push("Unknown error: response link was not a web address.")
+            return result
+        }
+        result.url = link
+        if json_str_ci(parsed, "destroy") is .Some(del) && is_web_url(del) {
+            result.deletion_url = del
+        }
+        result.is_success = true
+    } else {
+        result.errors.push("Unknown error: response had no link.")
+    }
+    result
+}
