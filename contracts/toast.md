@@ -28,6 +28,7 @@ Exit codes: `0` ok, `1` failed, `2` bad arguments or bad JSON request.
 - `--placement <corner>` — Nine-point placement: `TopLeft`, `TopCenter`, `TopRight`, `MiddleLeft`, `MiddleCenter`, `MiddleRight`, `BottomLeft`, `BottomCenter`, `BottomRight` (default `BottomRight`).
 - `--width <px>` / `--height <px>` — Maximum card size (`240..520` × `80..600`, default `400×300`).
 - `--left-click <action>` / `--right-click <action>` / `--middle-click <action>` — Any Canary `ToastClickAction`: `CloseNotification`, `AnnotateImage`, `CopyImageToClipboard`, `CopyFile`, `CopyFilePath`, `OpenFile`, `OpenFolder`, `OpenUrl`, `CopyUrl`, `Upload`, `PinToScreen`, `DeleteFile`, `None`. Defaults: left `OpenFile`, right `CloseNotification`, middle `OpenFolder`.
+  `Upload` starts `uploader FILE --start`, so the file uploads at once. Programs a toast starts are detached and stay open after the toast closes.
 - `--monitor <primary|active|NAME>` — Target display selection (falls back to primary).
 - `--tools-folder <dir>` — Optional folder for locating sibling ShareX Blood tools (`image-editor`, `uploader`, `pin-to-screen`).
 - `--no-buttons` — Hide the hover action toolbar.
