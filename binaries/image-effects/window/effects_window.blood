@@ -1,0 +1,1050 @@
+namespace image_effects.window
+
+priv const EV_RENDER_DONE: u32 = 1001u32
+
+priv fn clone_img_opt(opt: view Option<image.Image>) -> Option<image.Image> {
+    match opt {
+        .Some(img) => (try effects.clone_image(img)).ok(),
+        .None => .None,
+    }
+}
+
+priv fn render_worker_loop(
+    job_ch: std.sync.Channel<RenderJob>,
+    done_ch: std.sync.Channel<RenderDone>,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, draw.TextSys } {
+    loop {
+        let .Some(job) = (try job_ch.recv()).ok() else { break }
+        if job.quit { break }
+        let t0 = std.sys.Clock.now()
+        let out_img: Option<image.Image> = .None
+        let err_msg = ""
+        if job.source is .Some(src) && job.preset is .Some(pr) {
+            let seed = effects.seed_from_nanos(std.sys.Clock.now())
+            match (try effects.apply_preset_full(pr, src, job.base_dir, .Some(seed))).ok() {
+                .Some(img) => out_img = .Some(img),
+                .None => err_msg = "Effect failed on current settings or image.",
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let _ = done_ch.try_send(RenderDone { gen: job.gen, image: move out_img, err: err_msg, elapsed_ms })
+    }
+}
+
+priv fn queue_render(mut st: AppState, job_tx: std.sync.Sink<RenderJob>) {
+    st.render_gen += 1u64
+    let src = clone_img_opt(st.source_img)
+    let pr: Option<effects.Preset> = match current_preset(st) {
+        .Some(p) => .Some(p.duplicate()),
+        .None => .None,
+    }
+    if src.is_some() && pr.is_some() {
+        st.rendering = true
+        st.redraw = true
+        let _ = job_tx.try_send(RenderJob {
+            quit: false,
+            gen: st.render_gen,
+            source: move src,
+            preset: move pr,
+            base_dir: st.assets_dir.clone(),
+        })
+    }
+}
+
+priv fn drain_render_results(mut st: AppState, done_ch: std.sync.Channel<RenderDone>) {
+    loop {
+        match move done_ch.try_recv() {
+            .Ok(res) => {
+                if res.gen < st.render_gen { continue }
+                st.rendering = false
+                st.last_render_ms = res.elapsed_ms
+                if move res.image is .Some(img) {
+                    st.preview_img = .Some(img)
+                    st.error_msg = ""
+                    st.tex_dirty = true
+                } else if !res.err.is_empty() {
+                    st.error_msg = res.err
+                }
+                st.redraw = true
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn sync_textures(mut st: AppState, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || !st.tex_dirty { return }
+    if st.show_before {
+        if st.source_img is .Some(img) {
+            let old = st.tex.raw.to_u64()
+            let raw = ui.WindowHost.image(handle, old, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            st.tex = ui.ImageId { raw: raw.to_u32() }
+            st.tex_w = img.w
+            st.tex_h = img.h
+        }
+    } else if st.preview_img is .Some(img) {
+        let old = st.tex.raw.to_u64()
+        let raw = ui.WindowHost.image(handle, old, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        st.tex = ui.ImageId { raw: raw.to_u32() }
+        st.tex_w = img.w
+        st.tex_h = img.h
+    } else if st.source_img is .Some(img) {
+        let old = st.tex.raw.to_u64()
+        let raw = ui.WindowHost.image(handle, old, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        st.tex = ui.ImageId { raw: raw.to_u32() }
+        st.tex_w = img.w
+        st.tex_h = img.h
+    }
+    st.tex_dirty = false
+}
+
+priv fn load_image_into(mut st: AppState, path: str, job_tx: std.sync.Sink<RenderJob>) needs { std.sys.Fs } {
+    let opts = imaging.Options { orient: true, color_manage: true, max_pixels: imaging.MAX_PIXELS }
+    match (try imaging.load(path, opts)).ok() {
+        .Some(img) => {
+            st.source_path = path.clone()
+            st.source_img = .Some(img)
+            st.preview_img = .None
+            st.error_msg = ""
+            st.status = "Loaded ${path}"
+            st.tex_dirty = true
+            queue_render(mut st, job_tx)
+        }
+        .None => {
+            st.error_msg = "Could not load image: ${path}"
+            st.redraw = true
+        }
+    }
+}
+
+priv fn save_one_img(mut st: AppState, img: view image.Image, path: str) needs { std.sys.Fs } {
+    let fmt = imaging.format_for(path, 90u32)
+    if (try imaging.save(path, img, fmt)).is_ok() {
+        st.error_msg = ""
+        st.status = "Saved ${path}"
+    } else {
+        st.error_msg = "Could not save image: ${path}"
+    }
+    st.redraw = true
+}
+
+priv fn save_current_image(mut st: AppState, path: str) needs { std.sys.Fs } {
+    if st.show_before {
+        if st.source_img is .Some(img) { save_one_img(mut st, img, path); return }
+    } else if st.preview_img is .Some(img) {
+        save_one_img(mut st, img, path)
+        return
+    } else if st.source_img is .Some(img) {
+        save_one_img(mut st, img, path)
+        return
+    }
+    st.error_msg = "No image to save."
+}
+
+priv fn copy_one_img(mut st: AppState, img: view image.Image) needs { ui.desktop.Host } {
+    let png_opt = (try imaging.encode(img, .PngFast)).ok()
+    let .Some(png) = move png_opt else {
+        st.error_msg = "Failed to encode image for clipboard."
+        return
+    }
+    match (try ui.desktop.clipboard_write_png(png.view_of())) {
+        .Ok(()) => {
+            st.error_msg = ""
+            st.status = "Copied image to clipboard."
+        }
+        .Err(_) => st.error_msg = "Clipboard write failed.",
+    }
+    st.redraw = true
+}
+
+priv fn copy_current_image(mut st: AppState) needs { ui.desktop.Host } {
+    if st.show_before {
+        if st.source_img is .Some(img) { copy_one_img(mut st, img); return }
+    } else if st.preview_img is .Some(img) {
+        copy_one_img(mut st, img)
+        return
+    } else if st.source_img is .Some(img) {
+        copy_one_img(mut st, img)
+        return
+    }
+    st.error_msg = "No image to copy."
+}
+
+priv fn import_sxie_into(mut st: AppState, path: str, job_tx: std.sync.Sink<RenderJob>) needs { std.sys.Fs, std.sys.Env } {
+    let dest = std.path.join(data_dir(), "imported")
+    let cfg_opt: Option<str> = match (try effects.extract_sxie(path, dest)).ok() {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+    let .Some(cfg) = cfg_opt else {
+        st.error_msg = "Failed to import .sxie package."
+        st.redraw = true
+        return
+    }
+    let .Some(pr) = (try effects.preset_from_json(cfg)).ok() else {
+        st.error_msg = "Package Config.json is invalid."
+        st.redraw = true
+        return
+    }
+    effects.sanitize_imported(mut pr, dest)
+    st.presets.push(pr)
+    st.active_preset = st.presets.len() - 1
+    st.has_selection = !st.presets[st.active_preset].effects.is_empty()
+    st.selected_effect = 0
+    st.assets_dir = dest
+    let _ = save_presets_to_disk(st)
+    st.error_msg = ""
+    st.status = "Imported package from ${path}"
+    queue_render(mut st, job_tx)
+}
+
+priv fn export_sxie_from(mut st: AppState, path: str) needs { std.sys.Fs } {
+    let .Some(pr) = current_preset(st) else {
+        st.error_msg = "No preset selected."
+        return
+    }
+    let json = effects.package_json(pr)
+    if (try effects.package_sxie(path, json, st.assets_dir)).is_ok() {
+        st.error_msg = ""
+        st.status = "Exported package to ${path}"
+    } else {
+        st.error_msg = "Failed to export .sxie package."
+    }
+    st.redraw = true
+}
+
+priv fn apply_prop_text(mut st: AppState, pi: u64, job_tx: std.sync.Sink<RenderJob>) {
+    if !st.has_selection { return }
+    let tname = st.presets[st.active_preset].effects[st.selected_effect].type_name()
+    let .Some(def) = effects.effect_def(tname) else { return }
+    if pi >= def.props.len() { return }
+    let pd = def.props[pi]
+    let txt = st.prop_edit_text.trim()
+    match pd.kind {
+        .Int { .. } | .Byte { .. } => {
+            if effects.parse_i32_trimmed(txt) is .Some(v) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_int(pd.name, v)
+            } else {
+                st.error_msg = "Expected an integer for ${pd.label}."
+            }
+        }
+        .Float { .. } => {
+            if (try std.num.parse_f64(txt)).ok() is .Some(fv) && std.f64.is_finite(fv) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_float(pd.name, fv.to_f32())
+            } else {
+                st.error_msg = "Expected a finite number for ${pd.label}."
+            }
+        }
+        .Color => {
+            if effects.parse_color(txt) is .Some(c) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_color(pd.name, c)
+            } else {
+                st.error_msg = "Invalid color for ${pd.label} (use #RRGGBB or R, G, B)."
+            }
+        }
+        .Margins => {
+            if effects.parse_margins(txt) is .Some(m) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_margins(pd.name, m)
+            } else {
+                st.error_msg = "Invalid margins (use N or L, T, R, B)."
+            }
+        }
+        .Point | .Size => {
+            if effects.parse_pair(txt) is .Some(pair) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_pair(pd.name, pair.0, pair.1)
+            } else {
+                st.error_msg = "Invalid pair (use X, Y)."
+            }
+        }
+        .Font => {
+            if effects.parse_font(txt) is .Some(f) {
+                st.presets[st.active_preset].effects[st.selected_effect].set_font(pd.name, f)
+            } else {
+                st.error_msg = "Invalid font (use Family, Sizept)."
+            }
+        }
+        _ => {
+            st.presets[st.active_preset].effects[st.selected_effect].set_text(pd.name, st.prop_edit_text)
+        }
+    }
+    st.prop_edit_idx = .None
+    queue_render(mut st, job_tx)
+}
+
+priv fn apply_msg(
+    mut st: AppState,
+    mut win: ui.Window,
+    msg: Msg,
+    job_tx: std.sync.Sink<RenderJob>,
+) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+    st.redraw = true
+    match msg {
+        .Theme { dark } => {
+            st.theme = if dark { .Dark } else { .Light }
+            save_theme(st)
+        }
+        .OpenImage => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open image"),
+                can_choose_files: true,
+                allowed_extensions: ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff"],
+            }
+            if (try ui.desktop.open_files(opts)) is .Ok(.Some(paths)) && !paths.is_empty() {
+                load_image_into(mut st, paths[0], job_tx)
+            }
+        }
+        .SaveImage => {
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Save image"),
+                default_name: .Some("effects-output.png"),
+                allowed_extensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "ico"],
+            }
+            if (try ui.desktop.save_file(opts)) is .Ok(.Some(p)) {
+                save_current_image(mut st, p)
+            }
+        }
+        .CopyImage => copy_current_image(mut st),
+        .ToggleBefore => {
+            st.show_before = !st.show_before
+            st.tex_dirty = true
+        }
+        .ToggleZoom => st.zoom_fit = !st.zoom_fit,
+        .ShowModal { kind } => {
+            st.modal = kind
+            st.modal_focus = true
+            st.modal_text = match kind {
+                .RenamePreset => match current_preset(st) { .Some(p) => p.name.clone(), .None => "" },
+                .RenameEffect => match current_effect(st) { .Some(e) => e.custom_name(), .None => "" },
+                _ => "",
+            }
+        }
+        .CloseModal => {
+            st.modal = .None
+            st.modal_focus = false
+        }
+        .ConfirmModal => {
+            let k = st.modal
+            let txt = st.modal_text.trim()
+            st.modal = .None
+            st.modal_focus = false
+            match k {
+                .OpenPath => if !txt.is_empty() { load_image_into(mut st, txt, job_tx) },
+                .SavePath => if !txt.is_empty() { save_current_image(mut st, txt) },
+                .ImportPath => if !txt.is_empty() { import_sxie_into(mut st, txt, job_tx) },
+                .ExportPath => if !txt.is_empty() { export_sxie_from(mut st, txt) },
+                .RenamePreset => {
+                    if !txt.is_empty() && st.active_preset < st.presets.len() {
+                        st.presets[st.active_preset].name = txt
+                        let _ = save_presets_to_disk(st)
+                    }
+                }
+                .RenameEffect => {
+                    if st.has_selection && st.active_preset < st.presets.len() {
+                        st.presets[st.active_preset].effects[st.selected_effect].set_custom_name(txt)
+                    }
+                }
+                _ => {},
+            }
+        }
+        .SelectPreset { index } => {
+            if index < st.presets.len() {
+                st.active_preset = index
+                st.selected_effect = 0
+                st.effects_scroll = 0
+                st.props_scroll = 0
+                st.has_selection = !st.presets[index].effects.is_empty()
+                st.prop_edit_idx = .None
+                st.grad_edit_prop = .None
+                queue_render(mut st, job_tx)
+            }
+        }
+        .NewPreset => {
+            st.presets.push(effects.Preset { name: "Preset ${st.presets.len() + 1}", effects: [], other: [] })
+            st.active_preset = st.presets.len() - 1
+            st.has_selection = false
+            st.selected_effect = 0
+            let _ = save_presets_to_disk(st)
+            queue_render(mut st, job_tx)
+        }
+        .DupPreset => {
+            if current_preset(st) is .Some(p) {
+                let cp = p.duplicate()
+                cp.name = "${cp.display_name()} copy"
+                st.presets.push(cp)
+                st.active_preset = st.presets.len() - 1
+                let _ = save_presets_to_disk(st)
+                queue_render(mut st, job_tx)
+            }
+        }
+        .DelPreset => {
+            if st.presets.len() > 1 && st.active_preset < st.presets.len() {
+                let keep: Vec<effects.Preset> = []
+                for i in 0..st.presets.len() {
+                    if i != st.active_preset { keep.push(st.presets[i].duplicate()) }
+                }
+                st.presets = keep
+                if st.active_preset >= st.presets.len() { st.active_preset = st.presets.len() - 1 }
+                st.has_selection = !st.presets[st.active_preset].effects.is_empty()
+                st.selected_effect = 0
+                let _ = save_presets_to_disk(st)
+                queue_render(mut st, job_tx)
+            }
+        }
+        .SavePresets => {
+            if save_presets_to_disk(st) {
+                st.error_msg = ""
+                st.status = "Saved presets.json"
+            } else {
+                st.error_msg = "Failed to save presets.json"
+            }
+        }
+        .LoadPresetFile => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Load preset JSON or .sxie"),
+                can_choose_files: true,
+                allowed_extensions: ["json", "sxie"],
+            }
+            if (try ui.desktop.open_files(opts)) is .Ok(.Some(paths)) && !paths.is_empty() {
+                let p = paths[0]
+                if effects.to_lower_ascii(p).ends_with(".sxie") {
+                    import_sxie_into(mut st, p, job_tx)
+                } else {
+                    match (try std.sys.Fs.read_text(p)).ok() {
+                        .Some(txt) => {
+                            if (try effects.preset_from_json(txt)).ok() is .Some(pr) {
+                                st.presets.push(pr)
+                                st.active_preset = st.presets.len() - 1
+                                st.has_selection = !st.presets[st.active_preset].effects.is_empty()
+                                st.selected_effect = 0
+                                st.status = "Loaded preset from ${p}"
+                                queue_render(mut st, job_tx)
+                            } else {
+                                st.error_msg = "Invalid preset JSON."
+                            }
+                        }
+                        .None => st.error_msg = "Cannot read preset file.",
+                    }
+                }
+            }
+        }
+        .SelectEffect { index } => {
+            st.selected_effect = index
+            st.has_selection = true
+            st.prop_edit_idx = .None
+            st.grad_edit_prop = .None
+            st.props_scroll = 0
+        }
+        .ToggleEffect { index } => {
+            let n = st.presets[st.active_preset].effects.len()
+            if index < n {
+                let cur = st.presets[st.active_preset].effects[index].enabled()
+                st.presets[st.active_preset].effects[index].set_enabled(!cur)
+                queue_render(mut st, job_tx)
+            }
+        }
+        .MoveEffectUp => {
+            if st.has_selection && st.selected_effect > 0 {
+                let idx = st.selected_effect
+                let tmp = st.presets[st.active_preset].effects[idx - 1].duplicate()
+                st.presets[st.active_preset].effects[idx - 1] = st.presets[st.active_preset].effects[idx].duplicate()
+                st.presets[st.active_preset].effects[idx] = tmp
+                st.selected_effect = idx - 1
+                queue_render(mut st, job_tx)
+            }
+        }
+        .MoveEffectDown => {
+            let n = st.presets[st.active_preset].effects.len()
+            if st.has_selection && st.selected_effect + 1 < n {
+                let idx = st.selected_effect
+                let tmp = st.presets[st.active_preset].effects[idx + 1].duplicate()
+                st.presets[st.active_preset].effects[idx + 1] = st.presets[st.active_preset].effects[idx].duplicate()
+                st.presets[st.active_preset].effects[idx] = tmp
+                st.selected_effect = idx + 1
+                queue_render(mut st, job_tx)
+            }
+        }
+        .DupEffect => {
+            if st.has_selection {
+                let cp = st.presets[st.active_preset].effects[st.selected_effect].duplicate()
+                st.presets[st.active_preset].effects.push(cp)
+                st.selected_effect = st.presets[st.active_preset].effects.len() - 1
+                queue_render(mut st, job_tx)
+            }
+        }
+        .DelEffect => {
+            if st.has_selection {
+                let keep: Vec<effects.Effect> = []
+                let list = st.presets[st.active_preset].effects.view_of()
+                for i in 0..list.len() {
+                    if i != st.selected_effect { keep.push(list[i].duplicate()) }
+                }
+                st.presets[st.active_preset].effects = keep
+                let n = st.presets[st.active_preset].effects.len()
+                st.has_selection = n > 0
+                if st.selected_effect >= n && n > 0 { st.selected_effect = n - 1 }
+                queue_render(mut st, job_tx)
+            }
+        }
+        .ClearEffects => {
+            st.presets[st.active_preset].effects = []
+            st.has_selection = false
+            st.selected_effect = 0
+            queue_render(mut st, job_tx)
+        }
+        .PickGroup { group } => st.add_group = group,
+        .AddEffectType { index } => {
+            let items = defs_for_group(st.defs.view_of(), st.add_group)
+            if index < items.len() {
+                if (try effects.Effect.new(items[index].type_name)).ok() is .Some(eff) {
+                    st.presets[st.active_preset].effects.push(eff)
+                    st.selected_effect = st.presets[st.active_preset].effects.len() - 1
+                    st.has_selection = true
+                    st.modal = .None
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .ToggleBoolProp { prop_idx } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let cur = st.presets[st.active_preset].effects[st.selected_effect].get_bool(pname)
+                    st.presets[st.active_preset].effects[st.selected_effect].set_bool(pname, !cur)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .StepIntProp { prop_idx, delta } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let cur = st.presets[st.active_preset].effects[st.selected_effect].get_int(pname)
+                    st.presets[st.active_preset].effects[st.selected_effect].set_int(pname, cur + delta)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .StepFloatProp { prop_idx, delta } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let cur = st.presets[st.active_preset].effects[st.selected_effect].get_float(pname)
+                    st.presets[st.active_preset].effects[st.selected_effect].set_float(pname, cur + delta)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .PickEnumProp { prop_idx, value } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    st.presets[st.active_preset].effects[st.selected_effect].set_enum_value(pname, value)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .ToggleFlagProp { prop_idx, flag } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let cur = st.presets[st.active_preset].effects[st.selected_effect].get_enum_value(pname)
+                    let next = if flag == 0 { 0 } else { cur ^ flag }
+                    st.presets[st.active_preset].effects[st.selected_effect].set_enum_value(pname, next)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .FocusPropField { prop_idx } => {
+            let next_text: Option<str> = match current_effect(st) {
+                .Some(eff) => match effects.effect_def(eff.type_name()) {
+                    .Some(def) if prop_idx < def.props.len() => {
+                        let pd = def.props[prop_idx]
+                        .Some(match pd.kind {
+                            .Color => effects.format_hex(eff.get_color(pd.name)),
+                            .Int { .. } | .Byte { .. } => "${eff.get_int(pd.name)}",
+                            .Float { .. } => effects.format_f32_short(eff.get_float(pd.name)),
+                            _ => eff.get_text(pd.name),
+                        })
+                    }
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            if next_text is .Some(t) {
+                st.grad_edit_prop = .None
+                st.prop_edit_idx = .Some(prop_idx)
+                st.prop_edit_text = t
+            }
+        }
+        .ApplyPropField { prop_idx } => apply_prop_text(mut st, prop_idx, job_tx),
+        .FocusModalField => st.modal_focus = true,
+        .PresetScroll { up } => {
+            if up && st.preset_scroll > 0 { st.preset_scroll -= 1 }
+            else if !up && st.preset_scroll + 16 < st.presets.len() { st.preset_scroll += 1 }
+        }
+        .EffectsScroll { up } => {
+            let total: u64 = match current_preset(st) { .Some(pr) => pr.effects.len(), .None => 0 }
+            if up && st.effects_scroll > 0 { st.effects_scroll -= 1 }
+            else if !up && st.effects_scroll + 16 < total { st.effects_scroll += 1 }
+        }
+        .PropsScroll { up } => {
+            let total: u64 = match current_effect(st) {
+                .Some(eff) => match effects.effect_def(eff.type_name()) { .Some(def) => def.props.len(), .None => 0 },
+                .None => 0,
+            }
+            if up && st.props_scroll > 0 { st.props_scroll -= 1 }
+            else if !up && st.props_scroll + 1 < total { st.props_scroll += 1 }
+        }
+        .CycleGradMode { prop_idx } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let g = eff.get_gradient(pname)
+                    g.mode = match g.mode {
+                        .Horizontal => .Vertical,
+                        .Vertical => .ForwardDiagonal,
+                        .ForwardDiagonal => .BackwardDiagonal,
+                        .BackwardDiagonal => .Horizontal,
+                    }
+                    st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .AddGradStop { prop_idx } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let g = eff.get_gradient(pname)
+                    g.sort()
+                    let loc: f32 = if g.stops.is_empty() {
+                        0.0
+                    } else if g.stops.len() == 1 {
+                        if g.stops[0].location < 50.0 { 100.0 } else { 0.0 }
+                    } else {
+                        50.0
+                    }
+                    let col = if g.stops.is_empty() {
+                        draw.Color { r: 255, g: 255, b: 255, a: 255 }
+                    } else {
+                        effects.sample_gradient(g, loc)
+                    }
+                    g.stops.push(effects.GradientStop { color: col, location: loc })
+                    g.sort()
+                    st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+                    st.grad_edit_prop = .None
+                    queue_render(mut st, job_tx)
+                }
+            }
+        }
+        .DelGradStop { prop_idx, stop_idx } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let g = eff.get_gradient(pname)
+                    if g.stops.len() > 1 && stop_idx < g.stops.len() {
+                        let keep: Vec<effects.GradientStop> = []
+                        for si in 0..g.stops.len() {
+                            if si != stop_idx { keep.push(g.stops[si]) }
+                        }
+                        g.stops = keep
+                        st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+                        st.grad_edit_prop = .None
+                        queue_render(mut st, job_tx)
+                    }
+                }
+            }
+        }
+        .FocusGradColor { prop_idx, stop_idx } => {
+            let next_text: Option<str> = match current_effect(st) {
+                .Some(eff) => match effects.effect_def(eff.type_name()) {
+                    .Some(def) if prop_idx < def.props.len() => {
+                        let g = eff.get_gradient(def.props[prop_idx].name)
+                        if stop_idx < g.stops.len() {
+                            .Some(effects.format_hex(g.stops[stop_idx].color))
+                        } else { .None }
+                    }
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            if next_text is .Some(t) {
+                st.prop_edit_idx = .None
+                st.grad_edit_prop = .Some(prop_idx)
+                st.grad_edit_stop = stop_idx
+                st.grad_edit_is_loc = false
+                st.grad_edit_text = t
+            }
+        }
+        .FocusGradLoc { prop_idx, stop_idx } => {
+            let next_text: Option<str> = match current_effect(st) {
+                .Some(eff) => match effects.effect_def(eff.type_name()) {
+                    .Some(def) if prop_idx < def.props.len() => {
+                        let g = eff.get_gradient(def.props[prop_idx].name)
+                        if stop_idx < g.stops.len() {
+                            .Some(effects.format_f32_short(g.stops[stop_idx].location))
+                        } else { .None }
+                    }
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            if next_text is .Some(t) {
+                st.prop_edit_idx = .None
+                st.grad_edit_prop = .Some(prop_idx)
+                st.grad_edit_stop = stop_idx
+                st.grad_edit_is_loc = true
+                st.grad_edit_text = t
+            }
+        }
+        .ApplyGradEdit { prop_idx } => apply_grad_edit(mut st, prop_idx, job_tx),
+        .GradStopShift { prop_idx, stop_idx, delta } => {
+            if current_effect(st) is .Some(eff) {
+                if effects.effect_def(eff.type_name()) is .Some(def) && prop_idx < def.props.len() {
+                    let pname = def.props[prop_idx].name
+                    let g = eff.get_gradient(pname)
+                    if stop_idx < g.stops.len() {
+                        let nl = effects.clamp_f32(g.stops[stop_idx].location + delta.to_f32(), 0.0, 100.0)
+                        g.stops[stop_idx].location = nl
+                        g.sort()
+                        st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+                        st.grad_edit_prop = .None
+                        queue_render(mut st, job_tx)
+                    }
+                }
+            }
+        }
+    }
+    let _ = win.is_open()
+}
+
+priv fn apply_grad_edit(mut st: AppState, prop_idx: u64, job_tx: std.sync.Sink<RenderJob>) {
+    if !st.has_selection {
+        st.grad_edit_prop = .None
+        return
+    }
+    let tname = st.presets[st.active_preset].effects[st.selected_effect].type_name()
+    let .Some(def) = effects.effect_def(tname) else {
+        st.grad_edit_prop = .None
+        return
+    }
+    if prop_idx >= def.props.len() {
+        st.grad_edit_prop = .None
+        return
+    }
+    let pname = def.props[prop_idx].name
+    let g = st.presets[st.active_preset].effects[st.selected_effect].get_gradient(pname)
+    if st.grad_edit_stop >= g.stops.len() {
+        st.grad_edit_prop = .None
+        return
+    }
+    let txt = st.grad_edit_text.trim()
+    if st.grad_edit_is_loc {
+        if (try std.num.parse_f64(txt)).ok() is .Some(fv) && std.f64.is_finite(fv) {
+            g.stops[st.grad_edit_stop].location = effects.clamp_f32(fv.to_f32(), 0.0, 100.0)
+            g.sort()
+            st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+            st.error_msg = ""
+        } else {
+            st.error_msg = "Expected a location between 0 and 100."
+        }
+    } else {
+        if effects.parse_color(txt) is .Some(c) {
+            g.stops[st.grad_edit_stop].color = c
+            st.presets[st.active_preset].effects[st.selected_effect].set_gradient(pname, g)
+            st.error_msg = ""
+        } else {
+            st.error_msg = "Invalid color (use #RRGGBB or R, G, B)."
+        }
+    }
+    st.grad_edit_prop = .None
+    queue_render(mut st, job_tx)
+}
+
+priv fn route_event(
+    mut st: AppState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<Msg>,
+    ev: ui.engine.HostEvent,
+    job_tx: std.sync.Sink<RenderJob>,
+) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_app(st, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                apply_msg(mut st, mut win, msg, job_tx)
+                pump = .Draw
+            }
+        }
+    }
+}
+
+priv fn pop_last_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let cut = s.floor_char_boundary(s.len() - 1)
+    let head: view str = s[0..cut]
+    head.to_owned()
+}
+
+priv fn push_codepoint(mut s: str, cp: u32) {
+    if cp < 32u32 || cp == 127u32 { return }
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    if (try b.to_str()).ok() is .Some(ch) {
+        s.push(ch)
+    }
+}
+
+priv fn present_frame(
+    st: AppState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<Msg>,
+) needs { ui.WindowHost } {
+    scene.slab.v.vw = st.vw
+    scene.slab.v.vh = st.vh
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_app(st, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+    }
+}
+
+pub fn run_effects_window(
+    initial_file: str,
+    move initial_preset: Option<effects.Preset>,
+    preset_file: str,
+    assets_dir: str,
+    job: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let st = AppState {
+        defs: effects.all_effect_defs(),
+        assets_dir: assets_dir.clone(),
+    }
+    load_theme(mut st)
+    load_presets_from_disk(mut st)
+    if move initial_preset is .Some(pr) {
+        st.presets.push(pr)
+        st.active_preset = st.presets.len() - 1
+    } else if !preset_file.is_empty() {
+        st.status = "Loaded preset ${preset_file}"
+    }
+    if !st.presets.is_empty() && !st.presets[st.active_preset].effects.is_empty() {
+        st.has_selection = true
+    }
+
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image Effects", blood_sheet.host_theme(st.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() {
+        return image_effects.cli.reply_error(job, image_effects.cli.EXIT_FAILED, "open-failed", "Cannot open image-effects window.")
+    }
+    if job {
+        let obj = std.json.object()
+        obj.push("contract", std.json.Value.from_u64(1u64))
+        obj.push("ok", std.json.Value.Bool { value: true })
+        obj.push("action", std.json.Value.Str { value: "opened" })
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${obj.finish().encode()}\n").view_of())
+    }
+
+    let job_ch = std.sync.Channel.unbounded<RenderJob>()
+    let done_ch = std.sync.Channel.unbounded<RenderDone>()
+    let job_tx = job_ch.sink()
+    let host = win.host_handle()
+
+    scope {
+        let worker = fork { render_worker_loop(job_ch, done_ch) }
+        if !initial_file.is_empty() {
+            load_image_into(mut st, initial_file, job_tx)
+        } else {
+            st.source_img = .Some(make_sample_image())
+            st.tex_dirty = true
+            queue_render(mut st, job_tx)
+        }
+        let scene = ui.Scene.new<Msg>(st.vw, st.vh)
+        let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 {
+            evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        }
+        while !st.close_requested && win.is_open() {
+            drain_render_results(mut st, done_ch)
+            sync_textures(mut st, host)
+            if st.redraw {
+                scene.invalidate()
+                st.redraw = false
+            }
+            present_frame(st, mut win, mut scene)
+            let wait_ms = if st.rendering { 16 } else { 100 }
+            let n = win.poll(wait_ms, mut evs.slice_mut(0u64, 64u64))
+            for i in 0..n {
+                let ev = evs[i]
+                if ev.kind == EV_RENDER_DONE {
+                    drain_render_results(mut st, done_ch)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_QUIT {
+                    st.close_requested = true
+                    break
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let nw = ev.a.to_f32() / 16.0
+                    let nh = ev.b.to_f32() / 16.0
+                    if nw > 10.0 && nh > 10.0 {
+                        st.vw = nw
+                        st.vh = nh
+                        st.redraw = true
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_FILE_DROP {
+                    let uris = ui.take_file_drop(host)
+                    if parse_first_drop_path(uris) is .Some(dp) {
+                        load_image_into(mut st, dp, job_tx)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_MOVE {
+                    st.ptr_x = ev.a.to_f32() / 16.0
+                    st.ptr_y = ev.b.to_f32() / 16.0
+                }
+                if ev.kind == ui.engine.EV_SCROLL {
+                    if st.modal == .None {
+                        let dy = ev.b.to_f32() / 16.0
+                        if dy != 0.0 {
+                            let up = dy > 0.0
+                            if st.ptr_x < PRESET_W {
+                                apply_msg(mut st, mut win, .PresetScroll { up }, job_tx)
+                            } else if st.ptr_x < PRESET_W + EFFECTS_W {
+                                apply_msg(mut st, mut win, .EffectsScroll { up }, job_tx)
+                            } else if st.ptr_x > st.vw - PROPS_W {
+                                apply_msg(mut st, mut win, .PropsScroll { up }, job_tx)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_KEY {
+                    let kc = ev.a
+                    let ctrl = (ev.mods & 1u32) != 0u32
+                    if kc == 27i32 {
+                        if st.modal != .None {
+                            st.modal = .None
+                            st.modal_focus = false
+                            st.redraw = true
+                        } else if st.prop_edit_idx.is_some() {
+                            st.prop_edit_idx = .None
+                            st.redraw = true
+                        } else if st.grad_edit_prop.is_some() {
+                            st.grad_edit_prop = .None
+                            st.redraw = true
+                        }
+                        continue
+                    }
+                    if st.modal != .None && st.modal != .AddEffect {
+                        if kc == 13i32 {
+                            apply_msg(mut st, mut win, .ConfirmModal, job_tx)
+                        } else if kc == 8i32 || kc == 127i32 {
+                            st.modal_text = pop_last_char(st.modal_text)
+                            st.redraw = true
+                        } else if kc == 32i32 && !ctrl {
+                            st.modal_text.push(" ")
+                            st.redraw = true
+                        }
+                        continue
+                    }
+                    if st.prop_edit_idx is .Some(pi) {
+                        if kc == 13i32 {
+                            apply_prop_text(mut st, pi, job_tx)
+                        } else if kc == 8i32 || kc == 127i32 {
+                            st.prop_edit_text = pop_last_char(st.prop_edit_text)
+                            st.redraw = true
+                        } else if kc == 32i32 && !ctrl {
+                            st.prop_edit_text.push(" ")
+                            st.redraw = true
+                        }
+                        continue
+                    }
+                    if st.grad_edit_prop is .Some(gpi) {
+                        if kc == 13i32 {
+                            apply_grad_edit(mut st, gpi, job_tx)
+                        } else if kc == 8i32 || kc == 127i32 {
+                            st.grad_edit_text = pop_last_char(st.grad_edit_text)
+                            st.redraw = true
+                        } else if kc == 32i32 && !ctrl {
+                            st.grad_edit_text.push(" ")
+                            st.redraw = true
+                        }
+                        continue
+                    }
+                    if ctrl && (kc == 79i32 || kc == 111i32) {
+                        apply_msg(mut st, mut win, .OpenImage, job_tx)
+                        continue
+                    }
+                    if ctrl && (kc == 83i32 || kc == 115i32) {
+                        apply_msg(mut st, mut win, .SaveImage, job_tx)
+                        continue
+                    }
+                    if ctrl && (kc == 67i32 || kc == 99i32) {
+                        apply_msg(mut st, mut win, .CopyImage, job_tx)
+                        continue
+                    }
+                }
+                if ev.kind == ui.engine.EV_TEXT {
+                    if st.modal != .None && st.modal != .AddEffect {
+                        push_codepoint(mut st.modal_text, ev.b.to_u32())
+                        st.redraw = true
+                        continue
+                    }
+                    if st.prop_edit_idx.is_some() {
+                        push_codepoint(mut st.prop_edit_text, ev.b.to_u32())
+                        st.redraw = true
+                        continue
+                    }
+                    if st.grad_edit_prop.is_some() {
+                        push_codepoint(mut st.grad_edit_text, ev.b.to_u32())
+                        st.redraw = true
+                        continue
+                    }
+                }
+                route_event(mut st, mut win, mut scene, ev, job_tx)
+            }
+        }
+        let _ = job_tx.try_send(RenderJob { quit: true })
+        job_tx.release()
+        let _ = worker.join_ok()
+    }
+    job_ch.release()
+    done_ch.release()
+    if win.is_open() { win.close() }
+    0u8
+}

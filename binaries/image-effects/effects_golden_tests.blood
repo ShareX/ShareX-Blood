@@ -1,0 +1,234 @@
+namespace image_effects
+
+priv fn load_raw_rgba(path: str) -> image.Image needs { std.sys.Fs } fails { effects.Error } {
+    let raw_opt = (try std.sys.Fs.read(path)).ok()
+    let .Some(raw) = move raw_opt else { fail effects.Error.Io }
+    if raw.len() < 8 { fail effects.Error.BadImage }
+    let w = raw[0].to_u32() | (raw[1].to_u32() << 8) | (raw[2].to_u32() << 16) | (raw[3].to_u32() << 24)
+    let h = raw[4].to_u32() | (raw[5].to_u32() << 8) | (raw[6].to_u32() << 16) | (raw[7].to_u32() << 24)
+    let pixels: Vec<u8> = Vec.with_capacity(raw.len() - 8)
+    for i in 8..raw.len() { pixels.push(raw[i]) }
+    let img = image.Image { w, h, pixels }
+    effects.check_image(img)?
+    img
+}
+
+/// Returns `(max_diff, pixels_diff_gt0, pixels_diff_gt2, pixels_diff_gt16, total_pixels)`.
+priv fn compare_images(got: view image.Image, want: view image.Image) -> (u32, u64, u64, u64, u64) {
+    if got.w != want.w || got.h != want.h || got.pixels.len() != want.pixels.len() {
+        return (9999u32, 0u64, 0u64, 0u64, 0u64)
+    }
+    let total = got.w.to_u64() * got.h.to_u64()
+    let max_d: u32 = 0
+    let gt0: u64 = 0
+    let gt2: u64 = 0
+    let gt16: u64 = 0
+    let gp = got.pixels.view_of()
+    let wp = want.pixels.view_of()
+    for i in 0..total {
+        let p = i * 4
+        let pd: u32 = 0
+        for c in 0..4u64 {
+            let a = gp[p + c].to_u32()
+            let b = wp[p + c].to_u32()
+            let d = if a > b { a - b } else { b - a }
+            if d > pd { pd = d }
+        }
+        if pd > max_d { max_d = pd }
+        if pd > 0 { gt0 += 1 }
+        if pd > 2 { gt2 += 1 }
+        if pd > 16 { gt16 += 1 }
+    }
+    (max_d, gt0, gt2, gt16, total)
+}
+
+priv fn make_eff(name: str) -> effects.Effect fails { effects.Error } {
+    effects.Effect.new(name)?
+}
+
+priv fn solid_img(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    for i in 0..w.to_u64() * h.to_u64() {
+        let p = i * 4
+        px[p] = r
+        px[p + 1] = g
+        px[p + 2] = b
+        px[p + 3] = a
+    }
+    image.Image { w, h, pixels: px }
+}
+
+priv fn check_case(
+    label: str,
+    src: view image.Image,
+    e: effects.Effect,
+    base_dir: str,
+    max_tol: u32,
+    gt16_tol: u64,
+) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } fails { effects.Error } {
+    let want = load_raw_rgba("fixtures/image-effects/${label}.rgba")?
+    let got = effects.apply_effect_with_base(e, src, base_dir)?
+    let (md, gt0, gt2, gt16, total) = compare_images(got, want)
+    let line = "GOLD ${label}: ${got.w}x${got.h} want=${want.w}x${want.h} max=${md} >0=${gt0} >2=${gt2} >16=${gt16}/${total}"
+    std.sys.Stdio.eprintln(line)
+    if md == 9999u32 || md > max_tol || gt16 > gt16_tol { line } else { "" }
+}
+
+test "adjustments filters manipulations drawings smoke" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, draw.TextSys } {
+        let img = solid_img(4, 4, 10, 20, 30, 255)
+        let inv = make_eff("Inverse")?
+        let out = effects.apply_effect(inv, img)?
+        std.test.assert_eq("inv r", out.pixels[0], 245u8)
+        std.test.assert_eq("inv g", out.pixels[1], 235u8)
+        std.test.assert_eq("inv b", out.pixels[2], 225u8)
+        let rep = make_eff("ReplaceColor")?
+        rep.set_color("SourceColor", draw.Color { r: 10, g: 20, b: 30, a: 255 })
+        rep.set_color("TargetColor", draw.Color { r: 200, g: 100, b: 50, a: 255 })
+        let rout = effects.apply_effect(rep, img)?
+        std.test.assert_eq("rep r", rout.pixels[0], 200u8)
+        // Disabled skipped
+        let inv2 = make_eff("Inverse")?
+        inv2.set_enabled(false)
+        let pr = effects.Preset { name: "Skip", effects: [inv2], other: [] }
+        let pout = effects.apply_preset(pr, img)?
+        std.test.assert_eq("skip r", pout.pixels[0], 10u8)
+        // Crop all returns error
+        let cr = make_eff("Crop")?
+        cr.set_margins("Margin", effects.Margins.all(100))
+        let res = (try effects.apply_effect(cr, img)).ok()
+        assert(res.is_none())
+    }
+}
+
+test "random effects slice and torn edge invariants" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, draw.TextSys } {
+        let src = solid_img(80, 60, 120, 150, 180, 255)
+        let sl = make_eff("Slice")?
+        let sl_out = effects.apply_effect_seeded(sl, src, "", 42)?
+        std.test.assert_eq("slice w", sl_out.w, 80u32)
+        std.test.assert_eq("slice h", sl_out.h, 60u32)
+        let te = make_eff("TornEdge")?
+        let te_out = effects.apply_effect_seeded(te, src, "", 7)?
+        std.test.assert_eq("torn w", te_out.w, 80u32)
+        std.test.assert_eq("torn h", te_out.h, 60u32)
+        std.test.assert_eq("torn corner cut", te_out.pixels[3], 0u8)
+    }
+}
+
+test "golden parity against ShareX Canary" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, draw.TextSys } {
+        let base = "fixtures/image-effects"
+        let input = load_raw_rgba("${base}/input.rgba")?
+        let shape = load_raw_rgba("${base}/shape.rgba")?
+        let overlay_path = "${base}/overlay.png"
+        let bad: Vec<str> = []
+
+        // Adjustments (15)
+        let e = make_eff("Alpha")?; e.set_float("Value", 0.5); e.set_float("Addition", 0.1)
+        let r = check_case("Alpha", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("BlackWhite", input, make_eff("BlackWhite")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Brightness")?; e.set_float("Value", 0.2)
+        let r = check_case("Brightness", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Colorize")?; e.set_color("Color", draw.Color { r: 255, g: 100, b: 50, a: 255 }); e.set_float("Value", 0.7)
+        let r = check_case("Colorize", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Contrast")?; e.set_float("Value", 1.3)
+        let r = check_case("Contrast", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Gamma")?; e.set_float("Value", 2.2)
+        let r = check_case("Gamma", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Grayscale")?; e.set_float("Value", 1.0)
+        let r = check_case("Grayscale", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Hue")?; e.set_float("Angle", 90.0)
+        let r = check_case("Hue", input, e, base, 1u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("Inverse", input, make_eff("Inverse")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("MatrixColor")?; e.set_float("Rr", 0.8); e.set_float("Gg", 0.9); e.set_float("Bb", 1.1); e.set_float("Ro", 0.05)
+        let r = check_case("MatrixColor", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("Polaroid", input, make_eff("Polaroid")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("ReplaceColor")?; e.set_color("SourceColor", draw.Color { r: 255, g: 255, b: 255, a: 255 }); e.set_color("TargetColor", draw.Color { r: 20, g: 120, b: 220, a: 255 }); e.set_int("Threshold", 10)
+        let r = check_case("ReplaceColor", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Saturation")?; e.set_float("Value", 0.4)
+        let r = check_case("Saturation", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("SelectiveColor")?; e.set_color("LightColor", draw.Color { r: 255, g: 240, b: 200, a: 255 }); e.set_color("DarkColor", draw.Color { r: 20, g: 40, b: 80, a: 255 }); e.set_int("PaletteSize", 8)
+        let r = check_case("SelectiveColor", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Sepia")?; e.set_float("Value", 1.0)
+        let r = check_case("Sepia", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+
+        // Filters (16 deterministic)
+        let e = make_eff("Blur")?; e.set_int("Radius", 5)
+        let r = check_case("Blur", input, e, base, 1u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("ColorDepth")?; e.set_int("BitsPerChannel", 3)
+        let r = check_case("ColorDepth", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("EdgeDetect", input, make_eff("EdgeDetect")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("Emboss", input, make_eff("Emboss")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("GaussianBlur")?; e.set_int("Radius", 3)
+        let r = check_case("GaussianBlur", input, e, base, 2u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Glow")?; e.set_int("Size", 5); e.set_float("Strength", 1.0); e.set_color("Color", draw.Color { r: 0, g: 200, b: 255, a: 255 }); e.set_bool("UseGradient", false); e.set_pair("Offset", 2, -1)
+        let r = check_case("Glow", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("MatrixConvolution")?; e.set_int("X1Y1", 5); e.set_int("X1Y0", -1); e.set_int("X1Y2", -1); e.set_int("X0Y1", -1); e.set_int("X2Y1", -1); e.set_float("Factor", 1.0); e.set_int("Offset", 0)
+        let r = check_case("MatrixConvolution", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("MeanRemoval", input, make_eff("MeanRemoval")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Outline")?; e.set_int("Size", 2); e.set_int("Padding", 1); e.set_color("Color", draw.Color { r: 255, g: 0, b: 0, a: 255 }); e.set_bool("OutlineOnly", false)
+        let r = check_case("Outline", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Pixelate")?; e.set_int("Size", 4); e.set_int("BorderSize", 0)
+        let r = check_case("Pixelate", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Pixelate")?; e.set_int("Size", 8); e.set_int("BorderSize", 1); e.set_color("BorderColor", draw.Color { r: 0, g: 0, b: 0, a: 255 })
+        let r = check_case("PixelateBorder", input, e, base, 16u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("RGBSplit")?; e.set_pair("OffsetRed", -3, 0); e.set_pair("OffsetGreen", 0, 0); e.set_pair("OffsetBlue", 3, 0)
+        let r = check_case("RGBSplit", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Reflection")?; e.set_int("Percentage", 30); e.set_int("MaxAlpha", 200); e.set_int("MinAlpha", 0); e.set_int("Offset", 2); e.set_bool("Skew", false)
+        let r = check_case("Reflection", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Shadow")?; e.set_float("Opacity", 0.6); e.set_int("Size", 5); e.set_float("Darkness", 0.0); e.set_color("Color", draw.Color { r: 0, g: 0, b: 0, a: 255 }); e.set_pair("Offset", 3, 2); e.set_bool("AutoResize", true)
+        let r = check_case("Shadow", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("Sharpen", input, make_eff("Sharpen")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let r = check_case("Smooth", input, make_eff("Smooth")?, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("WaveEdge")?; e.set_int("Depth", 6); e.set_int("Range", 16); e.set_enum_value("Sides", 15)
+        let r = check_case("WaveEdge", input, e, base, 255u32, 24u64)?; if !r.is_empty() { bad.push(r) }
+
+        // Manipulations (10)
+        let e = make_eff("AutoCrop")?; e.set_enum_value("Sides", 15); e.set_int("Padding", 2)
+        let r = check_case("AutoCrop", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Canvas")?; e.set_margins("Margin", effects.Margins { left: 2, top: 3, right: 4, bottom: 5 }); e.set_color("Color", draw.Color { r: 30, g: 60, b: 90, a: 255 })
+        let r = check_case("Canvas", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Crop")?; e.set_margins("Margin", effects.Margins.all(4))
+        let r = check_case("Crop", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Flip")?; e.set_bool("Horizontally", true); e.set_bool("Vertically", false)
+        let r = check_case("Flip", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("ForceProportions")?; e.set_int("ProportionalWidth", 2); e.set_int("ProportionalHeight", 1); e.set_enum_value("Method", 0); e.set_color("GrowFillColor", draw.Color { r: 10, g: 20, b: 30, a: 255 })
+        let r = check_case("ForceProportionsGrow", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("ForceProportions")?; e.set_int("ProportionalWidth", 1); e.set_int("ProportionalHeight", 1); e.set_enum_value("Method", 1)
+        let r = check_case("ForceProportionsCrop", input, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Resize")?; e.set_int("Width", 40); e.set_int("Height", 0)
+        let r = check_case("Resize", input, e, base, 6u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Rotate")?; e.set_float("Angle", 30.0); e.set_bool("Upsize", true); e.set_bool("Clip", false)
+        let r = check_case("Rotate", input, e, base, 255u32, 8u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("RoundedCorners")?; e.set_int("CornerRadius", 10)
+        let r = check_case("RoundedCorners", input, e, base, 255u32, 64u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Scale")?; e.set_float("WidthPercentage", 75.0); e.set_float("HeightPercentage", 50.0)
+        let r = check_case("Scale", input, e, base, 2u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("Skew")?; e.set_int("Horizontally", 6); e.set_int("Vertically", 4)
+        let r = check_case("Skew", input, e, base, 2u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+
+        // Drawings (7 deterministic)
+        let e = make_eff("DrawBackground")?; e.set_color("Color", draw.Color { r: 25, g: 50, b: 75, a: 255 }); e.set_bool("UseGradient", false)
+        let r = check_case("DrawBackground", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawBackground")?; e.set_bool("UseGradient", true)
+        let r = check_case("DrawBackgroundGrad", shape, e, base, 1u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawBackgroundImage")?; e.set_text("ImageFilePath", "overlay.png"); e.set_bool("Center", true); e.set_bool("Tile", true)
+        let r = check_case("DrawBackgroundImage", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawBorder")?; e.set_enum_value("Type", 0); e.set_int("Size", 3); e.set_enum_value("DashStyle", 0); e.set_color("Color", draw.Color { r: 255, g: 0, b: 0, a: 255 }); e.set_bool("UseGradient", false)
+        let r = check_case("DrawBorder", input, e, base, 6u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawBorder")?; e.set_enum_value("Type", 1); e.set_int("Size", 3); e.set_enum_value("DashStyle", 0); e.set_color("Color", draw.Color { r: 0, g: 128, b: 255, a: 255 }); e.set_bool("UseGradient", false)
+        let r = check_case("DrawBorderInside", input, e, base, 6u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawCheckerboard")?; e.set_int("Size", 6); e.set_color("Color", draw.Color { r: 180, g: 180, b: 180, a: 255 }); e.set_color("Color2", draw.Color { r: 240, g: 240, b: 240, a: 255 })
+        let r = check_case("DrawCheckerboard", shape, e, base, 0u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawImage")?; e.set_text("ImageLocation", "overlay.png"); e.set_enum_value("Placement", 1024); e.set_pair("Offset", 2, 2); e.set_int("Opacity", 80)
+        let r = check_case("DrawImage", input, e, base, 6u32, 0u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawText")?; e.set_text("Text", "Hi"); e.set_font("TextFont", effects.Font { name: "DejaVu Sans", size: 12.0, unit: .Point, style: 0 }); e.set_enum_value("Placement", 1024); e.set_pair("Offset", 2, 2)
+        let r = check_case("DrawText", input, e, base, 255u32, 240u64)?; if !r.is_empty() { bad.push(r) }
+        let e = make_eff("DrawTextEx")?; e.set_text("Text", "AB"); e.set_font("Font", effects.Font { name: "DejaVu Sans", size: 16.0, unit: .Point, style: 0 }); e.set_enum_value("Placement", 32); e.set_bool("Outline", true); e.set_int("OutlineSize", 2); e.set_bool("Shadow", true)
+        let r = check_case("DrawTextEx", input, e, base, 64u32, 64u64)?; if !r.is_empty() { bad.push(r) }
+
+        let _ = overlay_path
+        std.test.assert_eq("golden pixel/dimension mismatches", bad.len(), 0u64)
+    }
+}

@@ -1,0 +1,115 @@
+namespace image_effects
+
+priv fn bstr(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+test "cli version and unknown flag handling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, draw.TextSys } {
+        let a1: Vec<std.bytes.Bytes> = [bstr("--version")]
+        match cli.run(a1.view_of()) {
+            .Exit { code } => std.test.assert_eq("version exit", code, 0u8),
+            _ => assert(false),
+        }
+        let a2: Vec<std.bytes.Bytes> = [bstr("--bogus")]
+        match cli.run(a2.view_of()) {
+            .Exit { code } => std.test.assert_eq("bad flag exit", code, 2u8),
+            _ => assert(false),
+        }
+    }
+}
+
+test "job mode rejects unknown fields and wrong contract" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, draw.TextSys } {
+        match cli.handle_job_json("{\"Contract\":2,\"Action\":\"ListEffects\"}") {
+            .Exit { code } => std.test.assert_eq("bad contract", code, 2u8),
+            _ => assert(false),
+        }
+        match cli.handle_job_json("{\"Contract\":1,\"Action\":\"ListEffects\",\"Nope\":1}") {
+            .Exit { code } => std.test.assert_eq("unknown field", code, 2u8),
+            _ => assert(false),
+        }
+        match cli.handle_job_json("{\"Contract\":1,\"Action\":\"ListEffects\"}") {
+            .Exit { code } => std.test.assert_eq("list ok", code, 0u8),
+            _ => assert(false),
+        }
+    }
+}
+
+test "job apply and sxie import/export round trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-imgeff-")?
+        defer { let _ = try tmp.close() }
+        let src_path = std.path.join(tmp.path(), "in.png")
+        let out_path = std.path.join(tmp.path(), "out.png")
+        let sxie_path = std.path.join(tmp.path(), "demo.sxie")
+        let dest = std.path.join(tmp.path(), "extracted")
+        let img = window.make_sample_image()
+        imaging.save(src_path, img, .PngFast)?
+        let job_apply = "{\"Contract\":1,\"Action\":\"Apply\",\"File\":\"${src_path}\",\"Output\":\"${out_path}\",\"Overwrite\":true,\"Preset\":{\"Name\":\"Inv\",\"Effects\":[{\"$$type\":\"Inverse\",\"Enabled\":true}]}}"
+        match cli.handle_job_json(job_apply) {
+            .Exit { code } => std.test.assert_eq("apply ok", code, 0u8),
+            _ => assert(false),
+        }
+        assert(std.sys.Fs.exists(out_path)?)
+        let job_exp = "{\"Contract\":1,\"Action\":\"ExportPackage\",\"Output\":\"${sxie_path}\",\"Overwrite\":true,\"Preset\":{\"Name\":\"Demo\",\"Effects\":[{\"$$type\":\"Inverse\",\"Enabled\":true}]}}"
+        match cli.handle_job_json(job_exp) {
+            .Exit { code } => std.test.assert_eq("export ok", code, 0u8),
+            _ => assert(false),
+        }
+        let job_imp = "{\"Contract\":1,\"Action\":\"ImportPackage\",\"Package\":\"${sxie_path}\",\"Destination\":\"${dest}\"}"
+        match cli.handle_job_json(job_imp) {
+            .Exit { code } => std.test.assert_eq("import ok", code, 0u8),
+            _ => assert(false),
+        }
+    }
+}
+
+test "job Edit loads PresetFile and fails on missing PresetFile" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-imgeff-edit-")?
+        defer { let _ = try tmp.close() }
+        let pr_path = std.path.join(tmp.path(), "p.json")
+        let pr = effects.Preset { name: "TestEdit", effects: [effects.Effect.new("Inverse")?], other: [] }
+        std.sys.write_text(pr_path, effects.preset_to_json(pr))?
+        match cli.handle_job_json("{\"Contract\":1,\"Action\":\"Edit\",\"PresetFile\":\"${pr_path}\"}") {
+            .OpenWindow { preset, .. } => assert(preset is .Some(loaded) && loaded.name == "TestEdit"),
+            _ => assert(false),
+        }
+        match cli.handle_job_json("{\"Contract\":1,\"Action\":\"Edit\",\"PresetFile\":\"${tmp.path()}/nope.json\"}") {
+            .Exit { code } => std.test.assert_eq("missing preset exits 1", code, 1u8),
+            _ => assert(false),
+        }
+    }
+}
+
+test "sxie import rejects missing Config.json" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-imgeff-nocfg-")?
+        defer { let _ = try tmp.close() }
+        let empty_zip = std.path.join(tmp.path(), "empty.zip")
+        // Minimal valid empty ZIP EOCD (22 bytes).
+        let eocd: Vec<u8> = [80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        std.sys.Fs.write(empty_zip, eocd)?
+        let dest = std.path.join(tmp.path(), "out")
+        match cli.handle_job_json("{\"Contract\":1,\"Action\":\"ImportPackage\",\"Package\":\"${empty_zip}\",\"Destination\":\"${dest}\"}") {
+            .Exit { code } => std.test.assert_eq("job import missing config exits 1", code, 1u8),
+            _ => assert(false),
+        }
+        let args: Vec<std.bytes.Bytes> = [bstr("--import"), bstr(empty_zip), bstr("--out"), bstr(dest)]
+        match cli.run(args.view_of()) {
+            .Exit { code } => std.test.assert_eq("cli import missing config exits 1", code, 1u8),
+            _ => assert(false),
+        }
+    }
+}
+
+test "extreme DrawBorder returns error instead of overflow trap" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, draw.TextSys } {
+        let src = effects.blank_rgba(8, 8)?
+        let huge_border = effects.preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"DrawBorder\",\"Size\":2000000000,\"Type\":\"Outside\"}]}")?
+        assert((try effects.apply_preset(huge_border, src)).is_err())
+    }
+}

@@ -1,0 +1,467 @@
+namespace image_effects.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_BAD_ARGS: u8 = 2u8
+priv const MAX_JOB_BYTES: u64 = 1_048_576u64
+
+pub enum Action {
+    Exit { code: u8 },
+    OpenWindow {
+        file: str,
+        preset: Option<effects.Preset>,
+        preset_file: str,
+        assets_dir: str,
+        job: bool,
+    },
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn reply_error(job: bool, code: u8, err_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let obj = std.json.object()
+        obj.push("contract", std.json.Value.from_u64(1u64))
+        obj.push("ok", std.json.Value.Bool { value: false })
+        let eo = std.json.object()
+        eo.push("code", std.json.Value.Str { value: err_code.clone() })
+        eo.push("message", std.json.Value.Str { value: message.clone() })
+        obj.push("error", eo.finish())
+        write_out("${obj.finish().encode()}\n")
+    } else {
+        write_err("image-effects: ${message}")
+    }
+    code
+}
+
+priv fn reply_ok_applied(job: bool, path: str, w: u32, h: u32) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let obj = std.json.object()
+        obj.push("contract", std.json.Value.from_u64(1u64))
+        obj.push("ok", std.json.Value.Bool { value: true })
+        obj.push("action", std.json.Value.Str { value: "applied" })
+        obj.push("path", std.json.Value.Str { value: path.clone() })
+        obj.push("width", std.json.Value.from_u64(w.to_u64()))
+        obj.push("height", std.json.Value.from_u64(h.to_u64()))
+        write_out("${obj.finish().encode()}\n")
+    }
+    EXIT_OK
+}
+
+priv fn reply_ok_action(job: bool, action: str, path: str, extra_preset: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let obj = std.json.object()
+        obj.push("contract", std.json.Value.from_u64(1u64))
+        obj.push("ok", std.json.Value.Bool { value: true })
+        obj.push("action", std.json.Value.Str { value: action.clone() })
+        if !path.is_empty() {
+            obj.push("path", std.json.Value.Str { value: path.clone() })
+        }
+        if !extra_preset.is_empty() {
+            obj.push("preset", std.json.Value.Str { value: extra_preset.clone() })
+        }
+        write_out("${obj.finish().encode()}\n")
+    }
+    EXIT_OK
+}
+
+priv fn list_effects_json() -> str {
+    let defs = effects.all_effect_defs()
+    let items: Vec<std.json.Value> = []
+    for d in defs {
+        let o = std.json.object()
+        o.push("type", std.json.Value.Str { value: d.type_name.clone() })
+        o.push("name", std.json.Value.Str { value: d.name.clone() })
+        o.push("group", std.json.Value.Str { value: d.group.label() })
+        items.push(o.finish())
+    }
+    std.json.Value.List { items: items.items }.encode()
+}
+
+priv fn usage() -> str {
+    "Usage: image-effects [FILE] [--file FILE] [--preset FILE] [--out FILE] [--overwrite] [--assets DIR] [--import FILE] [--export FILE] [--list-effects] [--gui] [--job] [--version] [--help]\n"
+}
+
+priv fn arg_str(b: std.bytes.Bytes) -> Option<str> {
+    (try b.to_str()).ok()
+}
+
+pub fn load_preset_from_file(path: str, assets_dest: str) -> Result<(effects.Preset, str), str> needs { std.sys.Fs } {
+    let lower = effects.to_lower_ascii(path)
+    if lower.ends_with(".sxie") {
+        let dest = if assets_dest.is_empty() {
+            match (try std.path.parent(path)).ok() {
+                .Some(p) => std.path.join(p, "extracted-sxie"),
+                .None => "extracted-sxie",
+            }
+        } else {
+            assets_dest.clone()
+        }
+        let cfg = match (try effects.extract_sxie(path, dest)).ok() {
+            .Some(.Some(txt)) => txt,
+            .Some(.None) => return .Err("Package does not contain Config.json."),
+            .None => return .Err("Failed to extract .sxie package."),
+        }
+        let .Some(pr) = (try effects.preset_from_json(cfg)).ok() else {
+            return .Err("Config.json inside package is not a valid preset.")
+        }
+        effects.sanitize_imported(mut pr, dest)
+        return .Ok((pr, dest))
+    }
+    let txt_opt = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(txt) = txt_opt else { return .Err("Cannot read preset file: ${path}") }
+    match (try effects.preset_from_json(txt)).ok() {
+        .Some(pr) => .Ok((pr, assets_dest.clone())),
+        .None => .Err("Preset JSON is malformed: ${path}"),
+    }
+}
+
+pub fn run(args: [std.bytes.Bytes]) -> Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, draw.TextSys } {
+    if args.len() == 1 {
+        if arg_str(args[0]) is .Some(a0) {
+            if a0 == "--version" || a0 == "-V" {
+                write_out("image-effects 0.1.0 contract 1\n")
+                return .Exit { code: EXIT_OK }
+            }
+            if a0 == "--help" || a0 == "-h" {
+                write_out(usage())
+                return .Exit { code: EXIT_OK }
+            }
+            if a0 == "--job" {
+                return run_job()
+            }
+            if a0 == "--list-effects" {
+                write_out("${list_effects_json()}\n")
+                return .Exit { code: EXIT_OK }
+            }
+        }
+    }
+    let file: str = ""
+    let preset_file: str = ""
+    let out_file: str = ""
+    let assets_dir: str = ""
+    let import_file: str = ""
+    let export_file: str = ""
+    let overwrite = false
+    let force_gui = false
+    let i: u64 = 0
+    while i < args.len() {
+        let .Some(a) = arg_str(args[i]) else {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Argument is not valid UTF-8.") }
+        }
+        if a == "--help" || a == "-h" {
+            write_out(usage())
+            return .Exit { code: EXIT_OK }
+        } else if a == "--version" || a == "-V" {
+            write_out("image-effects 0.1.0 contract 1\n")
+            return .Exit { code: EXIT_OK }
+        } else if a == "--list-effects" {
+            write_out("${list_effects_json()}\n")
+            return .Exit { code: EXIT_OK }
+        } else if a == "--job" {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "--job takes no other arguments.") }
+        } else if a == "--overwrite" {
+            overwrite = true
+        } else if a == "--gui" {
+            force_gui = true
+        } else if a == "--file" || a == "--preset" || a == "--out" || a == "--assets" || a == "--import" || a == "--export" {
+            if i + 1 >= args.len() {
+                return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Missing value for ${a}.") }
+            }
+            i += 1
+            let .Some(val) = arg_str(args[i]) else {
+                return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Value for ${a} is not valid UTF-8.") }
+            }
+            if a == "--file" { file = val }
+            else if a == "--preset" { preset_file = val }
+            else if a == "--out" { out_file = val }
+            else if a == "--assets" { assets_dir = val }
+            else if a == "--import" { import_file = val }
+            else if a == "--export" { export_file = val }
+        } else if a.starts_with("-") {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Unknown flag: ${a}.") }
+        } else if file.is_empty() {
+            file = a
+        } else {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Unexpected argument: ${a}.") }
+        }
+        i += 1
+    }
+
+    if !import_file.is_empty() {
+        let dest = if out_file.is_empty() {
+            if assets_dir.is_empty() { "imported-effects" } else { assets_dir.clone() }
+        } else {
+            out_file.clone()
+        }
+        let res = (try effects.extract_sxie(import_file, dest)).ok()
+        let .Some(cfg_opt) = res else {
+            return .Exit { code: reply_error(false, EXIT_FAILED, "package-failed", "Failed to extract package.") }
+        }
+        let .Some(cfg) = cfg_opt else {
+            return .Exit { code: reply_error(false, EXIT_FAILED, "package-failed", "Package does not contain Config.json.") }
+        }
+        let .Some(pr) = (try effects.preset_from_json(cfg)).ok() else {
+            return .Exit { code: reply_error(false, EXIT_FAILED, "package-failed", "Config.json inside package is not a valid preset.") }
+        }
+        effects.sanitize_imported(mut pr, dest)
+        write_out("${effects.preset_to_json(pr)}\n")
+        return .Exit { code: EXIT_OK }
+    }
+
+    if !export_file.is_empty() {
+        if preset_file.is_empty() {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "--export requires --preset.") }
+        }
+        if !overwrite && ((try std.sys.Fs.exists(export_file)).ok() ?? false) {
+            return .Exit { code: reply_error(false, EXIT_FAILED, "exists", "Output exists; pass --overwrite to replace it.") }
+        }
+        let (pr, resolved_assets) = match load_preset_from_file(preset_file, assets_dir) {
+            .Ok(pair) => pair,
+            .Err(m) => return .Exit { code: reply_error(false, EXIT_FAILED, "load-failed", m) },
+        }
+        let json = effects.package_json(pr)
+        if (try effects.package_sxie(export_file, json, resolved_assets)).is_err() {
+            return .Exit { code: reply_error(false, EXIT_FAILED, "package-failed", "Failed to write .sxie package.") }
+        }
+        return .Exit { code: EXIT_OK }
+    }
+
+    if !out_file.is_empty() && !force_gui {
+        if file.is_empty() || preset_file.is_empty() {
+            return .Exit { code: reply_error(false, EXIT_BAD_ARGS, "bad-request", "Headless apply requires --file, --preset, and --out.") }
+        }
+        let (pr, resolved_assets) = match load_preset_from_file(preset_file, assets_dir) {
+            .Ok(pair) => pair,
+            .Err(m) => return .Exit { code: reply_error(false, EXIT_FAILED, "load-failed", m) },
+        }
+        return .Exit { code: run_apply_headless(file, out_file, pr, resolved_assets, overwrite, false) }
+    }
+
+    let loaded_preset: Option<effects.Preset> = .None
+    let resolved_assets = assets_dir.clone()
+    if !preset_file.is_empty() {
+        match load_preset_from_file(preset_file, assets_dir) {
+            .Ok((p, ra)) => {
+                loaded_preset = .Some(p)
+                resolved_assets = ra
+            }
+            .Err(m) => return .Exit { code: reply_error(false, EXIT_FAILED, "load-failed", m) },
+        }
+    }
+    .OpenWindow { file, preset: move loaded_preset, preset_file, assets_dir: resolved_assets, job: false }
+}
+
+pub fn run_apply_headless(
+    input_path: str,
+    output_path: str,
+    pr: effects.Preset,
+    assets_dir: str,
+    overwrite: bool,
+    job: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, draw.TextSys } {
+    if !overwrite && ((try std.sys.Fs.exists(output_path)).ok() ?? false) {
+        return reply_error(job, EXIT_FAILED, "exists", "Output exists; set Overwrite to replace it.")
+    }
+    let opts = imaging.Options { orient: true, color_manage: true, max_pixels: imaging.MAX_PIXELS }
+    let img_opt = (try imaging.load(input_path, opts)).ok()
+    let .Some(img) = move img_opt else {
+        return reply_error(job, EXIT_FAILED, "load-failed", "Cannot load input image: ${input_path}")
+    }
+    let seed = effects.seed_from_nanos(std.sys.Clock.now())
+    let out_opt = (try effects.apply_preset_full(pr, img, assets_dir, .Some(seed))).ok()
+    let .Some(out_img) = move out_opt else {
+        return reply_error(job, EXIT_FAILED, "effect-failed", "Applying image effects failed.")
+    }
+    let fmt = imaging.format_for(output_path, 90u32)
+    if (try imaging.save(output_path, out_img, fmt)).is_err() {
+        return reply_error(job, EXIT_FAILED, "save-failed", "Cannot save output image: ${output_path}")
+    }
+    reply_ok_applied(job, output_path, out_img.w, out_img.h)
+}
+
+priv fn read_job_stdin() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= MAX_JOB_BYTES {
+        let got = (try std.sys.Stdio.read_in(mut buf)).ok()
+        let .Some(n) = got else { return .None }
+        if n == 0 { break }
+    }
+    if buf.len() > MAX_JOB_BYTES { return .None }
+    (try buf.to_str()).ok()
+}
+
+pub fn handle_job_json(text: str) -> Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, draw.TextSys } {
+    let parsed = (try std.json.Value.parse(text)).ok()
+    let .Some(v) = move parsed else {
+        return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Job JSON is malformed.") }
+    }
+    let .Object { keys, values } = v else {
+        return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Job must be a JSON object.") }
+    }
+    let has_contract = false
+    let contract: i64 = 0
+    let action: str = ""
+    let file: str = ""
+    let preset_file: str = ""
+    let assets_dir: str = ""
+    let output: str = ""
+    let package_path: str = ""
+    let destination: str = ""
+    let overwrite = false
+    let inline_preset: Option<effects.Preset> = .None
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "Contract" {
+            if val.as_i64() is .Some(c) {
+                has_contract = true
+                contract = c
+            } else {
+                return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Contract must be an integer.") }
+            }
+        } else if k == "Action" {
+            action = val.as_str() ?? ""
+        } else if k == "File" {
+            file = val.as_str() ?? ""
+        } else if k == "PresetFile" {
+            preset_file = val.as_str() ?? ""
+        } else if k == "AssetsDir" {
+            assets_dir = val.as_str() ?? ""
+        } else if k == "Output" {
+            output = val.as_str() ?? ""
+        } else if k == "Package" {
+            package_path = val.as_str() ?? ""
+        } else if k == "Destination" {
+            destination = val.as_str() ?? ""
+        } else if k == "Overwrite" {
+            overwrite = val.as_bool() ?? false
+        } else if k == "Preset" {
+            if val.is_object() {
+                let p_opt = (try effects.preset_from_json_value(val)).ok()
+                let .Some(pr) = move p_opt else {
+                    return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Invalid Preset object.") }
+                }
+                inline_preset = .Some(move pr)
+            } else if !val.is_null() {
+                return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Preset must be an object.") }
+            }
+        } else {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Unknown field: ${k}") }
+        }
+    }
+    if !has_contract || contract != 1 {
+        return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "unsupported-contract", "Contract must be 1.") }
+    }
+    if action == "ListEffects" {
+        let obj = std.json.object()
+        obj.push("contract", std.json.Value.from_u64(1u64))
+        obj.push("ok", std.json.Value.Bool { value: true })
+        obj.push("action", std.json.Value.Str { value: "listed" })
+        let items: Vec<std.json.Value> = []
+        for d in effects.all_effect_defs() {
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str { value: d.type_name.clone() })
+            o.push("name", std.json.Value.Str { value: d.name.clone() })
+            o.push("group", std.json.Value.Str { value: d.group.label() })
+            items.push(o.finish())
+        }
+        obj.push("effects", std.json.Value.List { items: items.items })
+        write_out("${obj.finish().encode()}\n")
+        return .Exit { code: EXIT_OK }
+    }
+    if action == "ImportPackage" {
+        if package_path.is_empty() || destination.is_empty() {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "ImportPackage requires Package and Destination.") }
+        }
+        let res = (try effects.extract_sxie(package_path, destination)).ok()
+        let .Some(cfg_opt) = res else {
+            return .Exit { code: reply_error(true, EXIT_FAILED, "package-failed", "Failed to extract package.") }
+        }
+        let .Some(cfg) = cfg_opt else {
+            return .Exit { code: reply_error(true, EXIT_FAILED, "package-failed", "Package does not contain Config.json.") }
+        }
+        let .Some(pr) = (try effects.preset_from_json(cfg)).ok() else {
+            return .Exit { code: reply_error(true, EXIT_FAILED, "package-failed", "Config.json inside package is not a valid preset.") }
+        }
+        effects.sanitize_imported(mut pr, destination)
+        return .Exit { code: reply_ok_action(true, "imported", destination, effects.preset_to_json(pr)) }
+    }
+    if action == "ExportPackage" {
+        if output.is_empty() {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "ExportPackage requires Output.") }
+        }
+        if !overwrite && ((try std.sys.Fs.exists(output)).ok() ?? false) {
+            return .Exit { code: reply_error(true, EXIT_FAILED, "exists", "Output exists; set Overwrite to replace it.") }
+        }
+        let resolved_assets = assets_dir.clone()
+        let pr: effects.Preset = if move inline_preset is .Some(p) {
+            p
+        } else if !preset_file.is_empty() {
+            match load_preset_from_file(preset_file, assets_dir) {
+                .Ok((p, ra)) => {
+                    resolved_assets = ra
+                    p
+                }
+                .Err(m) => return .Exit { code: reply_error(true, EXIT_FAILED, "load-failed", m) },
+            }
+        } else {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "ExportPackage requires Preset or PresetFile.") }
+        }
+        if (try effects.package_sxie(output, effects.package_json(pr), resolved_assets)).is_err() {
+            return .Exit { code: reply_error(true, EXIT_FAILED, "package-failed", "Failed to write .sxie package.") }
+        }
+        return .Exit { code: reply_ok_action(true, "exported", output, "") }
+    }
+    if action == "Apply" {
+        if file.is_empty() || output.is_empty() {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Apply requires File and Output.") }
+        }
+        let resolved_assets = assets_dir.clone()
+        let pr: effects.Preset = if move inline_preset is .Some(p) {
+            p
+        } else if !preset_file.is_empty() {
+            match load_preset_from_file(preset_file, assets_dir) {
+                .Ok((p, ra)) => {
+                    resolved_assets = ra
+                    p
+                }
+                .Err(m) => return .Exit { code: reply_error(true, EXIT_FAILED, "load-failed", m) },
+            }
+        } else {
+            return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Apply requires Preset or PresetFile.") }
+        }
+        return .Exit { code: run_apply_headless(file, output, pr, resolved_assets, overwrite, true) }
+    }
+    if action == "Edit" {
+        let resolved_assets = assets_dir.clone()
+        let edit_preset: Option<effects.Preset> = if move inline_preset is .Some(p) {
+            .Some(p)
+        } else if !preset_file.is_empty() {
+            match load_preset_from_file(preset_file, assets_dir) {
+                .Ok((p, ra)) => {
+                    resolved_assets = ra
+                    .Some(p)
+                }
+                .Err(m) => return .Exit { code: reply_error(true, EXIT_FAILED, "load-failed", m) },
+            }
+        } else {
+            .None
+        }
+        return .OpenWindow { file, preset: move edit_preset, preset_file, assets_dir: resolved_assets, job: true }
+    }
+    .Exit { code: reply_error(true, EXIT_BAD_ARGS, "bad-request", "Unknown Action: ${action}") }
+}
+
+priv fn run_job() -> Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, draw.TextSys } {
+    let .Some(text) = read_job_stdin() else {
+        return .Exit { code: reply_error(true, EXIT_BAD_ARGS, "io-error", "Cannot read job JSON from stdin (limit 1 MiB).") }
+    }
+    handle_job_json(text)
+}
