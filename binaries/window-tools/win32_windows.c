@@ -401,4 +401,32 @@ int64_t blood_wt_window_at_point(int32_t x, int32_t y, int64_t ignored) {
     return val == ignored ? 0 : val;
 }
 
+#else
+
+#include <stdint.h>
+#include <stddef.h>
+
+int32_t blood_wt_available(void) { return 0; }
+size_t blood_wt_list(int64_t ignore_pid, uint8_t *out, size_t cap) { (void)ignore_pid; (void)out; (void)cap; return 0; }
+int64_t blood_wt_active(void) { return 0; }
+size_t blood_wt_details(int64_t handle, uint8_t *out, size_t cap) { (void)handle; (void)out; (void)cap; return 0; }
+int32_t blood_wt_set_topmost(int64_t handle, int32_t on) { (void)handle; (void)on; return 0; }
+int32_t blood_wt_set_opacity(int64_t handle, int32_t alpha) { (void)handle; (void)alpha; return 0; }
+int32_t blood_wt_set_borderless(
+    int64_t handle,
+    uint32_t style,
+    uint32_t ex_style,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h_px,
+    int32_t restore_first,
+    int32_t has_rect
+) {
+    (void)handle; (void)style; (void)ex_style; (void)x; (void)y;
+    (void)w; (void)h_px; (void)restore_first; (void)has_rect;
+    return 0;
+}
+int64_t blood_wt_window_at_point(int32_t x, int32_t y, int64_t ignored) { (void)x; (void)y; (void)ignored; return 0; }
+
 #endif // _WIN32
