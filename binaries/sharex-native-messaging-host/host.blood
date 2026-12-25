@@ -1,0 +1,263 @@
+/// One message from the browser: read it, answer it, save it and start ShareX with it.
+/// Matches ShareX Canary's `crates/sharex-native-messaging-host/src/host.rs`.
+namespace sharex_native_messaging_host
+
+/// The most one message may hold. Browsers send a host at most 64 MiB.
+pub const MAX_MESSAGE: u64 = 67_108_864u64
+
+pub const FILE_PREFIX: str = "sharex-native-messaging-"
+
+/// Why a message was not handled, in words for a person.
+@derive(std.Eq, std.Show)
+pub struct Problem {
+    pub code: str
+    pub message: str
+}
+
+pub fn problem(code: str, message: str) -> Problem {
+    Problem { code: code.clone(), message: message.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Outcome {
+    /// The message was empty, so nothing was written or started.
+    Empty
+    /// ShareX was started with the message in this file.
+    Started { file: str }
+}
+
+/// The length in front of a message: 32 bits in the system's byte order, negative as in C#'s `int`
+/// from 2^31 up. All systems ShareX runs on are little-endian.
+pub fn frame_length(header: [u8]) -> i64 {
+    let n: u64 = 0u64
+    for i in 0..4u64 {
+        n |= header[i].to_u64() << (8u64 * i)
+    }
+    if n >= 2_147_483_648u64 {
+        n.to_i64() - 4_294_967_296i64
+    } else {
+        n.to_i64()
+    }
+}
+
+/// `body` with its length in front, as both sides of the pipe send it.
+pub fn frame(body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 4u64)
+    for i in 0..4u64 {
+        out.push_byte(((body.len >> (8u64 * i)) & 255u64).to_u8())
+    }
+    out.push_bytes(body)
+    out
+}
+
+/// Reads one message from standard input. `None` when its length is zero or negative.
+/// Bytes that are not UTF-8 become U+FFFD.
+pub fn read_message() -> Result<Option<str>, Problem> needs { std.sys.Stdio } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    if fill(mut input, 4u64) is .Some(kind) {
+        return .Err(problem("bad-message", "Reading the message length from the browser failed: $kind"))
+    }
+    if input.len() < 4u64 {
+        return .Err(problem("bad-message", "Reading the message length from the browser failed: the input ended early."))
+    }
+    let length: i64 = frame_length(input.view_of())
+    if length <= 0i64 {
+        return .Ok(.None)
+    }
+    let size: u64 = length.to_u64()
+    if size > MAX_MESSAGE {
+        return .Err(problem("bad-message", "The message from the browser is too large ($size bytes)."))
+    }
+    // Grows with what arrives, so a wrong length does not reserve memory.
+    if fill(mut input, size + 4u64) is .Some(kind) {
+        return .Err(problem("bad-message", "Reading the message from the browser failed: $kind"))
+    }
+    let got: u64 = input.len() - 4u64
+    if got < size {
+        return .Err(problem("bad-message", "The message from the browser ended after $got of $size bytes."))
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+    body.push_bytes(input.view_of()[4u64..size + 4u64])
+    .Ok(.Some(body.into_str_lossy()))
+}
+
+/// Reads until `input` holds `want` bytes or the input ends. Returns why reading failed.
+priv fn fill(mut input: std.bytes.Bytes, want: u64) -> Option<str> needs { std.sys.Stdio } {
+    try {
+        while input.len() < want {
+            if std.sys.Stdio.read_in(mut input)? == 0u64 {
+                break
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message()),
+    }
+}
+
+/// Answers the browser with `text`.
+pub fn write_message(text: str) -> Result<(), Problem> needs { std.sys.Stdio } {
+    let framed: std.bytes.Bytes = frame(std.bytes.of_str(text).view_of())
+    try {
+        std.sys.Stdio.write_out(framed.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(problem("reply-failed", "Replying to the browser failed: ${kind.message()}")),
+    }
+}
+
+/// The whole work of the host. A message that cannot be answered starts nothing, and a message
+/// file is deleted again when ShareX does not start.
+pub fn handle(temp_dir: str, sharex: str) -> Result<Outcome, Problem> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let text: str = match read_message() {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Ok(.Empty),
+        .Err(p) => return .Err(p),
+    }
+    if write_message(text) is .Err(p) {
+        return .Err(p)
+    }
+    let file: str = match write_temp_file(temp_dir, text) {
+        .Ok(f) => f,
+        .Err(p) => return .Err(p),
+    }
+    if start_sharex(sharex, file) is .Some(why) {
+        let _ = try { std.sys.Fs.remove(file)? }
+        return .Err(problem("not-started", "ShareX could not be started: $why"))
+    }
+    .Ok(.Started { file })
+}
+
+/// Saves the message as a new file, UTF-8 with a byte order mark, that only this user can read.
+/// ShareX deletes it once read, and only when it has this name, so the name is part of the contract.
+pub fn write_temp_file(dir: str, text: str) -> Result<str, Problem> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: str = hex(unix_nanos())
+    for attempt in 0..100u64 {
+        let path: str = join(dir, "$FILE_PREFIX$pid-$stamp-$attempt.json")
+        match create_with(path, text) {
+            .Ok(_) => return .Ok(path),
+            .Err(.None) => {},
+            .Err(.Some(why)) => return .Err(problem("save-failed", "Saving the message failed: $why")),
+        }
+    }
+    .Err(problem("save-failed", "Saving the message failed: no free file name."))
+}
+
+/// `.Err(.None)` when the name is taken.
+priv fn create_with(path: str, text: str) -> Result<(), Option<str>> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => return .Err(.None),
+        std.sys.IoError { kind, .. } => return .Err(.Some(kind.message())),
+    }
+    let failed: Option<str> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str("\u{feff}").view_of())?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message()),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(why) {
+        let _ = try { std.sys.Fs.remove(path)? }
+        return .Err(.Some(why))
+    }
+    .Ok(())
+}
+
+/// What to start, beside the host: the launcher when there is one, because it knows which version
+/// is the good one, else ShareX itself.
+pub fn sharex_path(host: str) -> str needs { std.sys.Fs } {
+    let suffix: str = if std.os.windows() { ".exe" } else { "" }
+    let dir: str = parent(host)
+    let launcher: str = join(dir, "sharex-launcher$suffix")
+    if is_file(launcher) {
+        launcher
+    } else {
+        join(dir, "sharex$suffix")
+    }
+}
+
+/// Starts ShareX in its own session, so closing the browser does not close it, and without the
+/// browser's pipes. Returns why it did not start.
+priv fn start_sharex(sharex: str, file: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(sharex)
+    cmd.args.push("-NativeMessagingInput")
+    cmd.args.push(file.clone())
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok { .. } => .None,
+            .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+                std.sys.IoChild.abort(move leftover)
+                .Some("the new process could not be let go")
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$sharex: ${kind.message()}"),
+    }
+}
+
+/// Follows a symbolic link, as a packaged ShareX may be one.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn join(dir: str, name: str) -> str {
+    let sep: str = if std.os.windows() { "\\" } else { "/" }
+    if dir.is_empty() {
+        name.clone()
+    } else if dir.ends_with("/") || dir.ends_with(sep) {
+        "$dir$name"
+    } else {
+        "$dir$sep$name"
+    }
+}
+
+pub fn parent(path: str) -> str {
+    let at: u64 = loop (i: u64 = path.len()) {
+        if i == 0u64 {
+            return ""
+        }
+        let c: u8 = path.byte(i - 1u64)
+        if c == '/' || (std.os.windows() && c == '\\') {
+            break i - 1u64
+        }
+        continue(i - 1u64)
+    }
+    if at == 0u64 {
+        "/"
+    } else {
+        path[0..at].clone()
+    }
+}
+
+priv fn unix_nanos() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 {
+        0u64
+    } else {
+        ns.to_u64()
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shift: u64 = 64u64
+    while shift > 0u64 {
+        shift -= 4u64
+        let d: u64 = (n >> shift) & 15u64
+        if d != 0u64 || out.len() > 0u64 || shift == 0u64 {
+            out.push_byte(digits.byte(d))
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,117 @@
+/// ShareX Native Messaging Host: what the ShareX browser extension talks to.
+/// Contract: `contracts/sharex-native-messaging-host.md`.
+namespace sharex_native_messaging_host
+
+const VERSION: str = "sharex-native-messaging-host 0.1.0 contract 1"
+
+const ABOUT: str = "This executable is used to receive data from browser addon and send it to ShareX."
+
+const USAGE: str = "Usage: sharex-native-messaging-host --register chrome|firefox
+       sharex-native-messaging-host --unregister chrome|firefox
+       sharex-native-messaging-host --status chrome|firefox
+       sharex-native-messaging-host --job
+       sharex-native-messaging-host --version
+
+Browsers start this program themselves, with an argument of their own."
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("ShareX NativeMessagingHost: $ABOUT\n\n$USAGE")
+        return 0u8
+    }
+    // Browsers pass an address or a file path here, never one of these words.
+    let first: str = text_arg(args.view_of(), 0u64)
+    if first == "--version" { return write_out("$VERSION\n", 0u8) }
+    if first == "--help" { return write_out("$USAGE\n", 0u8) }
+    let self_path: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ShareX - Error: The path of this program is not known: ${kind.message()}")
+            return 1u8
+        },
+    }
+    match first {
+        "--job" => run_job_mode(self_path),
+        "--register" => run_flag(.Register, text_arg(args.view_of(), 1u64), self_path),
+        "--unregister" => run_flag(.Unregister, text_arg(args.view_of(), 1u64), self_path),
+        "--status" => run_flag(.Status, text_arg(args.view_of(), 1u64), self_path),
+        _ => match handle(std.sys.temp_dir(), sharex_path(self_path)) {
+            .Ok(_) => 0u8,
+            .Err(p) => {
+                std.sys.Stdio.eprintln("ShareX - Error: ${p.message}")
+                1u8
+            },
+        },
+    }
+}
+
+priv fn text_arg(args: [std.bytes.Bytes], i: u64) -> str {
+    if i < args.len {
+        std.bytes.to_str(args[i].view_of()) ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn run_flag(move action: Action, name: str, host: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match browser_named(name) {
+        .None => {
+            std.sys.Stdio.eprintln(USAGE)
+            2u8
+        },
+        .Some(browser) => match with_place(Job { action, browser }, host) {
+            .Ok(registered) => write_out(if registered { "registered\n" } else { "not registered\n" }, 0u8),
+            .Err(p) => {
+                std.sys.Stdio.eprintln("ShareX - Error: ${p.message}")
+                1u8
+            },
+        },
+    }
+}
+
+priv fn with_place(job: Job, host: str) -> Result<bool, Problem> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.home_dir() {
+        .Some(home) => run_job(job, Place { home, macos: std.os.macos() }, host),
+        .None => .Err(problem("no-home", "The home folder is not known.")),
+    }
+}
+
+priv fn run_job_mode(host: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let read_ok: bool = try {
+        while input.len() <= MAX_JOB_BYTES {
+            if std.sys.Stdio.read_in(mut input)? == 0u64 {
+                break
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !read_ok {
+        return write_out(encode_err(problem("bad-request", "could not read job request from stdin")), 2u8)
+    }
+    let job: Job = match parse_job(input.view_of()) {
+        .Ok(j) => j,
+        .Err(p) => return write_out(encode_err(p), 2u8),
+    }
+    match with_place(job, host) {
+        .Ok(registered) => write_out(encode_ok(job.browser, registered), 0u8),
+        .Err(p) => write_out(encode_err(p), 1u8),
+    }
+}
+
+priv fn write_out(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+        code
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("sharex-native-messaging-host: cannot write stdout: ${kind.message()}")
+            1u8
+        },
+    }
+}

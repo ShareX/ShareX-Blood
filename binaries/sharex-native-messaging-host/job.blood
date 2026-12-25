@@ -1,0 +1,118 @@
+/// `--job`: one JSON request on standard input, one JSON answer on standard output.
+/// New here; ShareX Canary keeps this in its main program.
+namespace sharex_native_messaging_host
+
+pub const MAX_JOB_BYTES: u64 = 65_536u64
+
+@derive(std.Eq, std.Show)
+pub enum Action {
+    Register
+    Unregister
+    Status
+}
+
+@derive(std.Eq, std.Show)
+pub struct Job {
+    pub action: Action
+    pub browser: Browser
+}
+
+/// `{ "Contract": 1, "Action": "register|unregister|status", "Browser": "chrome|firefox" }`.
+pub fn parse_job(bytes: [u8]) -> Result<Job, Problem> {
+    if bytes.len > MAX_JOB_BYTES {
+        return .Err(problem("bad-request", "job request exceeds 64 KiB"))
+    }
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(problem("bad-request", "job request is not valid UTF-8")),
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse(text.trim())?
+    } catch {
+        std.json.Bad { .. } => return .Err(problem("bad-request", "invalid JSON")),
+    }
+    match value {
+        .Object { keys, values } => {
+            let contract: Option<bool> = .None
+            let action: Option<Action> = .None
+            let browser: Option<Browser> = .None
+            for i in 0..keys.len() {
+                let word: str = if values[i] is .Str { value: s } { s.clone() } else { "" }
+                match keys[i] {
+                    "Contract" => {
+                        contract = .Some(match values[i] {
+                            .Number { value: num } => num.text == "1",
+                            _ => false,
+                        })
+                    },
+                    "Action" => {
+                        action = action_named(word)
+                        if action is .None {
+                            return .Err(problem("bad-request", "Action must be register, unregister or status"))
+                        }
+                    },
+                    "Browser" => {
+                        browser = browser_named(word)
+                        if browser is .None {
+                            return .Err(problem("bad-request", "Browser must be chrome or firefox"))
+                        }
+                    },
+                    other => return .Err(problem("bad-request", "unknown field: $other")),
+                }
+            }
+            match contract {
+                .None => return .Err(problem("bad-request", "missing required field: Contract")),
+                .Some(false) => return .Err(problem("unsupported-contract", "Contract must be 1")),
+                .Some(true) => {},
+            }
+            if action is .Some(a) {
+                if browser is .Some(b) {
+                    return .Ok(Job { action: a, browser: b })
+                }
+                return .Err(problem("bad-request", "missing required field: Browser"))
+            }
+            .Err(problem("bad-request", "missing required field: Action"))
+        },
+        _ => .Err(problem("bad-request", "job request must be a JSON object")),
+    }
+}
+
+priv fn action_named(name: str) -> Option<Action> {
+    match name {
+        "register" => .Some(.Register),
+        "unregister" => .Some(.Unregister),
+        "status" => .Some(.Status),
+        _ => .None,
+    }
+}
+
+/// Runs one job and returns whether the browser starts `host` afterwards.
+pub fn run_job(job: Job, place: Place, host: str) -> Result<bool, Problem> needs { std.sys.Fs, std.sys.Env } {
+    if std.os.windows() {
+        return .Err(problem("unsupported", "Browser support is not available on Windows yet."))
+    }
+    if job.action is .Register && sandboxed() is .Some(p) {
+        return .Err(p)
+    }
+    if !(job.action is .Status) {
+        if set_browser(place, job.browser, host, job.action is .Register) is .Err(p) {
+            return .Err(p)
+        }
+    }
+    .Ok(is_registered(place, job.browser, host))
+}
+
+pub fn encode_ok(browser: Browser, registered: bool) -> str {
+    "{\"Contract\":1,\"Ok\":true,\"Browser\":\"${browser_name(browser)}\",\"Registered\":$registered}\n"
+}
+
+pub fn encode_err(p: Problem) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":")
+    std.json.push_str(mut out, p.code)
+    out.push_str(",\"Message\":")
+    std.json.push_str(mut out, p.message)
+    out.push_str("}}\n")
+    out.into_str_lossy()
+}

@@ -1,0 +1,142 @@
+/// Tests of the message format, the saved file, the browser files and `--job`.
+namespace sharex_native_messaging_host
+
+test "lengths are 32 bits and signed" {
+    assert frame_length([5u8, 0u8, 0u8, 0u8]) == 5i64
+    assert frame_length([0u8, 1u8, 0u8, 0u8]) == 256i64
+    assert frame_length([255u8, 255u8, 255u8, 127u8]) == 2_147_483_647i64
+    assert frame_length([255u8, 255u8, 255u8, 255u8]) == -1i64
+    assert frame_length([0u8, 0u8, 0u8, 128u8]) == -2_147_483_648i64
+    assert frame(std.bytes.of_str("hi").view_of()).view_of() == [2u8, 0u8, 0u8, 0u8, 104u8, 105u8]
+}
+
+test "browser files match Canary" {
+    assert manifest(.Chrome, "/opt/a \"b\"/host") == "{
+  \"name\": \"com.getsharex.sharex\",
+  \"description\": \"ShareX\",
+  \"path\": \"/opt/a \\\"b\\\"/host\",
+  \"type\": \"stdio\",
+  \"allowed_origins\": [
+    \"chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/\"
+  ]
+}
+"
+    assert manifest(.Firefox, "/opt/host") == "{
+  \"name\": \"ShareX\",
+  \"description\": \"ShareX\",
+  \"path\": \"/opt/host\",
+  \"type\": \"stdio\",
+  \"allowed_extensions\": [
+    \"firefox@getsharex.com\"
+  ]
+}
+"
+}
+
+test "jobs are read strictly" {
+    let ok: Result<Job, Problem> = parse_job(std.bytes.of_str("{\"Contract\":1,\"Action\":\"register\",\"Browser\":\"chrome\"}").view_of())
+    assert ok == .Ok(Job { action: .Register, browser: .Chrome })
+    let bad: Vec<(str, str)> = [
+        ("", "bad-request"),
+        ("[]", "bad-request"),
+        ("{\"Action\":\"status\",\"Browser\":\"chrome\"}", "bad-request"),
+        ("{\"Contract\":2,\"Action\":\"status\",\"Browser\":\"chrome\"}", "unsupported-contract"),
+        ("{\"Contract\":1,\"Browser\":\"chrome\"}", "bad-request"),
+        ("{\"Contract\":1,\"Action\":\"status\"}", "bad-request"),
+        ("{\"Contract\":1,\"Action\":\"delete\",\"Browser\":\"chrome\"}", "bad-request"),
+        ("{\"Contract\":1,\"Action\":\"status\",\"Browser\":\"safari\"}", "bad-request"),
+        ("{\"Contract\":1,\"Action\":\"status\",\"Browser\":\"chrome\",\"Path\":\"/x\"}", "bad-request"),
+    ]
+    for (text, code) in bad {
+        let got: str = match parse_job(std.bytes.of_str(text).view_of()) {
+            .Err(p) => p.code,
+            .Ok(_) => "accepted $text",
+        }
+        assert got == code
+    }
+}
+
+test "paths stay beside the host" {
+    assert parent("/opt/sharex/host") == "/opt/sharex"
+    assert parent("/host") == "/"
+    assert parent("host") == ""
+    assert join("/", "a") == "/a"
+    assert join("/opt", "a") == "/opt/a"
+}
+
+test "the message is saved privately, with a byte order mark, under a new name" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir: str = scratch("sxn_file")?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+        let a: str = saved(write_temp_file(dir, "{\"a\":\"ż\"}"))
+        let b: str = saved(write_temp_file(dir, "x"))
+        assert a != b
+        assert a.starts_with("$dir/sharex-native-messaging-")
+        assert a.ends_with("-0.json")
+        assert std.sys.Fs.read_text(a)? == "\u{feff}{\"a\":\"ż\"}"
+        assert std.sys.Fs.lstat(a)?.mode & 511u16 == 384u16
+        assert saved(write_temp_file("$dir/missing", "x")).starts_with("save-failed")
+    }
+}
+
+test "the launcher beside the host is preferred" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir: str = scratch("sxn_path")?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+        assert sharex_path("$dir/host") == "$dir/sharex"
+        std.sys.Fs.make_dir_all("$dir/sharex-launcher")?
+        assert sharex_path("$dir/host") == "$dir/sharex"
+        std.sys.Fs.remove_tree("$dir/sharex-launcher")?
+        std.sys.Fs.write_atomic("$dir/sharex-launcher", std.bytes.of_str("x").view_of())?
+        assert sharex_path("$dir/host") == "$dir/sharex-launcher"
+    }
+}
+
+test "registering writes only installed browsers and unregistering clears all" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let home: str = scratch("sxn_home")?
+        defer { let _ = try { std.sys.Fs.remove_tree(home)? } }
+        let place: Place = Place { home: home.clone(), macos: false }
+        let chrome: str = "$home/.config/google-chrome/NativeMessagingHosts/com.getsharex.sharex.json"
+        let brave: str = "$home/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.getsharex.sharex.json"
+        assert !is_registered(place, .Chrome, "/opt/host")
+        assert set_browser(place, .Chrome, "/opt/host", true) == .Ok([chrome.clone()])
+        assert is_registered(place, .Chrome, "/opt/host")
+        assert !is_registered(place, .Chrome, "/opt/other")
+        // A browser installed later is not registered until the user asks again.
+        std.sys.Fs.make_dir_all("$home/.config/BraveSoftware/Brave-Browser")?
+        assert !is_registered(place, .Chrome, "/opt/host")
+        assert set_browser(place, .Chrome, "/opt/host", true) == .Ok([chrome.clone(), brave.clone()])
+        assert is_registered(place, .Chrome, "/opt/host")
+        assert set_browser(place, .Firefox, "/opt/host", true) == .Ok(["$home/.mozilla/native-messaging-hosts/ShareX.json"])
+        assert set_browser(place, .Chrome, "", false) == .Ok([])
+        assert !is_file(chrome)
+        assert !is_file(brave)
+        assert is_registered(place, .Firefox, "/opt/host")
+    }
+}
+
+test "macOS needs the browser's own folder" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let home: str = scratch("sxn_mac")?
+        defer { let _ = try { std.sys.Fs.remove_tree(home)? } }
+        let place: Place = Place { home: home.clone(), macos: true }
+        assert set_browser(place, .Firefox, "/opt/host", true) == .Err(problem("no-browser", "The browser was not found."))
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Firefox")?
+        assert set_browser(place, .Firefox, "/opt/host", true) == .Ok(["$home/Library/Application Support/Mozilla/NativeMessagingHosts/ShareX.json"])
+    }
+}
+
+/// A new folder for one test.
+priv fn scratch(name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir: str = "/tmp/$name-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+priv fn saved(move r: Result<str, Problem>) -> str {
+    match r {
+        .Ok(path) => path,
+        .Err(p) => p.code,
+    }
+}
