@@ -1,0 +1,278 @@
+/// Standalone Blood Sheet window and background upload worker for `uploader`.
+namespace uploader.window
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+pub fn open_window(q: uploader.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let personal = upload.personal_folder(q.personal)
+    let (config, warning) = upload.load_config(personal)
+    let s = State { config, personal, damaged: !warning.is_empty(), file: q.file.clone(), start: q.start }
+    s.sync_fields_from_config()
+    if !warning.is_empty() { s.wrong(warning) }
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<News>()
+    let code = 0u8
+    scope {
+        let worker = fork { run_worker(asks, news) }
+        code = run_loop(mut s, asks, news)
+        asks.close()
+        let _ = worker.join_ok()
+    }
+    asks.release()
+    news.release()
+    code
+}
+
+priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        loop {
+            let ask = asks.recv() catch { std.sync.ChannelClosed {} => break }
+            if !ask.delete_key.is_empty() {
+                let err = match upload.s3_delete_object(ask.config.amazon_s3, ask.delete_key) {
+                    .Ok(_) => ""
+                    .Err(e) => e
+                }
+                let _ = news.try_send(.Deleted { id: ask.id, key: ask.delete_key, error: err })
+                continue
+            }
+            let res = if ask.is_text {
+                let bytes = std.bytes.of_str(ask.text)
+                uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), "paste.txt")
+            } else {
+                match (try std.sys.Fs.read(ask.file)) {
+                    .Ok(bytes) => {
+                        let fname = upload.local_file_name(ask.file)
+                        uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), fname)
+                    }
+                    .Err(_) => upload.UploadResult { errors: ["Could not read file: ${ask.file}"] }
+                }
+            }
+            let _ = news.try_send(.Uploaded { id: ask.id, dest: ask.dest, result: res })
+        }
+    }
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 900.0, h: 660.0 }
+            min: .Some(ui.app.Size { w: 760.0, h: 520.0 })
+        }
+        theme: blood_sheet.host_theme(s.theme())
+        capacity: 8192u64
+    })
+}
+
+priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("uploader: the window could not be opened")
+                return uploader.cli.EXIT_FAILED
+            }
+            opened = true
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 && s.start {
+            s.start = false
+            if s.can_upload_file() {
+                s.handle(.StartUpload, handle, asks)
+            } else if s.damaged {
+                if s.error.is_empty() { s.wrong("Not uploaded: UploadersConfig.json is damaged.") }
+            } else {
+                s.wrong("Not uploaded: complete the Amazon S3 settings, then press Upload.")
+            }
+            r.invalidate(.Main)
+        }
+        if handle != 0u64 && s.hear(news, handle) { r.invalidate(.Main) }
+        r.set_idle_wait_ms(if s.busy { 20u64 } else { 200u64 })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg, handle, asks)
+                    r.invalidate(.Main)
+                    if s.busy { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn State.hear(mut s: State, news: std.sync.Channel<News>, handle: u64) -> bool needs { ui.WindowHost } {
+    let fresh = false
+    while move news.try_recv() is .Ok(n) {
+        match move n {
+            .Uploaded { id, dest, result } => if id == s.last_id {
+                s.busy = false
+                if result.is_success {
+                    s.last_url = result.url.clone()
+                    s.last_delete_url = result.deletion_url.clone()
+                    s.last_s3_key = if dest == "AmazonS3" { upload.try_get_object_key(s.config.amazon_s3, result.url) ?? "" } else { "" }
+                    let place = if dest == "AmazonS3" { "Amazon S3" } else { "img.fish" }
+                    if ui.engine.host_clipboard_write(handle, s.last_url) {
+                        s.say("Uploaded to $place. The link is on the clipboard.")
+                    } else {
+                        s.say("Uploaded to $place. The link could not be copied; press Copy.")
+                    }
+                } else {
+                    let why = if result.errors.is_empty() { "Upload failed." } else { std.text.join(result.errors, "; ") }
+                    s.wrong(why)
+                }
+            }
+            .Deleted { id, key, error } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() {
+                    s.last_s3_key = ""
+                    s.say("Deleted S3 object $key")
+                } else {
+                    s.wrong(error)
+                }
+            }
+        }
+        fresh = true
+    }
+    fresh
+}
+
+priv fn State.save(mut s: State) needs { std.sys.Fs } {
+    if s.damaged { return }
+    try { upload.save_config(s.personal, s.config)? } catch { std.sys.IoError { .. } => s.wrong("UploadersConfig.json could not be saved.") }
+}
+
+priv fn State.apply_preset(mut s: State) needs { std.sys.Fs } {
+    let eps = upload.s3_endpoints()
+    if s.preset_idx < eps.len() {
+        s.config.amazon_s3.endpoint = eps[s.preset_idx].endpoint.clone()
+        s.config.amazon_s3.aws_region = eps[s.preset_idx].aws_region.clone()
+        s.f_s3_endpoint.set(s.config.amazon_s3.endpoint)
+        s.f_s3_region.set(s.config.amazon_s3.aws_region)
+        s.save()
+    }
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    match move msg {
+        .Theme { mode } => { s.config.dark = mode is .Dark; s.save() }
+        .SelectDest { dest } => { s.config.destination = dest; s.save() }
+        .OpenFile => {
+            if s.busy { return }
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Select a file to upload") })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.file = paths[0].clone(); s.say("Selected ${upload.local_file_name(s.file)}") }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("The file dialog could not be opened.")
+            }
+        }
+        .Dropped { paths } => if !s.busy && !paths.is_empty() {
+            s.file = paths[0].clone()
+            s.say("Selected ${upload.local_file_name(s.file)}")
+        }
+        .StartUpload => if s.can_upload_file() {
+            s.last_id += 1u64
+            s.busy = true
+            s.say("Uploading ${upload.local_file_name(s.file)}...")
+            let dest = if s.is_s3() { "AmazonS3" } else { "ImgFish" }
+            let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: s.file.clone(), text: "", is_text: false, delete_key: "" })
+        }
+        .UploadText => if s.can_upload_text() {
+            s.last_id += 1u64
+            s.busy = true
+            s.say("Uploading text...")
+            let dest = if s.is_s3() { "AmazonS3" } else { "ImgFish" }
+            let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: "", text: s.f_quick_text.value.clone(), is_text: true, delete_key: "" })
+        }
+        .CopyUrl => if !s.last_url.is_empty() {
+            if ui.engine.host_clipboard_write(handle, s.last_url) { s.say("Copied URL to clipboard") } else { s.wrong("Could not copy URL.") }
+        }
+        .CopyDeleteUrl => if !s.last_delete_url.is_empty() {
+            if ui.engine.host_clipboard_write(handle, s.last_delete_url) { s.say("Copied deletion URL to clipboard") } else { s.wrong("Could not copy deletion URL.") }
+        }
+        .OpenUrl => if !s.last_url.is_empty() {
+            if (try ui.desktop.open_url(s.last_url)) is .Err(_) { s.wrong("Could not open browser.") }
+        }
+        .DeleteLastS3 => if !s.busy && !s.last_s3_key.is_empty() {
+            s.last_id += 1u64
+            s.busy = true
+            s.say("Deleting ${s.last_s3_key}...")
+            let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest: "AmazonS3", file: "", text: "", is_text: false, delete_key: s.last_s3_key.clone() })
+        }
+        .ToggleImgFishKey => { s.show_imgfish = !s.show_imgfish }
+        .ToggleS3Access => { s.show_s3_access = !s.show_s3_access }
+        .ToggleS3Secret => { s.show_s3_secret = !s.show_s3_secret }
+        .ImgFishKey { change } => { s.show_imgfish = true; let _ = s.f_imgfish_key.apply_change(change); s.config.img_fish.api_key = s.f_imgfish_key.value.clone(); s.save() }
+        .ImgFishLenDec => if s.config.img_fish.file_id_length > upload.MIN_IMGFISH_ID_LEN { s.config.img_fish.file_id_length -= 1i64; s.save() }
+        .ImgFishLenInc => if s.config.img_fish.file_id_length < upload.MAX_IMGFISH_ID_LEN { s.config.img_fish.file_id_length += 1i64; s.save() }
+        .S3AccessKey { change } => { s.show_s3_access = true; let _ = s.f_s3_access.apply_change(change); s.config.amazon_s3.access_key_id = s.f_s3_access.value.clone(); s.save() }
+        .S3SecretKey { change } => { s.show_s3_secret = true; let _ = s.f_s3_secret.apply_change(change); s.config.amazon_s3.secret_access_key = s.f_s3_secret.value.clone(); s.save() }
+        .S3Endpoint { change } => { let _ = s.f_s3_endpoint.apply_change(change); s.config.amazon_s3.endpoint = s.f_s3_endpoint.value.clone(); s.save() }
+        .S3Region { change } => { let _ = s.f_s3_region.apply_change(change); s.config.amazon_s3.aws_region = s.f_s3_region.value.clone(); s.save() }
+        .S3Bucket { change } => { let _ = s.f_s3_bucket.apply_change(change); s.config.amazon_s3.bucket = s.f_s3_bucket.value.clone(); s.save() }
+        .S3Prefix { change } => { let _ = s.f_s3_prefix.apply_change(change); s.config.amazon_s3.object_prefix = s.f_s3_prefix.value.clone(); s.save() }
+        .S3CustomDomain { change } => { let _ = s.f_s3_domain.apply_change(change); s.config.amazon_s3.custom_domain = s.f_s3_domain.value.clone(); s.save() }
+        .S3PresetPrev => {
+            let n = upload.s3_endpoints().len()
+            s.preset_idx = if s.preset_idx == 0u64 { n - 1u64 } else { s.preset_idx - 1u64 }
+            s.apply_preset()
+        }
+        .S3PresetNext => {
+            let n = upload.s3_endpoints().len()
+            s.preset_idx = (s.preset_idx + 1u64) % n
+            s.apply_preset()
+        }
+        .S3StorageClass { cls } => { s.config.amazon_s3.storage_class = cls; s.save() }
+        .S3TogglePathStyle => { s.config.amazon_s3.use_path_style = !s.config.amazon_s3.use_path_style; s.save() }
+        .S3ToggleCname => { s.config.amazon_s3.use_custom_cname = !s.config.amazon_s3.use_custom_cname; s.save() }
+        .S3ToggleAcl => { s.config.amazon_s3.set_public_acl = !s.config.amazon_s3.set_public_acl; s.save() }
+        .S3ToggleSigned => { s.config.amazon_s3.signed_payload = !s.config.amazon_s3.signed_payload; s.save() }
+        .S3ToggleMultipart => { s.config.amazon_s3.use_multipart_upload = !s.config.amazon_s3.use_multipart_upload; s.save() }
+        .S3ToggleRemImg => { s.config.amazon_s3.remove_extension_image = !s.config.amazon_s3.remove_extension_image; s.save() }
+        .S3ToggleRemVid => { s.config.amazon_s3.remove_extension_video = !s.config.amazon_s3.remove_extension_video; s.save() }
+        .S3ToggleRemTxt => { s.config.amazon_s3.remove_extension_text = !s.config.amazon_s3.remove_extension_text; s.save() }
+        .QuickText { change } => { let _ = s.f_quick_text.apply_change(change) }
+    }
+}
