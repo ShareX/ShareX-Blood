@@ -30,6 +30,8 @@ pub struct CaptureRequest {
     pub title: Option<str> = .None,
     /// Region override for `CustomRegion`.
     pub custom_rect: Option<capture.core.CustomRect> = .None,
+    /// Answer where the picked rectangle is, and make no picture.
+    pub pick_only: bool = false,
 }
 
 pub const EXIT_FAILED: u8 = 1u8
@@ -247,11 +249,12 @@ pub fn capture_noninteractive(r: CaptureRequest) -> capture.core.Captured needs 
 }
 
 /// Delivers a capture: the file, the clipboard, and the path or the JSON answer on stdout.
-pub fn finish_capture(r: CaptureRequest, outcome: capture.core.Captured, picked_region: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn finish_capture(r: CaptureRequest, outcome: capture.core.Captured, picked_region: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.desktop.Host } {
     let c = match outcome {
         .Failed { code, message } => return failed(r.job, EXIT_FAILED, code, message)
         .Ok { cut } => cut
     }
+    if r.pick_only { return write_out("${pick_answer(c.desk, c.w, c.h)}\n") }
     if r.keep && picked_region {
         let saved = r.saved.clone()
         if r.own_shape is .Some(own) { saved.shape = own.clone() }
@@ -290,8 +293,23 @@ pub fn finish_capture(r: CaptureRequest, outcome: capture.core.Captured, picked_
     0u8
 }
 
-/// Hands the picture to `wl-copy`, which keeps offering it after this program has ended.
-priv fn copy_png(png: [u8]) -> str needs { std.sys.Process } {
+/// The answer to a `PickRegion` job: exact logical points, and the size in pixels a picture of them has.
+pub fn pick_answer(desk: capture.core.Rect, w: u64, h: u64) -> str {
+    std.json.encode<PickResp>(PickResp {
+        contract: capture.CONTRACT, ok: true, action: "PickRegion",
+        x: desk.x, y: desk.y, width: desk.w, height: desk.h, pixel_width: w, pixel_height: h,
+    })
+}
+
+/// Copies the PNG to the clipboard: natively via `ui.desktop` on Windows (where clipboard data
+/// outlives the process), or via `wl-copy` on Wayland.
+priv fn copy_png(png: [u8]) -> str needs { std.sys.Process, ui.desktop.Host } {
+    if std.os.windows() {
+        return match (try ui.desktop.clipboard_write_png(png)) {
+            .Ok(_) => ""
+            .Err(_) => "The picture could not be copied to the Windows clipboard"
+        }
+    }
     let cmd = std.sys.command("wl-copy")
     cmd.args.push("--type")
     cmd.args.push("image/png")
@@ -364,6 +382,28 @@ priv struct CaptureResp {
 }
 
 @derive(std.Json)
+priv struct PickResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "X")
+    x: f64
+    @std.Json(rename: "Y")
+    y: f64
+    @std.Json(rename: "Width")
+    width: f64
+    @std.Json(rename: "Height")
+    height: f64
+    @std.Json(rename: "PixelWidth")
+    pixel_width: u64
+    @std.Json(rename: "PixelHeight")
+    pixel_height: u64
+}
+
+@derive(std.Json)
 priv struct ErrorBody {
     @std.Json(rename: "Code")
     code: str
@@ -390,6 +430,18 @@ priv fn run_job() -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 
 priv fn bad_request(message: str) -> Next needs { std.sys.Stdio } { .Exit { code: failed(true, EXIT_USAGE, "bad-request", message) } }
 
+priv fn is_full_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    if std.os.windows() {
+        if p.starts_with("\\\\") { return true }
+        if p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/') {
+            let d = p.byte(0u64)
+            return (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+        }
+    }
+    false
+}
+
 /// Pure `--job` JSON parser for unit tests.
 pub fn parse_job_bytes(raw: [u8], base: capture.core.Saved, keep: bool) -> Result<CaptureRequest, (str, str)> {
     try {
@@ -407,12 +459,13 @@ pub fn parse_job_bytes(raw: [u8], base: capture.core.Saved, keep: bool) -> Resul
     let req = try { std.json.decode_bytes<JobRequest>(raw)? } catch {
         std.json.Bad { .. } => return .Err(("bad-request", "The request has a missing, unknown or mistyped field"))
     }
+    if req.action == "PickRegion" { return pick_request(req, base) }
     let .Some(action) = capture.core.action_from_name(req.action) else {
-        return .Err(("bad-request", "Action must be Region, FullScreen, ActiveMonitor, ActiveWindow, CustomWindow, CustomRegion or LastRegion"))
+        return .Err(("bad-request", "Action must be Region, PickRegion, FullScreen, ActiveMonitor, ActiveWindow, CustomWindow, CustomRegion or LastRegion"))
     }
     let r = CaptureRequest { action, job: true, saved: base.clone(), copy: base.copy, save: base.save, keep, delay: capture.core.validate_delay(base.delay) ?? 0.0 }
     if req.file is .Some(f) {
-        if !f.starts_with("/") { return .Err(("bad-request", "File must be a full path")) }
+        if !is_full_path(f) { return .Err(("bad-request", "File must be a full path")) }
         r.out = .Some(f.clone())
     }
     r.copy = req.copy ?? (r.copy && r.out is .None)
@@ -433,6 +486,21 @@ pub fn parse_job_bytes(raw: [u8], base: capture.core.Saved, keep: bool) -> Resul
         }
         if w <= 0i64 || h <= 0i64 { return .Err(("bad-request", "Width and Height must be positive")) }
         r.custom_rect = .Some(capture.core.CustomRect { x, y, w, h })
+    }
+    .Ok(r)
+}
+
+/// Another tool wants to know where: one rectangle, and nothing is saved, copied or remembered.
+priv fn pick_request(req: JobRequest, base: capture.core.Saved) -> Result<CaptureRequest, (str, str)> {
+    let extra = req.file is .Some(_) || req.copy is .Some(_) || req.shape is .Some(_) || req.title is .Some(_)
+        || req.x is .Some(_) || req.y is .Some(_) || req.width is .Some(_) || req.height is .Some(_)
+    if extra { return .Err(("bad-request", "PickRegion takes no other field than Delay")) }
+    let r = CaptureRequest { action: .Region, job: true, saved: base.clone(), copy: false, save: false, keep: false, pick_only: true }
+    r.saved.shape = capture.core.shape_name(.Rectangle)
+    r.saved.multi = false
+    if req.delay is .Some(d) {
+        let .Some(clean) = capture.core.validate_delay(d) else { return .Err(("bad-request", "Delay must be a non-negative number of seconds")) }
+        r.delay = clean
     }
     .Ok(r)
 }

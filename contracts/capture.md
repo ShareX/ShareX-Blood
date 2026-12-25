@@ -81,11 +81,11 @@ Shapes, windows, magnifier, several regions, clear, capture and cancel are also 
 - Quick capture, several regions in one picture, window detection, position and color text, magnifier (150 px showing 15 pixels at first, same wheel steps), lines across the whole screen: same options, same defaults, and the same names in the settings file.
 - Full screen joins all displays with transparent gaps.
 - Active monitor checks the pointer first, then the focused monitor, then falls back to display 0.
-- Active window captures the whole window on Hyprland (including overhang onto another monitor) and fails when there is none.
+- Active window captures the whole window on Hyprland and Windows (including overhang onto another monitor) and fails when there is none.
 - Custom window matches exact title first, then case-insensitive substring (ASCII).
 - Last region repeats the last captured region across starts and falls back to region picking when none is saved yet.
-- Custom region defaults to `0, 0, 0, 0` (must be set or picked before capturing).
-- Delay defaults to `0` seconds, with live countdown and `Cancel` in the window.
+- Custom region defaults to `0, 0, 0, 0` (nothing set). In the window, the first use of the button asks for the region, saves it and captures it; later uses capture it at once. From the command line and `--job` an unset region stays an error.
+- Delay defaults to `0` seconds, with live countdown and `Cancel` (or `Escape`) in the window.
 - Auto capture defaults to full screen, `60` s repeat interval (minimum `1` s), hide window while capturing `true`, wait for previous capture `true`.
 - The color is shown as `#RRGGBB` in capitals; everything outside the selection is darkened by 20%.
 - The file name pattern and the `Screenshots` folder.
@@ -113,7 +113,7 @@ Shapes, windows, magnifier, several regions, clear, capture and cancel are also 
 ```
 
 - `Contract` is required and must be `1`.
-- `Action` must be one of: `Region`, `FullScreen`, `ActiveMonitor`, `ActiveWindow`, `CustomWindow`, `CustomRegion`, `LastRegion`.
+- `Action` must be one of: `Region`, `PickRegion` (see below), `FullScreen`, `ActiveMonitor`, `ActiveWindow`, `CustomWindow`, `CustomRegion`, `LastRegion`.
 - Unknown fields are rejected. Requests are at most 64 KiB.
 - `File` (optional) is a full path. Without it the picture is saved as the window is set to.
 - `Copy` (optional): without it the saved option counts, or `false` when `File` is given.
@@ -126,6 +126,12 @@ Answer, with the size in pixels and the place on the desktop in logical points:
 
 ```json
 { "Contract": 1, "Ok": true, "Action": "FullScreen", "Width": 3840, "Height": 2160, "X": 0, "Y": 0, "File": "/tmp/shot.png", "Copied": false }
+```
+
+`PickRegion` lets another tool ask where: the person picks one rectangle and no picture is made, copied, saved or remembered. It takes only `Delay`. The place and size are exact logical points, with the size in pixels a picture of them has:
+
+```json
+{ "Contract": 1, "Ok": true, "Action": "PickRegion", "X": 100.0, "Y": 80.5, "Width": 640.0, "Height": 480.0, "PixelWidth": 1280, "PixelHeight": 960 }
 ```
 
 Error:
@@ -153,6 +159,7 @@ Error:
 - **Mouse pointer in the picture:** Blood's Linux screencopy backend (`pkg/ui/linux/screen_linux.c:424`) hardcodes `overlay_cursor = 0` in `zwlr_screencopy_manager_v1_capture_output(wl->copy_mgr, 0 /* no pointer */, o->out)`, and `ui.read_screen()` takes no cursor option. Adding pointer capture requires a small Blood fork patch exposing `include_cursor` through `ui.ScreenHost` (Wayland `overlay_cursor`, plus XFixes/DXGI/CoreGraphics on other backends).
 - Drawing on the picture before the capture (Canary's region editor), light and transparent region captures, and scrolling capture.
 - HDR displays, custom position text, the two extra mouse buttons, a frame rate display, and capture history entries.
+- On Windows: custom window, snapping to windows, and the active monitor by pointer (it takes display 0).
 - Active window and custom window on non-Hyprland Wayland compositors (GNOME, KDE) and X11; they return `no-target` instead of capturing something else.
 - Non-ASCII case folding in `CustomWindow` substring matching (exact match works for all UTF-8; substring folding is ASCII-only).
 - On the frozen picture: resizing from the top left corner with `Alt`+arrows, ruler marks with area/perimeter/distance/angle, a full screen button, a movable toolbar, extra mouse/wheel actions, a different dim strength, and touchpad pinch zoom.
@@ -163,4 +170,5 @@ Error:
 ## Platforms
 
 - **Linux:** the compositor's own capture protocol, the desktop portal (which may ask for permission) or X11. Active monitor pointer, active window, custom window list, window snapping, and floating-window restore use Hyprland's local control socket; on other desktops active/custom window return `no-target`.
-- **Windows, macOS:** reading the screen answers `unsupported` for now.
+- **Windows:** GDI, one picture per display (fork patches 23 and 24). The active window comes from the system, without its invisible resize border.
+- **macOS:** reading the screen answers `unsupported` for now.

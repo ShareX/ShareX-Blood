@@ -129,7 +129,7 @@ priv fn run_direct_capture(mut rt: Runtime, action: capture.core.CaptureAction) 
         .Region => .Err(("bad-request", "Region capture requires the picker."))
     }
     match move result {
-        .Ok(c) => deliver_cut(mut rt, c, capture.core.action_name(action), false)
+        .Ok(c) => deliver_cut(mut rt, c, capture.core.action_label(action), false)
         .Err((_, message)) => set_status(mut rt.state, message, true)
     }
 }
@@ -164,7 +164,11 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
         rt.state.custom_h_field = make_field("${cr.h}")
         rt.keep = true
         store_options(mut rt)
-        set_status(mut rt.state, "Custom region set to ${cr.x}, ${cr.y}, ${cr.w} x ${cr.h}.", false)
+        if rt.pending_action is .CustomRegion {
+            deliver_cut(mut rt, c, "Custom region", false)
+        } else {
+            set_status(mut rt.state, "Custom region set to ${cr.x}, ${cr.y}, ${cr.w} x ${cr.h}.", false)
+        }
         schedule_restore(mut rt)
         return
     }
@@ -175,7 +179,7 @@ priv fn end_capture(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 priv fn deliver_cut(mut rt: Runtime, c: capture.core.Cut, label: str, save_last_region: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
     if save_last_region {
         rt.state.saved.last_region = .Some(capture.core.saved_desk_rect(c.desk))
-        if rt.keep { store_options(mut rt) }
+        if rt.keep { write_options(mut rt) }
     }
     let .Some(p) = capture.core.picture_of(c, PREVIEW_SIDE) else {
         set_status(mut rt.state, "The picture could not be made into a PNG file.", true)
@@ -209,10 +213,13 @@ priv fn schedule_restore(mut rt: Runtime) {
     }
 }
 
-priv fn start_action(mut rt: Runtime, action: capture.core.CaptureAction, pick_custom: bool) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+priv fn start_action(mut rt: Runtime, action: capture.core.CaptureAction, pick_custom: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     if !(rt.stage is .Idle) { return }
+    take_saved_last_region(mut rt)
     rt.pending_action = action
-    rt.pick_custom = pick_custom
+    // The first use of Custom region has nothing to take yet: it asks for the region, keeps it and
+    // takes the picture. Later uses take it at once.
+    rt.pick_custom = pick_custom || asks_for_region(action, rt.state.saved.custom_region)
     rt.recopy = .None
     rt.lost_focus = false
     let d = if pick_custom { 0.0 } else { capture.core.validate_delay(rt.state.saved.delay) ?? 0.0 }
@@ -226,6 +233,11 @@ priv fn start_action(mut rt: Runtime, action: capture.core.CaptureAction, pick_c
     } else {
         begin_hiding(mut rt)
     }
+}
+
+/// Whether `action` needs a region that was never set.
+pub fn asks_for_region(action: capture.core.CaptureAction, saved: capture.core.CustomRect) -> bool {
+    action is .CustomRegion && !saved.is_valid()
 }
 
 priv fn begin_hiding(mut rt: Runtime) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
@@ -268,7 +280,20 @@ priv fn save_last(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.
     problem
 }
 
+/// A hotkey capture may have saved a newer last region while this window was open.
+priv fn take_saved_last_region(mut rt: Runtime) needs { std.sys.Fs } {
+    if rt.region_only { return }
+    if capture.core.load_saved(rt.state_file) is .Ok(on_disk) && on_disk.last_region is .Some(last) {
+        rt.state.saved.last_region = .Some(last)
+    }
+}
+
 priv fn store_options(mut rt: Runtime) needs { std.sys.Fs } {
+    take_saved_last_region(mut rt)
+    write_options(mut rt)
+}
+
+priv fn write_options(mut rt: Runtime) needs { std.sys.Fs } {
     if (try capture.core.store_saved(rt.state_file, rt.state.saved)) is .Err(e) {
         set_status(mut rt.state, "The options could not be saved: ${e.kind}.", true)
     }
@@ -320,10 +345,11 @@ priv fn tick_timers(mut rt: Runtime, mut r: ui.app.Runner<Win, Msg>) needs { std
     }
     let need_ms: u64 = if rt.restore_tries > 0u64 {
         40u64
-    } else if rt.stage is .Delaying || rt.auto.running {
+    } else if rt.stage is .Delaying || rt.auto.running || rt.recopy is .Some(_) {
         100u64
     } else {
-        0u64
+        // 0 would mean "do not wait": the loop would then run without a pause on one core.
+        ui.app.DEFAULT_IDLE_WAIT_MS
     }
     r.set_idle_wait_ms(need_ms)
 }
@@ -340,6 +366,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             let before = rt.state.saved.clone()
             end_capture(mut rt)
             if rt.keep && !rt.region_only && rt.state.saved != before { store_options(mut rt) }
+            if !rt.region_only { r.invalidate(.Main) }
         }
         if rt.region_only && !(rt.stage is .Picking) { return 0u8 }
         clean = false
@@ -368,6 +395,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 capture.core.auto_settle(mut rt.auto, std.sys.Clock.now())
                 schedule_restore(mut rt)
             }
+            if rt.stage is .Idle { r.invalidate(.Main) }
             clean = true
             continue
         }
