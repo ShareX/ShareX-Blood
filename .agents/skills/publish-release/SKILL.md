@@ -29,11 +29,21 @@ Run the release steps in strict order.
    - Keep `CHANGELOG.md` inside `ShareX/ShareX-Blood`; do not write ShareX Blood entries to `sharex.github.io/changelog.md` or link to `getsharex.com/changelog`.
    - `release-packager manifest --changelog CHANGELOG.md --body-out RELEASE_BODY.md` automatically incorporates this section into the GitHub Release description.
 
-3. **Step 3: Sync version numbers and run pre-checks**
-   - Choose target SemVer `X.Y.Z` (no leading `v`). Under Conventional Commits 1.0.0, bump major on `!` / `BREAKING CHANGE:`, minor on `feat`, and patch otherwise.
-   - Sync `X.Y.Z` across every version location in the repo:
-     - All 35 Windows resource files: `binaries/*/app.rc` (`#define APP_VERSION "X.Y.Z"`).
-     - All 35 binary version constants: `binaries/*/main.blood` (`pub const VERSION: str = "X.Y.Z"`), `binaries/sharex-trigger/trigger.blood` (`VERSION` and `VERSION_LINE`), and `binaries/sharex-native-messaging-host/main.blood` (`VERSION`).
+3. **Step 3: Increment version number and run pre-checks**
+   - **Always increment from the latest existing tag/release — never reuse an already-published tag:**
+     - Inspect existing tags and releases first:
+       ```sh
+       git tag --list 'v*' --sort=-v:refname | head -n 5
+       gh release list --repo ShareX/ShareX-Blood --limit 5
+       ```
+     - Starting from the highest existing `vA.B.C` tag (or `0.1.0` if none exist), inspect `git log vA.B.C..HEAD --oneline` and increment SemVer under Conventional Commits 1.0.0:
+       - `BREAKING CHANGE:` / `!` → bump major (`(A+1).0.0`, or minor while `0.x`)
+       - `feat` → bump minor (`A.(B+1).0`, e.g. `0.1.0` → `0.2.0`)
+       - `fix` / `chore` / `docs` only → bump patch (`A.B.(C+1)`, e.g. `0.1.0` → `0.1.1`)
+     - Never pass a version whose `vX.Y.Z` tag already exists locally or on `origin`.
+   - Sync the new `X.Y.Z` across every version location in the repo:
+     - All 37 Windows resource files: `binaries/*/app.rc` (`#define APP_VERSION "X.Y.Z"` and `APP_VERSION_NUMBERS X,Y,Z,0`).
+     - All 37 binary version constants: `binaries/*/main.blood` / `binaries/*/core/*.blood`, `binaries/sharex-trigger/trigger.blood` (`VERSION` and `VERSION_LINE`), and `binaries/sharex-native-messaging-host/main.blood` (`VERSION`).
      - Release packager default: `tools/release/pure.blood` (`pub const VERSION: str = "X.Y.Z"`).
      - Packaging defaults: `packaging/windows/ShareX-setup.iss` (`#define MyAppVersion "X.Y.Z"`) and `.github/workflows/release.yml` fallback `version="X.Y.Z"`.
    - Verify `tools/release` with an isolated Blood store (per `AGENTS.md`):
