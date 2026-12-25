@@ -1,13 +1,13 @@
 ---
 name: publish-release
-description: Publish a requested combined ShareX Blood release from ShareX/ShareX-Blood: update CHANGELOG.md, sync versions across all 35 binaries and app.rc files, verify and stage artifacts with tools/release (release-packager), tag vX.Y.Z, monitor CI or upload verified bundles, check sharex-release.json and ShareX-named assets, and apply pre-alpha channel policy. Local builds or packaging do not authorize publishing.
+description: Publish a requested combined ShareX Blood release from ShareX/ShareX-Blood: update CHANGELOG.md using the changelog skill, sync versions across all 37 binaries and app.rc files, verify and stage artifacts with tools/release (release-packager), tag vX.Y.Z, monitor CI or upload verified bundles, check sharex-release.json and ShareX-named assets, and apply pre-alpha channel policy. Local builds or packaging do not authorize publishing.
 ---
 
 # ShareX Blood Publish Release
 
 Use this skill only when explicitly asked by the maintainer to publish a ShareX Blood release. Local builds, verification runs, or staging requests do not authorize bumping versions, pushing tags, or publishing GitHub Releases.
 
-ShareX Blood ships as a **combined release only** containing all 35 standalone Blood binaries together (see `docs/releases.md`). Release asset names and titles follow `ShareX-<version>-<os>-<arch>` across Windows, macOS, and Linux, matching ShareX Canary. The GitHub Release body embeds the matching section from root `CHANGELOG.md` inline above the sorted `### Checksums (SHA-256)` table and never links to `https://getsharex.com/changelog`. See [references/artifact-naming.md](references/artifact-naming.md) for the complete asset matrix, payload checklist, and CLI flow.
+ShareX Blood ships as a **combined release only** containing all 37 standalone Blood binaries together (see `docs/releases.md`). Release asset names and titles follow `ShareX-<version>-<os>-<arch>` across Windows, macOS, and Linux, matching ShareX Canary. The GitHub Release body embeds the matching section from root `CHANGELOG.md` inline above the sorted `### Checksums (SHA-256)` table and never links to `https://getsharex.com/changelog`. See [references/artifact-naming.md](references/artifact-naming.md) for the complete asset matrix, payload checklist, and CLI flow.
 
 > [!NOTE]
 > All release verification, staging, manifest generation, and release body formatting live in the Blood package `tools/release` (`release-packager`), invoked by `.github/workflows/release.yml` (`name: Release`). Per `AGENTS.md`, keep release tooling in Blood and do not add `.sh`, `.ps1`, or `.py` helper scripts. Manual runs of `release.yml` default to `dry_run: true` so artifacts can be checked without creating a GitHub Release.
@@ -23,10 +23,11 @@ Run the release steps in strict order.
    - Confirm `vX.Y.Z` does not already exist locally (`git show-ref --verify --quiet "refs/tags/vX.Y.Z"`) or remotely (`git ls-remote --exit-code --tags origin "refs/tags/vX.Y.Z"`).
    - Check `docs/assets/ShareX_Logo.png` and `docs/assets/ShareX.ico`. If the PNG is newer than the `.ico`, rebuild `docs/assets/ShareX.ico` from it first. Never copy icons from ShareX Canary or reuse stale `.res` files.
 
-2. **Step 2: Update root `CHANGELOG.md`**
-   - Draft and insert `## [ShareX X.Y.Z](https://github.com/ShareX/ShareX-Blood/releases/tag/vX.Y.Z) - YYYY-MM-DD {#vX.Y.Z}` into root `CHANGELOG.md`.
-   - Write user-facing changes, breaking notes, and a plain **Known limits and platform status** section listing which OS/architecture combinations were built and tested versus omitted (tested-platform rule in `docs/releases.md`).
+2. **Step 2: Update root `CHANGELOG.md` (via `changelog` skill)**
+   - Follow `.agents/skills/changelog/SKILL.md` to draft and insert a human-friendly `## [ShareX X.Y.Z](https://github.com/ShareX/ShareX-Blood/releases/tag/vX.Y.Z) - YYYY-MM-DD {#vX.Y.Z}` section into root `CHANGELOG.md`.
+   - Write user-facing highlights, added/fixed items, and a plain **Known limits & platform notes** section listing which OS/architecture combinations were built and tested versus omitted (tested-platform rule in `docs/releases.md`).
    - Keep `CHANGELOG.md` inside `ShareX/ShareX-Blood`; do not write ShareX Blood entries to `sharex.github.io/changelog.md` or link to `getsharex.com/changelog`.
+   - `release-packager manifest --changelog CHANGELOG.md --body-out RELEASE_BODY.md` automatically incorporates this section into the GitHub Release description.
 
 3. **Step 3: Sync version numbers and run pre-checks**
    - Choose target SemVer `X.Y.Z` (no leading `v`). Under Conventional Commits 1.0.0, bump major on `!` / `BREAKING CHANGE:`, minor on `feat`, and patch otherwise.
