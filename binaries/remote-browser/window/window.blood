@@ -1,0 +1,268 @@
+/// Standalone window and background S3 worker for `remote-browser`.
+namespace remote_browser.window
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+pub fn open_window(q: remote_browser.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let personal = upload.personal_folder(q.personal)
+    let (config, warning) = upload.load_config(personal)
+    let start_path = upload.normalize_directory_path(q.path)
+    let s = State { config, personal, path: start_path }
+    if !warning.is_empty() { s.wrong(warning) }
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<News>()
+    if upload.is_valid_s3_config(s.config.amazon_s3) {
+        s.request_list(asks)
+    }
+    let code = 0u8
+    scope {
+        let worker = fork { run_worker(asks, news) }
+        code = run_loop(mut s, asks, news)
+        asks.close()
+        let _ = worker.join_ok()
+    }
+    asks.release()
+    news.release()
+    code
+}
+
+priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        loop {
+            let ask = asks.recv() catch { std.sync.ChannelClosed {} => break }
+            match move ask {
+                .List { id, settings, path } => match upload.storage_list(settings, path) {
+                    .Ok(items) => { let _ = news.try_send(.Listed { id, path, items, error: "" }) }
+                    .Err(e) => { let _ = news.try_send(.Listed { id, path, items: [], error: e }) }
+                }
+                .Upload { id, settings, dir, file } => {
+                    let msg = match (try std.sys.Fs.read(file)) {
+                        .Ok(bytes) => {
+                            let name = upload.local_file_name(file)
+                            match upload.storage_upload(settings, dir, name, bytes.view_of()) {
+                                .Ok(_) => (true, "Uploaded $name")
+                                .Err(e) => (false, e)
+                            }
+                        }
+                        .Err(_) => (false, "Could not read $file")
+                    }
+                    let (ok, txt) = msg
+                    let _ = news.try_send(.Done { id, message: if ok { txt.clone() } else { "" }, error: if ok { "" } else { txt.clone() }, reload: ok })
+                }
+                .Download { id, settings, item, dest_file } => {
+                    let res = match upload.storage_download(settings, item) {
+                        .Ok(bytes) => match (try std.sys.Fs.write(dest_file, bytes)) {
+                            .Ok(_) => (true, "Downloaded ${item.name}")
+                            .Err(_) => (false, "Could not write $dest_file")
+                        }
+                        .Err(e) => (false, e)
+                    }
+                    let (ok, txt) = res
+                    let _ = news.try_send(.Done { id, message: if ok { txt.clone() } else { "" }, error: if ok { "" } else { txt.clone() }, reload: false })
+                }
+                .CreateFolder { id, settings, dir, name } => match upload.storage_create_folder(settings, dir, name) {
+                    .Ok(_) => { let _ = news.try_send(.Done { id, message: "Created folder $name", error: "", reload: true }) }
+                    .Err(e) => { let _ = news.try_send(.Done { id, message: "", error: e, reload: false }) }
+                }
+                .Rename { id, settings, item, new_name } => match upload.storage_rename(settings, item, new_name) {
+                    .Ok(_) => { let _ = news.try_send(.Done { id, message: "Renamed to $new_name", error: "", reload: true }) }
+                    .Err(e) => { let _ = news.try_send(.Done { id, message: "", error: e, reload: false }) }
+                }
+                .Delete { id, settings, item } => match upload.storage_delete(settings, item) {
+                    .Ok(_) => { let _ = news.try_send(.Done { id, message: "Deleted ${item.name}", error: "", reload: true }) }
+                    .Err(e) => { let _ = news.try_send(.Done { id, message: "", error: e, reload: false }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn State.request_list(mut s: State, asks: std.sync.Channel<Ask>) {
+    s.last_id += 1u64
+    s.busy = true
+    s.say("Loading...")
+    let _ = asks.try_send(.List { id: s.last_id, settings: s.config.amazon_s3.clone(), path: s.path.clone() })
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 960.0, h: 600.0 }
+            min: .Some(ui.app.Size { w: 780.0, h: 480.0 })
+        }
+        theme: blood_sheet.host_theme(s.theme())
+        capacity: 8192u64
+    })
+}
+
+priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("remote-browser: the window could not be opened")
+                return remote_browser.cli.EXIT_FAILED
+            }
+            opened = true
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 && s.hear(news, asks) { r.invalidate(.Main) }
+        r.set_idle_wait_ms(if s.busy { 20u64 } else { 200u64 })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg, handle, asks)
+                    r.invalidate(.Main)
+                    if s.busy { r.wake_now() }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn State.hear(mut s: State, news: std.sync.Channel<News>, asks: std.sync.Channel<Ask>) -> bool {
+    let fresh = false
+    while move news.try_recv() is .Ok(n) {
+        match move n {
+            .Listed { id, path, items, error } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() {
+                    s.path = path
+                    s.items = move items
+                    s.selected = .None
+                    s.say("${s.items.len()} items")
+                } else { s.wrong(error) }
+            }
+            .Done { id, message, error, reload } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() {
+                    s.say(message)
+                    if reload { s.request_list(asks) }
+                } else { s.wrong(error) }
+            }
+        }
+        fresh = true
+    }
+    fresh
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    match move msg {
+        .Theme { mode } => { s.config.dark = mode is .Dark }
+        .Refresh => if !s.busy {
+            let (cfg, warn) = upload.load_config(s.personal)
+            s.config.amazon_s3 = cfg.amazon_s3
+            if !warn.is_empty() { s.wrong(warn) }
+            else if upload.is_valid_s3_config(s.config.amazon_s3) { s.request_list(asks) } else { s.wrong("Amazon S3 is not configured.") }
+        }
+        .GoUp => if !s.busy {
+            if upload.parent_path(s.path) is .Some(p) { s.path = p; s.request_list(asks) }
+        }
+        .SelectItem { index } => if index < s.items.len() { s.selected = .Some(index) }
+        .OpenFolder => if !s.busy {
+            if s.current_item() is .Some(it) && it.is_folder { s.path = it.path; s.request_list(asks) }
+        }
+        .UploadFile => if !s.busy {
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Upload file to S3") })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() {
+                    s.last_id += 1u64; s.busy = true; s.say("Uploading...")
+                    let _ = asks.try_send(.Upload { id: s.last_id, settings: s.config.amazon_s3.clone(), dir: s.path.clone(), file: paths[0].clone() })
+                }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("Could not open file dialog.")
+            }
+        }
+        .Dropped { paths } => if !s.busy && !paths.is_empty() && upload.is_valid_s3_config(s.config.amazon_s3) {
+            s.last_id += 1u64; s.busy = true; s.say("Uploading...")
+            let _ = asks.try_send(.Upload { id: s.last_id, settings: s.config.amazon_s3.clone(), dir: s.path.clone(), file: paths[0].clone() })
+        }
+        .DownloadSelected => if !s.busy {
+            if s.current_item() is .Some(it) && !it.is_folder {
+                match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Download S3 object"), default_name: .Some(it.name.clone()) })) {
+                    .Ok(.Some(dest)) => {
+                        s.last_id += 1u64; s.busy = true; s.say("Downloading...")
+                        let _ = asks.try_send(.Download { id: s.last_id, settings: s.config.amazon_s3.clone(), item: it, dest_file: dest })
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => s.wrong("Could not open save dialog.")
+                }
+            }
+        }
+        .StartNewFolder => { s.prompt = .NewFolder; s.prompt_field.set("") }
+        .StartRename => if s.current_item() is .Some(it) { s.prompt = .Rename; s.prompt_field.set(it.name); s.prompt_item = .Some(it) }
+        .DeleteSelected => if !s.busy {
+            if s.current_item() is .Some(it) { s.prompt = .Delete; s.prompt_item = .Some(it) }
+        }
+        .CopyUrl => if s.current_item() is .Some(it) {
+            if upload.storage_url(s.config.amazon_s3, it) is .Some(u) {
+                if ui.engine.host_clipboard_write(handle, u) { s.say("Copied URL") } else { s.wrong("Could not copy URL.") }
+            }
+        }
+        .OpenUrl => if s.current_item() is .Some(it) {
+            if upload.storage_url(s.config.amazon_s3, it) is .Some(u) {
+                if (try ui.desktop.open_url(u)) is .Err(_) { s.wrong("Could not open browser.") }
+            }
+        }
+        .PromptChanged { change } => { let _ = s.prompt_field.apply_change(change) }
+        .PromptCancel => { s.prompt = .None; s.prompt_item = .None }
+        .PromptConfirm => if !s.busy {
+            let name = s.prompt_field.value.trim()
+            if s.prompt == .NewFolder {
+                s.prompt = .None; s.last_id += 1u64; s.busy = true; s.say("Creating folder...")
+                let _ = asks.try_send(.CreateFolder { id: s.last_id, settings: s.config.amazon_s3.clone(), dir: s.path.clone(), name })
+            } else if s.prompt == .Rename {
+                if s.prompt_item.clone() is .Some(it) {
+                    s.prompt = .None; s.prompt_item = .None; s.last_id += 1u64; s.busy = true; s.say("Renaming...")
+                    let _ = asks.try_send(.Rename { id: s.last_id, settings: s.config.amazon_s3.clone(), item: it, new_name: name })
+                }
+            } else if s.prompt == .Delete {
+                if s.prompt_item.clone() is .Some(it) {
+                    s.prompt = .None; s.prompt_item = .None; s.last_id += 1u64; s.busy = true; s.say("Deleting...")
+                    let _ = asks.try_send(.Delete { id: s.last_id, settings: s.config.amazon_s3.clone(), item: it })
+                }
+            }
+        }
+    }
+}
