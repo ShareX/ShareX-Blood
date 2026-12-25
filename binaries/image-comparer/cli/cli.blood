@@ -1,0 +1,325 @@
+/// CLI and `--job` contract 1 parsing for `image-comparer`.
+namespace image_comparer.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_BAD_ARGS: u8 = 2u8
+pub const MAX_JOB_BYTES: u64 = 65536u64
+
+pub struct WindowRequest {
+    pub file1: str = "",
+    pub file2: str = "",
+    pub mode: image_comparer.core.ViewMode = .Slider,
+    pub job: bool = false,
+}
+
+pub struct CompareRequest {
+    pub file1: str = "",
+    pub file2: str = "",
+    pub diff_out: str = "",
+    pub max_preview: u32 = image_comparer.core.MAX_PREVIEW_DIMENSION,
+    pub json: bool = false,
+    pub job: bool = false,
+}
+
+pub enum Action {
+    Exit { code: u8 },
+    OpenWindow { request: WindowRequest },
+    Compare { request: CompareRequest },
+}
+
+pub fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+pub fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn usage() -> str {
+    let s = "Usage: image-comparer [PATH1 [PATH2]]\n"
+    s.push("       image-comparer --file1 PATH --file2 PATH [--mode slider|side-by-side|diff]\n")
+    s.push("       image-comparer --compare PATH1 PATH2 [--diff-out PATH] [--max-preview N] [--json]\n")
+    s.push("       image-comparer --job\n")
+    s.push("       image-comparer --version | --help\n")
+    s
+}
+
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+pub fn failed(job: bool, code: u8, err_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let out = "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${json_escape(err_code)},\"Message\":${json_escape(message)}}}\n"
+        write_out(out)
+    } else {
+        write_err("image-comparer: $message")
+    }
+    code
+}
+
+pub fn reply_window_open(req: WindowRequest) needs { std.sys.Stdio } {
+    if !req.job { return }
+    let out = "{\"Contract\":1,\"Ok\":true,\"Action\":\"Open\",\"File1\":${json_escape(req.file1)},\"File2\":${json_escape(req.file2)},\"Mode\":${json_escape(mode_wire(req.mode))}}\n"
+    write_out(out)
+}
+
+pub fn mode_wire(m: image_comparer.core.ViewMode) -> str {
+    match m {
+        .Slider => "slider",
+        .SideBySide => "side-by-side",
+        .Diff => "diff",
+    }
+}
+
+pub fn comparison_json(req: CompareRequest, cmp: image_comparer.core.Comparison) -> str {
+    let diff_saved = if req.diff_out.is_empty() { "" } else { ",\"DiffOutput\":${json_escape(req.diff_out)}" }
+    let ident = if cmp.identical() { "true" } else { "false" }
+    let sim = image_comparer.core.format_f64_6(cmp.similarity())
+    "{\"Contract\":1,\"Ok\":true,\"Action\":\"Compare\",\"File1\":${json_escape(req.file1)},\"File2\":${json_escape(req.file2)},\"Width1\":${cmp.width1},\"Height1\":${cmp.height1},\"Width2\":${cmp.width2},\"Height2\":${cmp.height2},\"DiffWidth\":${cmp.diff.w},\"DiffHeight\":${cmp.diff.h},\"MatchingPixels\":${cmp.matching_pixels},\"DifferingPixels\":${cmp.differing_pixels()},\"TotalPixels\":${cmp.total_pixels},\"Similarity\":$sim,\"Identical\":$ident$diff_saved}\n"
+}
+
+pub fn comparison_text(req: CompareRequest, cmp: image_comparer.core.Comparison) -> str {
+    let ident = if cmp.identical() { "yes" } else { "no" }
+    let saved = if req.diff_out.is_empty() { "" } else { "Diff saved: ${req.diff_out}\n" }
+    "Similarity: ${image_comparer.core.format_similarity(cmp.similarity())} (identical: $ident)\nMatching: ${image_comparer.core.format_count(cmp.matching_pixels)} / ${image_comparer.core.format_count(cmp.total_pixels)} pixels (${image_comparer.core.format_count(cmp.differing_pixels())} differing)\nImage 1: ${cmp.width1} x ${cmp.height1}\nImage 2: ${cmp.width2} x ${cmp.height2}\nDiff preview: ${cmp.diff.w} x ${cmp.diff.h}\n$saved"
+}
+
+pub fn run_compare(req: CompareRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let img1 = match move image_comparer.core.load_image_file(req.file1) {
+        .Ok(i) => i,
+        .Err(e) => return failed(req.job, EXIT_FAILED, "load-failed", "Image 1: $e"),
+    }
+    let img2 = match move image_comparer.core.load_image_file(req.file2) {
+        .Ok(i) => i,
+        .Err(e) => return failed(req.job, EXIT_FAILED, "load-failed", "Image 2: $e"),
+    }
+    let cmp = image_comparer.core.compare(img1, img2, req.max_preview)
+    if !req.diff_out.is_empty() {
+        if image_comparer.core.save_image_file(req.diff_out, cmp.diff) is .Err(e) {
+            return failed(req.job, EXIT_FAILED, "save-failed", "Diff output: $e")
+        }
+    }
+    if req.json || req.job {
+        write_out(comparison_json(req, cmp))
+    } else {
+        write_out(comparison_text(req, cmp))
+    }
+    EXIT_OK
+}
+
+pub fn run(raw_args: [std.bytes.Bytes]) -> Action needs { std.sys.Stdio } {
+    let args: Vec<str> = []
+    for b in raw_args {
+        let s = b.to_str() ?? ""
+        args.push(s)
+    }
+    if args.len() == 1u64 && args[0u64] == "--job" {
+        return parse_job_stdin()
+    }
+    parse_cli_args(args.view_of())
+}
+
+pub fn parse_cli_args(args: [str]) -> Action needs { std.sys.Stdio } {
+    let win_req = WindowRequest {}
+    let cmp_mode = false
+    let diff_out = ""
+    let max_preview = image_comparer.core.MAX_PREVIEW_DIMENSION
+    let json = false
+    let positionals: Vec<str> = []
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--version" || a == "-V" {
+            write_out("image-comparer ${image_comparer.VERSION} contract ${image_comparer.CONTRACT}\n")
+            return .Exit { code: EXIT_OK }
+        }
+        if a == "--help" || a == "-h" {
+            write_out(usage())
+            return .Exit { code: EXIT_OK }
+        }
+        if a == "--job" {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "--job must be the only argument") }
+        }
+        if a == "--compare" {
+            cmp_mode = true
+            i += 1u64
+            continue
+        }
+        if a == "--json" {
+            json = true
+            i += 1u64
+            continue
+        }
+        if a == "--file1" {
+            i += 1u64
+            if i >= args.len() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --file1") } }
+            win_req.file1 = args[i].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--file2" {
+            i += 1u64
+            if i >= args.len() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --file2") } }
+            win_req.file2 = args[i].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--mode" {
+            i += 1u64
+            if i >= args.len() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --mode") } }
+            if image_comparer.core.parse_mode(args[i]) is .Some(m) {
+                win_req.mode = m
+            } else {
+                return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown mode: ${args[i]}") }
+            }
+            i += 1u64
+            continue
+        }
+        if a == "--diff-out" {
+            i += 1u64
+            if i >= args.len() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --diff-out") } }
+            diff_out = args[i].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--max-preview" {
+            i += 1u64
+            if i >= args.len() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --max-preview") } }
+            let val = try { std.num.parse_u64(args[i])? } catch {
+                std.Malformed => 0u64,
+                std.Overflow => 0u64,
+            }
+            if val < 1u64 || val > 8192u64 {
+                return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "--max-preview must be between 1 and 8192") }
+            }
+            max_preview = val.to_u32()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") && a != "--" {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown flag: $a") }
+        }
+        if a == "--" {
+            i += 1u64
+            while i < args.len() {
+                positionals.push(args[i].clone())
+                i += 1u64
+            }
+            break
+        }
+        positionals.push(a.clone())
+        i += 1u64
+    }
+
+    for p in positionals {
+        if win_req.file1.is_empty() {
+            win_req.file1 = p.clone()
+        } else if win_req.file2.is_empty() {
+            win_req.file2 = p.clone()
+        } else {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "expected at most two image paths") }
+        }
+    }
+
+    if cmp_mode {
+        if win_req.file1.is_empty() || win_req.file2.is_empty() {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "--compare requires two image paths") }
+        }
+        return .Compare {
+            request: CompareRequest {
+                file1: win_req.file1,
+                file2: win_req.file2,
+                diff_out,
+                max_preview,
+                json,
+                job: false,
+            }
+        }
+    }
+    .OpenWindow { request: win_req }
+}
+
+priv fn parse_job_stdin() -> Action needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "failed reading job stdin") }
+        }
+        if got == 0u64 { break }
+        if buf.len() > MAX_JOB_BYTES {
+            return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "job request exceeds 64 KiB limit") }
+        }
+    }
+    let text = buf.to_str() ?? ""
+    parse_job_text(text)
+}
+
+pub fn parse_job_text(text: str) -> Action needs { std.sys.Stdio } {
+    let trimmed = text.trim()
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(trimmed).view_of(), std.json.MAX_DEPTH)? } catch {
+        std.json.Bad { .. } => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "invalid JSON job request") },
+    }
+    let contract = json_u64(root, "Contract") ?? 0u64
+    if contract != image_comparer.CONTRACT.to_u64() {
+        return .Exit { code: failed(true, EXIT_BAD_ARGS, "unsupported-contract", "unsupported contract version") }
+    }
+    let action = json_str(root, "Action") ?? ""
+    if action == "Compare" {
+        let f1 = json_str(root, "File1") ?? ""
+        let f2 = json_str(root, "File2") ?? ""
+        if f1.is_empty() || f2.is_empty() {
+            return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Compare requires File1 and File2") }
+        }
+        let mp: u64 = match root.get_view("MaxPreview") {
+            .None => image_comparer.core.MAX_PREVIEW_DIMENSION.to_u64(),
+            .Some(.Null) => image_comparer.core.MAX_PREVIEW_DIMENSION.to_u64(),
+            .Some(.Number { value }) => {
+                match (try std.num.parse_u64(value.text)).ok() {
+                    .Some(v) => v,
+                    .None => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "MaxPreview must be an integer between 1 and 8192") },
+                }
+            }
+            .Some(_) => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "MaxPreview must be an integer between 1 and 8192") },
+        }
+        if mp < 1u64 || mp > 8192u64 {
+            return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "MaxPreview must be between 1 and 8192") }
+        }
+        let diff_out = json_str(root, "DiffOutput") ?? ""
+        return .Compare {
+            request: CompareRequest { file1: f1, file2: f2, diff_out, max_preview: mp.to_u32(), json: true, job: true }
+        }
+    }
+    if action == "Open" {
+        let f1 = json_str(root, "File1") ?? ""
+        let f2 = json_str(root, "File2") ?? ""
+        let mode = image_comparer.core.ViewMode.Slider
+        if json_str(root, "Mode") is .Some(ms) && !ms.is_empty() {
+            if image_comparer.core.parse_mode(ms) is .Some(m) {
+                mode = m
+            } else {
+                return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "unknown Mode: $ms") }
+            }
+        }
+        return .OpenWindow { request: WindowRequest { file1: f1, file2: f2, mode, job: true } }
+    }
+    .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "unknown Action: $action") }
+}
+
+priv fn json_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(.Number { value }) => (try std.num.parse_u64(value.text)).ok(),
+        _ => .None,
+    }
+}

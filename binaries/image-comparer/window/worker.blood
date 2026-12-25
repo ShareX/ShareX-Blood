@@ -1,0 +1,59 @@
+/// Background worker loading images and computing comparisons off the UI thread.
+/// Wakes `Window.poll` immediately via a non-blocking Unix socket pair.
+namespace image_comparer.window
+
+pub const EV_WORK_DONE: u32 = 0x4301u32
+
+pub enum WorkerJob {
+    LoadSlot { slot: u8, gen: u64, path: str },
+    Compare { gen: u64, img1: image.Image, img2: image.Image },
+    Quit,
+}
+
+pub enum WorkerAnswer {
+    SlotLoaded { slot: u8, gen: u64, path: str, img: image.Image },
+    SlotFailed { slot: u8, gen: u64, path: str, error: str },
+    Compared { gen: u64, cmp: image_comparer.core.Comparison },
+}
+
+pub fn worker_loop(
+    req_ch: std.sync.Channel<WorkerJob>,
+    done_ch: std.sync.Channel<WorkerAnswer>,
+    wake_fd: i32,
+) needs { std.sys.Fs, std.os.Libc } {
+    loop {
+        let job = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed => break,
+        }
+        let answer: Option<WorkerAnswer> = match move job {
+            .Quit => break,
+            .LoadSlot { slot, gen, path } => {
+                match move image_comparer.core.load_image_file(path) {
+                    .Ok(img) => .Some(WorkerAnswer.SlotLoaded { slot, gen, path, img: move img }),
+                    .Err(error) => .Some(WorkerAnswer.SlotFailed { slot, gen, path, error }),
+                }
+            }
+            .Compare { gen, img1, img2 } => {
+                let cmp = image_comparer.core.compare(img1, img2, image_comparer.core.MAX_PREVIEW_DIMENSION)
+                .Some(WorkerAnswer.Compared { gen, cmp: move cmp })
+            }
+        }
+        if move answer is .Some(ans) {
+            if move done_ch.try_send(move ans) is .Ok(()) && wake_fd >= 0i32 {
+                let byte: [u8; 1] = [1u8]
+                let _ = try std.os.Libc.write(wake_fd, byte)
+            }
+        }
+    }
+}
+
+pub fn drain_wake_fd(read_fd: i32) needs { std.os.Libc } {
+    if read_fd < 0i32 { return }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        match (try std.os.Libc.read(read_fd, mut buf)) {
+            .Ok(n) => if n <= 0i64 { break },
+            .Err(_) => break,
+        }
+    }
+}

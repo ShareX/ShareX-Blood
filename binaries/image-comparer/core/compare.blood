@@ -1,0 +1,390 @@
+/// Pixel comparison, geometry, and image I/O matching ShareX Canary `image_comparer.rs`.
+namespace image_comparer.core
+
+pub const MAX_PREVIEW_DIMENSION: u32 = 2048u32
+pub const MAX_GPU_SIDE: u32 = 8192u32
+pub const CHECKER_CELL: u32 = 12u32
+
+@derive(Eq, Show, Copy)
+pub enum ViewMode { Slider, SideBySide, Diff }
+
+pub fn ViewMode.label(m: ViewMode) -> str {
+    match m {
+        .Slider => "Slider",
+        .SideBySide => "Side by side",
+        .Diff => "Diff View",
+    }
+}
+
+pub fn parse_mode(s: str) -> Option<ViewMode> {
+    let low = ascii_lower(s.trim())
+    if low == "slider" { return .Some(.Slider) }
+    if low == "side-by-side" || low == "side_by_side" || low == "sidebyside" || low == "side" { return .Some(.SideBySide) }
+    if low == "diff" || low == "diff-view" || low == "diffview" { return .Some(.Diff) }
+    .None
+}
+
+pub struct Comparison {
+    pub diff: image.Image,
+    pub matching_pixels: u64,
+    pub total_pixels: u64,
+    pub width1: u32,
+    pub height1: u32,
+    pub width2: u32,
+    pub height2: u32,
+}
+
+pub fn Comparison.differing_pixels(c: Comparison) -> u64 {
+    if c.total_pixels >= c.matching_pixels { c.total_pixels - c.matching_pixels } else { 0u64 }
+}
+
+pub fn Comparison.similarity(c: Comparison) -> f64 {
+    if c.total_pixels > 0u64 {
+        c.matching_pixels.to_f64() * 100.0 / c.total_pixels.to_f64()
+    } else {
+        100.0
+    }
+}
+
+pub fn Comparison.identical(c: Comparison) -> bool {
+    let d = c.similarity() - 100.0
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad < 0.0001
+}
+
+/// Premultiplied RGBA8 packed as LE u32, matching `tiny_skia::ColorU8::premultiply()`.
+/// Fully transparent pixels match whatever their RGB color is.
+pub fn premultiplied(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 255u8 {
+        return r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | 0xFF000000u32
+    }
+    if a == 0u8 {
+        return 0u32
+    }
+    let af = a.to_u32()
+    let pr = premul_ch(r.to_u32(), af)
+    let pg = premul_ch(g.to_u32(), af)
+    let pb = premul_ch(b.to_u32(), af)
+    pr | (pg << 8u32) | (pb << 16u32) | (af << 24u32)
+}
+
+priv fn premul_ch(c: u32, a: u32) -> u32 {
+    let prod = c * a + 128u32
+    (prod + (prod >> 8u32)) >> 8u32
+}
+
+priv fn div_round_up(value: u64, divisor: u64) -> u64 {
+    if divisor == 0u64 { return 0u64 }
+    if value == 0u64 { return 0u64 }
+    (value - 1u64) / divisor + 1u64
+}
+
+priv fn round_ties_even_u32(v: f64) -> u32 {
+    let r = std.f64.round_ties_even(v)
+    if !(r > 1.0) { 1u32 } else if r > 1000000.0 { 1000000u32 } else { r.to_i64().to_u64().to_u32() }
+}
+
+/// Compares `img1` and `img2` aligned at top-left on the larger of both sizes.
+/// Matching pixels are black `[0, 0, 0, 255]`, differing and out-of-bounds pixels are white.
+pub fn compare(img1: view image.Image, img2: view image.Image, max_preview: u32) -> Comparison {
+    let width = std.num.max<u32>(img1.w, img2.w)
+    let height = std.num.max<u32>(img1.h, img2.h)
+    if width == 0u32 || height == 0u32 {
+        let one: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+        return Comparison {
+            diff: image.Image { w: 1u32, h: 1u32, pixels: move one },
+            matching_pixels: 1u64,
+            total_pixels: 1u64,
+            width1: img1.w,
+            height1: img1.h,
+            width2: img2.w,
+            height2: img2.h,
+        }
+    }
+    let common_w = std.num.min<u32>(img1.w, img2.w)
+    let common_h = std.num.min<u32>(img1.h, img2.h)
+    let max_p = std.num.max<u32>(max_preview, 1u32)
+    let longest = std.num.max<u32>(width, height)
+    let scale = std.num.min<f64>(1.0, max_p.to_f64() / longest.to_f64())
+    let preview_w = round_ties_even_u32(width.to_f64() * scale)
+    let preview_h = round_ties_even_u32(height.to_f64() * scale)
+
+    let n_bytes = preview_w.to_u64() * preview_h.to_u64() * 4u64
+    let diff_px: Vec<u8> = Vec.filled(n_bytes, 0u8)
+    for i in 0..(preview_w.to_u64() * preview_h.to_u64()) {
+        diff_px[i * 4u64 + 3u64] = 255u8
+    }
+
+    let preview_x: Vec<u32> = Vec.with_capacity(common_w.to_u64())
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pw64 = preview_w.to_u64()
+    let ph64 = preview_h.to_u64()
+    for x in 0..common_w {
+        preview_x.push(((x.to_u64() * pw64) / w64).to_u32())
+    }
+    let first_extra_x = if common_w < width {
+        ((common_w.to_u64() * pw64) / w64).to_u32()
+    } else {
+        preview_w
+    }
+
+    let p1 = img1.pixels.view_of()
+    let p2 = img2.pixels.view_of()
+    let w1 = img1.w.to_u64()
+    let w2 = img2.w.to_u64()
+    let matching = 0u64
+
+    for py in 0..preview_h {
+        let py64 = py.to_u64()
+        let y_start = div_round_up(py64 * h64, ph64).to_u32()
+        let y_end = div_round_up((py64 + 1u64) * h64, ph64).to_u32()
+        let row_off = py64 * pw64 * 4u64
+        if y_end > common_h {
+            for x in 0..pw64 {
+                let off = row_off + x * 4u64
+                diff_px[off] = 255u8
+                diff_px[off + 1u64] = 255u8
+                diff_px[off + 2u64] = 255u8
+            }
+        } else {
+            for x in first_extra_x.to_u64()..pw64 {
+                let off = row_off + x * 4u64
+                diff_px[off] = 255u8
+                diff_px[off + 1u64] = 255u8
+                diff_px[off + 2u64] = 255u8
+            }
+        }
+        let lim_y = std.num.min<u32>(y_end, common_h)
+        for y in y_start..lim_y {
+            let y64 = y.to_u64()
+            let r1 = y64 * w1 * 4u64
+            let r2 = y64 * w2 * 4u64
+            for x in 0..common_w {
+                let x64 = x.to_u64()
+                let o1 = r1 + x64 * 4u64
+                let o2 = r2 + x64 * 4u64
+                let v1 = premultiplied(p1[o1], p1[o1 + 1u64], p1[o1 + 2u64], p1[o1 + 3u64])
+                let v2 = premultiplied(p2[o2], p2[o2 + 1u64], p2[o2 + 2u64], p2[o2 + 3u64])
+                if v1 == v2 {
+                    matching += 1u64
+                } else {
+                    let dx = preview_x[x64].to_u64()
+                    let off = row_off + dx * 4u64
+                    diff_px[off] = 255u8
+                    diff_px[off + 1u64] = 255u8
+                    diff_px[off + 2u64] = 255u8
+                }
+            }
+        }
+    }
+
+    Comparison {
+        diff: image.Image { w: preview_w, h: preview_h, pixels: move diff_px },
+        matching_pixels: matching,
+        total_pixels: w64 * h64,
+        width1: img1.w,
+        height1: img1.h,
+        width2: img2.w,
+        height2: img2.h,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RectF {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Canary's `GetImageBounds`: fits the larger of both sizes into `bounds`, centered, rounded with `round_ties_even`.
+pub fn image_bounds(bounds: RectF, w1: u32, h1: u32, w2: u32, h2: u32) -> RectF {
+    let w = std.num.max<u32>(w1, w2).to_f64()
+    let h = std.num.max<u32>(h1, h2).to_f64()
+    if w <= 0.0 || h <= 0.0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return bounds
+    }
+    let scale = std.num.min<f64>(bounds.width / w, bounds.height / h)
+    let rw = w * scale
+    let rh = h * scale
+    let left = std.f64.round_ties_even(bounds.x + (bounds.width - rw) / 2.0)
+    let top = std.f64.round_ties_even(bounds.y + (bounds.height - rh) / 2.0)
+    let right = std.f64.round_ties_even(bounds.x + (bounds.width + rw) / 2.0)
+    let bottom = std.f64.round_ties_even(bounds.y + (bounds.height + rh) / 2.0)
+    RectF {
+        x: left,
+        y: top,
+        width: std.num.max<f64>(1.0, right - left),
+        height: std.num.max<f64>(1.0, bottom - top),
+    }
+}
+
+/// Returns the top-left aligned display rectangle for one image (`iw x ih`) inside the
+/// shared comparison canvas bounds `b` (sized for `max(w1, w2) x max(h1, h2)`).
+pub fn aligned_image_rect(b: RectF, iw: u32, ih: u32, canvas_w: u32, canvas_h: u32) -> RectF {
+    if iw == 0u32 || ih == 0u32 || canvas_w == 0u32 || canvas_h == 0u32 {
+        return RectF { x: b.x, y: b.y, width: 0.0, height: 0.0 }
+    }
+    let scale = std.num.min<f64>(b.width / canvas_w.to_f64(), b.height / canvas_h.to_f64())
+    RectF {
+        x: b.x,
+        y: b.y,
+        width: std.num.max<f64>(1.0, iw.to_f64() * scale),
+        height: std.num.max<f64>(1.0, ih.to_f64() * scale),
+    }
+}
+
+/// Canary's `GetSliderX`.
+pub fn slider_x(bounds: RectF, position: f64) -> f64 {
+    std.f64.round_ties_even(bounds.x + bounds.width * position)
+}
+
+/// Canary's `UpdateSliderPosition`: clamped 0..1 across the image bounds.
+pub fn slider_position(bounds: RectF, pointer_x: f64) -> f64 {
+    if bounds.width <= 0.0 { return 0.5 }
+    let t = (pointer_x - bounds.x) / bounds.width
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+/// Fits a single `img_w x img_h` image uniformly inside `bounds`, centered.
+pub fn uniform_bounds(bounds: RectF, img_w: u32, img_h: u32) -> RectF {
+    image_bounds(bounds, img_w, img_h, 0u32, 0u32)
+}
+
+/// Formats similarity like C# `{0:0.##}%` (up to 2 decimal places, trailing zeros stripped).
+pub fn format_similarity(pct: f64) -> str {
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    let hundredths = std.f64.round_ties_even(clamped * 100.0).to_i64()
+    let whole = hundredths / 100i64
+    let frac = hundredths % 100i64
+    if frac == 0i64 {
+        return "$whole%"
+    }
+    if (frac % 10i64) == 0i64 {
+        return "$whole.${frac / 10i64}%"
+    }
+    if frac < 10i64 {
+        return "$whole.0$frac%"
+    }
+    "$whole.$frac%"
+}
+
+/// Formats a `u64` count with ASCII thousands separators (e.g. `1,234,567`).
+pub fn format_count(n: u64) -> str {
+    let raw = "$n"
+    let bytes = std.bytes.of_str(raw)
+    let len = bytes.len()
+    if len <= 3u64 { return raw }
+    let out: Vec<u8> = Vec.with_capacity_u8(len + (len - 1u64) / 3u64)
+    for i in 0..len {
+        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
+            out.push(',')
+        }
+        out.push(bytes[i])
+    }
+    std.text.from_utf8(out) ?? raw
+}
+
+/// Formats `Comparison` summary as a clean decimal JSON string without relying on `std.f64` formatting quirks.
+pub fn format_f64_6(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled = std.f64.round_ties_even(a * 1_000_000.0).to_i64().to_u64()
+    let whole = scaled / 1_000_000u64
+    let frac = scaled % 1_000_000u64
+    let prefix = if neg && scaled != 0u64 { "-" } else { "" }
+    if frac == 0u64 {
+        return "$prefix$whole.0"
+    }
+    let fs = "$frac"
+    let padded = ""
+    let zeros = if fs.len() < 6u64 { 6u64 - fs.len() } else { 0u64 }
+    for _ in 0..zeros { padded.push("0") }
+    padded.push(fs)
+    let end = padded.len()
+    while end > 1u64 && padded.byte(end - 1u64) == '0' {
+        end -= 1u64
+    }
+    let trimmed: view str = padded[0u64..end]
+    "$prefix$whole.${trimmed.to_owned()}"
+}
+
+pub fn load_image_file(path: str) -> Result<image.Image, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Err("No image path given.")
+    }
+    let img = try { imaging.load(path, imaging.Options {})? } catch {
+        imaging.Error.Malformed => return .Err("The file is broken or not a supported image."),
+        imaging.Error.Unsupported => return .Err("This image format variant is not supported."),
+        imaging.Error.TooLarge { w, h } => return .Err("Image too large ($w x $h)."),
+        imaging.Error.Io => return .Err("Could not read image file."),
+    }
+    .Ok(move img)
+}
+
+pub fn save_image_file(path: str, img: view image.Image) -> Result<(), str> needs { std.sys.Fs } {
+    let fmt = imaging.format_for(path, 90u32)
+    match (try imaging.save(path, img, fmt)) {
+        .Ok(()) => .Ok(()),
+        .Err(.TooLarge { w, h }) => .Err("Image too large to save ($w x $h)."),
+        .Err(.Unsupported) => .Err("Format not supported for saving."),
+        .Err(.Malformed) => .Err("Image data could not be encoded."),
+        .Err(.Io) => .Err("Could not write file."),
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 0u64 && b[i - 1u64] != '/' && b[i - 1u64] != '\\' {
+        i -= 1u64
+    }
+    if i >= b.len() { return path.clone() }
+    let tail: view str = path[i..b.len()]
+    tail.to_owned()
+}
+
+/// Returns a preview image downscaled to fit `max_side` (bilinear-like smooth filter) for GPU upload.
+pub fn gpu_ready_pixels(img: view image.Image, max_side: u32) -> (u32, u32, Vec<u8>) {
+    let cap = std.num.max<u32>(1u32, max_side)
+    if img.w <= cap && img.h <= cap {
+        return (img.w, img.h, img.pixels.clone())
+    }
+    let scale = cap.to_f64() / std.num.max<u32>(img.w, img.h).to_f64()
+    let tw = round_ties_even_u32(img.w.to_f64() * scale)
+    let th = round_ties_even_u32(img.h.to_f64() * scale)
+    match move (try imaging.resize(img, tw, th, .Stretch, .Smooth)) {
+        .Ok(r) => (r.w, r.h, move r.pixels),
+        .Err(_) => (img.w, img.h, img.pixels.clone()),
+    }
+}
+
+/// Builds a checkerboard RGBA buffer of `w x h` pixels with `CHECKER_CELL`-pixel cells
+/// starting at light `#EBEBEB` / dark `#CDCDCD` (matching Canary `CreateCheckerBrush`).
+pub fn build_checker_rgba(w: u32, h: u32) -> Vec<u8> {
+    let cw = std.num.max<u32>(1u32, w)
+    let ch = std.num.max<u32>(1u32, h)
+    let out: Vec<u8> = Vec.with_capacity_u8(cw.to_u64() * ch.to_u64() * 4u64)
+    for y in 0..ch {
+        let ry = y / CHECKER_CELL
+        for x in 0..cw {
+            let rx = x / CHECKER_CELL
+            let c: u8 = if ((rx + ry) & 1u32) == 1u32 { 0xCDu8 } else { 0xEBu8 }
+            out.push(c)
+            out.push(c)
+            out.push(c)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity_u8(b.len())
+    for c in b {
+        out.push(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}

@@ -1,0 +1,994 @@
+/// Blood Sheet desktop window for `image-comparer`.
+/// Default `1100 x 720`, minimum `740 x 540`. All loads and comparisons run off the UI thread.
+namespace image_comparer.window
+
+pub const DEFAULT_W: f32 = 1100.0
+pub const DEFAULT_H: f32 = 720.0
+pub const MIN_W: f32 = 740.0
+pub const MIN_H: f32 = 540.0
+pub const TITLE_H: f32 = 44.0
+pub const MODE_H: f32 = 38.0
+pub const FOOTER_H: f32 = 36.0
+pub const IDLE_WAIT_MS: u64 = 500u64
+
+pub enum ComparerMsg {
+    Theme { mode: blood_sheet.ThemeMode },
+    SetMode { mode: image_comparer.core.ViewMode },
+    Slot1Text { change: ui.FieldChange },
+    Slot2Text { change: ui.FieldChange },
+    LoadSlot1,
+    LoadSlot2,
+    ChooseSlot1,
+    ChooseSlot2,
+    Swap,
+    SaveDiff,
+    ResetSlider,
+    NudgeSlider { delta: f64 },
+}
+
+priv fn make_field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+priv fn empty_slot() -> SlotState {
+    SlotState { input: ui.TextField {} }
+}
+
+pub struct SlotState {
+    pub path: str = "",
+    pub input: ui.TextField,
+    pub image: Option<image.Image> = .None,
+    pub loading: bool = false,
+    pub error: str = "",
+    pub gen: u64 = 0u64,
+    pub tex: ui.ImageId = ui.ImageId.none(),
+    pub tex_w: u32 = 0u32,
+    pub tex_h: u32 = 0u32,
+    pub tex_dirty: bool = false,
+}
+
+pub struct ComparerState {
+    pub theme: blood_sheet.ThemeMode = .Dark,
+    pub mode: image_comparer.core.ViewMode = .Slider,
+    pub vw: f32 = DEFAULT_W,
+    pub vh: f32 = DEFAULT_H,
+    pub slot1: SlotState,
+    pub slot2: SlotState,
+    pub comparison: Option<image_comparer.core.Comparison> = .None,
+    pub comparing: bool = false,
+    pub cmp_gen: u64 = 0u64,
+    pub diff_tex: ui.ImageId = ui.ImageId.none(),
+    pub diff_w: u32 = 0u32,
+    pub diff_h: u32 = 0u32,
+    pub diff_dirty: bool = false,
+    pub checker_tex: ui.ImageId = ui.ImageId.none(),
+    pub checker_w: u32 = 0u32,
+    pub checker_h: u32 = 0u32,
+    pub slider_pos: f64 = 0.5,
+    pub dragging_slider: bool = false,
+    pub toast: str = "",
+    pub toast_until_ns: u64 = 0u64,
+    pub error_banner: str = "",
+    pub redraw: bool = true,
+    pub close_requested: bool = false,
+    pub path_focused: bool = false,
+}
+
+priv fn slot_bar_h(vw: f32) -> f32 {
+    if vw < 920.0 { 144.0 } else { 76.0 }
+}
+
+priv fn canvas_rect(st: ComparerState) -> (f32, f32, f32, f32) {
+    let top = TITLE_H + 1.0 + slot_bar_h(st.vw) + 1.0 + MODE_H + 1.0
+    let h = std.num.max<f32>(120.0, st.vh - top - FOOTER_H - 1.0)
+    (0.0, top, std.num.max<f32>(120.0, st.vw), h)
+}
+
+priv fn slider_area(st: ComparerState) -> image_comparer.core.RectF {
+    let (vx, vy, vw, vh) = canvas_rect(st)
+    let pad = 12.0f32
+    image_comparer.core.RectF {
+        x: (vx + pad).to_f64(),
+        y: (vy + pad).to_f64(),
+        width: std.num.max<f64>(1.0, (vw - pad * 2.0).to_f64()),
+        height: std.num.max<f64>(1.0, (vh - pad * 2.0).to_f64()),
+    }
+}
+
+priv fn slider_img_bounds(st: ComparerState) -> image_comparer.core.RectF {
+    let area = slider_area(st)
+    let w1 = if st.slot1.image is .Some(i) { i.w } else { 0u32 }
+    let h1 = if st.slot1.image is .Some(i) { i.h } else { 0u32 }
+    let w2 = if st.slot2.image is .Some(i) { i.w } else { 0u32 }
+    let h2 = if st.slot2.image is .Some(i) { i.h } else { 0u32 }
+    image_comparer.core.image_bounds(area, w1, h1, w2, h2)
+}
+
+priv fn set_toast(mut st: ComparerState, msg: str, now_ns: u64) {
+    st.toast = msg.clone()
+    st.toast_until_ns = now_ns + 2_200_000_000u64
+    st.error_banner = ""
+    st.redraw = true
+}
+
+priv fn queue_slot_load(mut st: ComparerState, slot: u8, path: str, req_tx: std.sync.Sink<WorkerJob>) {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return }
+    if slot == 1u8 {
+        st.slot1.gen += 1u64
+        st.slot1.path = trimmed.clone()
+        st.slot1.input = make_field(trimmed)
+        st.slot1.loading = true
+        st.slot1.error = ""
+        let _ = req_tx.try_send(WorkerJob.LoadSlot { slot: 1u8, gen: st.slot1.gen, path: trimmed })
+    } else {
+        st.slot2.gen += 1u64
+        st.slot2.path = trimmed.clone()
+        st.slot2.input = make_field(trimmed)
+        st.slot2.loading = true
+        st.slot2.error = ""
+        let _ = req_tx.try_send(WorkerJob.LoadSlot { slot: 2u8, gen: st.slot2.gen, path: trimmed })
+    }
+    st.redraw = true
+}
+
+priv fn clone_image(src: view image.Image) -> image.Image {
+    image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() }
+}
+
+priv fn queue_compare(mut st: ComparerState, req_tx: std.sync.Sink<WorkerJob>) {
+    st.cmp_gen += 1u64
+    st.comparison = .None
+    st.diff_dirty = true
+    if st.slot1.image is .Some(i1) && st.slot2.image is .Some(i2) {
+        st.comparing = true
+        let _ = req_tx.try_send(WorkerJob.Compare { gen: st.cmp_gen, img1: clone_image(i1), img2: clone_image(i2) })
+    } else {
+        st.comparing = false
+    }
+    st.redraw = true
+}
+
+priv fn drain_worker(mut st: ComparerState, done_ch: std.sync.Channel<WorkerAnswer>, req_tx: std.sync.Sink<WorkerJob>) {
+    loop {
+        match move done_ch.try_recv() {
+            .Ok(ans) => match move ans {
+                .SlotLoaded { slot, gen, path, img } => {
+                    if slot == 1u8 && gen == st.slot1.gen {
+                        st.slot1.path = path
+                        st.slot1.image = .Some(move img)
+                        st.slot1.loading = false
+                        st.slot1.error = ""
+                        st.slot1.tex_dirty = true
+                        queue_compare(mut st, req_tx)
+                    } else if slot == 2u8 && gen == st.slot2.gen {
+                        st.slot2.path = path
+                        st.slot2.image = .Some(move img)
+                        st.slot2.loading = false
+                        st.slot2.error = ""
+                        st.slot2.tex_dirty = true
+                        queue_compare(mut st, req_tx)
+                    }
+                }
+                .SlotFailed { slot, gen, path: _, error } => {
+                    if slot == 1u8 && gen == st.slot1.gen {
+                        st.slot1.loading = false
+                        st.slot1.error = error
+                        st.redraw = true
+                    } else if slot == 2u8 && gen == st.slot2.gen {
+                        st.slot2.loading = false
+                        st.slot2.error = error
+                        st.redraw = true
+                    }
+                }
+                .Compared { gen, cmp } => {
+                    if gen == st.cmp_gen {
+                        st.comparing = false
+                        st.comparison = .Some(move cmp)
+                        st.diff_dirty = true
+                        st.redraw = true
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn sync_textures(mut st: ComparerState, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let (_, _, vw, vh) = canvas_rect(st)
+    let want_cw = std.num.max<u32>(24u32, vw.to_i64().to_u64().to_u32())
+    let want_ch = std.num.max<u32>(24u32, vh.to_i64().to_u64().to_u32())
+    if st.checker_tex.is_none() || st.checker_w != want_cw || st.checker_h != want_ch {
+        let chk = image_comparer.core.build_checker_rgba(want_cw, want_ch)
+        let raw_c = ui.WindowHost.image(handle, st.checker_tex.raw.to_u64(), chk.view_of(), want_cw.to_u64(), want_ch.to_u64())
+        st.checker_tex = ui.ImageId { raw: raw_c.to_u32() }
+        st.checker_w = want_cw
+        st.checker_h = want_ch
+        st.redraw = true
+    }
+    if st.slot1.tex_dirty {
+        if st.slot1.image is .Some(img) {
+            let (tw, th, px) = image_comparer.core.gpu_ready_pixels(img, image_comparer.core.MAX_PREVIEW_DIMENSION)
+            let raw = ui.WindowHost.image(handle, st.slot1.tex.raw.to_u64(), px.view_of(), tw.to_u64(), th.to_u64())
+            st.slot1.tex = ui.ImageId { raw: raw.to_u32() }
+            st.slot1.tex_w = tw
+            st.slot1.tex_h = th
+        } else {
+            st.slot1.tex = ui.ImageId.none()
+            st.slot1.tex_w = 0u32
+            st.slot1.tex_h = 0u32
+        }
+        st.slot1.tex_dirty = false
+        st.redraw = true
+    }
+    if st.slot2.tex_dirty {
+        if st.slot2.image is .Some(img) {
+            let (tw, th, px) = image_comparer.core.gpu_ready_pixels(img, image_comparer.core.MAX_PREVIEW_DIMENSION)
+            let raw = ui.WindowHost.image(handle, st.slot2.tex.raw.to_u64(), px.view_of(), tw.to_u64(), th.to_u64())
+            st.slot2.tex = ui.ImageId { raw: raw.to_u32() }
+            st.slot2.tex_w = tw
+            st.slot2.tex_h = th
+        } else {
+            st.slot2.tex = ui.ImageId.none()
+            st.slot2.tex_w = 0u32
+            st.slot2.tex_h = 0u32
+        }
+        st.slot2.tex_dirty = false
+        st.redraw = true
+    }
+    if st.diff_dirty {
+        if st.comparison is .Some(c) {
+            let (tw, th, px) = image_comparer.core.gpu_ready_pixels(c.diff, image_comparer.core.MAX_PREVIEW_DIMENSION)
+            let raw = ui.WindowHost.image(handle, st.diff_tex.raw.to_u64(), px.view_of(), tw.to_u64(), th.to_u64())
+            st.diff_tex = ui.ImageId { raw: raw.to_u32() }
+            st.diff_w = tw
+            st.diff_h = th
+        } else {
+            st.diff_tex = ui.ImageId.none()
+            st.diff_w = 0u32
+            st.diff_h = 0u32
+        }
+        st.diff_dirty = false
+        st.redraw = true
+    }
+}
+
+priv fn patch_preview_images(st: ComparerState, mut win: ui.Window) {
+    let (vx, vy, vw, vh) = canvas_rect(st)
+    if st.mode is .Slider {
+        let has1 = !st.slot1.tex.is_none()
+        let has2 = !st.slot2.tex.is_none()
+        if !has1 && !has2 { return }
+        let b = slider_img_bounds(st)
+        let bx = b.x.to_f32()
+        let by = b.y.to_f32()
+        let bw = b.width.to_f32()
+        let bh = b.height.to_f32()
+        let w1 = if st.slot1.image is .Some(i) { i.w } else { 0u32 }
+        let h1 = if st.slot1.image is .Some(i) { i.h } else { 0u32 }
+        let w2 = if st.slot2.image is .Some(i) { i.w } else { 0u32 }
+        let h2 = if st.slot2.image is .Some(i) { i.h } else { 0u32 }
+        let cw_max = std.num.max<u32>(w1, w2)
+        let ch_max = std.num.max<u32>(h1, h2)
+        let r1 = image_comparer.core.aligned_image_rect(b, w1, h1, cw_max, ch_max)
+        let r2 = image_comparer.core.aligned_image_rect(b, w2, h2, cw_max, ch_max)
+        let sx = image_comparer.core.slider_x(b, st.slider_pos).to_f32()
+        let clip_w = std.num.max<f32>(0.0, sx - bx)
+        let chk_raw = st.checker_tex.raw
+        let t1_raw = st.slot1.tex.raw
+        let t2_raw = st.slot2.tex.raw
+        for i in 0..win.core.fb.images.len() {
+            let im = win.core.fb.images[i]
+            if im.image == chk_raw {
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                    clip: std.simd.f32x4.from_array([bx, by, bw, bh]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            } else if im.image == t2_raw && has2 {
+                let r2w = r2.width.to_f32()
+                let r2h = r2.height.to_f32()
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([bx, by, r2w, r2h]),
+                    clip: std.simd.f32x4.from_array([bx, by, r2w, r2h]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            } else if im.image == t1_raw && has1 {
+                let r1w = r1.width.to_f32()
+                let r1h = r1.height.to_f32()
+                let cw = if has2 { std.num.min<f32>(clip_w, r1w) } else { r1w }
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([bx, by, r1w, r1h]),
+                    clip: std.simd.f32x4.from_array([bx, by, cw, r1h]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            }
+        }
+    } else if st.mode is .Diff {
+        if st.diff_tex.is_none() || st.diff_w == 0u32 || st.diff_h == 0u32 { return }
+        let area = slider_area(st)
+        let b = image_comparer.core.uniform_bounds(area, st.diff_w, st.diff_h)
+        let target = st.diff_tex.raw
+        for i in 0..win.core.fb.images.len() {
+            let im = win.core.fb.images[i]
+            if im.image == target {
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([b.x.to_f32(), b.y.to_f32(), b.width.to_f32(), b.height.to_f32()]),
+                    clip: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            }
+        }
+    } else if st.mode is .SideBySide {
+        let half_w = std.num.max<f32>(40.0, (vw - 1.0) / 2.0)
+        let pad = 12.0f32
+        let lbl_h = 22.0f32
+        let area_h = std.num.max<f64>(1.0, (vh - pad * 2.0 - lbl_h).to_f64())
+        let area_w = std.num.max<f64>(1.0, (half_w - pad * 2.0).to_f64())
+        let r1 = image_comparer.core.RectF { x: (vx + pad).to_f64(), y: (vy + lbl_h + pad).to_f64(), width: area_w, height: area_h }
+        let r2 = image_comparer.core.RectF { x: (vx + half_w + 1.0 + pad).to_f64(), y: (vy + lbl_h + pad).to_f64(), width: area_w, height: area_h }
+        let b1 = if st.slot1.image is .Some(i) { image_comparer.core.uniform_bounds(r1, i.w, i.h) } else { r1 }
+        let b2 = if st.slot2.image is .Some(i) { image_comparer.core.uniform_bounds(r2, i.w, i.h) } else { r2 }
+        let t1_raw = st.slot1.tex.raw
+        let t2_raw = st.slot2.tex.raw
+        let chk_raw = st.checker_tex.raw
+        let seen_chk = 0u32
+        for i in 0..win.core.fb.images.len() {
+            let im = win.core.fb.images[i]
+            if im.image == chk_raw {
+                let target_b = if seen_chk == 0u32 && !st.slot1.tex.is_none() { b1 } else { b2 }
+                seen_chk += 1u32
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([vx, vy, vw, vh]),
+                    clip: std.simd.f32x4.from_array([target_b.x.to_f32(), target_b.y.to_f32(), target_b.width.to_f32(), target_b.height.to_f32()]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            } else if im.image == t1_raw && !st.slot1.tex.is_none() {
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([b1.x.to_f32(), b1.y.to_f32(), b1.width.to_f32(), b1.height.to_f32()]),
+                    clip: std.simd.f32x4.from_array([vx, vy, half_w, vh]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            } else if im.image == t2_raw && !st.slot2.tex.is_none() {
+                win.core.fb.images[i] = ui.engine.ImageInst {
+                    rect: std.simd.f32x4.from_array([b2.x.to_f32(), b2.y.to_f32(), b2.width.to_f32(), b2.height.to_f32()]),
+                    clip: std.simd.f32x4.from_array([vx + half_w + 1.0, vy, half_w, vh]),
+                    uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                    tint: im.tint,
+                    image: im.image,
+                    flags: im.flags,
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_slot_card(mut v: ui.View<ComparerMsg>, slot: u8, s: SlotState, pal: blood_sheet.Palette) {
+    let key = if slot == 1u8 { "slot1" } else { "slot2" }
+    let title = if slot == 1u8 { "IMAGE 1" } else { "IMAGE 2" }
+    let card_st = v.style(ui.Style { bg: .Some(pal.s1), border_w: 1.0, border: .Some(pal.rule), radius: 3.0, pad: ui.Insets.xy(10.0, 8.0) })
+    let dim_st = v.style(ui.Style { font: blood_sheet.tabular_font(11.0), color: .Some(pal.sand) })
+    let err_st = v.style(ui.Style { font: blood_sheet.ui_font(11.0, ui.FACE_REGULAR), color: .Some(pal.danger_text) })
+    let load_st = v.style(ui.Style { font: blood_sheet.ui_font(11.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let meta = if s.loading {
+        "Loading..."
+    } else if !s.error.is_empty() {
+        s.error
+    } else if s.image is .Some(img) {
+        "${img.w} x ${img.h}  (${image_comparer.core.file_name(s.path)})"
+    } else {
+        "No image selected"
+    }
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }, |mut v| {
+        v.row("row_top", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }, |mut v| {
+            blood_sheet.section_label(mut v, "lbl", title, pal)
+            if slot == 1u8 {
+                blood_sheet.styled_field(mut v, "path1", "Image 1 path", s.input, .Fill, 26.0, .{}, pal, |move c| .Slot1Text { change: move c })
+                v.on_key(.Enter, ui.Mods {}, .LoadSlot1)
+                blood_sheet.ghost_button(mut v, "load1", "Load", "Load Image 1 from path", 26.0, .Hug, !s.input.value.trim().is_empty(), pal, .LoadSlot1)
+                blood_sheet.ghost_button(mut v, "choose1", "Choose", "Choose Image 1 file", 26.0, .Hug, true, pal, .ChooseSlot1)
+            } else {
+                blood_sheet.styled_field(mut v, "path2", "Image 2 path", s.input, .Fill, 26.0, .{}, pal, |move c| .Slot2Text { change: move c })
+                v.on_key(.Enter, ui.Mods {}, .LoadSlot2)
+                blood_sheet.ghost_button(mut v, "load2", "Load", "Load Image 2 from path", 26.0, .Hug, !s.input.value.trim().is_empty(), pal, .LoadSlot2)
+                blood_sheet.ghost_button(mut v, "choose2", "Choose", "Choose Image 2 file", 26.0, .Hug, true, pal, .ChooseSlot2)
+            }
+        })
+        let mst = if !s.error.is_empty() { err_st } else if s.image is .Some(_) && !s.loading { dim_st } else { load_st }
+        v.text("meta", meta, mst)
+    })
+}
+
+priv fn draw_slider_overlay(mut v: ui.View<ComparerMsg>, st: ComparerState, vw: f32, vh: f32, vx: f32, vy: f32) {
+    let b = slider_img_bounds(st)
+    let sx = image_comparer.core.slider_x(b, st.slider_pos).to_f32() - vx
+    let top = std.num.max<f32>(0.0, b.y.to_f32() - vy)
+    let bot = std.num.min<f32>(vh, (b.y + b.height).to_f32() - vy)
+    let line_h = std.num.max<f32>(1.0, bot - top)
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let handle_bg = ui.Color.srgb(0x23u8, 0x23u8, 0x23u8, 0.90)
+    let line_st = v.style(ui.Style { bg: .Some(white), corners: .Sharp })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(handle_bg)
+        border_w: 2.0
+        border: .Some(white)
+        radius: 17.0
+        corners: .Capsule
+    })
+    let grip_st = v.style(ui.Style { bg: .Some(white), corners: .Sharp })
+    let line_left = std.num.max<f32>(0.0, sx - 1.0)
+    let pill_left = std.num.max<f32>(0.0, sx - 18.0)
+
+    v.stack("slider_ov", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh } }, |mut v| {
+        v.decorative()
+        // Vertical 2 px white divider line
+        v.row("line_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: line_left, top } }, |mut v| {
+            v.rect("div_line", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: line_h }, style: line_st })
+        })
+        // Centered 36 x 54 pill handle with two vertical grip bars
+        v.row("pill_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: pill_left } }, |mut v| {
+            v.row("pill", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 54.0 }, align: .Center, justify: .Center, gap: 6.0, style: pill_st }, |mut v| {
+                v.rect("g1", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: grip_st })
+                v.rect("g2", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: grip_st })
+            })
+        })
+    })
+}
+
+priv fn draw_comparer(st: ComparerState, now_ns: u64, mut v: ui.View<ComparerMsg>) {
+    let pal = blood_sheet.palette(st.theme)
+    let ground_st = v.style(ui.Style { bg: .Some(pal.ground), corners: .Sharp })
+    let mark_st = v.style(ui.Style { bg: .Some(pal.red), corners: .Sharp })
+    let title_st = v.style(ui.Style { font: blood_sheet.ui_font(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let sub_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let quiet_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.quiet) })
+    let sand_st = v.style(ui.Style { font: blood_sheet.tabular_font(12.0), color: .Some(pal.sand) })
+    let err_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.danger_text) })
+    let canvas_st = v.style(ui.Style { bg: .Some(pal.s1), corners: .Sharp, clip_children: true })
+    let (vx, vy, vw, vh) = canvas_rect(st)
+    let has1 = st.slot1.image is .Some(_)
+    let has2 = st.slot2.image is .Some(_)
+    let has_both = has1 && has2
+    let has_diff = st.comparison is .Some(_)
+    let identical = if st.comparison is .Some(c) { c.identical() } else { false }
+    let same_col = if st.theme is .Dark { ui.Color.from_rgb(0x10b981u32, 1.0) } else { pal.sage }
+    let sim_st = v.style(ui.Style {
+        font: blood_sheet.tabular_font(13.0)
+        color: .Some(if identical { same_col } else { pal.ink })
+    })
+    let sim_text = if st.comparing {
+        "Comparing..."
+    } else if st.comparison is .Some(c) {
+        "Similarity: ${image_comparer.core.format_similarity(c.similarity())}"
+    } else {
+        "Similarity: --"
+    }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: ground_st }, |mut v| {
+        // Title strip
+        v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: TITLE_H }, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, right: 16.0 } }, |mut v| {
+            v.rect("mark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: mark_st })
+            blood_sheet.blood_drop(mut v, "drop", pal.red)
+            v.text("app", "Image Comparer", title_st)
+            v.text("sub", "ShareX Blood", sub_st)
+            v.space()
+            blood_sheet.underline_tab(mut v, "t_dark", "Dark", st.theme is .Dark, pal, .Theme { mode: .Dark })
+            blood_sheet.underline_tab(mut v, "t_light", "Light", st.theme is .Light, pal, .Theme { mode: .Light })
+        })
+        blood_sheet.rule_h(mut v, "r_title", pal.rule)
+
+        // Slot cards (stacked vertically below 920 pt so nothing clips at 740 x 540)
+        let s_h = slot_bar_h(st.vw)
+        if st.vw < 920.0 {
+            v.col("slots_narrow", ui.Box { w: .Fill, h: .Fixed { pt: s_h }, gap: 6.0, pad: ui.Insets.xy(12.0, 6.0) }, |mut v| {
+                draw_slot_card(mut v, 1u8, st.slot1, pal)
+                draw_slot_card(mut v, 2u8, st.slot2, pal)
+            })
+        } else {
+            v.row("slots_wide", ui.Box { w: .Fill, h: .Fixed { pt: s_h }, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 6.0) }, |mut v| {
+                draw_slot_card(mut v, 1u8, st.slot1, pal)
+                draw_slot_card(mut v, 2u8, st.slot2, pal)
+            })
+        }
+        blood_sheet.rule_h(mut v, "r_slots", pal.rule)
+
+        // Mode & primary actions bar
+        let compact = st.vw < 860.0
+        v.row("modes", ui.Box { w: .Fill, h: .Fixed { pt: MODE_H }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+            blood_sheet.pane_tab(mut v, "m_slider", "Slider", 66.0, st.mode is .Slider, pal, .SetMode { mode: .Slider })
+            blood_sheet.pane_tab(mut v, "m_side", if compact { "Side" } else { "Side by side" }, if compact { 58.0 } else { 96.0 }, st.mode is .SideBySide, pal, .SetMode { mode: .SideBySide })
+            blood_sheet.pane_tab(mut v, "m_diff", if compact { "Diff" } else { "Diff View" }, if compact { 54.0 } else { 80.0 }, st.mode is .Diff, pal, .SetMode { mode: .Diff })
+            blood_sheet.rule_v(mut v, "rv_m", pal.rule)
+            blood_sheet.ghost_button(mut v, "btn_swap", "Swap", "Swap Image 1 and Image 2", 26.0, .Hug, has1 || has2, pal, .Swap)
+            if st.mode is .Slider && has_both {
+                let pct = std.f64.round_ties_even(st.slider_pos * 100.0).to_i64()
+                blood_sheet.ghost_button(mut v, "btn_left", "<", "Move slider left", 26.0, .Fixed { pt: 26.0 }, st.slider_pos > 0.0, pal, .NudgeSlider { delta: -0.05 })
+                blood_sheet.ghost_button(mut v, "btn_mid", "$pct%", "Reset slider to 50%", 26.0, .Hug, true, pal, .ResetSlider)
+                blood_sheet.ghost_button(mut v, "btn_right", ">", "Move slider right", 26.0, .Fixed { pt: 26.0 }, st.slider_pos < 1.0, pal, .NudgeSlider { delta: 0.05 })
+            }
+            v.space()
+            v.text("sim_lbl", sim_text, sim_st)
+            blood_sheet.stamp_button(mut v, "btn_save_diff", if compact { "SAVE" } else { "SAVE DIFF" }, "Save difference image", 26.0, has_diff, pal, .SaveDiff)
+        })
+        blood_sheet.rule_h(mut v, "r_modes", pal.rule)
+
+        // Main preview pane
+        v.stack("viewport", ui.Box { w: .Fill, h: .Fixed { pt: vh }, style: canvas_st }, |mut v| {
+            if st.mode is .Slider {
+                if !has1 && !has2 {
+                    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }, |mut v| {
+                        v.text("e1", "Select Image 1 and Image 2 to show the comparison preview.", quiet_st)
+                        v.text("e2", "Drop files onto this window, choose with the buttons above, or type paths and press Load.", quiet_st)
+                    })
+                } else {
+                    if !st.checker_tex.is_none() {
+                        v.image("chk_s", ui.Size { w: vw, h: vh }, st.checker_tex)
+                    }
+                    if !st.slot2.tex.is_none() {
+                        v.image("img2_s", ui.Size { w: vw, h: vh }, st.slot2.tex)
+                    }
+                    if !st.slot1.tex.is_none() {
+                        v.image("img1_s", ui.Size { w: vw, h: vh }, st.slot1.tex)
+                    }
+                    if has_both {
+                        draw_slider_overlay(mut v, st, vw, vh, vx, vy)
+                    }
+                }
+            } else if st.mode is .Diff {
+                if st.comparison is .Some(_) && !st.diff_tex.is_none() {
+                    v.image("diff_img", ui.Size { w: vw, h: vh }, st.diff_tex)
+                } else {
+                    v.col("empty_d", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }, |mut v| {
+                        v.text("ed1", if st.comparing { "Computing difference..." } else { "Select Image 1 and Image 2 to show the difference view." }, quiet_st)
+                    })
+                }
+            } else if st.mode is .SideBySide {
+                let half_w = std.num.max<f32>(40.0, (vw - 1.0) / 2.0)
+                let lbl_st = v.style(ui.Style { font: blood_sheet.tabular_font(11.0), color: .Some(pal.quiet) })
+                // Checkerboard + images drawn behind labels; patched by patch_preview_images
+                if !st.slot1.tex.is_none() && !st.checker_tex.is_none() {
+                    v.image("chk_l", ui.Size { w: vw, h: vh }, st.checker_tex)
+                }
+                if !st.slot2.tex.is_none() && !st.checker_tex.is_none() {
+                    v.image("chk_r", ui.Size { w: vw, h: vh }, st.checker_tex)
+                }
+                if !st.slot1.tex.is_none() {
+                    v.image("img1_sb", ui.Size { w: vw, h: vh }, st.slot1.tex)
+                }
+                if !st.slot2.tex.is_none() {
+                    v.image("img2_sb", ui.Size { w: vw, h: vh }, st.slot2.tex)
+                }
+                v.row("sb_hdr", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.col("left_pane", ui.Box { w: .Fixed { pt: half_w }, h: .Fill, pad: ui.Insets.xy(10.0, 4.0) }, |mut v| {
+                        let ltxt = if st.slot1.image is .Some(i) { "Image 1  ${i.w} x ${i.h}" } else { "Image 1 (none)" }
+                        v.text("l_lbl", ltxt, lbl_st)
+                        if !has1 {
+                            v.col("le", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                                v.text("let", "No image", quiet_st)
+                            })
+                        }
+                    })
+                    blood_sheet.rule_v(mut v, "rv_sb", pal.rule)
+                    v.col("right_pane", ui.Box { w: .Fixed { pt: half_w }, h: .Fill, pad: ui.Insets.xy(10.0, 4.0) }, |mut v| {
+                        let rtxt = if st.slot2.image is .Some(i) { "Image 2  ${i.w} x ${i.h}" } else { "Image 2 (none)" }
+                        v.text("r_lbl", rtxt, lbl_st)
+                        if !has2 {
+                            v.col("re", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                                v.text("ret", "No image", quiet_st)
+                            })
+                        }
+                    })
+                })
+            }
+        })
+
+        // Footer bar with exact pixel statistics and toast/errors
+        blood_sheet.rule_h(mut v, "r_foot", pal.rule)
+        v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: FOOTER_H }, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0) }, |mut v| {
+            if st.comparison is .Some(c) {
+                v.text("match", "${image_comparer.core.format_count(c.matching_pixels)} matching", sand_st)
+                v.text("diff_n", "${image_comparer.core.format_count(c.differing_pixels())} differing", if c.identical() { sand_st } else { err_st })
+                v.text("total_n", "${image_comparer.core.format_count(c.total_pixels)} total px", quiet_st)
+                if !compact {
+                    v.text("d_sz", "Diff ${c.diff.w} x ${c.diff.h}", quiet_st)
+                }
+            } else if st.mode is .Diff {
+                v.text("legend", "Black = match  |  White = differ or outside", quiet_st)
+            } else {
+                v.text("hint", "Drag slider or use Left/Right keys  |  1 Slider  2 Side  3 Diff", quiet_st)
+            }
+            v.space()
+            if !st.error_banner.is_empty() {
+                v.text("eb", st.error_banner, err_st)
+            } else if !st.toast.is_empty() && now_ns < st.toast_until_ns {
+                let ok_st = v.style(ui.Style { font: blood_sheet.ui_font(12.0, ui.FACE_REGULAR), color: .Some(pal.sage) })
+                v.text("toast", st.toast, ok_st)
+            }
+        })
+    })
+}
+
+priv fn apply_msg(
+    mut st: ComparerState,
+    move msg: ComparerMsg,
+    req_tx: std.sync.Sink<WorkerJob>,
+    now_ns: u64,
+) needs { std.sys.Fs, ui.desktop.Host } {
+    st.redraw = true
+    match move msg {
+        .Theme { mode } => { st.theme = mode }
+        .SetMode { mode } => { st.mode = mode }
+        .Slot1Text { change } => {
+            let _ = st.slot1.input.apply_change(change)
+            st.path_focused = true
+        }
+        .Slot2Text { change } => {
+            let _ = st.slot2.input.apply_change(change)
+            st.path_focused = true
+        }
+        .LoadSlot1 => {
+            queue_slot_load(mut st, 1u8, st.slot1.input.value.clone(), req_tx)
+        }
+        .LoadSlot2 => {
+            queue_slot_load(mut st, 2u8, st.slot2.input.value.clone(), req_tx)
+        }
+        .ChooseSlot1 => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Select Image 1"),
+                can_choose_files: true,
+                allowed_extensions: ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff"],
+            }
+            if (try ui.desktop.open_files(opts)) is .Ok(.Some(paths)) && !paths.is_empty() {
+                queue_slot_load(mut st, 1u8, paths[0u64], req_tx)
+            }
+        }
+        .ChooseSlot2 => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Select Image 2"),
+                can_choose_files: true,
+                allowed_extensions: ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff"],
+            }
+            if (try ui.desktop.open_files(opts)) is .Ok(.Some(paths)) && !paths.is_empty() {
+                queue_slot_load(mut st, 2u8, paths[0u64], req_tx)
+            }
+        }
+        .Swap => {
+            let tmp = std.mem.replace<SlotState>(mut st.slot1, empty_slot())
+            let s2 = std.mem.replace<SlotState>(mut st.slot2, move tmp)
+            st.slot1 = move s2
+            st.slot1.gen += 1u64
+            st.slot2.gen += 1u64
+            st.slot1.tex_dirty = true
+            st.slot2.tex_dirty = true
+            if st.slot1.loading {
+                if !st.slot1.path.is_empty() {
+                    let _ = req_tx.try_send(WorkerJob.LoadSlot { slot: 1u8, gen: st.slot1.gen, path: st.slot1.path.clone() })
+                } else {
+                    st.slot1.loading = false
+                }
+            }
+            if st.slot2.loading {
+                if !st.slot2.path.is_empty() {
+                    let _ = req_tx.try_send(WorkerJob.LoadSlot { slot: 2u8, gen: st.slot2.gen, path: st.slot2.path.clone() })
+                } else {
+                    st.slot2.loading = false
+                }
+            }
+            queue_compare(mut st, req_tx)
+            set_toast(mut st, "Swapped images", now_ns)
+        }
+        .SaveDiff => {
+            if st.comparison is .Some(c) {
+                let opts = ui.desktop.SaveFileOptions {
+                    title: .Some("Save difference preview"),
+                    default_name: .Some("diff.png"),
+                    allowed_extensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif"],
+                }
+                if (try ui.desktop.save_file(opts)) is .Ok(.Some(out_path)) {
+                    match image_comparer.core.save_image_file(out_path, c.diff) {
+                        .Ok(()) => set_toast(mut st, "Saved ${image_comparer.core.file_name(out_path)}", now_ns),
+                        .Err(e) => { st.error_banner = e },
+                    }
+                }
+            }
+        }
+        .ResetSlider => {
+            st.slider_pos = 0.5
+        }
+        .NudgeSlider { delta } => {
+            let next = st.slider_pos + delta
+            st.slider_pos = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+        }
+    }
+}
+
+priv fn parse_drop_paths(uris: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in uris.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("file://") {
+            let raw: view str = t[7u64..t.len()]
+            out.push(percent_decode(raw.to_owned()))
+        } else {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn percent_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    let i = 0u64
+    while i < src.len() {
+        if src[i] == '%' && i + 2u64 < src.len() {
+            if hex_val(src[i + 1u64]) is .Some(a) && hex_val(src[i + 2u64]) is .Some(b) {
+                out.push((a << 4u8) | b)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(src[i])
+        i += 1u64
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn present_frame(
+    st: ComparerState,
+    now_ns: u64,
+    mut win: ui.Window,
+    mut scene: ui.Scene<ComparerMsg>,
+) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = st.vw
+    scene.slab.v.vh = st.vh
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_comparer(st, now_ns, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) {
+            patch_preview_images(st, mut win)
+        }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+priv fn route_ev(
+    mut st: ComparerState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<ComparerMsg>,
+    ev: ui.engine.HostEvent,
+    req_tx: std.sync.Sink<WorkerJob>,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let handled = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_comparer(st, now_ns, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                handled = true
+                apply_msg(mut st, move msg, req_tx, now_ns)
+                pump = .Draw
+            }
+        }
+    }
+    handled
+}
+
+pub fn run_comparer(req: image_comparer.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image Comparer", blood_sheet.host_theme(.Dark), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() {
+        return image_comparer.cli.failed(req.job, image_comparer.cli.EXIT_FAILED, "open-failed", "cannot open image comparer window")
+    }
+    image_comparer.cli.reply_window_open(req)
+
+    let st = ComparerState { mode: req.mode, slot1: empty_slot(), slot2: empty_slot() }
+    let wake_pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try std.sys.Unix.pair_nonblocking()
+    let (wake_read_fd, wake_write_fd, wake_r, wake_w): (i32, i32, Option<std.os.Fd>, Option<std.os.Fd>) = match move wake_pair {
+        .Ok((r, w)) => (r.borrow().raw_fd(), w.borrow().raw_fd(), .Some(move r), .Some(move w)),
+        .Err(_) => (-1i32, -1i32, .None, .None),
+    }
+    let fd_watch: Option<ui.FdWake> = if wake_read_fd >= 0i32 { win.watch_fd(wake_read_fd, EV_WORK_DONE) } else { .None }
+
+    let req_ch = std.sync.Channel.unbounded<WorkerJob>()
+    let done_ch = std.sync.Channel.unbounded<WorkerAnswer>()
+    let req_tx = req_ch.sink()
+    let host = win.host_handle()
+
+    scope {
+        let worker = fork { worker_loop(req_ch, done_ch, wake_write_fd) }
+        if !req.file1.is_empty() { queue_slot_load(mut st, 1u8, req.file1, req_tx) }
+        if !req.file2.is_empty() { queue_slot_load(mut st, 2u8, req.file2, req_tx) }
+
+        let scene = ui.Scene.new<ComparerMsg>(st.vw, st.vh)
+        let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 {
+            evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        }
+
+        while !st.close_requested && win.is_open() {
+            drain_worker(mut st, done_ch, req_tx)
+            sync_textures(mut st, host)
+            let now = std.sys.Clock.now()
+            if !st.toast.is_empty() && now >= st.toast_until_ns {
+                st.toast = ""
+                st.redraw = true
+            }
+            if st.redraw {
+                scene.invalidate()
+                st.redraw = false
+            }
+            let moving = present_frame(st, now, mut win, mut scene)
+            let wait = if moving {
+                16u64
+            } else if st.toast_until_ns > now {
+                std.num.min<u64>(IDLE_WAIT_MS, (st.toast_until_ns - now) / 1_000_000u64 + 1u64)
+            } else {
+                IDLE_WAIT_MS
+            }
+            let n = win.poll(wait, mut evs.slice_mut(0u64, 64u64))
+            for i in 0..n {
+                let ev = evs[i]
+                if ev.kind == EV_WORK_DONE {
+                    drain_wake_fd(wake_read_fd)
+                    drain_worker(mut st, done_ch, req_tx)
+                    if fd_watch is .Some(w) { let _ = w.rearm() }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_QUIT {
+                    st.close_requested = true
+                    break
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let nw = ev.a.to_f32() / 16.0
+                    let nh = ev.b.to_f32() / 16.0
+                    if nw > 10.0 && nh > 10.0 {
+                        st.vw = nw
+                        st.vh = nh
+                        st.redraw = true
+                    }
+                    continue
+                }
+                let now_ev = std.sys.Clock.now()
+                if ev.kind == ui.engine.EV_FILE_DROP {
+                    let paths = parse_drop_paths(ui.take_file_drop(host))
+                    if paths.len() >= 2u64 {
+                        queue_slot_load(mut st, 1u8, paths[0u64], req_tx)
+                        queue_slot_load(mut st, 2u8, paths[1u64], req_tx)
+                    } else if paths.len() == 1u64 {
+                        if st.slot1.path.is_empty() {
+                            queue_slot_load(mut st, 1u8, paths[0u64], req_tx)
+                        } else {
+                            queue_slot_load(mut st, 2u8, paths[0u64], req_tx)
+                        }
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_MOVE && st.dragging_slider && st.mode is .Slider {
+                    let px = (ev.a.to_f32() / 16.0).to_f64()
+                    let b = slider_img_bounds(st)
+                    st.slider_pos = image_comparer.core.slider_position(b, px)
+                    st.redraw = true
+                    continue
+                }
+                if ev.kind == ui.engine.EV_DOWN {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    let slot_top = TITLE_H + 1.0
+                    let slot_bot = slot_top + slot_bar_h(st.vw)
+                    st.path_focused = py >= slot_top && py < slot_bot
+                    if route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev) { continue }
+                    let btn = ui.engine.button_from_mods(ev.mods)
+                    if btn is .Left && st.mode is .Slider && st.slot1.image is .Some(_) && st.slot2.image is .Some(_) {
+                        let b = slider_img_bounds(st)
+                        if px.to_f64() >= b.x && px.to_f64() <= b.x + b.width && py.to_f64() >= b.y && py.to_f64() <= b.y + b.height {
+                            st.dragging_slider = true
+                            st.slider_pos = image_comparer.core.slider_position(b, px.to_f64())
+                            st.redraw = true
+                        }
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_UP {
+                    st.dragging_slider = false
+                    let _ = route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_KEY {
+                    let kc = ev.a
+                    let shift = (ev.mods & 2u32) != 0u32
+                    let step = if shift { 0.10 } else { 0.02 }
+                    if !st.path_focused && st.mode is .Slider && (kc == 0xF702i32) {
+                        apply_msg(mut st, .NudgeSlider { delta: 0.0 - step }, req_tx, now_ev)
+                        continue
+                    }
+                    if !st.path_focused && st.mode is .Slider && (kc == 0xF703i32) {
+                        apply_msg(mut st, .NudgeSlider { delta: step }, req_tx, now_ev)
+                        continue
+                    }
+                    if !st.path_focused && kc == 49i32 { st.mode = .Slider; st.redraw = true; continue }
+                    if !st.path_focused && kc == 50i32 { st.mode = .SideBySide; st.redraw = true; continue }
+                    if !st.path_focused && kc == 51i32 { st.mode = .Diff; st.redraw = true; continue }
+                    let _ = route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev)
+                    continue
+                }
+                if ev.kind == ui.engine.EV_TEXT && !st.path_focused {
+                    let ch = ev.b
+                    if ch == 49i32 { st.mode = .Slider; st.redraw = true; continue }
+                    if ch == 50i32 { st.mode = .SideBySide; st.redraw = true; continue }
+                    if ch == 51i32 { st.mode = .Diff; st.redraw = true; continue }
+                }
+                let _ = route_ev(mut st, mut win, mut scene, ev, req_tx, now_ev)
+            }
+        }
+        let _ = req_tx.try_send(WorkerJob.Quit)
+        req_tx.release()
+        let _ = worker.join_ok()
+    }
+    req_ch.release()
+    done_ch.release()
+    match move fd_watch {
+        .Some(w) => w.close(),
+        .None => {},
+    }
+    match move wake_r {
+        .Some(fd) => { let _ = try std.sys.Fs.close(move fd) },
+        .None => {},
+    }
+    match move wake_w {
+        .Some(fd) => { let _ = try std.sys.Fs.close(move fd) },
+        .None => {},
+    }
+    if win.is_open() { win.close() }
+    0u8
+}
