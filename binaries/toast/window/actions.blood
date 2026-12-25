@@ -1,0 +1,289 @@
+/// Action execution and sibling tool launching for the ShareX Blood Toast Window.
+namespace toast.window
+
+/// Result of executing a toast click or toolbar button action.
+pub struct ActionOutcome {
+    pub close_toast: bool = true,
+    pub action_name: str = "",
+    pub error: str = "",
+}
+
+/// Checks whether `path` is an existing regular file.
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Executes a `ToastClickAction` for `spec`.
+pub fn execute_action(
+    action: toast.core.ToastClickAction,
+    spec: toast.core.ToastSpec,
+    win_handle: u64,
+) -> ActionOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let exists = file_exists(spec.file_path)
+    let resolved = toast.core.resolve_click_action(action, spec, exists)
+    let name = resolved.canary_name()
+    match resolved {
+        .None => ActionOutcome { close_toast: false, action_name: "None" },
+        .CloseNotification => ActionOutcome { close_toast: true, action_name: name },
+        .CopyUrl => {
+            let target = if !spec.url.trim().is_empty() { spec.url.trim() } else { spec.file_path.clone() }
+            if target.is_empty() {
+                return ActionOutcome { close_toast: true, action_name: name, error: "no URL to copy" }
+            }
+            let ok = copy_text(win_handle, target)
+            ActionOutcome { close_toast: true, action_name: name, error: if ok { "" } else { "clipboard write failed" } }
+        },
+        .CopyFilePath => {
+            if spec.file_path.is_empty() {
+                return ActionOutcome { close_toast: true, action_name: name, error: "no file path to copy" }
+            }
+            let ok = copy_text(win_handle, spec.file_path)
+            ActionOutcome { close_toast: true, action_name: name, error: if ok { "" } else { "clipboard write failed" } }
+        },
+        .CopyImageToClipboard => {
+            let img_path = if !spec.image_path.is_empty() { spec.image_path.clone() } else { spec.file_path.clone() }
+            if img_path.is_empty() {
+                return ActionOutcome { close_toast: true, action_name: name, error: "no image to copy" }
+            }
+            match copy_image_file(img_path) {
+                .Ok(()) => ActionOutcome { close_toast: true, action_name: name },
+                .Err(e) => ActionOutcome { close_toast: true, action_name: name, error: e },
+            }
+        },
+        .CopyFile => {
+            if !exists {
+                return ActionOutcome { close_toast: true, action_name: name, error: "file not found" }
+            }
+            let paths: [str; 1] = [spec.file_path.clone()]
+            let err = try {
+                ui.desktop.clipboard_write_files(paths)?
+                ""
+            } catch {
+                e => {
+                    let _ = e
+                    "could not copy file to clipboard"
+                },
+            }
+            ActionOutcome { close_toast: true, action_name: name, error: err }
+        },
+        .OpenUrl => {
+            let target = spec.url.trim()
+            if target.is_empty() {
+                return open_local_file(spec.file_path, name)
+            }
+            match open_url(target) {
+                .Ok(()) => ActionOutcome { close_toast: true, action_name: name },
+                .Err(e) => ActionOutcome { close_toast: true, action_name: name, error: e },
+            }
+        },
+        .OpenFile => open_local_file(spec.file_path, name),
+        .OpenFolder => {
+            if !exists {
+                return ActionOutcome { close_toast: true, action_name: name, error: "file not found" }
+            }
+            let folder = match try std.path.parent(spec.file_path) {
+                .Ok(p) if !p.is_empty() => p,
+                _ => spec.file_path.clone(),
+            }
+            match open_path(folder) {
+                .Ok(()) => ActionOutcome { close_toast: true, action_name: name },
+                .Err(e) => ActionOutcome { close_toast: true, action_name: name, error: e },
+            }
+        },
+        .AnnotateImage => launch_sibling_with_file("image-editor", spec.file_path, spec.tools_folder, name),
+        .Upload => launch_sibling_with_file("uploader", spec.file_path, spec.tools_folder, name),
+        .PinToScreen => launch_sibling_with_file("pin-to-screen", spec.file_path, spec.tools_folder, name),
+        .DeleteFile => {
+            if !exists {
+                return ActionOutcome { close_toast: true, action_name: name, error: "file not found" }
+            }
+            let err = try {
+                std.sys.Fs.remove(spec.file_path)?
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => "delete failed: ${kind.message()}",
+            }
+            ActionOutcome { close_toast: true, action_name: name, error: err }
+        },
+    }
+}
+
+priv fn open_local_file(path: str, action_name: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !file_exists(path) {
+        return ActionOutcome { close_toast: true, action_name: action_name.clone(), error: "file not found" }
+    }
+    match open_path(path) {
+        .Ok(()) => ActionOutcome { close_toast: true, action_name: action_name.clone() },
+        .Err(e) => ActionOutcome { close_toast: true, action_name: action_name.clone(), error: e },
+    }
+}
+
+priv fn launch_sibling_with_file(tool: str, file_path: str, tools_folder: str, action_name: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process } {
+    if file_path.is_empty() || file_path.starts_with("-") {
+        return ActionOutcome { close_toast: true, action_name: action_name.clone(), error: "invalid file path" }
+    }
+    let .Some(exe) = find_sibling_tool(tool, tools_folder) else {
+        return ActionOutcome { close_toast: true, action_name: action_name.clone(), error: "$tool not found" }
+    }
+    let args: [str; 1] = [file_path.clone()]
+    match spawn_detached(exe, args) {
+        .Ok(()) => ActionOutcome { close_toast: true, action_name: action_name.clone() },
+        .Err(e) => ActionOutcome { close_toast: true, action_name: action_name.clone(), error: e },
+    }
+}
+
+priv fn find_sibling_tool(tool: str, tools_folder: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let name = if std.os.windows() { "$tool.exe" } else { tool.clone() }
+    // 1. Sibling next to the running toast binary
+    if (try std.sys.Process.self_path()) is .Ok(me) {
+        if (try std.path.parent(me)) is .Ok(dir) && !dir.is_empty() {
+            let direct = std.path.join(dir, name)
+            if file_exists(direct) { return .Some(direct) }
+            let in_bin = std.path.join(std.path.join(dir, "bin"), name)
+            if file_exists(in_bin) { return .Some(in_bin) }
+        }
+    }
+    // 2. Configured tools folder
+    if !tools_folder.is_empty() {
+        let p = std.path.join(tools_folder, name)
+        if file_exists(p) { return .Some(p) }
+        let p_bin = std.path.join(std.path.join(tools_folder, "bin"), name)
+        if file_exists(p_bin) { return .Some(p_bin) }
+    }
+    // 3. Fall back to bare tool name on PATH
+    .Some(name)
+}
+
+priv fn spawn_detached(program: str, args: [str]) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+            kept.abort()
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to start $program: ${kind.message()}"),
+    }
+}
+
+priv fn open_url(url: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    let valid = match toast.core.validate_http_url(url) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    if std.os.windows() {
+        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("SystemRoot not set")
+        let args: [str; 1] = [valid]
+        return spawn_detached(std.path.join(root, "explorer.exe"), args)
+    }
+    if std.os.macos() {
+        let args: [str; 1] = [valid]
+        return spawn_detached("open", args)
+    }
+    let args: [str; 1] = [valid]
+    spawn_detached("xdg-open", args)
+}
+
+priv fn open_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") {
+        return .Err("invalid path")
+    }
+    if std.os.windows() {
+        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("SystemRoot not set")
+        let args: [str; 1] = [path.clone()]
+        return spawn_detached(std.path.join(root, "explorer.exe"), args)
+    }
+    if std.os.macos() {
+        let args: [str; 1] = [path.clone()]
+        return spawn_detached("open", args)
+    }
+    let args: [str; 1] = [path.clone()]
+    spawn_detached("xdg-open", args)
+}
+
+priv fn copy_text(win_handle: u64, text: str) -> bool needs { std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    if !std.os.windows() && !std.os.macos() && copy_text_wl(text) {
+        return true
+    }
+    if win_handle == 0u64 { return false }
+    for attempt in 0u32..5u32 {
+        if ui.engine.host_clipboard_write(win_handle, text) { return true }
+        if attempt + 1u32 < 5u32 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        }
+    }
+    false
+}
+
+priv fn copy_text_wl(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-copy")
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        if (try child.write_all(bytes.view_of())) is .Err(_) {
+            child.abort()
+            return false
+        }
+        child.close_stdin()
+        match child.wait()? {
+            .Code { code: 0u8 } => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn copy_image_file(path: str) -> Result<(), str> needs { std.sys.Fs, ui.desktop.Host } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read failed: ${kind.message()}"),
+    }
+    if imaging.sniff(bytes.view_of()) is .Some(.Png) {
+        return try {
+            ui.desktop.clipboard_write_png(bytes.view_of())?
+            .Ok(())
+        } catch {
+            _ => .Err("could not write PNG to clipboard"),
+        }
+    }
+    // Decode non-PNG image and re-encode as PNG for clipboard.
+    let img: image.Image = try {
+        imaging.decode(bytes.view_of(), imaging.Options {})?
+    } catch {
+        _ => return .Err("could not decode image"),
+    }
+    let png: Vec<u8> = try {
+        imaging.encode(img, .Png)?
+    } catch {
+        _ => return .Err("could not encode PNG"),
+    }
+    try {
+        ui.desktop.clipboard_write_png(png.view_of())?
+        .Ok(())
+    } catch {
+        _ => .Err("could not write PNG to clipboard"),
+    }
+}

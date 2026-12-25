@@ -1,0 +1,536 @@
+/// Interactive About Window with the live 60 fps Blood Constellation,
+/// 37-binary Suite Map inspector, Credits & License, and one-click diagnostics copy.
+namespace about.window
+
+priv const WIN_W: f32 = 620.0
+priv const WIN_H: f32 = 590.0
+/// Offset of the constellation canvas inside the Overview tab (logical points).
+priv const CANVAS_ORIGIN_X: f32 = 30.0
+priv const CANVAS_ORIGIN_Y: f32 = 66.0
+
+@derive(Copy, Eq)
+pub enum RingFilter {
+    All,
+    CoreShell,
+    CaptureMedia,
+    ToolsUtilities,
+}
+
+@derive(Copy, Eq)
+pub enum AboutMsg {
+    SetTab { tab: about.cli.StartTab },
+    SetTheme { dark: bool },
+    SetFilter { filter: RingFilter },
+    PulseCore,
+    CopySystemInfo,
+    RescanSuite,
+    OpenLink { which: u32 },
+    LaunchIndex { index: u64 },
+}
+
+priv struct AboutState {
+    dark: bool = true,
+    tab: about.cli.StartTab = .Overview,
+    filter: RingFilter = .All,
+    exe_path: str = "",
+    tools_folder: str = "",
+    suite: Vec<about.core.SuiteStatus> = Vec.new(),
+    positions: Vec<about.core.NodePos> = Vec.new(),
+    rgba: Vec<u8> = Vec.new(),
+    tex: ui.ImageId = ui.ImageId.none(),
+    hovered: about.core.HitTarget = .None,
+    pulse_clicks: u64 = 0u64,
+    start_ns: u64 = 0u64,
+    last_pulse_ns: u64 = 0u64,
+    status_msg: str = "",
+    status_until_ns: u64 = 0u64,
+    redraw: bool = true,
+    close_requested: bool = false,
+}
+
+pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let exe_path = own_exe_path()
+    let suite = scan_suite(exe_path, opts.tools_folder)
+    let buf_len = about.core.CANVAS_W.to_u64() * about.core.CANVAS_H.to_u64() * 4u64
+    let now0 = std.sys.Clock.now()
+
+    let st = AboutState {
+        dark: opts.dark,
+        tab: opts.tab,
+        exe_path,
+        tools_folder: opts.tools_folder.clone(),
+        suite,
+        rgba: Vec.filled(buf_len, 0u8),
+        start_ns: now0,
+        last_pulse_ns: now0,
+    }
+
+    let win = ui.Window.open(WIN_W, WIN_H, "About ShareX Blood", if st.dark { .Dark } else { .Light }, .Standard {})
+    if !win.is_open() {
+        return 1u8
+    }
+
+    let scene = ui.Scene.new<AboutMsg>(WIN_W, WIN_H)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+
+    while !st.close_requested && win.is_open() {
+        let now = std.sys.Clock.now()
+        if !st.status_msg.is_empty() && now >= st.status_until_ns {
+            st.status_msg = ""
+            st.redraw = true
+        }
+
+        // Update animated constellation frame when on the Overview tab.
+        if st.tab == .Overview {
+            let t_sec = (now - st.start_ns).to_f32() / 1_000_000_000.0
+            let pulse_age = (now - st.last_pulse_ns).to_f32() / 1_000_000_000.0
+            st.positions = about.core.compute_node_positions(st.suite.view_of(), t_sec)
+            about.core.render_constellation(
+                mut st.rgba,
+                st.suite.view_of(),
+                st.positions.view_of(),
+                t_sec,
+                pulse_age,
+                st.hovered,
+                st.dark,
+            )
+            let h = win.host_handle()
+            if h != 0u64 {
+                let raw = ui.WindowHost.image(
+                    h,
+                    st.tex.raw.to_u64(),
+                    st.rgba.view_of(),
+                    about.core.CANVAS_W.to_u64(),
+                    about.core.CANVAS_H.to_u64(),
+                )
+                st.tex = ui.ImageId { raw: raw.to_u32() }
+            }
+            st.redraw = true
+        }
+
+        if st.redraw {
+            scene.invalidate()
+            st.redraw = false
+        }
+        present_about(st, mut win, mut scene)
+
+        let wait_ms: u64 = if st.tab == .Overview { 20u64 } else { 100u64 }
+        let n = win.poll(wait_ms, mut evs.slice_mut(0u64, 32u64))
+        for i in 0u64..n {
+            let ev = evs[i]
+            if ev.kind == ui.engine.EV_QUIT {
+                st.close_requested = true
+                break
+            }
+            if ev.kind == ui.engine.EV_MOVE && st.tab == .Overview {
+                let px = ev.a.to_f32() / 16.0 - CANVAS_ORIGIN_X
+                let py = ev.b.to_f32() / 16.0 - CANVAS_ORIGIN_Y
+                let next_hov = if px >= 0.0 && py >= 0.0 && px <= about.core.CANVAS_W.to_f32() && py <= about.core.CANVAS_H.to_f32() {
+                    about.core.hit_test_constellation(st.positions.view_of(), px, py)
+                } else {
+                    about.core.HitTarget.None
+                }
+                if next_hov != st.hovered {
+                    st.hovered = next_hov
+                    st.redraw = true
+                }
+                let _ = route_about_ev(mut st, mut win, mut scene, ev)
+                continue
+            }
+            if ev.kind == ui.engine.EV_DOWN && st.tab == .Overview {
+                let px = ev.a.to_f32() / 16.0 - CANVAS_ORIGIN_X
+                let py = ev.b.to_f32() / 16.0 - CANVAS_ORIGIN_Y
+                if px >= 0.0 && py >= 0.0 && px <= about.core.CANVAS_W.to_f32() && py <= about.core.CANVAS_H.to_f32() {
+                    let hit = about.core.hit_test_constellation(st.positions.view_of(), px, py)
+                    match hit {
+                        .Core => {
+                            apply_msg(mut st, win, .PulseCore)
+                            continue
+                        },
+                        .Node { index } => {
+                            apply_msg(mut st, win, .LaunchIndex { index })
+                            continue
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            let _ = route_about_ev(mut st, mut win, mut scene, ev)
+        }
+    }
+
+    win.close()
+    0u8
+}
+
+priv fn apply_msg(mut st: AboutState, win: ui.Window, msg: AboutMsg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let now = std.sys.Clock.now()
+    match msg {
+        .SetTab { tab } => {
+            st.tab = tab
+            st.hovered = .None
+            st.redraw = true
+        },
+        .SetTheme { dark } => {
+            st.dark = dark
+            st.redraw = true
+        },
+        .SetFilter { filter } => {
+            st.filter = filter
+            st.redraw = true
+        },
+        .PulseCore => {
+            st.pulse_clicks += 1u64
+            st.last_pulse_ns = now
+            st.redraw = true
+        },
+        .CopySystemInfo => {
+            let text = about.core.format_system_info(st.exe_path, st.tools_folder, st.suite.view_of())
+            if copy_text(win.host_handle(), text) {
+                set_status(mut st, "Copied system info to clipboard!", now)
+            } else {
+                set_status(mut st, "Could not write to clipboard", now)
+            }
+        },
+        .RescanSuite => {
+            st.suite = scan_suite(st.exe_path, st.tools_folder)
+            let count = about.core.count_installed(st.suite.view_of())
+            set_status(mut st, "Rescanned suite: $count/${st.suite.len()} binaries ready", now)
+        },
+        .OpenLink { which } => {
+            let url = match which {
+                0u32 => about.core.REPO_URL,
+                1u32 => about.core.RELEASES_URL,
+                2u32 => about.core.ISSUES_URL,
+                3u32 => about.core.SHAREX_URL,
+                _ => about.core.BLOOD_URL,
+            }
+            match open_url(url) {
+                .Ok(()) => set_status(mut st, "Opened $url", now),
+                .Err(e) => set_status(mut st, e, now),
+            }
+        },
+        .LaunchIndex { index } => {
+            if index < st.suite.len() {
+                let item = st.suite[index]
+                if !item.installed {
+                    set_status(mut st, "${item.title} (${item.id}) is not built in this folder", now)
+                } else if !item.interactive {
+                    set_status(mut st, "${item.title} (${item.id}) is a headless helper binary", now)
+                } else if item.id == "about" {
+                    st.pulse_clicks += 1u64
+                    st.last_pulse_ns = now
+                    set_status(mut st, "You are already inside About ShareX!", now)
+                } else {
+                    match launch_binary(item.path) {
+                        .Ok(()) => set_status(mut st, "Launched ${item.title}", now),
+                        .Err(e) => set_status(mut st, e, now),
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn set_status(mut st: AboutState, msg: str, now_ns: u64) {
+    st.status_msg = msg.clone()
+    st.status_until_ns = now_ns + 3_000_000_000u64
+    st.redraw = true
+}
+
+priv fn present_about(st: AboutState, mut win: ui.Window, mut scene: ui.Scene<AboutMsg>) needs { ui.WindowHost } {
+    scene.slab.v.vw = WIN_W
+    scene.slab.v.vh = WIN_H
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_about(st, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+    }
+}
+
+priv fn route_about_ev(
+    mut st: AboutState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<AboutMsg>,
+    ev: ui.engine.HostEvent,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let handled = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_about(st, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            },
+            .On { msg } => {
+                handled = true
+                apply_msg(mut st, win, msg)
+                pump = .Draw
+            },
+        }
+    }
+    handled
+}
+
+priv fn draw_about(st: AboutState, mut v: ui.View<AboutMsg>) {
+    let pal = blood_sheet.palette(if st.dark { .Dark } else { .Light })
+    let root_st = v.style(ui.Style { bg: .Some(pal.ground) })
+    let title_st = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Left), color: .Some(pal.ink) })
+    let bar_st = v.style(ui.Style { bg: .Some(pal.red) })
+    let rule_st = v.style(ui.Style { bg: .Some(pal.rule) })
+    let quiet_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(pal.quiet) })
+
+    v.col("about_root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        // Title bar
+        v.row("title_bar", ui.Box { w: .Fill, h: .Fixed { pt: blood_sheet.TITLE_H }, align: .Center }, |mut v| {
+            v.rect("bm", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar_st })
+            v.spacer("sp1", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+            blood_sheet.blood_drop(mut v, "drop", pal.red)
+            v.spacer("sp2", .Fixed { pt: 9.0 }, .Fixed { pt: 1.0 })
+            v.text("app_name", "ShareX Blood", title_st)
+            v.spacer("sp3", .Fixed { pt: 14.0 }, .Fixed { pt: 1.0 })
+            blood_sheet.underline_tab(mut v, "t_ov", "Overview", st.tab == .Overview, pal, .SetTab { tab: .Overview })
+            blood_sheet.underline_tab(mut v, "t_su", "Suite Map", st.tab == .Suite, pal, .SetTab { tab: .Suite })
+            blood_sheet.underline_tab(mut v, "t_cr", "Credits", st.tab == .Credits, pal, .SetTab { tab: .Credits })
+            v.space()
+            blood_sheet.underline_tab(mut v, "th_d", "Dark", st.dark, pal, .SetTheme { dark: true })
+            blood_sheet.underline_tab(mut v, "th_l", "Light", !st.dark, pal, .SetTheme { dark: false })
+            v.spacer("sp4", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        })
+        v.rect("top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+        // Main tab body
+        match st.tab {
+            .Overview => draw_overview(st, pal, mut v),
+            .Suite => draw_suite(st, pal, mut v),
+            .Credits => draw_credits(pal, mut v),
+        }
+
+        // Footer status bar
+        v.rect("bot_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }, |mut v| {
+            let foot = if !st.status_msg.is_empty() {
+                st.status_msg.clone()
+            } else {
+                "ShareX Blood ${about.core.APP_VERSION} • ${about.core.LICENSE_NAME} • Zero unsafe"
+            }
+            v.text("foot_t", foot, quiet_st)
+            v.space()
+            v.text("foot_r", "Blood ${about.core.BLOOD_TOOLCHAIN}", quiet_st)
+        })
+    })
+}
+
+priv fn draw_overview(st: AboutState, pal: blood_sheet.Palette, mut v: ui.View<AboutMsg>) {
+    let card_st = v.style(ui.Style { bg: .Some(pal.s1), border_w: 1.0, border: .Some(pal.rule), radius: 5.0 })
+    let canvas_frame_st = v.style(ui.Style { bg: .Some(pal.s1), border_w: 1.0, border: .Some(pal.rule_strong), radius: 6.0 })
+    let head_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Left), color: .Some(pal.ink) })
+    let sub_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left), color: .Some(pal.text) })
+    let quiet_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(pal.quiet) })
+    let accent_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Left), color: .Some(pal.red) })
+    let img_st = v.style(ui.Style { radius: 5.0 })
+
+    let installed = about.core.count_installed(st.suite.view_of())
+    let total = st.suite.len()
+
+    v.col("ov_page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 14.0, right: 30.0, bottom: 12.0, left: 30.0 }, gap: 12.0 }, |mut v| {
+        // Interactive Blood Constellation Canvas
+        v.col("const_box", ui.Box { w: .Fixed { pt: about.core.CANVAS_W.to_f32() }, h: .Fixed { pt: about.core.CANVAS_H.to_f32() }, style: canvas_frame_st }, |mut v| {
+            if !st.tex.is_none() {
+                v.image_styled(
+                    "const_img",
+                    ui.Size { w: about.core.CANVAS_W.to_f32(), h: about.core.CANVAS_H.to_f32() },
+                    st.tex,
+                    img_st,
+                )
+            }
+        })
+
+        // Live Inspector HUD strip
+        v.row("hud_card", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, pad: ui.Insets.xy(12.0, 6.0), align: .Center, gap: 10.0, style: card_st }, |mut v| {
+            match st.hovered {
+                .Core => {
+                    v.col("hc", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("hc_t", "ShareX Blood Core — Click to send a Blood Pulse!", accent_st)
+                        v.text("hc_s", "Pulses sent: ${st.pulse_clicks} • Multi-process orchestrator", quiet_st)
+                    })
+                },
+                .Node { index } if index < st.suite.len() => {
+                    let item = st.suite[index]
+                    let badge = if item.installed { "Installed • Click star to launch" } else { "Not built in this folder" }
+                    v.col("hn", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("hn_t", "${item.title} (${item.id}) — ${item.ring.label()}", accent_st)
+                        v.text("hn_s", "${item.role}  [$badge]", quiet_st)
+                    })
+                },
+                _ => {
+                    v.col("hm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("hm_t", about.core.pulse_motto(st.pulse_clicks), sub_st)
+                        v.text("hm_s", "Hover any orbiting star to inspect • Click center core to pulse", quiet_st)
+                    })
+                },
+            }
+            action_btn(mut v, "btn_pulse", "Pulse", 64.0, true, pal, .PulseCore)
+        })
+
+        // Architecture & Build Identity Cards
+        v.row("meta_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+            v.col("c_ver", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 4.0, style: card_st }, |mut v| {
+                blood_sheet.section_label(mut v, "cv_l", "VERSION & RUNTIME", pal)
+                v.text("cv_v", "ShareX Blood ${about.core.APP_VERSION}", head_st)
+                v.text("cv_t", "Blood ${about.core.BLOOD_TOOLCHAIN}", quiet_st)
+                v.text("cv_p", "Platform: ${about.core.platform_os_label()} • Pre-alpha", quiet_st)
+            })
+            v.col("c_arch", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 4.0, style: card_st }, |mut v| {
+                blood_sheet.section_label(mut v, "ca_l", "MULTI-PROCESS SUITE", pal)
+                v.text("ca_v", "$installed / $total Binaries Ready", head_st)
+                v.text("ca_t", "One standalone executable per tool", quiet_st)
+                v.text("ca_p", "Red = Core • Blue = Capture/Media • Green = Tools", quiet_st)
+            })
+        })
+
+        // Quick Links & Diagnostics Copy
+        v.col("links_card", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 8.0, style: card_st }, |mut v| {
+            blood_sheet.section_label(mut v, "lk_l", "LINKS & DIAGNOSTICS", pal)
+            v.row("lk_r1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                action_btn(mut v, "lk_gh", "GitHub", 76.0, false, pal, .OpenLink { which: 0u32 })
+                action_btn(mut v, "lk_rl", "Releases", 82.0, false, pal, .OpenLink { which: 1u32 })
+                action_btn(mut v, "lk_is", "Report Issue", 102.0, false, pal, .OpenLink { which: 2u32 })
+                action_btn(mut v, "lk_sx", "getsharex.com", 108.0, false, pal, .OpenLink { which: 3u32 })
+                action_btn(mut v, "lk_bl", "Blood Lang", 88.0, false, pal, .OpenLink { which: 4u32 })
+            })
+            v.row("lk_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                action_btn(mut v, "btn_copy", "Copy System Info", 136.0, true, pal, .CopySystemInfo)
+                action_btn(mut v, "btn_scan", "Rescan Suite", 108.0, false, pal, .RescanSuite)
+                v.space()
+                action_btn(mut v, "btn_map", "Inspect All $total Tools ->", 162.0, false, pal, .SetTab { tab: .Suite })
+            })
+        })
+    })
+}
+
+priv fn draw_suite(st: AboutState, pal: blood_sheet.Palette, mut v: ui.View<AboutMsg>) {
+    let card_st = v.style(ui.Style { bg: .Some(pal.s1), border_w: 1.0, border: .Some(pal.rule), radius: 4.0 })
+    let name_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Left), color: .Some(pal.ink) })
+    let role_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(pal.quiet) })
+    let ok_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center), color: .Some(ui.Color.srgb(76u8, 212u8, 148u8, 1.0)) })
+    let miss_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center), color: .Some(pal.quiet) })
+
+    let installed = about.core.count_installed(st.suite.view_of())
+
+    v.col("su_page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }, |mut v| {
+        v.row("su_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            filter_chip(mut v, "f_all", "All (${st.suite.len()})", st.filter == .All, pal, .SetFilter { filter: .All })
+            filter_chip(mut v, "f_core", "Core Shell", st.filter == .CoreShell, pal, .SetFilter { filter: .CoreShell })
+            filter_chip(mut v, "f_cap", "Capture & Media", st.filter == .CaptureMedia, pal, .SetFilter { filter: .CaptureMedia })
+            filter_chip(mut v, "f_tool", "Tools & Utilities", st.filter == .ToolsUtilities, pal, .SetFilter { filter: .ToolsUtilities })
+            v.space()
+            v.text("su_cnt", "$installed/${st.suite.len()} ready", role_st)
+        })
+
+        v.scroll("su_scroll", ui.Box.fill(), |mut v| {
+            v.col("su_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                for i in 0u64..st.suite.len() {
+                    let item = st.suite[i]
+                    let keep = match st.filter {
+                        .All => true,
+                        .CoreShell => item.ring == .CoreShell,
+                        .CaptureMedia => item.ring == .CaptureMedia,
+                        .ToolsUtilities => item.ring == .ToolsUtilities,
+                    }
+                    if !keep { continue }
+                    v.row("row_$i", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 7.0), gap: 10.0, align: .Center, style: card_st }, |mut v| {
+                        v.col("info_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                            v.text("n_$i", "${item.title}  (${item.id})", name_st)
+                            v.text("r_$i", item.role, role_st)
+                        })
+                        if item.installed {
+                            v.text("st_$i", "READY", ok_st)
+                        } else {
+                            v.text("st_$i", "MISSING", miss_st)
+                        }
+                        if item.installed && item.interactive && item.id != "about" {
+                            action_btn(mut v, "go_$i", "Launch", 68.0, false, pal, .LaunchIndex { index: i })
+                        }
+                    })
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_credits(pal: blood_sheet.Palette, mut v: ui.View<AboutMsg>) {
+    let card_st = v.style(ui.Style { bg: .Some(pal.s1), border_w: 1.0, border: .Some(pal.rule), radius: 5.0 })
+    let head_st = v.style(ui.Style { font: ui.Font.aligned(13.5, ui.FACE_BOLD, .Left), color: .Some(pal.ink) })
+    let body_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left), color: .Some(pal.text) })
+    let quiet_st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(pal.quiet) })
+
+    v.scroll("cr_scroll", ui.Box.fill(), |mut v| {
+        v.col("cr_page", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(14.0), gap: 12.0 }, |mut v| {
+            v.col("cr_team", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 6.0, style: card_st }, |mut v| {
+                blood_sheet.section_label(mut v, "ct_l", "SHAREX TEAM & ORIGINS", pal)
+                v.text("ct_h", "ShareX Blood — Multi-Process Rewrite", head_st)
+                v.text("ct_b1", "Created by the ShareX Team (Jaex, McoreD, and open-source contributors worldwide).", body_st)
+                v.text("ct_b2", "Every ShareX tool is built as an independent standalone Blood executable that works both on its own and orchestrated by the main sharex shell.", quiet_st)
+            })
+            v.col("cr_blood", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 6.0, style: card_st }, |mut v| {
+                blood_sheet.section_label(mut v, "cb_l", "POWERED BY BLOOD", pal)
+                v.text("cb_h", "Blood Systems Language (${about.core.BLOOD_TOOLCHAIN})", head_st)
+                v.text("cb_b1", "Zero unsafe blocks in .blood code, explicit ownership, algebraic effects at the edges, and native UI across Linux, Windows, and macOS.", body_st)
+                v.text("cb_b2", "ShareX Blood follows grow-together: every platform fix lives in ShareX/blood with tests and is offered upstream to anomalyco/blood.", quiet_st)
+            })
+            v.col("cr_lic", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0), gap: 6.0, style: card_st }, |mut v| {
+                blood_sheet.section_label(mut v, "cl_l", "LICENSE", pal)
+                v.text("cl_h", "GNU General Public License v3.0 or later (GPL-3.0-or-later)", head_st)
+                v.text("cl_b1", "This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.", quiet_st)
+                v.text("cl_b2", "This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.", quiet_st)
+            })
+        })
+    })
+}
+
+priv fn action_btn(mut v: ui.View<AboutMsg>, key: str, label: str, w: f32, primary: bool, pal: blood_sheet.Palette, move msg: AboutMsg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center),
+        bg: .Some(if primary { pal.burgundy } else { pal.s2 }),
+        hover_bg: .Some(if primary { pal.burgundy_2 } else { pal.s3 }),
+        pressed_bg: .Some(pal.s3),
+        border_w: 1.0,
+        border: .Some(if primary { pal.red } else { pal.rule_strong }),
+        radius: 4.0,
+        color: .Some(pal.ink),
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+priv fn filter_chip(mut v: ui.View<AboutMsg>, key: str, label: str, active: bool, pal: blood_sheet.Palette, move msg: AboutMsg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center),
+        pad: ui.Insets.xy(10.0, 0.0),
+        bg: .Some(if active { pal.burgundy } else { pal.s2 }),
+        hover_bg: .Some(if active { pal.burgundy_2 } else { pal.s3 }),
+        border_w: 1.0,
+        border: .Some(if active { pal.red } else { pal.rule }),
+        radius: 4.0,
+        color: .Some(if active { pal.ink } else { pal.text }),
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}

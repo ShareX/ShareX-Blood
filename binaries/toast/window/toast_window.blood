@@ -1,0 +1,620 @@
+/// Floating, borderless, non-activating Toast Window with image thumbnail preview,
+/// hover-to-pause countdown, smooth fade-out, click-through shadow margin, and
+/// left/right/middle-click + hover toolbar actions.
+namespace toast.window
+
+@derive(Copy, Eq)
+pub enum ToastMsg {
+    RunAction { action: toast.core.ToastClickAction },
+}
+
+pub struct RunResult {
+    pub outcome: str = "timeout",
+    pub action: str = "",
+    pub width: i32 = 0i32,
+    pub height: i32 = 0i32,
+    pub error: str = "",
+}
+
+priv struct ToastState {
+    spec: toast.core.ToastSpec = toast.core.ToastSpec {},
+    file_exists: bool = false,
+    has_preview: bool = false,
+    preview_rgba: Vec<u8> = Vec.new(),
+    preview_w_px: u32 = 0u32,
+    preview_h_px: u32 = 0u32,
+    card_w: i32 = 360i32,
+    card_h: i32 = 100i32,
+    surf_w: i32 = 388i32,
+    surf_h: i32 = 128i32,
+    pos_x: i32 = 0i32,
+    pos_y: i32 = 0i32,
+    display_index: u32 = 0u32,
+    layer_shell: bool = false,
+    hovered: bool = false,
+    opacity_milli: u32 = 1000u32,
+    shown_ns: u64 = 0u64,
+    tex: ui.ImageId = ui.ImageId.none(),
+    actions: Vec<toast.core.ToastClickAction> = Vec.new(),
+    redraw: bool = true,
+    close_requested: bool = false,
+    outcome: str = "timeout",
+    triggered_action: str = "",
+}
+
+/// Closes any currently visible ShareX Blood toast window.
+pub fn close_existing_toast() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Ok(loc) = toast_channel() else { return false }
+    let args: [str; 1] = ["--close"]
+    match instance.send(loc, args) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn toast_channel() -> Result<instance.Location, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    instance.location_for("sharex-blood-toast", false)
+}
+
+priv fn acquire_listener() -> Option<instance.Listener> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Ok(loc) = toast_channel() else { return .None }
+    // Dismiss any existing toast first so toasts replace rather than stack.
+    let close_args: [str; 1] = ["--close"]
+    let _ = instance.send(loc, close_args)
+    for attempt in 0u32..8u32 {
+        match instance.listen(loc) {
+            .Ok(l) => return .Some(l),
+            .Err(.AlreadyRunning) => {
+                if attempt + 1u32 < 8u32 {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+                }
+            },
+            .Err(.Failed { .. }) => return .None,
+        }
+    }
+    .None
+}
+
+/// Runs the floating Toast Window until it times out, is dismissed, or an action runs.
+pub fn run_toast(spec: toast.core.ToastSpec) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.WaylandHost, ui.desktop.Host } {
+    let exists = file_exists(spec.file_path)
+    let actions = toast.core.visible_toolbar_actions(spec, exists)
+
+    let st = ToastState {
+        spec: spec.clone(),
+        file_exists: exists,
+        actions,
+    }
+
+    // Load and downscale preview image if an image file was provided.
+    let img_candidate = if !spec.image_path.is_empty() {
+        spec.image_path.clone()
+    } else if exists && toast.core.is_image_path(spec.file_path) {
+        spec.file_path.clone()
+    } else {
+        ""
+    }
+    if !img_candidate.is_empty() {
+        load_preview(mut st, img_candidate)
+    }
+
+    if !st.has_preview {
+        let (tw, th) = toast.core.text_card_size(spec.title, spec.text, spec.max_w, !st.actions.is_empty())
+        st.card_w = tw
+        st.card_h = th
+    }
+    st.surf_w = st.card_w + toast.core.SHADOW_MARGIN * 2i32
+    st.surf_h = st.card_h + toast.core.SHADOW_MARGIN * 2i32
+
+    if spec.dry_run {
+        return RunResult {
+            outcome: "dry-run",
+            width: st.card_w,
+            height: st.card_h,
+        }
+    }
+
+    let listener = acquire_listener()
+
+    // Open initial floating non-activating surface to query displays and work area.
+    let win = open_toast_surface(st)
+    if !win.is_open() {
+        close_listener(move listener)
+        return RunResult {
+            outcome: "error",
+            width: st.card_w,
+            height: st.card_h,
+            error: "cannot open toast window",
+        }
+    }
+    st.layer_shell = win.uses_layer_shell()
+    let displays = read_displays(win)
+    let target_idx = toast.core.select_display(displays.view_of(), spec.monitor_mode, spec.monitor_name)
+    let d0 = if target_idx < displays.len() {
+        displays[target_idx].clone()
+    } else {
+        toast.core.DisplayInfo {}
+    }
+    let need_reopen = d0.index != st.display_index
+    st.display_index = d0.index
+    let (cx, cy) = toast.core.placement_origin(
+        spec.placement,
+        toast.core.SCREEN_OFFSET,
+        std.f32.round(d0.x).to_i32(),
+        std.f32.round(d0.y).to_i32(),
+        std.f32.round(d0.w).to_i32(),
+        std.f32.round(d0.h).to_i32(),
+        st.card_w,
+        st.card_h,
+    )
+    st.pos_x = cx - toast.core.SHADOW_MARGIN
+    st.pos_y = cy - toast.core.SHADOW_MARGIN
+    if need_reopen {
+        win.close()
+        win = open_toast_surface(st)
+        if !win.is_open() {
+            close_listener(move listener)
+            return RunResult {
+                outcome: "error",
+                width: st.card_w,
+                height: st.card_h,
+                error: "cannot open toast window on target display",
+            }
+        }
+        st.layer_shell = win.uses_layer_shell()
+    } else {
+        win.set_logical_size(st.surf_w.to_u32(), st.surf_h.to_u32())
+        let _ = win.set_panel_origin(st.pos_x.to_f32(), st.pos_y.to_f32())
+    }
+
+    // Upload preview texture if loaded.
+    if st.has_preview && win.host_handle() != 0u64 {
+        let raw = ui.WindowHost.image(
+            win.host_handle(),
+            0u64,
+            st.preview_rgba.view_of(),
+            st.preview_w_px.to_u64(),
+            st.preview_h_px.to_u64(),
+        )
+        st.tex = ui.ImageId { raw: raw.to_u32() }
+    }
+
+    // Restrict pointer hit area to the card itself so the shadow margin passes clicks through.
+    sync_hit_region(st, win)
+
+    let fd_watch: Option<ui.FdWake> = if listener is .Some(l) {
+        if l.fd() is .Some(fd) {
+            win.watch_fd(fd, 0x4001u32)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let now0 = std.sys.Clock.now()
+    st.shown_ns = now0
+    let clock = toast.core.ToastClock.new(now0, spec.duration_ms, spec.fade_ms)
+    let scene = ui.Scene.new<ToastMsg>(st.surf_w.to_f32(), st.surf_h.to_f32())
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+
+    while !st.close_requested && win.is_open() {
+        let now = std.sys.Clock.now()
+        let wait_ms: u64 = match clock.step(now, st.hovered) {
+            .Show { opacity_milli, next_ms } => {
+                if opacity_milli != st.opacity_milli {
+                    st.opacity_milli = opacity_milli
+                    st.redraw = true
+                }
+                next_ms
+            },
+            .Close => {
+                st.outcome = "timeout"
+                st.close_requested = true
+                break
+            },
+        }
+        if st.redraw {
+            scene.invalidate()
+            st.redraw = false
+        }
+        present_toast(st, mut win, mut scene)
+
+        // Cap poll interval on Windows where folder_channel has no fd wake.
+        let poll_ms = if fd_watch.is_none() && wait_ms > 80u64 { 80u64 } else { wait_ms }
+        let n = win.poll(poll_ms, mut evs.slice_mut(0u64, 32u64))
+
+        // Check folder-based replacement channel on Windows.
+        if fd_watch.is_none() {
+            if listener is .Some(l) {
+                if l.serve_one() is .Some(_) {
+                    st.outcome = "replaced"
+                    st.close_requested = true
+                    break
+                }
+            }
+        }
+
+        for i in 0u64..n {
+            let ev = evs[i]
+            if ev.kind == 0x4001u32 {
+                if listener is .Some(l) {
+                    if l.serve_one() is .Some(_) {
+                        st.outcome = "replaced"
+                        st.close_requested = true
+                        break
+                    }
+                }
+                if fd_watch is .Some(w) { let _ = w.rearm() }
+                continue
+            }
+            if ev.kind == ui.engine.EV_QUIT {
+                st.outcome = "dismissed"
+                st.close_requested = true
+                break
+            }
+            if ev.kind == ui.engine.EV_BLUR {
+                if st.hovered {
+                    st.hovered = false
+                    st.redraw = true
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_MOVE {
+                let px = ev.a.to_f32() / 16.0
+                let py = ev.b.to_f32() / 16.0
+                let inside = inside_card(st, px, py)
+                if inside != st.hovered {
+                    st.hovered = inside
+                    st.redraw = true
+                }
+                let _ = route_toast_ev(mut st, mut win, mut scene, ev)
+                continue
+            }
+            if ev.kind == ui.engine.EV_DOWN {
+                let btn = ui.engine.button_from_mods(ev.mods)
+                if btn is .Left {
+                    let _ = route_toast_ev(mut st, mut win, mut scene, ev)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_UP {
+                let now_ev = std.sys.Clock.now()
+                let btn = ui.engine.button_from_mods(ev.mods)
+                if btn is .Left {
+                    if route_toast_ev(mut st, mut win, mut scene, ev) {
+                        continue
+                    }
+                    if now_ev >= st.shown_ns + toast.core.PRESS_GUARD_NS {
+                        trigger_action(mut st, win, st.spec.left_click)
+                    }
+                } else if btn is .Right {
+                    if now_ev >= st.shown_ns + toast.core.PRESS_GUARD_NS {
+                        trigger_action(mut st, win, st.spec.right_click)
+                    }
+                } else if btn is .Middle {
+                    if now_ev >= st.shown_ns + toast.core.PRESS_GUARD_NS {
+                        trigger_action(mut st, win, st.spec.middle_click)
+                    }
+                }
+                continue
+            }
+        }
+    }
+
+    if move std.mem.replace<Option<ui.FdWake>>(mut fd_watch, .None) is .Some(w) {
+        w.close()
+    }
+    close_listener(move listener)
+    win.close()
+    RunResult {
+        outcome: st.outcome,
+        action: st.triggered_action,
+        width: st.card_w,
+        height: st.card_h,
+    }
+}
+
+priv fn close_listener(move listener: Option<instance.Listener>) needs { std.sys.Fs, std.os.Libc } {
+    if move listener is .Some(l) {
+        let _ = l.close()
+    }
+}
+
+priv fn trigger_action(
+    mut st: ToastState,
+    win: ui.Window,
+    action: toast.core.ToastClickAction,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let res = execute_action(action, st.spec, win.host_handle())
+    st.triggered_action = res.action_name
+    if res.close_toast {
+        st.outcome = if st.triggered_action == "CloseNotification" { "dismissed" } else { "action" }
+        st.close_requested = true
+    }
+}
+
+priv fn load_preview(mut st: ToastState, path: str) needs { std.sys.Fs } {
+    let img: image.Image = try {
+        imaging.load(path, imaging.Options {})?
+    } catch {
+        imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return,
+    }
+    let (cw, ch) = toast.core.preview_size(img.w, img.h, st.spec.max_w, st.spec.max_h)
+    // Scale to 2x logical points for crisp HiDPI rendering (capped at natural image size).
+    let tw = std.num.min<u32>(img.w, (cw * 2i32).to_u32())
+    let th = std.num.min<u32>(img.h, (ch * 2i32).to_u32())
+    let scaled: image.Image = if tw == img.w && th == img.h {
+        move img
+    } else {
+        try {
+            imaging.resize(img, tw, th, .Fit, .Smooth)?
+        } catch {
+            imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => move img,
+        }
+    }
+    st.preview_w_px = scaled.w
+    st.preview_h_px = scaled.h
+    st.preview_rgba = move scaled.pixels
+    st.card_w = cw + 2i32
+    st.card_h = ch + 2i32
+    st.has_preview = true
+}
+
+priv fn open_toast_surface(st: ToastState) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let w = st.surf_w.to_f32()
+    let h = st.surf_h.to_f32()
+    let mode: ui.SurfaceMode = .FloatingPanel { focus: .NonActivating }
+    let wl_opts = ui.WaylandOptions {
+        layer: .Some(.Top),
+        top: .Some(st.pos_y),
+        left: .Some(st.pos_x),
+        exclusive_zone: -1i32,
+        keyboard: .None,
+        output: .Some(st.display_index),
+    }
+    let win = ui.Window.open_layer(w, h, "ShareX Toast", .Dark, mode, wl_opts)
+    if win.is_open() {
+        let _ = win.set_window_level(.Floating)
+        let _ = win.set_panel_origin(st.pos_x.to_f32(), st.pos_y.to_f32())
+    }
+    win
+}
+
+priv fn read_displays(win: ui.Window) -> Vec<toast.core.DisplayInfo> needs { ui.WindowHost } {
+    let h = win.host_handle()
+    if h == 0u64 { return Vec.new() }
+    let empty: Vec<ui.DisplayMetrics> = []
+    let count = ui.WindowHost.displays(h, mut empty.slice_mut(0u64, 0u64))
+    if count == 0u64 { return Vec.new() }
+    let raw: Vec<ui.DisplayMetrics> = Vec.with_capacity(count)
+    for _ in 0u64..count { raw.push(ui.DisplayMetrics.zero()) }
+    let got = ui.WindowHost.displays(h, mut raw.slice_mut(0u64, count))
+    let out: Vec<toast.core.DisplayInfo> = Vec.with_capacity(got)
+    for i in 0u64..got {
+        let m = raw[i]
+        let r = if m.has_work_area() { m.visible_rect() } else { m.frame_rect() }
+        let name_buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let nlen = ui.WindowHost.display_name(h, i, mut name_buf.slice_mut(0u64, 128u64))
+        let dname = if nlen > 0u64 && nlen <= 128u64 {
+            std.text.from_utf8_lossy(name_buf.view_of()[0u64..nlen])
+        } else {
+            ""
+        }
+        out.push(toast.core.DisplayInfo {
+            index: i.to_u32(),
+            name: dname,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            scale: if m.scale > 0.0 { m.scale } else { 1.0 },
+            is_primary: m.is_primary(),
+        })
+    }
+    out
+}
+
+priv fn sync_hit_region(st: ToastState, win: ui.Window) needs { ui.WindowHost } {
+    if !st.layer_shell { return }
+    let h = win.host_handle()
+    if h == 0u64 { return }
+    let m = toast.core.SHADOW_MARGIN.to_f32()
+    let rect = ui.engine.clip_rect(ui.Rect.new(m, m, st.card_w.to_f32(), st.card_h.to_f32()))
+    let clips: [ui.engine.ClipRect; 1] = [rect]
+    let _ = ui.WindowHost.set_overlay_hits(h, clips, 1u64)
+}
+
+priv fn inside_card(st: ToastState, px: f32, py: f32) -> bool {
+    let m = toast.core.SHADOW_MARGIN.to_f32()
+    px >= m && py >= m && px <= m + st.card_w.to_f32() && py <= m + st.card_h.to_f32()
+}
+
+priv fn scale_alpha(c: ui.Color, opacity_milli: u32) -> ui.Color {
+    let f = opacity_milli.to_f32() / 1000.0
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a * f }
+}
+
+priv fn present_toast(st: ToastState, mut win: ui.Window, mut scene: ui.Scene<ToastMsg>) needs { ui.WindowHost } {
+    scene.slab.v.vw = st.surf_w.to_f32()
+    scene.slab.v.vh = st.surf_h.to_f32()
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_toast(st, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+    }
+}
+
+priv fn route_toast_ev(
+    mut st: ToastState,
+    mut win: ui.Window,
+    mut scene: ui.Scene<ToastMsg>,
+    ev: ui.engine.HostEvent,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let handled = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_toast(st, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            },
+            .On { msg } => {
+                handled = true
+                match msg {
+                    .RunAction { action } => {
+                        let now_ev = std.sys.Clock.now()
+                        if now_ev >= st.shown_ns + toast.core.PRESS_GUARD_NS {
+                            trigger_action(mut st, win, action)
+                        }
+                    },
+                }
+                pump = .Draw
+            },
+        }
+    }
+    handled
+}
+
+priv fn draw_toast(st: ToastState, mut v: ui.View<ToastMsg>) {
+    let op = st.opacity_milli
+    let m = toast.core.SHADOW_MARGIN.to_f32()
+
+    let accent = if st.spec.is_error {
+        scale_alpha(ui.Color.srgb(0xE8u8, 0x4Cu8, 0x4Cu8, 1.0), op)
+    } else {
+        scale_alpha(ui.Color.srgb(0x3Bu8, 0x82u8, 0xF6u8, 1.0), op)
+    }
+    let card_bg = scale_alpha(ui.Color.srgb(0x28u8, 0x2Au8, 0x2Eu8, 0.96), op)
+    let shadow_col = scale_alpha(ui.Color.srgb(0x00u8, 0x00u8, 0x00u8, 0.27), op)
+    let title_col = scale_alpha(ui.Color.srgb(0xF5u8, 0xF6u8, 0xF8u8, 1.0), op)
+    let body_col = scale_alpha(ui.Color.srgb(0xCEu8, 0xD3u8, 0xDCu8, 1.0), op)
+    let caption_bg = scale_alpha(ui.Color.srgb(0x16u8, 0x18u8, 0x1Cu8, 0.80), op)
+    let btn_bg = scale_alpha(ui.Color.srgb(0x36u8, 0x39u8, 0x40u8, 0.90), op)
+    let btn_hover_bg = scale_alpha(ui.Color.srgb(0x4Cu8, 0x51u8, 0x5Cu8, 0.96), op)
+    let btn_border = scale_alpha(ui.Color.srgb(0xFFu8, 0xFFu8, 0xFFu8, 0.18), op)
+    let btn_ink = scale_alpha(ui.Color.srgb(0xF2u8, 0xF4u8, 0xF8u8, 1.0), op)
+
+    let shadow_st = v.style(ui.Style { bg: .Some(shadow_col), radius: 8.0 })
+    let card_st = v.style(ui.Style {
+        bg: .Some(card_bg),
+        border_w: 1.5,
+        border: .Some(accent),
+        radius: 6.0,
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Left), color: .Some(title_col) })
+    let body_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left), color: .Some(body_col) })
+    let caption_st = v.style(ui.Style { bg: .Some(caption_bg) })
+    let stripe_st = v.style(ui.Style { bg: .Some(accent), radius: 2.0 })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover_bg),
+        border_w: 1.0,
+        border: .Some(btn_border),
+        radius: 4.0,
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(btn_ink),
+        pad: ui.Insets { top: 0.0, right: 8.0, bottom: 0.0, left: 8.0 },
+    })
+
+    v.stack("root", ui.Box.fill(), |mut v| {
+        // Soft drop shadow halo
+        v.col("shadow_pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(m - 3.0) }, |mut v| {
+            v.row("shadow", ui.Box { w: .Fixed { pt: st.card_w.to_f32() + 6.0 }, h: .Fixed { pt: st.card_h.to_f32() + 6.0 }, style: shadow_st }, |mut _v| {})
+        })
+
+        // Main card
+        v.col("card_pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(m) }, |mut v| {
+            v.stack("card", ui.Box { w: .Fixed { pt: st.card_w.to_f32() }, h: .Fixed { pt: st.card_h.to_f32() }, style: card_st }, |mut v| {
+                if st.has_preview && !st.tex.is_none() {
+                    // Image preview fills the card
+                    let iw = (st.card_w - 2i32).to_f32()
+                    let ih = (st.card_h - 2i32).to_f32()
+                    let img_st = v.style(ui.Style { opacity: op.to_f32() / 1000.0, radius: 5.0 })
+                    v.col("img_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(1.0) }, |mut v| {
+                        v.image_styled("preview", ui.Size { w: iw, h: ih }, st.tex, img_st)
+                    })
+
+                    // On hover: translucent top caption bar + bottom action toolbar
+                    if st.hovered {
+                        v.col("hover_overlay", ui.Box.fill(), |mut v| {
+                            if !st.spec.title.is_empty() || !st.spec.text.is_empty() {
+                                v.col("caption", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 7.0, right: 10.0, bottom: 7.0, left: 10.0 }, gap: 2.0, style: caption_st }, |mut v| {
+                                    if !st.spec.title.is_empty() {
+                                        v.text("cap_t", st.spec.title, title_st)
+                                    }
+                                    if !st.spec.text.is_empty() {
+                                        v.text("cap_b", st.spec.text, body_st)
+                                    }
+                                })
+                            }
+                            v.space()
+                            if !st.actions.is_empty() {
+                                draw_action_bar(st, caption_st, btn_st, mut v)
+                            }
+                        })
+                    }
+                } else {
+                    // Text / error toast card
+                    v.col("txt_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 12.0, right: 14.0, bottom: 10.0, left: 12.0 }, gap: 8.0 }, |mut v| {
+                        v.row("txt_head", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+                            // Vertical ShareX accent stripe
+                            v.col("stripe", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: stripe_st }, |mut _v| {})
+                            v.col("txt_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                                if !st.spec.title.is_empty() {
+                                    v.text("t_title", st.spec.title, title_st)
+                                }
+                                if !st.spec.text.is_empty() {
+                                    v.text("t_body", st.spec.text, body_st)
+                                }
+                            })
+                        })
+                        if st.hovered && !st.actions.is_empty() {
+                            draw_action_bar(st, caption_st, btn_st, mut v)
+                        }
+                    })
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_action_bar(
+    st: ToastState,
+    bar_st: ui.StyleId,
+    btn_st: ui.StyleId,
+    mut v: ui.View<ToastMsg>,
+) {
+    v.row("act_bar", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 5.0, right: 6.0, bottom: 5.0, left: 6.0 }, gap: 4.0, align: .Center, justify: .End, style: bar_st }, |mut v| {
+        let shown: u64 = std.num.min<u64>(5u64, st.actions.len())
+        for i in 0u64..shown {
+            let act = st.actions[i]
+            v.button_box(
+                "act_$i",
+                act.label(),
+                .Hug,
+                .Fixed { pt: 24.0 },
+                btn_st,
+                .RunAction { action: act },
+            )
+        }
+    })
+}

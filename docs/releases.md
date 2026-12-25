@@ -2,7 +2,7 @@
 
 Status: normative. Accepted by Mike on 25 December 2026.
 
-ShareX Blood ships as a **combined release only** containing all 35 standalone Blood binaries together. Individual per-tool releases and per-tool `release.json` files are retired. Nothing is published without Mike's approval. For the step-by-step release procedure, follow `.agents/skills/publish-release/SKILL.md`.
+ShareX Blood ships as a **combined release only** containing all 37 standalone Blood binaries together. Individual per-tool releases and per-tool `release.json` files are retired. Nothing is published without Mike's approval. For the step-by-step release procedure, follow `.agents/skills/publish-release/SKILL.md`.
 
 ## Names
 

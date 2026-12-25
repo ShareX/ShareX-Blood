@@ -1,0 +1,167 @@
+/// Host operations for `about`: scanning installed ShareX Blood binaries, launching sibling tools,
+/// opening external links, and copying system diagnostics to the clipboard.
+namespace about.window
+
+pub fn own_exe_path() -> str needs { std.sys.Process } {
+    match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_binary(exe_dir: str, tools_folder: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let name = if std.os.windows() { "$id.exe" } else { id.clone() }
+    if !exe_dir.is_empty() {
+        let beside = std.path.join(exe_dir, name)
+        if is_regular_file(beside) { return .Some(beside) }
+        let in_bin = std.path.join(std.path.join(exe_dir, "bin"), name)
+        if is_regular_file(in_bin) { return .Some(in_bin) }
+        if (try std.path.parent(exe_dir)) is .Ok(parent) && !parent.is_empty() {
+            let up = std.path.join(parent, name)
+            if is_regular_file(up) { return .Some(up) }
+        }
+    }
+    if !tools_folder.is_empty() {
+        let direct = std.path.join(tools_folder, name)
+        if is_regular_file(direct) { return .Some(direct) }
+        let in_bin = std.path.join(std.path.join(tools_folder, "bin"), name)
+        if is_regular_file(in_bin) { return .Some(in_bin) }
+    }
+    .None
+}
+
+/// Scans the catalog of all 37 ShareX Blood binaries against the executable folder and `tools_folder`.
+pub fn scan_suite(exe_path: str, tools_folder: str) -> Vec<about.core.SuiteStatus> needs { std.sys.Fs } {
+    let exe_dir = if !exe_path.is_empty() {
+        match try std.path.parent(exe_path) {
+            .Ok(d) => d,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    let catalog = about.core.suite_catalog()
+    let out: Vec<about.core.SuiteStatus> = Vec.with_capacity(catalog.len())
+    for i in 0u64..catalog.len() {
+        let entry = catalog[i]
+        let found = find_binary(exe_dir, tools_folder, entry.id)
+        let (installed, path) = match found {
+            .Some(p) => (true, p),
+            .None => (false, ""),
+        }
+        out.push(about.core.SuiteStatus {
+            id: entry.id.clone(),
+            title: entry.title.clone(),
+            role: entry.role.clone(),
+            ring: entry.ring,
+            interactive: entry.interactive,
+            installed,
+            path,
+        })
+    }
+    out
+}
+
+/// Launches a discovered ShareX Blood binary detached.
+pub fn launch_binary(path: str) -> Result<(), str> needs { std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") {
+        return .Err("binary path is not available")
+    }
+    let cmd = std.sys.command(path)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+            kept.abort()
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to start $path: ${kind.message()}"),
+    }
+}
+
+/// Opens a strict `https://` URL in the system browser.
+pub fn open_url(url: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    if !url.starts_with("https://") {
+        return .Err("URL must start with https://")
+    }
+    let (prog, arg) = if std.os.windows() {
+        let root: str = std.sys.Env.var("SystemRoot") ?? return .Err("SystemRoot not set")
+        (std.path.join(root, "explorer.exe"), url.clone())
+    } else if std.os.macos() {
+        ("open", url.clone())
+    } else {
+        ("xdg-open", url.clone())
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args.push(arg)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+            kept.abort()
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not open browser: ${kind.message()}"),
+    }
+}
+
+/// Copies `text` to the clipboard via `wl-copy` on Wayland or the window host clipboard.
+pub fn copy_text(win_handle: u64, text: str) -> bool needs { std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    if !std.os.windows() && !std.os.macos() && copy_text_wl(text) {
+        return true
+    }
+    if win_handle == 0u64 { return false }
+    for attempt in 0u32..5u32 {
+        if ui.engine.host_clipboard_write(win_handle, text) { return true }
+        if attempt + 1u32 < 5u32 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        }
+    }
+    false
+}
+
+priv fn copy_text_wl(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-copy")
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        if (try child.write_all(bytes.view_of())) is .Err(_) {
+            child.abort()
+            return false
+        }
+        child.close_stdin()
+        match child.wait()? {
+            .Code { code: 0u8 } => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

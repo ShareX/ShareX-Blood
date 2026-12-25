@@ -79,6 +79,7 @@ Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; 
 Source: "{#MyAppReleaseDirectory}\sharex.exe"; DestDir: {app}; Flags: ignoreversion
 ; Explicit entries for the other 34 standalone ShareX Blood executables under bin\ so a missing binary fails the build
 ; while keeping the install root clean and keeping sibling tool-to-tool handoffs and DLLs together.
+Source: "{#MyAppReleaseDirectory}\about.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\analyze-image.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\audio-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\background-remover.exe"; DestDir: {app}\bin; Flags: ignoreversion
@@ -109,6 +110,7 @@ Source: "{#MyAppReleaseDirectory}\scrolling-capture.exe"; DestDir: {app}\bin; Fl
 Source: "{#MyAppReleaseDirectory}\sharex-launcher.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\sharex-native-messaging-host.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\sharex-trigger.exe"; DestDir: {app}\bin; Flags: ignoreversion
+Source: "{#MyAppReleaseDirectory}\toast.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\uploader.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\video-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\video-tools.exe"; DestDir: {app}\bin; Flags: ignoreversion

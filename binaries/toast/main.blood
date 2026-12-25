@@ -1,0 +1,85 @@
+/// Entry point for the standalone `toast` binary.
+namespace toast
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) {
+        .Ok(_) => 0u8,
+        .Err(std.sys.IoError { .. }) => 1u8,
+    }
+}
+
+priv fn read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read stdin: ${kind.message()}"),
+    }
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("stdin is not valid UTF-8"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) {
+            std.sys.Stdio.eprintln("toast: argument is not valid UTF-8")
+            return 2u8
+        }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    let cmd = match move toast.cli.parse_args(args.view_of()) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("toast: $msg")
+            return 2u8
+        },
+    }
+    match move cmd {
+        .Help => write_stdout(toast.cli.HELP_TEXT),
+        .Version => write_stdout("toast ${toast.core.APP_VERSION} contract ${toast.core.CONTRACT_VERSION}\n"),
+        .CloseExisting => {
+            let _ = toast.window.close_existing_toast()
+            0u8
+        },
+        .Show { spec } => {
+            let res = provide { ui.WindowHost, ui.WaylandHost, ui.desktop.Host.Live } {
+                toast.window.run_toast(spec)
+            }
+            if !res.error.is_empty() {
+                std.sys.Stdio.eprintln("toast: ${res.error}")
+                return 1u8
+            }
+            0u8
+        },
+        .Job { dry_run } => {
+            let input = match read_stdin_all() {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    let _ = write_stdout(toast.cli.encode_err_reply("io-error", msg))
+                    return 1u8
+                },
+            }
+            let spec = match toast.cli.parse_job_json(input, dry_run) {
+                .Ok(s) => s,
+                .Err((code, msg)) => {
+                    let _ = write_stdout(toast.cli.encode_err_reply(code, msg))
+                    return 2u8
+                },
+            }
+            let res = provide { ui.WindowHost, ui.WaylandHost, ui.desktop.Host.Live } {
+                toast.window.run_toast(spec)
+            }
+            if !res.error.is_empty() {
+                let _ = write_stdout(toast.cli.encode_err_reply("open-failed", res.error))
+                return 1u8
+            }
+            write_stdout(toast.cli.encode_ok_reply(res.outcome, res.action, res.width, res.height))
+        },
+    }
+}
