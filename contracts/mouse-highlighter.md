@@ -18,7 +18,7 @@ Per Issue #1 (`mouse-highlighter (Wave 3, Windows + Linux X11)`):
 | Started with | What it does |
 |---|---|
 | No arguments | Opens the Mouse Highlighter settings and live interactive preview window |
-| `--start` | Starts the global click-through overlay (Windows/X11; exits 1 with diagnostic on Wayland) |
+| `--start` | Reserved for the global click-through overlay (currently returns `unsupported-platform`, exit 1, on all OSes until `pkg/ui` adds global pointer hooks and click-through overlays) |
 | `render --out FILE.png [options]` | Renders a click highlight frame at `--time MS` into a PNG file, no window |
 | `bounds [options]` | Prints the exact `effect_bounds` rectangle for a press at `--x X --y Y` |
 | `--job` | Reads one JSON request on stdin (max 64 KiB) and writes one JSON response on stdout |
