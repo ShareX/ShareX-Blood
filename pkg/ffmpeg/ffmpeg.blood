@@ -1,0 +1,620 @@
+/// Shared FFmpeg discovery, report parsers, progress tracker and process runner.
+/// Reference: ShareX Canary `video_converter.rs` and `video_thumbnailer.rs`.
+namespace ffmpeg
+
+pub const PROBE_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const FRAME_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const MAX_PCM_BYTES: u64 = 64_000_000u64
+pub const MAX_LINE_BYTES: u64 = 4096u64
+priv const MAX_U32_U64: u64 = 4_294_967_295u64
+
+pub struct VideoInfo {
+    pub file_path: str = ""
+    pub duration_ms: u64 = 0u64
+    pub bitrate: i64 = 0i64
+    pub video_codec: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: f64 = 0.0
+    pub audio_codec: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutputInfo {
+    pub file_size: u64 = 0u64
+    pub bitrate_kbps: Option<f64> = .None
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+pub enum Outcome {
+    Succeeded { last_line: str }
+    Stopped
+    Failed { message: str }
+}
+
+@derive(Copy)
+pub struct Progress {
+    pub duration_s: Option<f64> = .None
+}
+
+/// Locates the `ffmpeg` binary (`$SHAREX_FFMPEG`, common system paths, else `"ffmpeg"`).
+pub fn find_ffmpeg() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SHAREX_FFMPEG") is .Some(p) && !p.trim().is_empty() {
+        return p.trim()
+    }
+    let candidates: Vec<str> = ["/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"]
+    for c in candidates {
+        let ok = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ok { return c.clone() }
+    }
+    "ffmpeg"
+}
+
+/// Prefixes a relative path starting with `-` with `./` so FFmpeg never parses it as an option.
+pub fn safe_path_arg(path: str) -> str {
+    if path.starts_with("-") { "./${path}" } else { path.clone() }
+}
+
+/// Prepends `-protocol_whitelist file,pipe -i <input>` to `args`.
+pub fn push_local_input(mut args: Vec<str>, input: str) {
+    args.push("-protocol_whitelist")
+    args.push("file,pipe")
+    args.push("-i")
+    args.push(safe_path_arg(input))
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn leading_digits(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && is_digit(s.byte(i)) { i += 1u64 }
+    let slice: view str = s[0u64..i]
+    slice.to_owned()
+}
+
+priv fn leading_number(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == '.') { i += 1u64 }
+    let slice: view str = s[0u64..i]
+    slice.to_owned()
+}
+
+/// Parses `hh:mm:ss[.ff]` into seconds.
+pub fn parse_clock(s: str) -> Option<f64> {
+    let parts = s.split(":")
+    if parts.len() < 3u64 { return .None }
+    let h = try { std.num.parse_f64(parts[0u64].trim())? } catch { std.Malformed { .. } => return .None }
+    let m = try { std.num.parse_f64(parts[1u64].trim())? } catch { std.Malformed { .. } => return .None }
+    let sec_txt = leading_number(parts[2u64].trim())
+    if sec_txt.is_empty() { return .None }
+    let sec = try { std.num.parse_f64(sec_txt)? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(h) || !std.f64.is_finite(m) || !std.f64.is_finite(sec) { return .None }
+    if !(h >= 0.0) || !(m >= 0.0) || !(sec >= 0.0) { return .None }
+    let total = h * 3600.0 + m * 60.0 + sec
+    if !std.f64.is_finite(total) { return .None }
+    .Some(total)
+}
+
+priv fn parse_timestamp_strict(s: str) -> Option<u64> {
+    let parts = s.split(":")
+    if parts.len() != 3u64 { return .None }
+    let h = try { std.num.parse_u64(parts[0u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let m = try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if h > 999_999u64 || m > 999_999u64 { return .None }
+    let sec_txt = parts[2u64]
+    if sec_txt.is_empty() { return .None }
+    for i in 0..sec_txt.len() {
+        let b = sec_txt.byte(i)
+        if !is_digit(b) && b != '.' { return .None }
+    }
+    let sec = try { std.num.parse_f64(sec_txt)? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(sec) || !(sec >= 0.0) || sec > 86_400.0 { return .None }
+    let total_ms = (h * 3600u64 + m * 60u64) * 1000u64 + std.f64.floor(sec * 1000.0 + 0.5).to_u64()
+    .Some(total_ms)
+}
+
+priv fn parse_input_line(line: str) -> Option<(u64, i64)> {
+    let d_at = match (try line.find("Duration: ")) { .Ok(i) => i, .Err(_) => return .None }
+    let after_d: view str = line[d_at + 10u64..line.len()]
+    if after_d.len() < 11u64 { return .None }
+    for i in 0u64..11u64 {
+        if after_d.byte(i) >= 128u8 { return .None }
+    }
+    let ts_slice: view str = after_d[0u64..11u64]
+    let dur_ms = parse_timestamp_strict(ts_slice.to_owned())?
+    let after_d_str = after_d.to_owned()
+    let s_at = match (try after_d_str.find("start: ")) { .Ok(i) => i, .Err(_) => return .None }
+    let after_s: view str = after_d_str[s_at..after_d_str.len()]
+    let after_s_str = after_s.to_owned()
+    let b_at = match (try after_s_str.find("bitrate: ")) { .Ok(i) => i, .Err(_) => return .None }
+    let after_b: view str = after_s_str[b_at + 9u64..after_s_str.len()]
+    let after_b_str = after_b.to_owned()
+    let digits = leading_digits(after_b_str)
+    if digits.is_empty() { return .None }
+    let tail: view str = after_b_str[digits.len()..after_b_str.len()]
+    if !tail.to_owned().starts_with(" kb/s") { return .None }
+    let br = try { std.num.parse_i64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((dur_ms, br))
+}
+
+priv fn stream_details(line: str, kind: str) -> Option<str> {
+    let s_at = match (try line.find("Stream #")) { .Ok(i) => i, .Err(_) => return .None }
+    let rest: view str = line[s_at..line.len()]
+    let rest_str = rest.to_owned()
+    let marker = ": ${kind}: "
+    let m_at = match (try rest_str.find(marker)) { .Ok(i) => i, .Err(_) => return .None }
+    let det: view str = rest_str[m_at + marker.len()..rest_str.len()]
+    .Some(det.to_owned())
+}
+
+priv fn parse_video_stream(details: str) -> Option<(str, u32, u32, f64)> {
+    let c_end = match (try details.find(" (")) { .Ok(i) => i, .Err(_) => return .None }
+    let codec_v: view str = details[0u64..c_end]
+    let codec = codec_v.to_owned()
+    let search_v: view str = details[c_end..details.len()]
+    let search = search_v.to_owned()
+    let w = 0u32
+    let h = 0u32
+    let after_size = ""
+    let found_size = false
+    loop {
+        let i = match (try search.find(", ")) { .Ok(pos) => pos, .Err(_) => break }
+        let after_v: view str = search[i + 2u64..search.len()]
+        let after = after_v.to_owned()
+        let ws = leading_digits(after)
+        if !ws.is_empty() && after.len() > ws.len() && after.byte(ws.len()) == 'x' {
+            let post_x: view str = after[ws.len() + 1u64..after.len()]
+            let post_x_str = post_x.to_owned()
+            let hs = leading_digits(post_x_str)
+            if !hs.is_empty() {
+                let w_val = try { std.num.parse_u64(ws)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                let h_val = try { std.num.parse_u64(hs)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                if w_val > 0u64 && w_val <= MAX_U32_U64 && h_val > 0u64 && h_val <= MAX_U32_U64 {
+                    w = w_val.to_u32()
+                    h = h_val.to_u32()
+                    let tail_v: view str = post_x_str[hs.len()..post_x_str.len()]
+                    after_size = tail_v.to_owned()
+                    found_size = true
+                    break
+                }
+            }
+        }
+        search = move after
+    }
+    if !found_size { return .None }
+    let fps_at = match (try after_size.find(" fps")) { .Ok(i) => i, .Err(_) => return .None }
+    let before_v: view str = after_size[0u64..fps_at]
+    let before = before_v.to_owned()
+    let segs = before.split(", ")
+    if segs.is_empty() { return .None }
+    let fps = try { std.num.parse_f64(segs[segs.len() - 1u64].trim())? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(fps) || !(fps >= 0.0) { return .None }
+    .Some((codec, w, h, fps))
+}
+
+priv fn parse_audio_stream(details: str) -> Option<str> {
+    let p_at = try details.find(" (")
+    let c_at = try details.find(",")
+    let end = match (p_at, c_at) {
+        (.Ok(a), .Ok(b)) => if a < b { a } else { b }
+        (.Ok(a), .Err(_)) => a
+        (.Err(_), .Ok(b)) => b
+        (.Err(_), .Err(_)) => return .None
+    }
+    let slice: view str = details[0u64..end]
+    .Some(slice.to_owned())
+}
+
+/// Exact ShareX Canary `parse_video_info`.
+pub fn parse_video_info(path: str, output: str) -> Option<VideoInfo> {
+    let dur_ms = 0u64
+    let bitrate = 0i64
+    let got_input = for line in output.lines() {
+        if parse_input_line(line) is .Some((d, b)) {
+            dur_ms = d
+            bitrate = b
+            break true
+        }
+    } else { false }
+    if !got_input { return .None }
+    let info = VideoInfo { file_path: path.clone(), duration_ms: dur_ms, bitrate }
+    for line in output.lines() {
+        if stream_details(line, "Video") is .Some(det) {
+            if parse_video_stream(det) is .Some((codec, w, h, fps)) {
+                info.video_codec = codec
+                info.width = w
+                info.height = h
+                info.fps = fps
+                break
+            }
+        }
+    }
+    for line in output.lines() {
+        if stream_details(line, "Audio") is .Some(det) {
+            if parse_audio_stream(det) is .Some(codec) {
+                info.audio_codec = codec
+                break
+            }
+        }
+    }
+    .Some(move info)
+}
+
+/// Exact ShareX Canary `parse_output_info`.
+pub fn parse_output_info(output: str, file_size: u64) -> OutputInfo {
+    let dur_line: Option<str> = .None
+    for line in output.lines() {
+        if line.contains("Duration:") {
+            dur_line = .Some(line.clone())
+            break
+        }
+    }
+    let bitrate: Option<f64> = .None
+    if dur_line is .Some(l) {
+        if (try l.find("bitrate:")) is .Ok(bi) {
+            let rest_v: view str = l[bi + 8u64..l.len()]
+            let rest = rest_v.to_owned().trim()
+            let num = leading_number(rest)
+            if !num.is_empty() {
+                let tail_v: view str = rest[num.len()..rest.len()]
+                if tail_v.to_owned().trim().starts_with("kb/s") {
+                    if (try std.num.parse_f64(num)) is .Ok(v) && std.f64.is_finite(v) && v > 0.0 {
+                        bitrate = .Some(v)
+                    }
+                }
+            }
+        }
+        if bitrate is .None && file_size > 0u64 {
+            if (try l.find("Duration:")) is .Ok(di) {
+                let rest_v: view str = l[di + 9u64..l.len()]
+                if parse_clock(rest_v.to_owned().trim()) is .Some(secs) && secs > 0.0 {
+                    bitrate = .Some(file_size.to_f64() * 8.0 / 1000.0 / secs)
+                }
+            }
+        }
+    }
+    let w = 0u32
+    let h = 0u32
+    for line in output.lines() {
+        if line.contains("Stream #") && line.contains(": Video: ") {
+            if (try line.find(": Video: ")) is .Ok(vi) {
+                let search_v: view str = line[vi..line.len()]
+                let search = search_v.to_owned()
+                let found = false
+                loop {
+                    let ci = match (try search.find(", ")) { .Ok(pos) => pos, .Err(_) => break }
+                    let after_v: view str = search[ci + 2u64..search.len()]
+                    let after = after_v.to_owned()
+                    let ws = leading_digits(after)
+                    if !ws.is_empty() && after.len() > ws.len() && after.byte(ws.len()) == 'x' {
+                        let px_v: view str = after[ws.len() + 1u64..after.len()]
+                        let hs = leading_digits(px_v.to_owned())
+                        if !hs.is_empty() {
+                            let wv = try { std.num.parse_u64(ws)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                            let hv = try { std.num.parse_u64(hs)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                            if wv > 0u64 && wv <= MAX_U32_U64 && hv > 0u64 && hv <= MAX_U32_U64 {
+                                w = wv.to_u32()
+                                h = hv.to_u32()
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    search = move after
+                }
+                if found { break }
+            }
+        }
+    }
+    OutputInfo { file_size, bitrate_kbps: bitrate, width: w, height: h }
+}
+
+/// Exact ShareX Canary `Progress.feed`.
+pub fn Progress.feed(mut p: Progress, line: str) -> Option<f64> {
+    if p.duration_s is .None {
+        if (try line.find("Duration:")) is .Ok(i) {
+            let rest_v: view str = line[i + 9u64..line.len()]
+            if parse_clock(rest_v.to_owned().trim()) is .Some(d) && std.f64.is_finite(d) && d > 0.0 {
+                p.duration_s = .Some(d)
+            }
+            return .None
+        }
+    }
+    let dur = p.duration_s?
+    if !std.f64.is_finite(dur) || !(dur > 0.0) { return .None }
+    let ti = match (try line.find("time=")) { .Ok(pos) => pos, .Err(_) => return .None }
+    let rest_v: view str = line[ti + 5u64..line.len()]
+    let rest = rest_v.to_owned().trim()
+    let sp = 0u64
+    while sp < rest.len() && rest.byte(sp) != ' ' && rest.byte(sp) != '\t' { sp += 1u64 }
+    if sp >= rest.len() { return .None }
+    let after_v: view str = rest[sp..rest.len()]
+    if !after_v.to_owned().trim().starts_with("bitrate=") { return .None }
+    let t_slice: view str = rest[0u64..sp]
+    let cur = parse_clock(t_slice.to_owned())?
+    let pct = cur / dur * 100.0
+    if !std.f64.is_finite(pct) { return .None }
+    .Some(pct)
+}
+
+priv fn pad2(v: u64) -> str { if v < 10u64 { "0${v}" } else { "${v}" } }
+
+/// Exact ShareX Canary `format_duration_summary`: `hh:mm:s` (unpadded seconds).
+pub fn format_duration_summary(duration_ms: u64) -> str {
+    let total = duration_ms / 1000u64
+    "${pad2((total / 3600u64) % 24u64)}:${pad2((total / 60u64) % 60u64)}:${total % 60u64}"
+}
+
+/// Exact ShareX Canary `format_timestamp`: `hh:mm:ss` (or `d.hh:mm:ss`).
+pub fn format_timestamp(seconds: u64) -> str {
+    let days = seconds / 86_400u64
+    let h = (seconds / 3600u64) % 24u64
+    let m = (seconds / 60u64) % 60u64
+    let s = seconds % 60u64
+    if days > 0u64 { "${days}.${pad2(h)}:${pad2(m)}:${pad2(s)}" } else { "${pad2(h)}:${pad2(m)}:${pad2(s)}" }
+}
+
+/// Exact ShareX Canary `format_fps` (`0.##`).
+pub fn format_fps(fps: f64) -> str {
+    if !std.f64.is_finite(fps) || !(fps > 0.0) { return "0" }
+    let clamped = if fps > 1_000_000.0 { 1_000_000.0 } else { fps }
+    let scaled = std.f64.floor(clamped * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac == 0u64 {
+        "${whole}"
+    } else if frac % 10u64 == 0u64 {
+        "${whole}.${frac / 10u64}"
+    } else if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let slash = 0u64
+    let found = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            slash = i
+            found = true
+        }
+    }
+    if found {
+        let tail: view str = path[slash + 1u64..path.len()]
+        tail.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn VideoInfo.summary(info: VideoInfo) -> str {
+    let name = base_name(info.file_path)
+    let out = "Filename: ${name}, Duration: ${format_duration_summary(info.duration_ms)}, Bitrate: ${info.bitrate} kb/s"
+    if !info.video_codec.is_empty() {
+        out.push(", Video codec: ${info.video_codec}, Resolution: ${info.width}x${info.height}, FPS: ${format_fps(info.fps)}")
+    }
+    if !info.audio_codec.is_empty() {
+        out.push(", Audio codec: ${info.audio_codec}")
+    }
+    out
+}
+
+priv fn make_cmd(program: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+priv fn exit_ok(ex: std.sys.Exit) -> bool {
+    match ex {
+        .Code { code: 0u8 } => true
+        _ => false
+    }
+}
+
+priv fn exit_label(ex: std.sys.Exit) -> str {
+    match ex {
+        .Code { code } => "code ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "unknown status"
+    }
+}
+
+/// Probes a local media file with `ffmpeg -protocol_whitelist file,pipe -i <path>`.
+pub fn probe(ffmpeg_bin: str, path: str) -> Option<VideoInfo> needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    push_local_input(mut args, path)
+    let cmd = make_cmd(ffmpeg_bin, move args, PROBE_TIMEOUT_NS)
+    let stderr = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stderr
+    } catch {
+        std.sys.Nonzero { output } => output.stderr
+        std.sys.IoError { .. } => return .None
+    }
+    parse_video_info(path, stderr)
+}
+
+/// Reads converted output info with `ffmpeg -i <path>`.
+pub fn probe_output(ffmpeg_bin: str, path: str, file_size: u64) -> Option<OutputInfo> needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    push_local_input(mut args, path)
+    let cmd = make_cmd(ffmpeg_bin, move args, PROBE_TIMEOUT_NS)
+    let stderr = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stderr
+    } catch {
+        std.sys.Nonzero { output } => output.stderr
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(parse_output_info(stderr, file_size))
+}
+
+/// Extracts one video frame at `time_s` seconds to `out_path` (30 s timeout).
+pub fn extract_frame(ffmpeg_bin: str, video: str, time_s: u64, out_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-protocol_whitelist", "file,pipe",
+        "-ss", "${time_s}",
+        "-i", safe_path_arg(video),
+        "-f", "image2",
+        "-vframes", "1",
+        "-y", safe_path_arg(out_path),
+    ]
+    let cmd = make_cmd(ffmpeg_bin, move args, FRAME_TIMEOUT_NS)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.Nonzero { output } => .Err("FFmpeg exited ${exit_label(output.status)} extracting frame at ${time_s}s")
+        std.sys.IoError { kind, .. } => .Err("FFmpeg failed to extract frame: ${kind}")
+    }
+}
+
+priv fn ingest_stderr_bytes(
+    data: [u8],
+    mut line_buf: std.bytes.Bytes,
+    mut parser: Progress,
+    percent_atomic: std.sync.Atomic<u64>,
+    mut last_line: str,
+) {
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == '\n' || b == '\r' {
+            if !line_buf.is_empty() {
+                let line = std.text.from_utf8_lossy(line_buf.view_of())
+                if parser.feed(line) is .Some(pct) {
+                    let clamped = if !(pct >= 0.0) { 0u64 } else if pct > 100.0 { 100u64 } else { std.f64.floor(pct + 0.5).to_u64() }
+                    percent_atomic.store(clamped, std.sync.Ordering.Relaxed)
+                }
+                if !line.trim().is_empty() { last_line = line }
+                line_buf.clear()
+            }
+        } else if line_buf.len() < MAX_LINE_BYTES {
+            line_buf.push_byte(b)
+        }
+    }
+}
+
+/// Runs FFmpeg with piped stdin/stderr (stdout discarded), streaming progress into `percent_atomic` (0..=100)
+/// and stopping cleanly (`q`, then kill) when `stop` becomes true.
+pub fn run_with_progress(
+    ffmpeg_bin: str,
+    args: [str],
+    stop: std.sync.Atomic<bool>,
+    percent_atomic: std.sync.Atomic<u64>,
+) -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let a: Vec<str> = Vec.with_capacity(args.len())
+    for item in args { a.push(item.clone()) }
+    let cmd = make_cmd(ffmpeg_bin, move a, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, .. } => return .Failed { message: "Could not start FFmpeg: ${kind}" }
+    }
+    let parser = Progress {}
+    let line_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let last_line = ""
+    let stop_tries = 0u64
+    let exit_status: std.sys.Exit = .Unknown
+    let exited = false
+    let stderr_eof = false
+
+    while !exited {
+        if !stderr_eof {
+            chunk.clear()
+            match (try child.read_stderr_within(mut chunk, 50_000_000u64)) {
+                .Ok(0u64) => stderr_eof = true
+                .Ok(_) => ingest_stderr_bytes(chunk.view_of(), mut line_buf, mut parser, percent_atomic, mut last_line)
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => {}
+                .Err(_) => stderr_eof = true
+            }
+        }
+        if (try child.try_wait()) is .Ok(.Some(ex)) {
+            exit_status = ex
+            exited = true
+            break
+        }
+        if stop.load(std.sync.Ordering.Relaxed) {
+            stop_tries += 1u64
+            if stop_tries >= 3u64 {
+                child.abort()
+                return .Stopped
+            }
+            match (try child.write_all(b"q")) {
+                .Ok(_) | .Err(_) => {}
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+        }
+    }
+    if !stderr_eof {
+        for _ in 0u64..64u64 {
+            chunk.clear()
+            match (try child.read_stderr_within(mut chunk, 20_000_000u64)) {
+                .Ok(0u64) => break
+                .Ok(_) => ingest_stderr_bytes(chunk.view_of(), mut line_buf, mut parser, percent_atomic, mut last_line)
+                .Err(_) => break
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        let line = std.text.from_utf8_lossy(line_buf.view_of())
+        if !line.trim().is_empty() { last_line = line }
+    }
+    match (try child.wait()) {
+        .Ok(ex) => if !exited { exit_status = ex }
+        .Err(_) => {}
+    }
+    if stop.load(std.sync.Ordering.Relaxed) { return .Stopped }
+    if exit_ok(exit_status) {
+        percent_atomic.store(100u64, std.sync.Ordering.Relaxed)
+        .Succeeded { last_line }
+    } else {
+        .Failed { message: if last_line.is_empty() { "FFmpeg exited with ${exit_label(exit_status)}" } else { last_line } }
+    }
+}
+
+/// Decodes a local media file's audio stream to signed 16-bit little-endian PCM samples.
+pub fn decode_audio_pcm(ffmpeg_bin: str, path: str, sample_rate: u32, channels: u32) -> Result<Vec<i16>, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-protocol_whitelist", "file,pipe",
+        "-i", safe_path_arg(path),
+        "-vn",
+        "-ac", "${channels}",
+        "-ar", "${sample_rate}",
+        "-f", "s16le",
+        "pipe:1",
+    ]
+    let cmd = make_cmd(ffmpeg_bin, move args, FRAME_TIMEOUT_NS)
+    let out = try { std.sys.run_bytes(cmd, MAX_PCM_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("FFmpeg audio decode failed: ${kind}")
+    }
+    if out.timed_out {
+        return .Err("FFmpeg timed out decoding audio")
+    }
+    if out.truncated {
+        return .Err("Audio stream exceeded ${MAX_PCM_BYTES} byte PCM decode limit")
+    }
+    if !exit_ok(out.status) {
+        return .Err("FFmpeg exited ${exit_label(out.status)} decoding audio")
+    }
+    let count = out.stdout.len() / 2u64
+    let samples: Vec<i16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let lo = out.stdout[i * 2u64].to_u16()
+        let hi = out.stdout[i * 2u64 + 1u64].to_u16()
+        let u = lo | (hi << 8u16)
+        samples.push(u.to_i16())
+    }
+    .Ok(move samples)
+}

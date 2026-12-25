@@ -1,0 +1,109 @@
+/// Unit tests for `pkg/ffmpeg`: exact parity with ShareX Canary `video_converter.rs` and `video_thumbnailer.rs`.
+namespace ffmpeg
+
+priv const REPORT: str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n  Metadata:\n    major_brand     : isom\n  Duration: 00:01:23.45, start: 0.000000, bitrate: 2533 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 2400 kb/s, 29.97 fps, 29.97 tbr, 30k tbn (default)\n  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)\nAt least one output file must be specified"
+
+test "parse_video_info and summary match ShareX Canary" {
+    let .Some(info) = parse_video_info("C:/v/clip.mp4", REPORT) else { assert false; return }
+    assert info.duration_ms == 83_450u64
+    assert info.bitrate == 2533i64
+    std.test.assert_eq("vcodec", info.video_codec, "h264")
+    assert info.width == 1920u32 && info.height == 1080u32
+    assert std.f64.abs(info.fps - 29.97) < 0.0001
+    std.test.assert_eq("acodec", info.audio_codec, "aac")
+    std.test.assert_eq(
+        "summary",
+        info.summary(),
+        "Filename: clip.mp4, Duration: 00:01:23, Bitrate: 2533 kb/s, Video codec: h264, Resolution: 1920x1080, FPS: 29.97, Audio codec: aac",
+    )
+    std.test.assert_eq("dur65", format_duration_summary(65_000u64), "00:01:5")
+    std.test.assert_eq("ts1", format_timestamp(3725u64), "01:02:05")
+    std.test.assert_eq("ts2", format_timestamp(90_061u64), "1.01:01:01")
+    std.test.assert_eq("fps1", format_fps(30.0), "30")
+    std.test.assert_eq("fps2", format_fps(23.976), "23.98")
+    assert parse_video_info("x", "x: No such file or directory") is .None
+}
+
+test "parse_output_info reads bitrate or computes from size and duration" {
+    let rep = "  Duration: 00:00:10.00, start: 0.000000, bitrate: 1234 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1280x720 [SAR 1:1], 30 fps"
+    let o1 = parse_output_info(rep, 5000u64)
+    assert o1.file_size == 5000u64 && o1.width == 1280u32 && o1.height == 720u32
+    assert o1.bitrate_kbps == .Some(1234.0)
+
+    let gif = "  Duration: 00:00:02.00, start: 0.000000, bitrate: N/A\n  Stream #0:0: Video: gif, bgra, 320x240, 10 fps"
+    let o2 = parse_output_info(gif, 250_000u64)
+    assert o2.width == 320u32 && o2.height == 240u32
+    assert o2.bitrate_kbps == .Some(1000.0)
+}
+
+test "progress parser tracks time over duration" {
+    let p = Progress {}
+    assert p.feed("  Duration: 00:01:40.00, start: 0.000000, bitrate: 900 kb/s") is .None
+    let .Some(pct) = p.feed("frame=  942 fps=187 q=35.0 size=    3072kB time=00:00:25.00 bitrate= 660.5kbits/s speed=7.55x") else { assert false; return }
+    assert std.f64.abs(pct - 25.0) < 0.001
+    assert p.feed("frame= 10 fps=0.0 q=0.0 size= 0kB time=N/A bitrate=N/A") is .None
+}
+
+test "regression: non-ASCII duration, inf clock, u32 overflow, and dash path safety" {
+    // Non-ASCII right after "Duration: " must return None instead of trapping utf8_boundary.
+    assert parse_video_info("x.mp4", "  Duration: éééééé, start: 0.0, bitrate: 100 kb/s") is .None
+
+    // parse_clock rejects inf / NaN.
+    assert parse_clock("inf:00:00") is .None
+    assert parse_clock("00:inf:00") is .None
+    assert parse_clock("NaN:00:00") is .None
+
+    // Oversized > u32::MAX dimensions must not silently truncate.
+    let huge = "  Duration: 00:00:10.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p, 4294967297x1080, 30 fps"
+    let .Some(v) = parse_video_info("huge.mp4", huge) else { assert false; return }
+    assert v.width == 0u32 && v.height == 0u32
+    let o = parse_output_info(huge, 1000u64)
+    assert o.width == 0u32 && o.height == 0u32
+
+    // Leading-dash paths get prefixed with ./ to prevent FFmpeg flag injection.
+    std.test.assert_eq("dash", safe_path_arg("-evil.png"), "./-evil.png")
+    std.test.assert_eq("plain", safe_path_arg("out.png"), "out.png")
+    let args: Vec<str> = Vec.new()
+    push_local_input(mut args, "-in.mp4")
+    std.test.assert_eq("local_in", args[3u64], "./-in.mp4")
+}
+
+test "regression: run_with_progress drains stderr after fast exit and ignores huge stdout" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let stop = std.sync.Atomic.new(false)
+        let pct = std.sync.Atomic.new(0u64)
+        // Write > 128 KiB to stdout (would deadlock if stdout were piped unread) and emit stderr error on exit 1.
+        let script = "head -c 131072 /dev/zero; printf 'final stderr error\\n' >&2; exit 1"
+        let res = run_with_progress("/bin/sh", ["-c", script], stop, pct)
+        match res {
+            .Failed { message } => std.test.assert_eq("stderr", message, "final stderr error")
+            _ => assert false
+        }
+    }
+}
+
+test "regression: decode_audio_pcm fails closed on truncated output" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemProcess } {
+        // Fake ffmpeg binary that emits > MAX_PCM_BYTES (64 MB) to stdout via head -c 64001024 /dev/zero.
+        // We invoke /bin/sh with a wrapper command? decode_audio_pcm passes ffmpeg args directly,
+        // so use /usr/bin/env? No, pass a tiny script via TempDir.
+        provide { std.sys.SystemEnv, std.sys.SystemFs } {
+            let td = try { std.r#test.TempDir.with_prefix("sxb-ffmpeg-trunc-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+            let script_path = std.path.join(td.path(), "fake-ffmpeg.sh")
+            let body = "#!/bin/sh\nhead -c 64001024 /dev/zero\n"
+            let wrote = try { std.sys.write_text(script_path, body)?; true } catch { std.sys.IoError { .. } => false }
+            assert wrote
+            let chmod_cmd = std.sys.command("/bin/chmod")
+            chmod_cmd.args = ["+x", script_path.clone()]
+            let _: Option<std.sys.Output> = try std.sys.Process.run(chmod_cmd)
+            let res = decode_audio_pcm(script_path, "dummy.wav", 44100u32, 2u32)
+            let _ = try td.close()
+            match res {
+                .Err(msg) => assert msg.contains("limit")
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

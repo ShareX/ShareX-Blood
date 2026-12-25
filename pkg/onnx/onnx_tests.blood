@@ -1,0 +1,74 @@
+/// These need the library: `SHAREX_ONNX_LIB` names it and `SHAREX_OCR_MODELS` the folder of the text models. Without
+/// them only the parts that need no library run.
+namespace onnx.tests
+
+priv fn variable(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) => "$v", .None => "" }
+}
+
+priv fn missing() -> str needs { onnx.OnnxSys, std.sys.Fs } {
+    try { onnx.load("/no/such/folder/libonnxruntime.so")?; "loaded" } catch { e => onnx.message(e) }
+}
+
+test "a missing library says so" {
+    provide { onnx.OnnxSys, std.sys.SystemFs } {
+        assert missing() == "ONNX Runtime is missing: /no/such/folder/libonnxruntime.so was not found."
+    }
+}
+
+test "a model that is not open is an error" {
+    provide { onnx.OnnxSys } {
+        let said = try { let _ = onnx.open("/no/such/model.onnx")?; "opened" } catch { e => onnx.message(e) }
+        assert said == "The model is not open."
+    }
+}
+
+priv fn detect(library: str, models: str) -> str needs { onnx.OnnxSys, std.sys.Fs } fails { onnx.Error } {
+    onnx.load(library)?
+    let session = onnx.open("$models/PP-OCRv6_small_det/inference.onnx")?
+    defer onnx.close(session)
+    let declared = onnx.input_shape(session)?
+    let blank: Vec<f32> = Vec.filled(3u64 * 64 * 96, 0.5f32)
+    let size: Vec<i64> = [1, 3, 64, 96]
+    let out = onnx.run(session, blank, size.view_of())?
+    let wrong: Vec<i64> = [1, 3, 64, 95]
+    let refused = try { let _ = onnx.run(session, blank, wrong.view_of())?; "ran" } catch { e => onnx.message(e) }
+    "${declared.len()} ${out.shape[2]}x${out.shape[3]} ${out.values.len()} $refused"
+}
+
+test "a real model runs" {
+    provide { onnx.OnnxSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let library = variable("SHAREX_ONNX_LIB")
+        let models = variable("SHAREX_OCR_MODELS")
+        if library != "" {
+            let said = try { detect(library, models)? } catch { e => onnx.message(e) }
+            assert said == "4 64x96 6144 the input has a wrong size"
+        }
+    }
+}
+
+test "weights sum to one" {
+    let (a, b, c, d) = onnx.catmull_rom_weights(0.25)
+    assert (a + b + c + d - 1.0f32).abs() < 0.000001
+    let (e, f, g, h) = onnx.catmull_rom_weights(0.0)
+    assert e == 0.0 && f == 1.0 && g == 0.0 && h == 0.0
+}
+
+test "regression: relative library path with directory reaches loader and output cap is bounded" {
+    assert onnx.MAX_OUTPUT_ELEMENTS == 67_108_864u64
+    assert !onnx.library_name().is_empty()
+    provide { onnx.OnnxSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        // A relative path with "./" to an existing non-library file must pass the directory check
+        // (resolving via realpath/GetFullPathNameW) and fail at dlopen/LoadLibrary, not the path check.
+        let td = try { std.r#test.TempDir.with_prefix("sxb-onnx-rel-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let dummy = std.path.join(td.path(), "dummy.so")
+        let wrote = try { std.sys.write_text(dummy, "not an elf")?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let rel = "./../../../../../../../../../../../..$dummy"
+        let msg = try { onnx.load(rel)?; "loaded" } catch { e => onnx.message(e) }
+        let _ = try td.close()
+        // If another test already loaded the real runtime in this process, load() is a no-op and returns "loaded".
+        assert msg != "ONNX Runtime could not be loaded: the path of the library must include a directory"
+        assert msg != "ONNX Runtime could not be loaded: the path of the library is not a full path"
+    }
+}

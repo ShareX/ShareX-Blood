@@ -1,0 +1,137 @@
+/// Runs ONNX models with Microsoft's ONNX Runtime. The library is a separate file beside the program, opened from its
+/// full path the first time a model is used, so a program starts without it.
+namespace onnx
+
+/// The bridge in `onnx_shim.c`. Wire it at the root or in a test.
+pub shareable extern service OnnxSys {
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn load(path: [u8], mut err: [u8]) -> i32 = "blood_onnx_load";
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn open(path: [u8], mut handle: u64, mut err: [u8]) -> i32 = "blood_onnx_open";
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn input_shape(handle: u64, mut out: [i64], mut rank: u64, mut err: [u8]) -> i32 = "blood_onnx_input_shape";
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn run(handle: u64, data: [f32], shape: [i64], mut count: u64, mut err: [u8]) -> i32 = "blood_onnx_run";
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn take(handle: u64, mut out: [f32], mut shape: [i64], mut rank: u64, mut err: [u8]) -> i32 = "blood_onnx_take";
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn close(handle: u64) = "blood_onnx_close";
+}
+
+/// The name of the library file beside the program.
+pub fn library_name() -> str {
+    match std.os.target() {
+        .MacOs => "libonnxruntime.dylib"
+        .Windows => "onnxruntime.dll"
+        .Linux | .Wasm => "libonnxruntime.so"
+    }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The library is not at this path.
+    Missing { path: str },
+    /// The library is there but can't be used.
+    Load { reason: str },
+    /// A model could not be opened or run; the text is ONNX Runtime's own.
+    Model { reason: str },
+    /// The model's output is not a tensor of floats.
+    NotFloats,
+    /// The model was closed, or the library was never loaded.
+    Closed,
+}
+
+/// What a person reads, worded as ShareX words it.
+pub fn message(e: Error) -> str {
+    match e {
+        .Missing { path } => "ONNX Runtime is missing: $path was not found."
+        .Load { reason } => "ONNX Runtime could not be loaded: $reason"
+        .Model { reason } => "$reason"
+        .NotFloats => "The model did not return numbers."
+        .Closed => "The model is not open."
+    }
+}
+
+/// An open model: a number the bridge checks, so a closed one is an error. Close it once with `close`.
+@derive(Copy)
+pub struct Session { priv handle: u64 }
+
+pub struct Tensor {
+    pub shape: Vec<i64>,
+    pub values: Vec<f32>,
+}
+
+const ERROR_ROOM: u64 = 1024
+const MAX_RANK: u64 = 8
+/// Upper bound on model output tensor elements (64M f32 = 256 MiB) to guard against OOM from malformed models.
+pub const MAX_OUTPUT_ELEMENTS: u64 = 67_108_864u64
+
+priv fn text_of(err: Vec<u8>) -> str {
+    let n: u64 = 0
+    while n < err.len() && err[n] != 0u8 { n += 1 }
+    "${std.text.from_utf8_lossy(err.view_of()[0..n])}"
+}
+
+priv fn check(code: i32, err: Vec<u8>) fails { Error } {
+    if code == 0 { return }
+    if code == 2 { fail Error.NotFloats }
+    if code == 3 { fail Error.Closed }
+    fail Error.Model { reason: text_of(err) }
+}
+
+/// Opens the library at the full path `path`. Later calls do nothing once one has worked.
+pub fn load(path: str) needs { OnnxSys, std.sys.Fs } fails { Error } {
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there { fail Error.Missing { path: "$path" } }
+    let err: Vec<u8> = Vec.zeroed_u8(ERROR_ROOM)
+    if OnnxSys.load(path, mut err.view_of_mut()) != 0 { fail Error.Load { reason: text_of(err) } }
+}
+
+/// Opens a model file with one input. `load` comes first.
+pub fn open(path: str) -> Session needs { OnnxSys } fails { Error } {
+    let err: Vec<u8> = Vec.zeroed_u8(ERROR_ROOM)
+    let handle: u64 = 0
+    check(OnnxSys.open(path, mut handle, mut err.view_of_mut()), err)?
+    Session { handle }
+}
+
+/// The size the model declares for its input, -1 where it takes any size. Empty when it declares none.
+pub fn input_shape(session: Session) -> Vec<i64> needs { OnnxSys } fails { Error } {
+    let err: Vec<u8> = Vec.zeroed_u8(ERROR_ROOM)
+    let shape: Vec<i64> = Vec.filled(MAX_RANK, 0i64)
+    let rank: u64 = 0
+    check(OnnxSys.input_shape(session.handle, mut shape.view_of_mut(), mut rank, mut err.view_of_mut()), err)?
+    shape.truncate(rank)
+    shape
+}
+
+/// Runs the model on one tensor and returns its first output. Blocks while it runs.
+pub fn run(session: Session, values: Vec<f32>, shape: [i64]) -> Tensor needs { OnnxSys } fails { Error } {
+    let err: Vec<u8> = Vec.zeroed_u8(ERROR_ROOM)
+    let count: u64 = 0
+    check(OnnxSys.run(session.handle, values.view_of(), shape, mut count, mut err.view_of_mut()), err)?
+    if count > MAX_OUTPUT_ELEMENTS {
+        fail Error.Model { reason: "the model output is too large" }
+    }
+    let out: Vec<f32> = Vec.filled(count, 0.0f32)
+    let size: Vec<i64> = Vec.filled(MAX_RANK, 0i64)
+    let rank: u64 = 0
+    check(OnnxSys.take(session.handle, mut out.view_of_mut(), mut size.view_of_mut(), mut rank, mut err.view_of_mut()), err)?
+    size.truncate(rank)
+    Tensor { shape: size, values: out }
+}
+
+/// Frees the model. Closing one twice does nothing.
+pub fn close(session: Session) needs { OnnxSys } { OnnxSys.close(session.handle) }
+
+/// The Catmull-Rom weights of the four source pixels around a sample `t` (0 to 1) past the second one.
+pub fn catmull_rom_weights(t: f32) -> (f32, f32, f32, f32) {
+    let t2 = t * t
+    let t3 = t2 * t
+    (
+        (2.0f32 * t2 - t3 - t) / 2.0f32,
+        (3.0f32 * t3 - 5.0f32 * t2 + 2.0f32) / 2.0f32,
+        (4.0f32 * t2 - 3.0f32 * t3 + t) / 2.0f32,
+        (t3 - t2) / 2.0f32,
+    )
+}
