@@ -1,0 +1,206 @@
+/// Brush, eraser, fill bucket and gradient. All of them stay inside the selection.
+namespace photo_editor.core
+
+pub const MAX_BRUSH: i32 = 500i32
+
+@derive(Copy)
+pub struct Brush {
+    pub size: i32 = 16i32
+    /// 0 is soft all the way from the middle, 1 has a one pixel edge.
+    pub hardness: f32 = 1.0
+    pub opacity: f32 = 1.0
+    pub color: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    pub erase: bool = false
+}
+
+priv fn unit(v: f32) -> f32 {
+    if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn luma(c: [u8; 4]) -> u8 {
+    ((c[0].to_u32() * 299u32 + c[1].to_u32() * 587u32 + c[2].to_u32() * 114u32 + 500u32) / 1000u32).to_u8()
+}
+
+/// Whether paint goes to the mask. Otherwise it goes to the pixels, or nowhere.
+priv fn PhotoDocument.paint_target(doc: PhotoDocument) -> Result<bool, str> {
+    if !doc.has_active() { return .Err("No layer to paint on.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    if !doc.layers[doc.active_index].visible { return .Err("The layer is hidden.") }
+    if doc.edit_mask && doc.layers[doc.active_index].mask.w != 0u32 { return .Ok(true) }
+    if doc.layers[doc.active_index].kind != .Pixel { return .Err("Paint goes on a pixel layer or a mask. Add a pixel layer first.") }
+    .Ok(false)
+}
+
+priv fn PhotoDocument.target(doc: PhotoDocument, on_mask: bool) -> image.Image {
+    if on_mask { doc.layers[doc.active_index].mask.clone() } else { doc.layers[doc.active_index].pixels.clone() }
+}
+
+pub fn PhotoDocument.begin_stroke(mut doc: PhotoDocument, label: str) -> Result<(), str> {
+    let on_mask = match doc.paint_target() { .Ok(m) => m, .Err(e) => return .Err(e) }
+    doc.push_history(label)
+    let base = doc.target(on_mask)
+    doc.stroke_cover = Vec.filled(base.w.to_u64() * base.h.to_u64(), 0u8)
+    doc.stroke_base = move base
+    .Ok(())
+}
+
+pub fn PhotoDocument.end_stroke(mut doc: PhotoDocument) {
+    doc.stroke_base = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    doc.stroke_cover = []
+}
+
+/// One dab of the running stroke at canvas pixel `cx, cy`. Overlapping dabs don't build up: the
+/// stroke keeps its strongest coverage and paints that over the pixels it started with.
+priv fn PhotoDocument.dab(mut doc: PhotoDocument, at_x: f32, at_y: f32, brush: Brush, on_mask: bool) {
+    // The centre keeps its fraction: rounding it gives a slanted line a beaded edge.
+    let cx = std.f32.floor(at_x).to_i32()
+    let cy = std.f32.floor(at_y).to_i32()
+    let fx = at_x - cx.to_f32()
+    let fy = at_y - cy.to_f32()
+    let ox = doc.layers[doc.active_index].offset_x
+    let oy = doc.layers[doc.active_index].offset_y
+    let lw = doc.stroke_base.w.to_i32()
+    let lh = doc.stroke_base.h.to_i32()
+    let size = if brush.size < 1i32 { 1i32 } else if brush.size > MAX_BRUSH { MAX_BRUSH } else { brush.size }
+    let radius = size.to_f32() * 0.5
+    let reach = size / 2i32 + 2i32
+    let soft = std.num.max<f32>(radius * (1.0 - unit(brush.hardness)), 1.0)
+    let opacity = unit(brush.opacity) * brush.color[3].to_f32() / 255.0
+    let gray = if brush.erase { 0u8 } else { luma(brush.color) }
+    for py in (cy - oy - reach)..=(cy - oy + reach) {
+        if py < 0i32 || py >= lh { continue }
+        for px in (cx - ox - reach)..=(cx - ox + reach) {
+            if px < 0i32 || px >= lw { continue }
+            if !doc.in_selection(px + ox, py + oy) { continue }
+            let dx = (px - (cx - ox)).to_f32() - fx
+            let dy = (py - (cy - oy)).to_f32() - fy
+            let cover = unit((radius + 0.5 - std.f32.sqrt(dx * dx + dy * dy)) / soft)
+            let c = (cover * 255.0 + 0.5).to_u8()
+            let at = py.to_u64() * lw.to_u64() + px.to_u64()
+            if c <= doc.stroke_cover[at] { continue }
+            doc.stroke_cover[at] = c
+            let strength = c.to_f32() / 255.0 * opacity
+            let i = at * 4u64
+            let r = doc.stroke_base.pixels[i]
+            let g = doc.stroke_base.pixels[i + 1u64]
+            let b = doc.stroke_base.pixels[i + 2u64]
+            let a = doc.stroke_base.pixels[i + 3u64]
+            if on_mask {
+                let v = (r.to_f32() + (gray.to_f32() - r.to_f32()) * strength + 0.5).to_u8()
+                doc.layers[doc.active_index].mask.pixels[i] = v
+                doc.layers[doc.active_index].mask.pixels[i + 1u64] = v
+                doc.layers[doc.active_index].mask.pixels[i + 2u64] = v
+            } else if brush.erase {
+                doc.layers[doc.active_index].pixels.pixels[i + 3u64] = (a.to_f32() * (1.0 - strength) + 0.5).to_u8()
+            } else {
+                let (nr, ng, nb, na) = blend_pixel(.Normal, r, g, b, a, brush.color[0], brush.color[1], brush.color[2], 255u8, strength, 0u32, 0u32)
+                doc.layers[doc.active_index].pixels.pixels[i] = nr
+                doc.layers[doc.active_index].pixels.pixels[i + 1u64] = ng
+                doc.layers[doc.active_index].pixels.pixels[i + 2u64] = nb
+                doc.layers[doc.active_index].pixels.pixels[i + 3u64] = na
+            }
+        }
+    }
+}
+
+/// Paints the running stroke from one canvas point to the next with no gaps.
+pub fn PhotoDocument.stroke_to(mut doc: PhotoDocument, x0: i32, y0: i32, x1: i32, y1: i32, brush: Brush) {
+    if doc.stroke_cover.is_empty() { return }
+    let on_mask = match doc.paint_target() { .Ok(m) => m, .Err(_) => return }
+    let ax = clamp_offset(x0.to_i64()); let ay = clamp_offset(y0.to_i64())
+    let bx = clamp_offset(x1.to_i64()); let by = clamp_offset(y1.to_i64())
+    let dx = (bx - ax).to_f32()
+    let dy = (by - ay).to_f32()
+    let gap = std.num.max<f32>(brush.size.to_f32() * 0.15, 1.0)
+    let far = std.f32.sqrt(dx * dx + dy * dy) / gap
+    let steps: u32 = if far > 4000.0 { 4000u32 } else { std.f32.floor(far).to_u32() + 1u32 }
+    for s in 1u32..=steps {
+        let t = s.to_f32() / steps.to_f32()
+        doc.dab(ax.to_f32() + dx * t, ay.to_f32() + dy * t, brush, on_mask)
+    }
+    if x0 == x1 && y0 == y1 { doc.dab(ax.to_f32(), ay.to_f32(), brush, on_mask) }
+}
+
+priv fn near(img: image.Image, i: u64, want: [u8; 4], tolerance: u8) -> bool {
+    for k in 0u64..4u64 {
+        let v = img.pixels[i + k]
+        let w = want[k]
+        let d = if v > w { v - w } else { w - v }
+        if d > tolerance { return false }
+    }
+    true
+}
+
+/// Fill bucket: replaces the connected pixels close to the one clicked.
+pub fn PhotoDocument.flood_fill(mut doc: PhotoDocument, x: i32, y: i32, color: [u8; 4], tolerance: u8) -> Result<(), str> {
+    let on_mask = match doc.paint_target() { .Ok(m) => m, .Err(e) => return .Err(e) }
+    let ox = doc.layers[doc.active_index].offset_x
+    let oy = doc.layers[doc.active_index].offset_y
+    let img = doc.target(on_mask)
+    let lx = x.to_i64() - ox.to_i64()
+    let ly = y.to_i64() - oy.to_i64()
+    if lx < 0i64 || ly < 0i64 || lx >= img.w.to_i64() || ly >= img.h.to_i64() || !doc.in_selection(x, y) {
+        return .Err("Click inside the layer and the selection.")
+    }
+    let w = img.w.to_u64()
+    let start = ly.to_u64() * w + lx.to_u64()
+    let want = [img.pixels[start * 4u64], img.pixels[start * 4u64 + 1u64], img.pixels[start * 4u64 + 2u64], img.pixels[start * 4u64 + 3u64]]
+    let gray = luma(color)
+    let paint: [u8; 4] = if on_mask { [gray, gray, gray, 255u8] } else { color }
+    doc.push_history("Fill")
+    let seen = Vec.filled(w * img.h.to_u64(), 0u8)
+    let todo: Vec<u64> = [start]
+    seen[start] = 1u8
+    loop {
+        let at = todo.pop() catch { std.NotFound {} => break }
+        if !near(img, at * 4u64, want, tolerance) { continue }
+        let px = at % w
+        let py = at / w
+        if !doc.in_selection(px.to_i32() + ox, py.to_i32() + oy) { continue }
+        for k in 0u64..4u64 {
+            if on_mask { doc.layers[doc.active_index].mask.pixels[at * 4u64 + k] = paint[k] }
+            else { doc.layers[doc.active_index].pixels.pixels[at * 4u64 + k] = paint[k] }
+        }
+        if px > 0u64 && seen[at - 1u64] == 0u8 { seen[at - 1u64] = 1u8; todo.push(at - 1u64) }
+        if px + 1u64 < w && seen[at + 1u64] == 0u8 { seen[at + 1u64] = 1u8; todo.push(at + 1u64) }
+        if py > 0u64 && seen[at - w] == 0u8 { seen[at - w] = 1u8; todo.push(at - w) }
+        if py + 1u64 < img.h.to_u64() && seen[at + w] == 0u8 { seen[at + w] = 1u8; todo.push(at + w) }
+    }
+    .Ok(())
+}
+
+/// The 8x8 ordered dither threshold, 0 to 63.
+priv fn bayer(x: u32, y: u32) -> u32 {
+    let v: u32 = 0u32
+    let a = x ^ y
+    for bit in 0u32..3u32 {
+        v = v * 4u32 + 2u32 * ((a >> bit) & 1u32) + ((y >> bit) & 1u32)
+    }
+    v
+}
+
+/// A new layer with a gradient from `from` at the first point to `to` at the second.
+pub fn PhotoDocument.add_gradient(mut doc: PhotoDocument, x0: i32, y0: i32, x1: i32, y1: i32, from: [u8; 4], to: [u8; 4], radial: bool, dither: bool) -> Result<(), str> {
+    let ax = x0.to_f32(); let ay = y0.to_f32()
+    let dx = x1.to_f32() - ax; let dy = y1.to_f32() - ay
+    let len2 = dx * dx + dy * dy
+    if !(len2 > 0.0) { return .Err("Drag to set the gradient's direction.") }
+    if doc.layers.len() >= MAX_LAYERS { return .Err("The document has too many layers.") }
+    let pic = blank_rgba(doc.width, doc.height, [0u8, 0u8, 0u8, 0u8])
+    for y in 0u32..doc.height {
+        for x in 0u32..doc.width {
+            if !doc.in_selection(x.to_i32(), y.to_i32()) { continue }
+            let px = x.to_f32() - ax; let py = y.to_f32() - ay
+            let t = unit(if radial { std.f32.sqrt((px * px + py * py) / len2) } else { (px * dx + py * dy) / len2 })
+            let threshold: f32 = if dither { (bayer(x, y).to_f32() + 0.5) / 64.0 } else { 0.5 }
+            let i = (y.to_u64() * doc.width.to_u64() + x.to_u64()) * 4u64
+            for k in 0u64..4u64 {
+                let v = from[k].to_f32() + (to[k].to_f32() - from[k].to_f32()) * t + threshold
+                pic.pixels[i + k] = if !(v > 0.0) { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+            }
+        }
+    }
+    let _ = doc.add_pixel_layer("Gradient")
+    doc.layers[doc.active_index].pixels = move pic
+    .Ok(())
+}

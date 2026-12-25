@@ -1,0 +1,232 @@
+/// Standalone Blood Sheet window loop for `photo-editor`.
+namespace photo_editor.window
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+pub fn open_window(q: photo_editor.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let blank = photo_editor.core.PhotoDocument.new_blank(800u32, 600u32, [255u8, 255u8, 255u8, 255u8])
+    let s = State { doc: move blank }
+    if !q.file.is_empty() { s.open_path(q.file) }
+    run_loop(mut s)
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1120.0, h: 720.0 }
+            min: .Some(ui.app.Size { w: 840.0, h: 540.0 })
+        }
+        theme: blood_sheet.host_theme(s.theme())
+        capacity: 12288u64
+    })
+}
+
+/// Renders checkerboard behind the composited image so transparency is visible on canvas.
+priv fn render_with_checker(comp: image.Image) -> image.Image {
+    let out = comp.clone()
+    for y in 0u32..out.h {
+        for x in 0u32..out.w {
+            let i = (y.to_u64() * out.w.to_u64() + x.to_u64()) * 4u64
+            let a = out.pixels[i + 3u64]
+            if a == 255u8 { continue }
+            let dark = ((x / 8u32) + (y / 8u32)) % 2u32 == 0u32
+            let bg: u8 = if dark { 204u8 } else { 238u8 }
+            let fa = a.to_f32() / 255.0
+            let inv = 1.0 - fa
+            out.pixels[i] = (out.pixels[i].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 1u64] = (out.pixels[i + 1u64].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 2u64] = (out.pixels[i + 2u64].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+/// A dashed black and white pixel, so an outline shows on any picture.
+priv fn mark(mut pic: image.Image, x: i32, y: i32) {
+    if x < 0i32 || y < 0i32 || x >= pic.w.to_i32() || y >= pic.h.to_i32() { return }
+    let v: u8 = if ((x + y) / 4i32) % 2i32 == 0i32 { 0u8 } else { 255u8 }
+    let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+    pic.pixels[i] = v; pic.pixels[i + 1u64] = v; pic.pixels[i + 2u64] = v; pic.pixels[i + 3u64] = 255u8
+}
+
+priv fn mark_line(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let dx = x1 - x0; let dy = y1 - y0
+    let ax = if dx < 0i32 { -dx } else { dx }
+    let ay = if dy < 0i32 { -dy } else { dy }
+    let steps = std.num.min<i32>(std.num.max<i32>(ax, ay), 65536i32)
+    if steps == 0i32 { mark(mut pic, x0, y0); return }
+    for k in 0i32..=steps {
+        let t = k.to_f32() / steps.to_f32()
+        mark(mut pic, x0 + std.f32.floor(dx.to_f32() * t + 0.5).to_i32(), y0 + std.f32.floor(dy.to_f32() * t + 0.5).to_i32())
+    }
+}
+
+priv fn mark_box(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+    mark_line(mut pic, x0, y0, x1, y0)
+    mark_line(mut pic, x1, y0, x1, y1)
+    mark_line(mut pic, x1, y1, x0, y1)
+    mark_line(mut pic, x0, y1, x0, y0)
+}
+
+/// The selection and the outline of the drag in progress, drawn over the picture.
+priv fn overlay(s: State, mut pic: image.Image) {
+    if s.doc.selection is .Some(sel) {
+        mark_box(mut pic, sel.x, sel.y, sel.x + sel.w.to_i32() - 1i32, sel.y + sel.h.to_i32() - 1i32)
+    }
+    if !s.drag_active { return }
+    let limit = 100000i32
+    let x0 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_start_x, limit))
+    let y0 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_start_y, limit))
+    let x1 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_last_x, limit))
+    let y1 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_last_y, limit))
+    match s.tool {
+        .Select | .Rect | .Ellipse => mark_box(mut pic, x0, y0, x1, y1)
+        .Gradient => mark_line(mut pic, x0, y0, x1, y1)
+        .Pen => {
+            for i in 1u64..s.trail.len() {
+                let a = s.trail[i - 1u64]
+                let b = s.trail[i]
+                mark_line(mut pic, a.x, a.y, b.x, b.y)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn State.refresh_canvas(mut s: State, handle: u64) needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    if (!s.dirty_image && !s.dirty_overlay) || handle == 0u64 { return }
+    if s.dirty_image { s.composed = s.doc.composite() }
+    let shown = render_with_checker(s.composed)
+    overlay(s, mut shown)
+    let raw = ui.WindowHost.image(handle, s.canvas_id.raw.to_u64(), shown.pixels.view_of(), shown.w.to_u64(), shown.h.to_u64())
+    s.canvas_id = ui.ImageId { raw: raw.to_u32() }
+    s.dirty_image = false
+    s.dirty_overlay = false
+}
+
+priv fn run_loop(mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                std.sys.Stdio.eprintln("photo-editor: the window could not be opened")
+                return photo_editor.cli.EXIT_FAILED
+            }
+            opened = true
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 && (s.dirty_image || s.dirty_overlay) {
+            s.refresh_canvas(handle)
+            r.invalidate(.Main)
+        }
+        r.set_idle_wait_ms(200u64)
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg)
+                    if handle != 0u64 { s.refresh_canvas(handle) }
+                    r.invalidate(.Main)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn State.open_path(mut s: State, path: str) needs { std.sys.Fs } {
+    match photo_editor.core.open_document(path) {
+        .Ok(d) => {
+            s.doc = move d
+            s.file = path.clone()
+            s.dirty_image = true
+            s.unsaved = false
+            s.drag_active = false
+            s.say("Opened ${std.path.file_name(path) ?? path}")
+        }
+        .Err(e) => s.wrong(e)
+    }
+}
+
+/// True when New or Open may replace the document: nothing is unsaved, or it was asked twice.
+pub fn State.may_discard(mut s: State) -> bool {
+    if !s.unsaved || s.discard_asked {
+        s.discard_asked = false
+        return true
+    }
+    s.discard_asked = true
+    s.wrong("Unsaved changes. Save .sxpe first, or press New or Open again to discard them.")
+    false
+}
+
+priv fn State.handle(mut s: State, move msg: Msg) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    match move msg {
+        .NewDoc => if s.may_discard() { s.edit(.NewDoc) }
+        .OpenFile => if s.may_discard() {
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open image or .sxpe project"), allowed_extensions: ["sxpe", "png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff"] })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.open_path(paths[0]) }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("Could not open file dialog.")
+            }
+        }
+        .Dropped { paths } => if !paths.is_empty() && s.may_discard() { s.open_path(paths[0]) }
+        .SaveProject => match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .sxpe project"), default_name: .Some("project.sxpe") })) {
+            .Ok(.Some(dest)) => match photo_editor.core.save_project(s.doc, dest) {
+                .Ok(_) => { s.file = dest.clone(); s.unsaved = false; s.say("Saved project") }
+                .Err(e) => s.wrong(e)
+            }
+            .Ok(.None) => {}
+            .Err(_) => s.wrong("Could not open save dialog.")
+        }
+        .ExportImage => match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export flattened image"), default_name: .Some("photo.png") })) {
+            .Ok(.Some(dest)) => match photo_editor.core.export_flat(s.doc, dest) {
+                .Ok(_) => s.say("Exported ${std.path.file_name(dest) ?? dest}")
+                .Err(e) => s.wrong(e)
+            }
+            .Ok(.None) => {}
+            .Err(_) => s.wrong("Could not open save dialog.")
+        }
+        other => s.edit(move other)
+    }
+}

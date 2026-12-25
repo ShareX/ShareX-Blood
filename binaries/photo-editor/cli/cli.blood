@@ -1,0 +1,254 @@
+/// CLI and `--job` JSON dispatcher for `photo-editor`.
+namespace photo_editor.cli
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_JOB_BYTES: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub file: str = ""
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { ask: WindowRequest }
+}
+
+priv const HELP: str = "photo-editor: standalone layered photo editor\n\nUsage:\n  photo-editor [FILE]                                     Open the window\n  photo-editor new W H [--out FILE.sxpe]                  Create a new project\n  photo-editor flatten INPUT OUTPUT                       Composite layers to image\n  photo-editor info INPUT [--json]                        Inspect document and layers\n  photo-editor adjust INPUT --kind KIND [--amount N] --out OUTPUT\n  photo-editor --job                                      JSON stdin/stdout mode\n  photo-editor --version                                  Print version\n"
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let args: Vec<str> = []
+    for a in raw {
+        if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(a.view_of()))
+    }
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "--version" || first == "-V" {
+        return .Exit { code: if args.len() > 1u64 { refuse("--version takes nothing else") } else { say("photo-editor ${photo_editor.VERSION} contract ${photo_editor.CONTRACT}\n") } }
+    }
+    if first == "--help" || first == "-h" { return .Exit { code: say(HELP) } }
+    if first == "--job" {
+        return .Exit { code: if args.len() > 1u64 { refuse("--job takes its request on stdin") } else { run_job() } }
+    }
+    if first == "new" { return .Exit { code: cmd_new(args) } }
+    if first == "flatten" { return .Exit { code: cmd_flatten(args) } }
+    if first == "info" { return .Exit { code: cmd_info(args) } }
+    if first == "adjust" { return .Exit { code: cmd_adjust(args) } }
+
+    let ask = WindowRequest {}
+    if args.len() == 1u64 {
+        if args[0].starts_with("-") { return .Exit { code: refuse("unknown option ${args[0]}") } }
+        ask.file = args[0].clone()
+    } else if args.len() > 1u64 {
+        return .Exit { code: refuse("too many arguments (see --help)") }
+    }
+    .Window { ask }
+}
+
+priv fn doc_info_json(doc: photo_editor.core.PhotoDocument) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Info\",\"Width\":"); b.push_u64(doc.width.to_u64())
+    b.push_str(",\"Height\":"); b.push_u64(doc.height.to_u64())
+    b.push_str(",\"LayerCount\":"); b.push_u64(doc.layers.len())
+    b.push_str(",\"Layers\":[")
+    for i in 0u64..doc.layers.len() {
+        if i > 0u64 { b.push_str(",") }
+        let l = doc.layers[i]
+        b.push_str("{\"Name\":"); b.push_str(std.json.encode(l.name))
+        b.push_str(",\"Kind\":"); b.push_str(std.json.encode(l.kind.id()))
+        b.push_str(",\"BlendMode\":"); b.push_str(std.json.encode(l.blend_mode.id()))
+        b.push_str(",\"Visible\":"); b.push_str(if l.visible { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 { return refuse("new requires W H") }
+    let w = std.num.parse_u64(args[1]) catch { _ => return refuse("invalid width") }
+    let h = std.num.parse_u64(args[2]) catch { _ => return refuse("invalid height") }
+    let out = ""
+    let i: u64 = 3u64
+    while i < args.len() {
+        if args[i] == "--out" && i + 1u64 < args.len() { out = args[i + 1u64].clone(); i += 2u64 }
+        else { return refuse("unknown option ${args[i]}") }
+    }
+    if photo_editor.core.check_size(w, h) is .Err(e) { return refuse(e) }
+    let doc = photo_editor.core.PhotoDocument.new_blank(w.to_u32(), h.to_u32(), [255u8, 255u8, 255u8, 255u8])
+    if out.is_empty() { return say("${doc_info_json(doc)}\n") }
+    match photo_editor.core.save_project(doc, out) {
+        .Ok(_) => say("$out\n")
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); EXIT_FAILED }
+    }
+}
+
+priv fn cmd_flatten(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    if args.len() != 3u64 { return refuse("flatten requires INPUT OUTPUT") }
+    let doc = match photo_editor.core.open_document(args[1]) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); return EXIT_FAILED }
+    }
+    match photo_editor.core.export_flat(doc, args[2]) {
+        .Ok(_) => say("${args[2]}\n")
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); EXIT_FAILED }
+    }
+}
+
+priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file = ""; let as_json = false
+    for i in 1u64..args.len() {
+        if args[i] == "--json" { as_json = true }
+        else if file.is_empty() { file = args[i].clone() }
+        else { return refuse("info takes one file") }
+    }
+    if file.is_empty() { return refuse("info requires INPUT") }
+    let doc = match photo_editor.core.open_document(file) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); return EXIT_FAILED }
+    }
+    if as_json { say("${doc_info_json(doc)}\n") }
+    else { say("${doc.width}x${doc.height} (${doc.layers.len()} layers)\n") }
+}
+
+priv fn cmd_adjust(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let file = ""; let kind_s = ""; let out = ""; let amount: Option<f32> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone(); i += 1u64
+        if a == "--kind" && i < args.len() { kind_s = args[i].clone(); i += 1u64 }
+        else if a == "--amount" && i < args.len() { amount = .Some((std.num.parse_f64(args[i]) catch { _ => return refuse("invalid amount") }).to_f32()); i += 1u64 }
+        else if a == "--out" && i < args.len() { out = args[i].clone(); i += 1u64 }
+        else if file.is_empty() { file = a }
+        else { return refuse("unknown option $a") }
+    }
+    if file.is_empty() || kind_s.is_empty() || out.is_empty() { return refuse("adjust requires INPUT --kind KIND --out OUTPUT") }
+    let .Some(kind) = photo_editor.core.parse_adjustment(kind_s) else { return refuse("unknown adjustment '$kind_s'") }
+    let doc = match photo_editor.core.open_document(file) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); return EXIT_FAILED }
+    }
+    let value = amount ?? photo_editor.core.param_default(kind, 0u32)
+    if doc.add_adjustment_layer(kind, value, photo_editor.core.param_default(kind, 1u32)) == 0u64 {
+        std.sys.Stdio.eprintln("photo-editor: the document has too many layers")
+        return EXIT_FAILED
+    }
+    match photo_editor.core.export_flat(doc, out) {
+        .Ok(_) => say("$out\n")
+        .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); EXIT_FAILED }
+    }
+}
+
+priv fn job_str(obj: std.json.Value, k: str) -> str {
+    match obj.get_view(k) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn job_i64(obj: std.json.Value, k: str) -> Option<i64> {
+    match obj.get_view(k) { .Some(.Number { value }) => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None }, _ => .None }
+}
+
+priv fn job_f32(obj: std.json.Value, k: str, fallback: f32) -> f32 {
+    match obj.get_view(k) { .Some(.Number { value }) => (std.num.parse_f64(value.text) catch { _ => return fallback }).to_f32(), _ => fallback }
+}
+
+/// `Width` and `Height`, checked before they are narrowed. A missing one takes the fallback.
+priv fn job_size(obj: std.json.Value, fw: i64, fh: i64) -> Result<(u32, u32), str> {
+    let w = job_i64(obj, "Width") ?? fw
+    let h = job_i64(obj, "Height") ?? fh
+    if w < 1i64 || h < 1i64 { return .Err("Width and Height must be positive.") }
+    if photo_editor.core.check_size(w.to_u64(), h.to_u64()) is .Err(e) { return .Err(e) }
+    .Ok((w.to_u32(), h.to_u32()))
+}
+
+pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    if input.len() > MAX_JOB_BYTES { return (EXIT_USAGE, job_err("bad-request", "Request exceeds 64 KiB.")) }
+    let root = std.json.decode<std.json.Value>(input) catch { _ => return (EXIT_USAGE, job_err("bad-request", "Invalid JSON.")) }
+    if !(root is .Object { .. }) { return (EXIT_USAGE, job_err("bad-request", "Request must be an object.")) }
+    let .Some(contract) = job_i64(root, "Contract") else { return (EXIT_USAGE, job_err("bad-request", "Missing Contract.")) }
+    if contract != 1i64 { return (EXIT_USAGE, job_err("unsupported-contract", "Unsupported Contract $contract.")) }
+    let action = job_str(root, "Action")
+
+    if action == "New" {
+        let (w, h) = match job_size(root, 800i64, 600i64) { .Ok(size) => size, .Err(e) => return (EXIT_USAGE, job_err("bad-request", e)) }
+        let out = job_str(root, "Out")
+        if out.is_empty() { return (EXIT_USAGE, job_err("bad-request", "New requires Out.")) }
+        let doc = photo_editor.core.PhotoDocument.new_blank(w, h, [255u8, 255u8, 255u8, 255u8])
+        return match photo_editor.core.save_project(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"New\",\"Out\":${std.json.encode(out)},\"Width\":$w,\"Height\":$h}")
+            .Err(e) => (EXIT_FAILED, job_err("io-error", e))
+        }
+    }
+    if action == "Info" {
+        let file = job_str(root, "File")
+        if file.is_empty() { return (EXIT_USAGE, job_err("bad-request", "Info requires File.")) }
+        return match photo_editor.core.open_document(file) {
+            .Ok(doc) => (0u8, doc_info_json(doc))
+            .Err(e) => (EXIT_FAILED, job_err("io-error", e))
+        }
+    }
+    if action == "Flatten" {
+        let file = job_str(root, "File"); let out = job_str(root, "Out")
+        if file.is_empty() || out.is_empty() { return (EXIT_USAGE, job_err("bad-request", "Flatten requires File and Out.")) }
+        let doc = match photo_editor.core.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, job_err("io-error", e)) }
+        return match photo_editor.core.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Flatten\",\"Out\":${std.json.encode(out)},\"Width\":${doc.width},\"Height\":${doc.height}}")
+            .Err(e) => (EXIT_FAILED, job_err("io-error", e))
+        }
+    }
+    if action == "Adjust" {
+        let file = job_str(root, "File"); let out = job_str(root, "Out"); let kind_s = job_str(root, "Kind")
+        if file.is_empty() || out.is_empty() || kind_s.is_empty() { return (EXIT_USAGE, job_err("bad-request", "Adjust requires File, Kind, and Out.")) }
+        let .Some(kind) = photo_editor.core.parse_adjustment(kind_s) else { return (EXIT_USAGE, job_err("bad-request", "Unknown adjustment '$kind_s'.")) }
+        let doc = match photo_editor.core.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, job_err("io-error", e)) }
+        let amount = job_f32(root, "Amount", photo_editor.core.param_default(kind, 0u32))
+        let secondary = job_f32(root, "Secondary", photo_editor.core.param_default(kind, 1u32))
+        if doc.add_adjustment_layer(kind, amount, secondary) == 0u64 { return (EXIT_FAILED, job_err("io-error", "The document has too many layers.")) }
+        return match photo_editor.core.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Adjust\",\"Out\":${std.json.encode(out)},\"Kind\":${std.json.encode(kind.id())}}")
+            .Err(e) => (EXIT_FAILED, job_err("io-error", e))
+        }
+    }
+    if action == "Transform" {
+        let file = job_str(root, "File"); let out = job_str(root, "Out"); let op = job_str(root, "Op")
+        if file.is_empty() || out.is_empty() || op.is_empty() { return (EXIT_USAGE, job_err("bad-request", "Transform requires File, Op, and Out.")) }
+        let doc = match photo_editor.core.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, job_err("io-error", e)) }
+        let size: (u32, u32) = if op == "Resize" {
+            match job_size(root, 0i64, 0i64) { .Ok(size) => size, .Err(e) => return (EXIT_USAGE, job_err("bad-request", e)) }
+        } else {
+            (0u32, 0u32)
+        }
+        let (w, h) = size
+        match doc.transform(op, w, h) { .Ok(_) => {}, .Err(e) => return (EXIT_FAILED, job_err("transform-error", e)) }
+        return match photo_editor.core.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Transform\",\"Out\":${std.json.encode(out)},\"Width\":${doc.width},\"Height\":${doc.height}}")
+            .Err(e) => (EXIT_FAILED, job_err("io-error", e))
+        }
+    }
+    (EXIT_USAGE, job_err("bad-request", "Unknown Action '$action'."))
+}
+
+priv fn job_err(code: str, msg: str) -> str {
+    "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${std.json.encode(code)},\"Message\":${std.json.encode(msg)}}}"
+}
+
+priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch { _ => { let _ = say("${job_err("io-error", "stdin read failed")}\n"); return EXIT_FAILED } }
+        if n == 0u64 { break }
+        if b.len() > MAX_JOB_BYTES { let _ = say("${job_err("bad-request", "Request exceeds 64 KiB.")}\n"); return EXIT_USAGE }
+    }
+    let text = b.to_str() catch { _ => { let _ = say("${job_err("bad-request", "stdin is not UTF-8.")}\n"); return EXIT_USAGE } }
+    let (code, out) = handle_job_text(text)
+    let _ = say("$out\n")
+    code
+}
+
+pub fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) { .Ok(_) => 0u8, .Err(_) => EXIT_FAILED }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("photo-editor: $why")
+    EXIT_USAGE
+}

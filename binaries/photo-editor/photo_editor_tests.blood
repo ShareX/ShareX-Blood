@@ -1,0 +1,73 @@
+/// Tests for `photo-editor`: blend modes, layers, untrusted project files, painting, `--job`.
+namespace photo_editor
+
+test "all 30 blend modes exist, round-trip by id, and core blend math matches W3C/Canary" {
+    let modes = core.all_blend_modes()
+    assert modes.len() == 30u64
+    for m in modes {
+        assert core.parse_blend_mode(m.id()) == m
+    }
+    // Multiply: 50% gray (128) * red (255,0,0) = (128, 0, 0)
+    let (mr, mg, mb, ma) = core.blend_pixel(.Multiply, 128u8, 128u8, 128u8, 255u8, 255u8, 0u8, 0u8, 255u8, 1.0, 0u32, 0u32)
+    assert mr >= 127u8 && mr <= 129u8 && mg == 0u8 && mb == 0u8 && ma == 255u8
+    // Difference: white - white = black
+    let (dr, dg, db, _) = core.blend_pixel(.Difference, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 1.0, 0u32, 0u32)
+    assert dr == 0u8 && dg == 0u8 && db == 0u8
+    // Clear reduces alpha to 0
+    let (_, _, _, ca) = core.blend_pixel(.Clear, 100u8, 100u8, 100u8, 255u8, 0u8, 0u8, 0u8, 255u8, 1.0, 0u32, 0u32)
+    assert ca == 0u8
+}
+
+test "layered document compositing, adjustment layers, undo/redo, transforms, and .sxpe round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-")?
+        defer { tmp.close() ?? () }
+
+        let doc = core.PhotoDocument.new_blank(16u32, 12u32, [20u8, 40u8, 60u8, 255u8])
+        let _ = doc.add_pixel_layer("Paint")
+        assert doc.begin_stroke("Brush").is_ok()
+        doc.stroke_to(4i32, 4i32, 4i32, 4i32, core.Brush { size: 2i32, color: [255u8, 0u8, 0u8, 255u8] })
+        doc.end_stroke()
+        let _ = doc.add_adjustment_layer(.Invert, 0.0, 0.0)
+        assert doc.layers.len() == 3u64
+
+        // Top-left pixel was (20,40,60), inverted -> (235, 215, 195)
+        let comp = doc.composite()
+        assert comp.pixels[0] == 235u8 && comp.pixels[1] == 215u8 && comp.pixels[2] == 195u8
+
+        // Undo removes adjustment layer
+        assert doc.undo()
+        assert doc.layers.len() == 2u64
+        assert doc.redo()
+        assert doc.layers.len() == 3u64
+
+        // Save and reload .sxpe archive
+        let sxpe = std.path.join(tmp.path(), "test.sxpe")
+        assert core.save_project(doc, sxpe).is_ok()
+        let loaded = match core.open_document(sxpe) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert loaded.width == 16u32 && loaded.height == 12u32 && loaded.layers.len() == 3u64
+        assert loaded.layers[2].kind == .Adjustment && loaded.layers[2].adjust_kind == .Invert
+
+        // --job Info, Flatten, Transform
+        let (c0, s0) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"Info\",\"File\":${std.json.encode(sxpe)}}")
+        assert c0 == 0u8 && s0.contains("\"LayerCount\":3")
+        let out_png = std.path.join(tmp.path(), "flat.png")
+        let (c1, s1) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"Flatten\",\"File\":${std.json.encode(sxpe)},\"Out\":${std.json.encode(out_png)}}")
+        assert c1 == 0u8 && s1.contains("\"Width\":16")
+        let rot_png = std.path.join(tmp.path(), "rot.png")
+        let (c2, s2) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"Transform\",\"File\":${std.json.encode(out_png)},\"Op\":\"Rotate90\",\"Out\":${std.json.encode(rot_png)}}")
+        assert c2 == 0u8 && s2.contains("\"Width\":12") && s2.contains("\"Height\":16")
+    }
+}
+
+test "--job refuses sizes that do not fit, without narrowing them first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        // 4294967297 would become 1 if it were cut to 32 bits.
+        let (c0, _) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"New\",\"Width\":4294967297,\"Height\":4}")
+        assert c0 == cli.EXIT_USAGE
+        let (c1, _) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"New\",\"Width\":30000,\"Height\":30000}")
+        assert c1 == cli.EXIT_USAGE
+        let (c2, _) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"New\",\"Width\":-5,\"Height\":4}")
+        assert c2 == cli.EXIT_USAGE
+    }
+}

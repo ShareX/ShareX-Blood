@@ -1,0 +1,769 @@
+/// Layered PhotoDocument: layers, limits, history, layer operations, masks and transforms.
+namespace photo_editor.core
+
+pub const MAX_SIDE: u64 = 32768u64
+pub const MAX_LAYERS: u64 = 256u64
+pub const MAX_OFFSET: i32 = 1000000i32
+pub const MAX_LAYER_TEXT: u64 = 2000u64
+pub const MAX_FONT_SIZE: f32 = 1000.0
+pub const MAX_SHAPE_PARTS: u64 = 128u64
+pub const MAX_SHAPE_POINTS: u64 = 4096u64
+priv const HISTORY_STEPS: u64 = 30u64
+priv const HISTORY_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    Pixel
+    Fill
+    Adjustment
+    Text
+    Shape
+}
+
+pub fn LayerKind.id(k: LayerKind) -> str {
+    match k {
+        .Pixel => "Pixel"
+        .Fill => "Fill"
+        .Adjustment => "Adjustment"
+        .Text => "Text"
+        .Shape => "Shape"
+    }
+}
+
+pub fn parse_layer_kind(id: str) -> Option<LayerKind> {
+    if id == "Pixel" { return .Some(.Pixel) }
+    if id == "Fill" { return .Some(.Fill) }
+    if id == "Adjustment" { return .Some(.Adjustment) }
+    if id == "Text" { return .Some(.Text) }
+    if id == "Shape" { return .Some(.Shape) }
+    .None
+}
+
+/// How a shape part combines with the parts before it.
+@derive(Copy, Eq, Show)
+pub enum BoolOp { Union, Subtract, Intersect, Xor }
+
+pub fn BoolOp.id(o: BoolOp) -> str {
+    match o {
+        .Union => "Union"
+        .Subtract => "Subtract"
+        .Intersect => "Intersect"
+        .Xor => "Xor"
+    }
+}
+
+pub fn parse_bool_op(id: str) -> Option<BoolOp> {
+    if id == "Union" { return .Some(.Union) }
+    if id == "Subtract" { return .Some(.Subtract) }
+    if id == "Intersect" { return .Some(.Intersect) }
+    if id == "Xor" { return .Some(.Xor) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShapeForm { Box, Oval, Polygon }
+
+pub fn ShapeForm.id(f: ShapeForm) -> str {
+    match f {
+        .Box => "Rectangle"
+        .Oval => "Ellipse"
+        .Polygon => "Polygon"
+    }
+}
+
+pub fn parse_shape_form(id: str) -> Option<ShapeForm> {
+    if id == "Rectangle" { return .Some(.Box) }
+    if id == "Ellipse" { return .Some(.Oval) }
+    if id == "Polygon" { return .Some(.Polygon) }
+    .None
+}
+
+/// A vertex, in pixels from the layer's offset.
+@derive(Copy, Eq, Show)
+pub struct Vertex {
+    pub x: i32
+    pub y: i32
+}
+
+/// One vector outline of a shape layer. A rectangle or ellipse has two corners.
+pub struct ShapePart {
+    pub op: BoolOp
+    pub form: ShapeForm
+    pub points: Vec<Vertex>
+}
+
+pub struct Layer {
+    pub id: u64
+    pub name: str
+    pub kind: LayerKind = .Pixel
+    pub visible: bool = true
+    pub locked: bool = false
+    pub opacity: f32 = 1.0
+    pub blend_mode: BlendMode = .Normal
+    pub offset_x: i32 = 0i32
+    pub offset_y: i32 = 0i32
+    // Pixel buffer (for Pixel layers)
+    pub pixels: image.Image = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    /// Gray coverage at the layer's offset; `w == 0` means no mask. A pixel layer's mask has
+    /// the same size as its pixels.
+    pub mask: image.Image = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    // Solid fill, text, shape and photo filter colour
+    pub fill_color: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    // Adjustment parameters, see `adjust_params`
+    pub adjust_kind: AdjustmentKind = .BrightnessContrast
+    pub adjust_amount: f32 = 0.0
+    pub adjust_secondary: f32 = 0.0
+    pub adjust_third: f32 = 0.0
+    // Text parameters
+    pub text: str = ""
+    pub font_size: f32 = 32.0
+    pub shapes: Vec<ShapePart> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct SelectionRect {
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+}
+
+pub struct Snapshot {
+    pub width: u32
+    pub height: u32
+    pub layers: Vec<Layer>
+    pub active_index: u64
+    pub label: str
+}
+
+pub struct PhotoDocument {
+    pub width: u32
+    pub height: u32
+    pub resolution: f32 = 72.0
+    pub layers: Vec<Layer>
+    pub active_index: u64 = 0u64
+    pub next_id: u64 = 1u64
+    pub selection: Option<SelectionRect> = .None
+    pub undo_stack: Vec<Snapshot> = []
+    pub redo_stack: Vec<Snapshot> = []
+    /// Brush, eraser and bucket work on the active layer's mask.
+    pub edit_mask: bool = false
+    pub stroke_base: image.Image = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    pub stroke_cover: Vec<u8> = []
+}
+
+/// The one rule for canvas and layer sizes.
+pub fn check_size(w: u64, h: u64) -> Result<(), str> {
+    if w == 0u64 || h == 0u64 || w > MAX_SIDE || h > MAX_SIDE || w * h > imaging.MAX_PIXELS {
+        return .Err("Size ${w}x$h is out of range: each side 1 to $MAX_SIDE and at most ${imaging.MAX_PIXELS} pixels.")
+    }
+    .Ok(())
+}
+
+pub fn clamp_offset(v: i64) -> i32 {
+    if v > MAX_OFFSET.to_i64() { MAX_OFFSET } else if v < -(MAX_OFFSET.to_i64()) { -MAX_OFFSET } else { v.to_i32() }
+}
+
+pub fn blank_rgba(w: u32, h: u32, color: [u8; 4]) -> image.Image {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        buf.push(color[0])
+        buf.push(color[1])
+        buf.push(color[2])
+        buf.push(color[3])
+    }
+    image.Image { w, h, pixels: move buf }
+}
+
+/// A blank document. Callers refuse bad sizes with `check_size`; a bad one here becomes 800x600.
+pub fn PhotoDocument.new_blank(w: u32, h: u32, bg: [u8; 4]) -> PhotoDocument {
+    let fits = check_size(w.to_u64(), h.to_u64()).is_ok()
+    let cw = if fits { w } else { 800u32 }
+    let ch = if fits { h } else { 600u32 }
+    let bg_layer = Layer {
+        id: 1u64
+        name: "Background"
+        kind: .Pixel
+        pixels: blank_rgba(cw, ch, bg)
+    }
+    PhotoDocument { width: cw, height: ch, layers: [bg_layer], active_index: 0u64, next_id: 2u64 }
+}
+
+pub fn PhotoDocument.from_image(pic: image.Image, name: str) -> PhotoDocument {
+    let cw = if pic.w == 0u32 { 1u32 } else { pic.w }
+    let ch = if pic.h == 0u32 { 1u32 } else { pic.h }
+    let base = Layer {
+        id: 1u64
+        name: if name.is_empty() { "Background" } else { name.clone() }
+        kind: .Pixel
+        pixels: pic.clone()
+    }
+    PhotoDocument { width: cw, height: ch, layers: [base], active_index: 0u64, next_id: 2u64 }
+}
+
+priv fn layers_bytes(layers: [Layer]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..layers.len {
+        total += layers[i].pixels.pixels.len() + layers[i].mask.pixels.len() + 256u64
+    }
+    total
+}
+
+pub fn PhotoDocument.snapshot(doc: PhotoDocument, label: str) -> Snapshot {
+    Snapshot { width: doc.width, height: doc.height, layers: doc.layers.clone(), active_index: doc.active_index, label: label.clone() }
+}
+
+/// Keeps at most 30 undo steps and 512 MiB of them, but always the newest one.
+pub fn PhotoDocument.push_history(mut doc: PhotoDocument, label: str) {
+    let snap = doc.snapshot(label)
+    doc.undo_stack.push(move snap)
+    loop {
+        let n = doc.undo_stack.len()
+        if n <= 1u64 { break }
+        let bytes: u64 = 0u64
+        for s in doc.undo_stack { bytes += layers_bytes(s.layers.view_of()) }
+        if n <= HISTORY_STEPS && bytes <= HISTORY_BYTES { break }
+        doc.undo_stack.reverse()
+        let _ = doc.undo_stack.pop() catch { std.NotFound {} => break }
+        doc.undo_stack.reverse()
+    }
+    doc.redo_stack.clear()
+}
+
+priv fn PhotoDocument.restore(mut doc: PhotoDocument, move s: Snapshot) {
+    doc.width = s.width
+    doc.height = s.height
+    doc.layers = s.layers.clone()
+    doc.active_index = s.active_index
+    doc.selection = .None
+    if !doc.layers.is_empty() && doc.active_index >= doc.layers.len() { doc.active_index = doc.layers.len() - 1u64 }
+}
+
+pub fn PhotoDocument.undo(mut doc: PhotoDocument) -> bool {
+    let prev = doc.undo_stack.pop() catch { std.NotFound {} => return false }
+    let now = doc.snapshot(prev.label)
+    doc.redo_stack.push(move now)
+    doc.restore(move prev)
+    true
+}
+
+pub fn PhotoDocument.redo(mut doc: PhotoDocument) -> bool {
+    let next = doc.redo_stack.pop() catch { std.NotFound {} => return false }
+    let now = doc.snapshot(next.label)
+    doc.undo_stack.push(move now)
+    doc.restore(move next)
+    true
+}
+
+pub fn PhotoDocument.has_active(doc: PhotoDocument) -> bool { doc.active_index < doc.layers.len() }
+
+pub fn PhotoDocument.active_locked(doc: PhotoDocument) -> bool {
+    doc.has_active() && doc.layers[doc.active_index].locked
+}
+
+/// Puts `layer` on top and selects it. Answers its id, or 0 when the document is full.
+priv fn PhotoDocument.push_layer(mut doc: PhotoDocument, move layer: Layer, label: str) -> u64 {
+    if doc.layers.len() >= MAX_LAYERS { return 0u64 }
+    doc.push_history(label)
+    let id = doc.next_id
+    doc.next_id += 1u64
+    layer.id = id
+    if layer.name.is_empty() { layer.name = "${layer.kind.id()} $id" }
+    doc.layers.push(move layer)
+    doc.active_index = doc.layers.len() - 1u64
+    doc.edit_mask = false
+    id
+}
+
+pub fn PhotoDocument.add_pixel_layer(mut doc: PhotoDocument, name: str) -> u64 {
+    let pixels = blank_rgba(doc.width, doc.height, [0u8, 0u8, 0u8, 0u8])
+    doc.push_layer(Layer { id: 0u64, name: name.clone(), kind: .Pixel, pixels: move pixels }, "New layer")
+}
+
+pub fn PhotoDocument.add_fill_layer(mut doc: PhotoDocument, name: str, color: [u8; 4]) -> u64 {
+    doc.push_layer(Layer { id: 0u64, name: name.clone(), kind: .Fill, fill_color: color }, "New fill layer")
+}
+
+pub fn PhotoDocument.add_adjustment_layer(mut doc: PhotoDocument, kind: AdjustmentKind, amount: f32, secondary: f32) -> u64 {
+    let layer = Layer { id: 0u64, name: kind.id(), kind: .Adjustment, adjust_kind: kind }
+    layer.adjust_amount = param_value(kind, 0u32, amount)
+    layer.adjust_secondary = param_value(kind, 1u32, secondary)
+    layer.adjust_third = param_value(kind, 2u32, param_default(kind, 2u32))
+    if kind == .PhotoFilter { layer.fill_color = [236u8, 138u8, 0u8, 255u8] }
+    doc.push_layer(move layer, "Add ${kind.id()}")
+}
+
+priv fn short_text(text: str) -> str {
+    if text.len() <= MAX_LAYER_TEXT { return text.clone() }
+    let end = MAX_LAYER_TEXT
+    while end > 0u64 && (text.byte(end) & 192u8) == 128u8 { end -= 1u64 }
+    text[0u64..end].clone()
+}
+
+pub fn clamp_font_size(v: f32) -> f32 {
+    if !(v >= 4.0) { 4.0 } else if v > MAX_FONT_SIZE { MAX_FONT_SIZE } else { v }
+}
+
+/// A text layer with its top left corner at `x, y`.
+pub fn PhotoDocument.add_text_layer(mut doc: PhotoDocument, text: str, x: i32, y: i32, size: f32, color: [u8; 4]) -> u64 {
+    let body = short_text(text)
+    let layer = Layer {
+        id: 0u64, name: "", kind: .Text,
+        offset_x: clamp_offset(x.to_i64()), offset_y: clamp_offset(y.to_i64()),
+        font_size: clamp_font_size(size), fill_color: color, text: body.clone(),
+    }
+    layer.name = if body.is_empty() { "" } else { body.clone() }
+    doc.push_layer(move layer, "Add text")
+}
+
+/// Changes the active text layer's words, size and colour.
+pub fn PhotoDocument.edit_text(mut doc: PhotoDocument, text: str, size: f32, color: [u8; 4]) -> Result<(), str> {
+    if !doc.has_active() || doc.layers[doc.active_index].kind != .Text { return .Err("Select a text layer first.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    if text.is_empty() { return .Err("Type some text first.") }
+    doc.push_history("Edit text")
+    let body = short_text(text)
+    doc.layers[doc.active_index].name = body.clone()
+    doc.layers[doc.active_index].text = body.clone()
+    doc.layers[doc.active_index].font_size = clamp_font_size(size)
+    doc.layers[doc.active_index].fill_color = color
+    .Ok(())
+}
+
+priv fn keep_vertices(points: [Vertex]) -> Vec<Vertex> {
+    let out: Vec<Vertex> = []
+    let step = points.len / MAX_SHAPE_POINTS + 1u64
+    let i: u64 = 0u64
+    while i < points.len {
+        let p = points[i]
+        out.push(Vertex { x: clamp_offset(p.x.to_i64()), y: clamp_offset(p.y.to_i64()) })
+        i += step
+    }
+    out
+}
+
+/// Draws one vector outline given in canvas pixels. `.None` starts a new shape layer; an
+/// operation combines it into the active shape layer.
+pub fn PhotoDocument.add_shape(mut doc: PhotoDocument, form: ShapeForm, points: [Vertex], op: Option<BoolOp>, color: [u8; 4]) -> Result<(), str> {
+    let kept = keep_vertices(points)
+    if form == .Polygon {
+        if kept.len() < 3u64 { return .Err("A pen shape needs at least three points.") }
+    } else {
+        if kept.len() != 2u64 || kept[0u64].x == kept[1u64].x || kept[0u64].y == kept[1u64].y { return .Err("Drag to give the shape a size.") }
+    }
+    if op is .Some(o) {
+        if !doc.has_active() || doc.layers[doc.active_index].kind != .Shape { return .Err("Select a shape layer to combine with, or choose New.") }
+        if doc.active_locked() { return .Err("The layer is locked.") }
+        if doc.layers[doc.active_index].shapes.len() >= MAX_SHAPE_PARTS { return .Err("This shape layer has too many parts.") }
+        doc.push_history("Shape ${o.id()}")
+        let ox = doc.layers[doc.active_index].offset_x
+        let oy = doc.layers[doc.active_index].offset_y
+        let local: Vec<Vertex> = []
+        for p in kept { local.push(Vertex { x: clamp_offset((p.x - ox).to_i64()), y: clamp_offset((p.y - oy).to_i64()) }) }
+        doc.layers[doc.active_index].shapes.push(ShapePart { op: o, form, points: move local })
+        return .Ok(())
+    }
+    let layer = Layer { id: 0u64, name: "", kind: .Shape, fill_color: color }
+    layer.shapes.push(ShapePart { op: .Union, form, points: move kept })
+    if doc.push_layer(move layer, "New shape") == 0u64 { return .Err("The document has too many layers.") }
+    .Ok(())
+}
+
+pub fn PhotoDocument.duplicate_active(mut doc: PhotoDocument) -> bool {
+    if !doc.has_active() { return false }
+    let copy = doc.layers[doc.active_index].clone()
+    copy.name = "${copy.name} copy"
+    copy.locked = false
+    doc.push_layer(move copy, "Duplicate layer") != 0u64
+}
+
+pub fn PhotoDocument.delete_active(mut doc: PhotoDocument) -> bool {
+    if doc.layers.len() <= 1u64 || !doc.has_active() || doc.active_locked() { return false }
+    doc.push_history("Delete layer")
+    let kept: Vec<Layer> = []
+    for i in 0u64..doc.layers.len() {
+        if i != doc.active_index { kept.push(doc.layers[i].clone()) }
+    }
+    doc.layers = move kept
+    if doc.active_index >= doc.layers.len() { doc.active_index = doc.layers.len() - 1u64 }
+    doc.edit_mask = false
+    true
+}
+
+pub fn PhotoDocument.move_active(mut doc: PhotoDocument, up: bool) -> bool {
+    if !doc.has_active() { return false }
+    if up && doc.active_index + 1u64 >= doc.layers.len() { return false }
+    if !up && doc.active_index == 0u64 { return false }
+    doc.push_history(if up { "Move layer up" } else { "Move layer down" })
+    let other = if up { doc.active_index + 1u64 } else { doc.active_index - 1u64 }
+    let a = doc.layers[doc.active_index].clone()
+    let b = doc.layers[other].clone()
+    let _ = std.mem.replace(mut doc.layers[doc.active_index], b)
+    let _ = std.mem.replace(mut doc.layers[other], a)
+    doc.active_index = other
+    true
+}
+
+pub fn PhotoDocument.toggle_lock(mut doc: PhotoDocument) -> bool {
+    if !doc.has_active() { return false }
+    doc.push_history("Lock layer")
+    doc.layers[doc.active_index].locked = !doc.layers[doc.active_index].locked
+    true
+}
+
+pub fn PhotoDocument.set_opacity(mut doc: PhotoDocument, value: f32) -> bool {
+    if !doc.has_active() || doc.active_locked() { return false }
+    let v: f32 = if !(value > 0.0) { 0.0 } else if value > 1.0 { 1.0 } else { value }
+    if v == doc.layers[doc.active_index].opacity { return false }
+    doc.push_history("Opacity")
+    doc.layers[doc.active_index].opacity = v
+    true
+}
+
+pub fn PhotoDocument.cycle_blend(mut doc: PhotoDocument, forward: bool) -> bool {
+    if !doc.has_active() || doc.active_locked() { return false }
+    let modes = all_blend_modes()
+    let cur = doc.layers[doc.active_index].blend_mode
+    let idx: u64 = 0u64
+    for i in 0u64..modes.len() { if modes[i] == cur { idx = i; break } }
+    let n = modes.len()
+    let next = if forward { (idx + 1u64) % n } else { (idx + n - 1u64) % n }
+    doc.push_history("Blend mode")
+    doc.layers[doc.active_index].blend_mode = modes[next]
+    true
+}
+
+/// Steps one parameter of the active adjustment layer up or down.
+pub fn PhotoDocument.step_param(mut doc: PhotoDocument, slot: u32, up: bool) -> bool {
+    if !doc.has_active() || doc.active_locked() || doc.layers[doc.active_index].kind != .Adjustment { return false }
+    let kind = doc.layers[doc.active_index].adjust_kind
+    let params = adjust_params(kind)
+    if slot.to_u64() >= params.len() { return false }
+    let step = params[slot.to_u64()].step
+    let delta: f32 = if up { step } else { -step }
+    let old = if slot == 0u32 { doc.layers[doc.active_index].adjust_amount } else if slot == 1u32 { doc.layers[doc.active_index].adjust_secondary } else { doc.layers[doc.active_index].adjust_third }
+    let next = param_value(kind, slot, old + delta)
+    if next == old { return false }
+    doc.push_history("Adjust")
+    if slot == 0u32 { doc.layers[doc.active_index].adjust_amount = next }
+    else if slot == 1u32 { doc.layers[doc.active_index].adjust_secondary = next }
+    else { doc.layers[doc.active_index].adjust_third = next }
+    true
+}
+
+/// Gives the active fill, text or shape layer this colour; a photo filter takes it as its tint.
+pub fn PhotoDocument.recolor(mut doc: PhotoDocument, color: [u8; 4]) -> Result<(), str> {
+    if !doc.has_active() { return .Err("No layer.") }
+    let kind = doc.layers[doc.active_index].kind
+    let tinted = kind == .Adjustment && doc.layers[doc.active_index].adjust_kind == .PhotoFilter
+    if kind != .Fill && kind != .Text && kind != .Shape && !tinted { return .Err("This layer has no colour of its own.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    doc.push_history("Colour")
+    doc.layers[doc.active_index].fill_color = color
+    .Ok(())
+}
+
+/// Starts a drag with the Move tool.
+pub fn PhotoDocument.begin_move(mut doc: PhotoDocument) -> Result<(), str> {
+    if !doc.has_active() { return .Err("No layer to move.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    doc.push_history("Move layer")
+    .Ok(())
+}
+
+pub fn PhotoDocument.move_by(mut doc: PhotoDocument, dx: i32, dy: i32) {
+    if !doc.has_active() || doc.active_locked() { return }
+    let x = doc.layers[doc.active_index].offset_x.to_i64() + dx.to_i64()
+    let y = doc.layers[doc.active_index].offset_y.to_i64() + dy.to_i64()
+    doc.layers[doc.active_index].offset_x = clamp_offset(x)
+    doc.layers[doc.active_index].offset_y = clamp_offset(y)
+}
+
+pub fn PhotoDocument.in_selection(doc: PhotoDocument, x: i32, y: i32) -> bool {
+    match doc.selection {
+        .Some(sel) => x >= sel.x && y >= sel.y && x < sel.x + sel.w.to_i32() && y < sel.y + sel.h.to_i32()
+        .None => true
+    }
+}
+
+/// The rectangle between two drag points, cut to the canvas. A click clears the selection.
+pub fn PhotoDocument.select_rect(mut doc: PhotoDocument, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let w = doc.width.to_i32()
+    let h = doc.height.to_i32()
+    let left = std.num.max<i32>(std.num.min<i32>(x0, x1), 0i32)
+    let top = std.num.max<i32>(std.num.min<i32>(y0, y1), 0i32)
+    let right = std.num.min<i32>(std.num.max<i32>(x0, x1), w)
+    let bottom = std.num.min<i32>(std.num.max<i32>(y0, y1), h)
+    doc.selection = if right - left < 1i32 || bottom - top < 1i32 {
+        .None
+    } else {
+        .Some(SelectionRect { x: left, y: top, w: (right - left).to_u32(), h: (bottom - top).to_u32() })
+    }
+}
+
+/// Gives the active layer a mask: the selection if there is one, otherwise everything shown.
+pub fn PhotoDocument.add_mask(mut doc: PhotoDocument) -> Result<(), str> {
+    if !doc.has_active() { return .Err("No layer.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    if doc.layers[doc.active_index].mask.w != 0u32 { return .Err("The layer already has a mask.") }
+    let is_pixel = doc.layers[doc.active_index].kind == .Pixel
+    let w = if is_pixel { doc.layers[doc.active_index].pixels.w } else { doc.width }
+    let h = if is_pixel { doc.layers[doc.active_index].pixels.h } else { doc.height }
+    if w == 0u32 || h == 0u32 { return .Err("The layer is empty.") }
+    doc.push_history("Add mask")
+    let ox = doc.layers[doc.active_index].offset_x
+    let oy = doc.layers[doc.active_index].offset_y
+    let mask = blank_rgba(w, h, [255u8, 255u8, 255u8, 255u8])
+    if doc.selection is .Some(_) {
+        for y in 0u32..h {
+            for x in 0u32..w {
+                if doc.in_selection(x.to_i32() + ox, y.to_i32() + oy) { continue }
+                let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                mask.pixels[i] = 0u8; mask.pixels[i + 1u64] = 0u8; mask.pixels[i + 2u64] = 0u8
+            }
+        }
+    }
+    doc.layers[doc.active_index].mask = move mask
+    .Ok(())
+}
+
+pub fn PhotoDocument.invert_mask(mut doc: PhotoDocument) -> Result<(), str> {
+    if !doc.has_active() || doc.layers[doc.active_index].mask.w == 0u32 { return .Err("The layer has no mask.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    doc.push_history("Invert mask")
+    let n = doc.layers[doc.active_index].mask.pixels.len() / 4u64
+    for p in 0u64..n {
+        let i = p * 4u64
+        for c in 0u64..3u64 {
+            doc.layers[doc.active_index].mask.pixels[i + c] = 255u8 - doc.layers[doc.active_index].mask.pixels[i + c]
+        }
+    }
+    .Ok(())
+}
+
+pub fn PhotoDocument.delete_mask(mut doc: PhotoDocument) -> Result<(), str> {
+    if !doc.has_active() || doc.layers[doc.active_index].mask.w == 0u32 { return .Err("The layer has no mask.") }
+    if doc.active_locked() { return .Err("The layer is locked.") }
+    doc.push_history("Delete mask")
+    doc.layers[doc.active_index].mask = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    doc.edit_mask = false
+    .Ok(())
+}
+
+pub fn PhotoDocument.flatten_all(mut doc: PhotoDocument) needs { std.tasks.Tasks, draw.TextSys } {
+    doc.push_history("Flatten image")
+    let flat = doc.composite()
+    let id = doc.next_id; doc.next_id += 1u64
+    doc.layers = [Layer { id, name: "Background", kind: .Pixel, pixels: move flat }]
+    doc.active_index = 0u64
+    doc.edit_mask = false
+}
+
+pub fn PhotoDocument.merge_down(mut doc: PhotoDocument) -> bool needs { std.tasks.Tasks, draw.TextSys } {
+    if doc.active_index == 0u64 || !doc.has_active() { return false }
+    let lower_idx = doc.active_index - 1u64
+    if doc.active_locked() || doc.layers[lower_idx].locked { return false }
+    doc.push_history("Merge down")
+    let kept_mode = doc.layers[lower_idx].blend_mode
+    let below = doc.layers[lower_idx].clone()
+    below.blend_mode = .Normal
+    let sub = PhotoDocument {
+        width: doc.width, height: doc.height,
+        layers: [move below, doc.layers[doc.active_index].clone()],
+        active_index: 0u64, next_id: doc.next_id,
+    }
+    let merged_img = sub.composite()
+    let out: Vec<Layer> = []
+    for i in 0u64..doc.layers.len() {
+        if i == lower_idx {
+            out.push(Layer {
+                id: doc.layers[i].id, name: doc.layers[i].name.clone(), kind: .Pixel,
+                blend_mode: kept_mode, pixels: merged_img.clone(),
+            })
+        } else if i != doc.active_index {
+            out.push(doc.layers[i].clone())
+        }
+    }
+    doc.layers = move out
+    doc.active_index = lower_idx
+    doc.edit_mask = false
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Turn { Rot90, Rot180, Rot270, FlipH, FlipV, Crop, Resize }
+
+priv fn parse_turn(op: str) -> Option<Turn> {
+    if op == "Rotate90" { return .Some(.Rot90) }
+    if op == "Rotate180" { return .Some(.Rot180) }
+    if op == "Rotate270" { return .Some(.Rot270) }
+    if op == "FlipH" { return .Some(.FlipH) }
+    if op == "FlipV" { return .Some(.FlipV) }
+    if op == "CropSelection" { return .Some(.Crop) }
+    if op == "Resize" { return .Some(.Resize) }
+    .None
+}
+
+/// The whole-canvas change: old size, new size and, for crop, the new origin.
+@derive(Copy)
+priv struct Change {
+    priv turn: Turn
+    priv w: i64
+    priv h: i64
+    priv nw: i64
+    priv nh: i64
+    priv cx: i64
+    priv cy: i64
+}
+
+priv fn scaled(v: i64, to: i64, from: i64) -> i64 {
+    if v >= 0i64 { (v * to + from / 2i64) / from } else { -((-v * to + from / 2i64) / from) }
+}
+
+/// Where a point of the old canvas lands.
+priv fn Change.point(c: Change, x: i64, y: i64) -> (i64, i64) {
+    match c.turn {
+        .Rot90 => (c.h - y, x)
+        .Rot180 => (c.w - x, c.h - y)
+        .Rot270 => (y, c.w - x)
+        .FlipH => (c.w - x, y)
+        .FlipV => (x, c.h - y)
+        .Crop => (x - c.cx, y - c.cy)
+        .Resize => (scaled(x, c.nw, c.w), scaled(y, c.nh, c.h))
+    }
+}
+
+priv fn resized_side(v: u32, to: i64, from: i64) -> u64 {
+    let n = scaled(v.to_i64(), to, from)
+    if n < 1i64 { 1u64 } else { n.to_u64() }
+}
+
+priv fn turn_image(img: image.Image, c: Change) -> Result<image.Image, str> {
+    let done = match c.turn {
+        .Rot90 => try imaging.rotate90(img)
+        .Rot180 => try imaging.rotate180(img)
+        .Rot270 => try imaging.rotate270(img)
+        .FlipH => try imaging.flip(img, .Horizontal)
+        .FlipV => try imaging.flip(img, .Vertical)
+        .Crop => return .Ok(img.clone())
+        .Resize => try imaging.resize(img, resized_side(img.w, c.nw, c.w).to_u32(), resized_side(img.h, c.nh, c.h).to_u32(), .Stretch, .Mitchell)
+    }
+    match move done {
+        .Ok(out) => .Ok(move out)
+        .Err(_) => .Err("The picture could not be transformed.")
+    }
+}
+
+/// A layer's mask moved to the canvas origin, so it turns with the canvas.
+priv fn canvas_mask(l: Layer, w: u32, h: u32) -> image.Image {
+    let out = blank_rgba(w, h, [0u8, 0u8, 0u8, 255u8])
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let v = mask_at(l, x.to_i32(), y.to_i32())
+            let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            out.pixels[i] = v; out.pixels[i + 1u64] = v; out.pixels[i + 2u64] = v
+        }
+    }
+    out
+}
+
+priv fn turn_layer(l: Layer, c: Change) -> Result<Layer, str> needs { std.tasks.Tasks, draw.TextSys } {
+    let out = l.clone()
+    let w = c.w.to_u32()
+    let h = c.h.to_u32()
+    // Text can't be turned or mirrored as text, so it becomes pixels first.
+    let turns = c.turn != .Crop && c.turn != .Resize
+    if out.kind == .Text && turns {
+        let pic = blank_rgba(w, h, [out.fill_color[0], out.fill_color[1], out.fill_color[2], 0u8])
+        let cover = text_cover(out, w, h)
+        for p in 0u64..cover.len() {
+            pic.pixels[p * 4u64 + 3u64] = ((cover[p].to_u32() * out.fill_color[3].to_u32() + 127u32) / 255u32).to_u8()
+        }
+        if out.mask.w != 0u32 { out.mask = canvas_mask(out, w, h) }
+        out.kind = .Pixel
+        out.pixels = move pic
+        out.offset_x = 0i32
+        out.offset_y = 0i32
+    }
+    if c.turn == .Crop {
+        let (x, y) = c.point(out.offset_x.to_i64(), out.offset_y.to_i64())
+        out.offset_x = clamp_offset(x)
+        out.offset_y = clamp_offset(y)
+        return .Ok(move out)
+    }
+    if out.kind == .Pixel {
+        // Map both corners of the pixel rectangle; the smaller one is the new offset.
+        let (ax, ay) = c.point(out.offset_x.to_i64(), out.offset_y.to_i64())
+        let (bx, by) = c.point(out.offset_x.to_i64() + out.pixels.w.to_i64(), out.offset_y.to_i64() + out.pixels.h.to_i64())
+        if out.pixels.w != 0u32 { out.pixels = match move turn_image(out.pixels, c) { .Ok(p) => move p, .Err(e) => return .Err(e) } }
+        if out.mask.w != 0u32 { out.mask = match move turn_image(out.mask, c) { .Ok(p) => move p, .Err(e) => return .Err(e) } }
+        out.offset_x = clamp_offset(std.num.min<i64>(ax, bx))
+        out.offset_y = clamp_offset(std.num.min<i64>(ay, by))
+        return .Ok(move out)
+    }
+    if out.mask.w != 0u32 {
+        let flat = canvas_mask(out, w, h)
+        out.mask = match move turn_image(flat, c) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    }
+    if out.kind == .Text {
+        let (x, y) = c.point(out.offset_x.to_i64(), out.offset_y.to_i64())
+        out.offset_x = clamp_offset(x)
+        out.offset_y = clamp_offset(y)
+        out.font_size = clamp_font_size(out.font_size * c.nh.to_f32() / c.h.to_f32())
+        return .Ok(move out)
+    }
+    if out.kind == .Shape {
+        for i in 0u64..out.shapes.len() {
+            for k in 0u64..out.shapes[i].points.len() {
+                let p = out.shapes[i].points[k]
+                let (x, y) = c.point(p.x.to_i64() + out.offset_x.to_i64(), p.y.to_i64() + out.offset_y.to_i64())
+                out.shapes[i].points[k] = Vertex { x: clamp_offset(x), y: clamp_offset(y) }
+            }
+        }
+    }
+    out.offset_x = 0i32
+    out.offset_y = 0i32
+    .Ok(move out)
+}
+
+/// Rotate90/180/270, FlipH, FlipV, Resize or CropSelection of the whole document. Layers stay
+/// layers. Nothing changes, and no undo step is added, when it cannot be done.
+pub fn PhotoDocument.transform(mut doc: PhotoDocument, op: str, w: u32, h: u32) -> Result<(), str> needs { std.tasks.Tasks, draw.TextSys } {
+    let .Some(turn) = parse_turn(op) else { return .Err("Unknown transform '$op'.") }
+    let cw = doc.width.to_i64()
+    let ch = doc.height.to_i64()
+    let change = Change { turn, w: cw, h: ch, nw: cw, nh: ch, cx: 0i64, cy: 0i64 }
+    if turn == .Rot90 || turn == .Rot270 {
+        change.nw = ch
+        change.nh = cw
+    } else if turn == .Resize {
+        if check_size(w.to_u64(), h.to_u64()) is .Err(e) { return .Err(e) }
+        change.nw = w.to_i64()
+        change.nh = h.to_i64()
+        for l in doc.layers {
+            if l.pixels.w == 0u32 { continue }
+            if check_size(resized_side(l.pixels.w, change.nw, cw), resized_side(l.pixels.h, change.nh, ch)) is .Err(e) { return .Err("Layer '${l.name}' would get too large. $e") }
+        }
+    } else if turn == .Crop {
+        let .Some(sel) = doc.selection else { return .Err("Select an area first, then crop.") }
+        change.cx = sel.x.to_i64()
+        change.cy = sel.y.to_i64()
+        change.nw = sel.w.to_i64()
+        change.nh = sel.h.to_i64()
+    }
+    let turned: Vec<Layer> = []
+    for l in doc.layers {
+        match move turn_layer(l, change) {
+            .Ok(n) => turned.push(move n)
+            .Err(e) => return .Err(e)
+        }
+    }
+    doc.push_history("Transform $op")
+    doc.width = change.nw.to_u32()
+    doc.height = change.nh.to_u32()
+    doc.layers = move turned
+    doc.selection = .None
+    doc.edit_mask = false
+    .Ok(())
+}

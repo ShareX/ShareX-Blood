@@ -1,0 +1,270 @@
+/// What each message does to the state. Nothing here opens a dialog or touches a file.
+namespace photo_editor.window
+
+priv fn stepped(v: i32, up: bool, step: i32, low: i32, high: i32) -> i32 {
+    let next = if up { v + step } else { v - step }
+    if next < low { low } else if next > high { high } else { next }
+}
+
+priv fn State.changed(mut s: State) {
+    s.dirty_image = true
+    s.unsaved = true
+}
+
+priv fn State.done(mut s: State, move result: Result<(), str>, ok: str) {
+    match move result {
+        .Ok(_) => { s.changed(); s.say(ok) }
+        .Err(e) => s.wrong(e)
+    }
+}
+
+priv fn State.brush(s: State) -> photo_editor.core.Brush {
+    photo_editor.core.Brush {
+        size: s.brush_size
+        hardness: s.hardness.to_f32() / 100.0
+        opacity: s.brush_opacity.to_f32() / 100.0
+        color: s.color
+        erase: s.tool == .Eraser
+    }
+}
+
+/// Puts the active text layer's words and size in the Text tool's controls.
+priv fn State.load_text(mut s: State) {
+    if !s.doc.has_active() || s.doc.layers[s.doc.active_index].kind != .Text { return }
+    s.text_field.set(s.doc.layers[s.doc.active_index].text)
+    s.text_size = s.doc.layers[s.doc.active_index].font_size.to_i32()
+}
+
+priv fn number_in(field: ui.TextField) -> Option<u64> {
+    let v = std.num.parse_u64(field.value) catch { _ => return .None }
+    .Some(v)
+}
+
+/// The other side for a resize that keeps the picture's shape.
+priv fn matched(value: u64, from: u32, to: u32) -> u64 {
+    let v = if value > photo_editor.core.MAX_SIDE { photo_editor.core.MAX_SIDE } else { value }
+    let out = (v * to.to_u64() + from.to_u64() / 2u64) / from.to_u64()
+    if out < 1u64 { 1u64 } else { out }
+}
+
+priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.TextSys } {
+    s.drag_active = true
+    s.drag_start_x = x; s.drag_start_y = y
+    s.drag_last_x = x; s.drag_last_y = y
+    match s.tool {
+        .Brush | .Eraser => match s.doc.begin_stroke(if s.tool == .Brush { "Brush stroke" } else { "Eraser stroke" }) {
+            .Ok(_) => { s.doc.stroke_to(x, y, x, y, s.brush()); s.changed() }
+            .Err(e) => { s.drag_active = false; s.wrong(e) }
+        }
+        .Move => if s.doc.begin_move() is .Err(e) { s.drag_active = false; s.wrong(e) }
+        .Bucket => {
+            s.drag_active = false
+            let done = s.doc.flood_fill(x, y, s.color, s.tolerance.to_u8())
+            s.done(move done, "Filled")
+        }
+        .Eyedropper => {
+            s.drag_active = false
+            if s.composed.w == 0u32 || s.dirty_image { s.composed = s.doc.composite() }
+            let pic = s.composed
+            if x >= 0i32 && y >= 0i32 && x < pic.w.to_i32() && y < pic.h.to_i32() {
+                let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+                s.color = [pic.pixels[i], pic.pixels[i + 1u64], pic.pixels[i + 2u64], 255u8]
+                s.say("Picked RGB(${s.color[0]}, ${s.color[1]}, ${s.color[2]})")
+            }
+        }
+        .Text => {
+            s.drag_active = false
+            let words = if s.text_field.value.is_empty() { "Text" } else { s.text_field.value.clone() }
+            if s.doc.add_text_layer(words, x, y, s.text_size.to_f32(), s.color) == 0u64 {
+                s.wrong("The document has too many layers.")
+            } else {
+                s.load_text()
+                s.changed()
+                s.say("Added text. Change the words above and press Apply.")
+            }
+        }
+        .Pen => { s.trail = [photo_editor.core.Vertex { x, y }]; s.dirty_overlay = true }
+        .Select | .Gradient | .Rect | .Ellipse => { s.dirty_overlay = true }
+    }
+}
+
+priv fn State.drag(mut s: State, x: i32, y: i32) {
+    if !s.drag_active || (x == s.drag_last_x && y == s.drag_last_y) { return }
+    match s.tool {
+        .Brush | .Eraser => { s.doc.stroke_to(s.drag_last_x, s.drag_last_y, x, y, s.brush()); s.changed() }
+        .Move => {
+            s.doc.move_by(photo_editor.core.clamp_offset(x.to_i64() - s.drag_last_x.to_i64()), photo_editor.core.clamp_offset(y.to_i64() - s.drag_last_y.to_i64()))
+            s.changed()
+        }
+        .Pen => {
+            let last = s.trail[s.trail.len() - 1u64]
+            let dx = x - last.x; let dy = y - last.y
+            if dx < 3i32 && dx > -3i32 && dy < 3i32 && dy > -3i32 { return }
+            s.trail.push(photo_editor.core.Vertex { x, y })
+            s.dirty_overlay = true
+        }
+        _ => { s.dirty_overlay = true }
+    }
+    s.drag_last_x = x; s.drag_last_y = y
+}
+
+priv fn State.release(mut s: State) needs { std.tasks.Tasks, draw.TextSys } {
+    if !s.drag_active { return }
+    s.drag_active = false
+    let x0 = s.drag_start_x; let y0 = s.drag_start_y
+    let x1 = s.drag_last_x; let y1 = s.drag_last_y
+    match s.tool {
+        .Brush | .Eraser => s.doc.end_stroke()
+        .Select => {
+            s.doc.select_rect(x0, y0, x1, y1)
+            s.dirty_overlay = true
+            match s.doc.selection {
+                .Some(sel) => s.say("Selected ${sel.w}x${sel.h}. Paint, fill and mask stay inside it.")
+                .None => s.say("Nothing selected")
+            }
+        }
+        .Gradient => {
+            s.dirty_overlay = true
+            let to: [u8; 4] = if s.fade { [s.color[0], s.color[1], s.color[2], 0u8] } else { s.second }
+            let done = s.doc.add_gradient(x0, y0, x1, y1, s.color, to, s.radial, s.dither)
+            s.done(move done, "Added a gradient layer")
+        }
+        .Rect | .Ellipse | .Pen => {
+            s.dirty_overlay = true
+            let form: photo_editor.core.ShapeForm = if s.tool == .Rect { .Box } else if s.tool == .Ellipse { .Oval } else { .Polygon }
+            let points: Vec<photo_editor.core.Vertex> = if s.tool == .Pen { s.trail.clone() } else { [photo_editor.core.Vertex { x: x0, y: y0 }, photo_editor.core.Vertex { x: x1, y: y1 }] }
+            s.trail.clear()
+            let done = s.doc.add_shape(form, points.view_of(), s.shape_op, s.color)
+            s.done(move done, "Added a shape")
+        }
+        _ => {}
+    }
+}
+
+/// Handles every message that needs no dialog and no file.
+pub fn State.edit(mut s: State, move msg: Msg) needs { std.tasks.Tasks, draw.TextSys } {
+    if !(msg is .NewDoc) && !(msg is .CanvasPaint { first: false, .. }) && !(msg is .CanvasEnd) { s.discard_asked = false }
+    match move msg {
+        .Theme { mode } => { s.dark = mode is .Dark }
+        .NewDoc => {
+            s.doc = photo_editor.core.PhotoDocument.new_blank(800u32, 600u32, [255u8, 255u8, 255u8, 255u8])
+            s.file = ""; s.dirty_image = true; s.unsaved = false; s.drag_active = false; s.say("New 800x600 document")
+        }
+        .Undo => if s.doc.undo() { s.changed(); s.say("Undo") }
+        .Redo => if s.doc.redo() { s.changed(); s.say("Redo") }
+        .SelectTool { tool } => {
+            s.tool = tool
+            s.drag_active = false
+            s.trail.clear()
+            if tool == .Text { s.load_text() }
+        }
+        .Step { setting, up } => match setting {
+            .Size => { s.brush_size = stepped(s.brush_size, up, if s.brush_size < 10i32 || (!up && s.brush_size == 10i32) { 1i32 } else { 5i32 }, 1i32, photo_editor.core.MAX_BRUSH) }
+            .Hardness => { s.hardness = stepped(s.hardness, up, 25i32, 0i32, 100i32) }
+            .Opacity => { s.brush_opacity = stepped(s.brush_opacity, up, 10i32, 10i32, 100i32) }
+            .Tolerance => { s.tolerance = stepped(s.tolerance, up, 16i32, 0i32, 240i32) }
+            .TextSize => { s.text_size = stepped(s.text_size, up, 8i32, 8i32, 1000i32) }
+        }
+        .PickColor { color } => { s.color = color }
+        .SwapColors => { let c = s.color; s.color = s.second; s.second = c }
+        .ZoomIn => { s.zoom = std.num.min<f32>(s.zoom * 1.25, 4.0) }
+        .ZoomOut => { s.zoom = std.num.max<f32>(s.zoom / 1.25, 0.1) }
+        .ZoomReset => { s.zoom = 1.0 }
+        .OpenPanel { panel } => {
+            s.panel = if s.panel == panel { .None } else { panel }
+            if s.panel == .Resize {
+                s.width_field.set("${s.doc.width}")
+                s.height_field.set("${s.doc.height}")
+            }
+        }
+        .AddPixelLayer => if s.doc.add_pixel_layer("") != 0u64 { s.changed() } else { s.wrong("The document has too many layers.") }
+        .AddFillLayer => if s.doc.add_fill_layer("", s.color) != 0u64 { s.changed() } else { s.wrong("The document has too many layers.") }
+        .AddAdjustLayer { kind } => {
+            let id = s.doc.add_adjustment_layer(kind, photo_editor.core.param_default(kind, 0u32), photo_editor.core.param_default(kind, 1u32))
+            if id == 0u64 { s.wrong("The document has too many layers.") } else {
+                s.changed()
+                s.panel = .None
+                s.say("Added ${kind.id()}. Its settings are in the layer panel.")
+            }
+        }
+        .SelectLayer { index } => if index < s.doc.layers.len() {
+            s.doc.active_index = index
+            s.doc.edit_mask = false
+            s.load_text()
+        }
+        .ToggleVisible { index } => if index < s.doc.layers.len() {
+            s.doc.push_history("Show or hide layer")
+            s.doc.layers[index].visible = !s.doc.layers[index].visible
+            s.changed()
+        }
+        .DuplicateLayer => if s.doc.duplicate_active() { s.changed() }
+        .DeleteLayer => if s.doc.delete_active() { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        .MoveLayerUp => if s.doc.move_active(true) { s.changed() }
+        .MoveLayerDown => if s.doc.move_active(false) { s.changed() }
+        .MergeDown => if s.doc.merge_down() { s.changed() } else { s.wrong("Can't merge: there is no layer below, or one of them is locked.") }
+        .Flatten => { s.doc.flatten_all(); s.changed() }
+        .ToggleLock => if s.doc.toggle_lock() { s.unsaved = true; s.say(if s.doc.active_locked() { "Layer locked" } else { "Layer unlocked" }) }
+        .AddMask => { let done = s.doc.add_mask(); s.done(move done, "Added a mask. Edit mask paints it: black hides, white shows.") }
+        .EditMask => {
+            s.doc.edit_mask = !s.doc.edit_mask
+            s.say(if s.doc.edit_mask { "Painting the mask: black hides, white shows" } else { "Painting the layer" })
+        }
+        .InvertMask => { let done = s.doc.invert_mask(); s.done(move done, "Inverted the mask") }
+        .DeleteMask => { let done = s.doc.delete_mask(); s.done(move done, "Removed the mask") }
+        .CycleBlend { forward } => if s.doc.cycle_blend(forward) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        .LayerOpacity { up } => if s.doc.has_active() {
+            // Whole steps of ten, so repeated presses reach exactly 0 and 100.
+            let tenths = (s.doc.layers[s.doc.active_index].opacity * 10.0 + 0.5).to_i32()
+            let next = stepped(tenths, up, 1i32, 0i32, 10i32)
+            if s.doc.set_opacity(next.to_f32() / 10.0) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        }
+        .AdjustParam { slot, up } => if s.doc.step_param(slot, up) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        .Recolor => { let done = s.doc.recolor(s.color); s.done(move done, "Changed the colour") }
+        .Transform { op } => {
+            let done = s.doc.transform(op, 0u32, 0u32)
+            s.done(move done, "Applied $op")
+        }
+        .Crop => { let done = s.doc.transform("CropSelection", 0u32, 0u32); s.done(move done, "Cropped") }
+        .SelectAll => {
+            s.doc.select_rect(0i32, 0i32, s.doc.width.to_i32(), s.doc.height.to_i32())
+            s.dirty_overlay = true
+        }
+        .Deselect => { s.doc.selection = .None; s.dirty_overlay = true }
+        .WidthChanged { change } => {
+            let _ = s.width_field.apply_change(change)
+            if s.keep_shape && number_in(s.width_field) is .Some(w) { s.height_field.set("${matched(w, s.doc.width, s.doc.height)}") }
+        }
+        .HeightChanged { change } => {
+            let _ = s.height_field.apply_change(change)
+            if s.keep_shape && number_in(s.height_field) is .Some(h) { s.width_field.set("${matched(h, s.doc.height, s.doc.width)}") }
+        }
+        .ToggleKeepShape => { s.keep_shape = !s.keep_shape }
+        .ApplyResize => {
+            let w = number_in(s.width_field) ?? 0u64
+            let h = number_in(s.height_field) ?? 0u64
+            if photo_editor.core.check_size(w, h) is .Err(e) { s.wrong(e) } else {
+                let done = s.doc.transform("Resize", w.to_u32(), h.to_u32())
+                if done is .Ok(_) { s.panel = .None }
+                s.done(move done, "Resized to ${w}x$h")
+            }
+        }
+        .TextChanged { change } => { let _ = s.text_field.apply_change(change) }
+        .ApplyText => {
+            let done = s.doc.edit_text(s.text_field.value, s.text_size.to_f32(), s.color)
+            s.done(move done, "Changed the text")
+        }
+        .ShapeOp { op } => { s.shape_op = op }
+        .ToggleRadial => { s.radial = !s.radial }
+        .ToggleDither => { s.dither = !s.dither }
+        .ToggleFade => { s.fade = !s.fade }
+        .CanvasEnd => s.release()
+        .CanvasPaint { x, y, first } => if first {
+            // A drag whose button was released outside the canvas ends here.
+            s.release()
+            s.press(x, y)
+        } else {
+            s.drag(x, y)
+        }
+        .OpenFile | .Dropped { .. } | .SaveProject | .ExportImage => {}
+    }
+}

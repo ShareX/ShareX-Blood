@@ -1,0 +1,297 @@
+/// Tests of the document itself: hostile project files, adjustments, painting, layers.
+namespace photo_editor.core
+
+priv fn entry(name: str, text: str) -> ZipEntry {
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str(text).view_of())
+    ZipEntry { name: name.clone(), data: move data }
+}
+
+priv fn archive(json: str) -> Vec<u8> {
+    let entries: Vec<ZipEntry> = [entry("document.json", json)]
+    match move write_zip(entries.view_of()) { .Ok(z) => move z, .Err(_) => [] }
+}
+
+/// One click of the brush or eraser, as its own undo step.
+priv fn click(mut doc: PhotoDocument, x: i32, y: i32, brush: Brush) -> Result<(), str> {
+    if doc.begin_stroke("dab") is .Err(e) { return .Err(e) }
+    doc.stroke_to(x, y, x, y, brush)
+    doc.end_stroke()
+    .Ok(())
+}
+
+priv fn refused(json: str) -> bool {
+    parse_project(archive(json).view_of()).is_err()
+}
+
+priv fn red_at(img: image.Image, x: u32, y: u32) -> u8 {
+    img.pixels[(y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64]
+}
+
+priv fn alpha_at(img: image.Image, x: u32, y: u32) -> u8 {
+    img.pixels[(y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64 + 3u64]
+}
+
+test "a project with impossible sizes or too many layers is refused" {
+    let fill = "{\"Kind\":\"Fill\"}"
+    assert !refused("{\"Width\":4,\"Height\":4,\"Layers\":[$fill]}")
+    assert refused("{\"Width\":100000,\"Height\":100000,\"Layers\":[$fill]}")
+    assert refused("{\"Width\":4294967300,\"Height\":4,\"Layers\":[$fill]}")
+    assert refused("{\"Width\":-4,\"Height\":4,\"Layers\":[$fill]}")
+    assert refused("{\"Width\":0,\"Height\":4,\"Layers\":[$fill]}")
+    assert refused("{\"Width\":20000,\"Height\":20000,\"Layers\":[$fill]}")
+    let many = std.bytes.Bytes.new()
+    many.push_str("{\"Width\":4,\"Height\":4,\"Layers\":[$fill")
+    for _ in 0u64..MAX_LAYERS { many.push_str(",$fill") }
+    many.push_str("]}")
+    assert refused(many.to_str() ?? "")
+}
+
+test "extreme offsets, font sizes and settings in a project are clamped and composite safely" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let big = "9223372036854775807"
+        let low = "-9223372036854775808"
+        let json = "{\"Width\":8,\"Height\":8,\"Layers\":[{\"Kind\":\"Text\",\"Text\":\"Hi\",\"FontSize\":$big,\"OffsetX\":$big,\"OffsetY\":$low},{\"Kind\":\"Fill\",\"OffsetX\":2147483647,\"OpacityPct\":$big},{\"Kind\":\"Shape\",\"OffsetX\":$low,\"Shapes\":[{\"Form\":\"Rectangle\",\"Points\":[$low,$low,$big,$big]}]},{\"Kind\":\"Adjustment\",\"AdjustKind\":\"Posterize\",\"AdjustAmount100\":$big},{\"Kind\":\"Adjustment\",\"AdjustKind\":\"Exposure\",\"AdjustAmount100\":$low}]}"
+        let doc = match parse_project(archive(json).view_of()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert doc.layers[0].offset_x == MAX_OFFSET && doc.layers[0].offset_y == -MAX_OFFSET
+        assert doc.layers[0].font_size == MAX_FONT_SIZE
+        assert doc.layers[1].opacity == 1.0
+        assert doc.layers[3].adjust_amount == 64.0 && doc.layers[4].adjust_amount == -5.0
+        assert doc.composite().w == 8u32
+        // Painting far outside and moving by the largest step must not trap either.
+        let _ = doc.add_pixel_layer("p")
+        assert click(mut doc, 2147483647i32, -2147483647i32, Brush {}).is_ok()
+        doc.move_by(2147483647i32, 2147483647i32)
+        doc.move_by(2147483647i32, 2147483647i32)
+        assert doc.layers[doc.active_index].offset_x == MAX_OFFSET
+        assert doc.composite().h == 8u32
+    }
+}
+
+test "not-a-number settings and opacity never reach a byte conversion" {
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    let (r, g, b, a) = blend_pixel(.Normal, 10u8, 10u8, 10u8, 255u8, 200u8, 200u8, 200u8, 255u8, nan, 0u32, 0u32)
+    assert r == 10u8 && g == 10u8 && b == 10u8 && a == 255u8
+    for kind in all_adjustments() {
+        let img = blank_rgba(2u32, 2u32, [90u8, 120u8, 200u8, 255u8])
+        apply_adjustment_pixels(mut img, kind, nan, nan, nan, [236u8, 138u8, 0u8, 255u8])
+        assert alpha_at(img, 0u32, 0u32) == 255u8
+    }
+    let doc = PhotoDocument.new_blank(2u32, 2u32, [0u8, 0u8, 0u8, 255u8])
+    let _ = doc.add_adjustment_layer(.Posterize, nan, nan)
+    assert doc.layers[1].adjust_amount == 4.0
+    assert !doc.set_opacity(1.0)
+    assert doc.set_opacity(nan) && doc.layers[1].opacity == 0.0
+}
+
+test "Deflate entries are read, wrong sizes and oversized archives are refused" {
+    // A Deflate stream of one stored block, then the archive is patched to say "method 8".
+    let json = "{\"Width\":3,\"Height\":2,\"Layers\":[{\"Kind\":\"Fill\"}]}"
+    let text = std.bytes.of_str(json)
+    let n = text.len().to_u16()
+    let packed: Vec<u8> = [1u8, (n & 255u16).to_u8(), (n >> 8u16).to_u8(), (~n & 255u16).to_u8(), (~n >> 8u16).to_u8()]
+    packed.push_bytes(text.view_of())
+    let entries: Vec<ZipEntry> = [ZipEntry { name: "document.json", data: packed.clone() }]
+    let zip = match move write_zip(entries.view_of()) { .Ok(z) => move z, .Err(_) => [] }
+    let plain: Vec<u8> = []
+    plain.push_bytes(text.view_of())
+    let crc = crc32(plain.view_of())
+    let central = 30u64 + 13u64 + packed.len()
+    zip[central + 10u64] = 8u8
+    for k in 0u64..4u64 {
+        zip[central + 16u64 + k] = ((crc >> (8u32 * k.to_u32())) & 255u32).to_u8()
+        zip[central + 24u64 + k] = ((plain.len() >> (8u64 * k)) & 255u64).to_u8()
+    }
+    let doc = match parse_project(zip.view_of()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+    assert doc.width == 3u32 && doc.height == 2u32
+    zip[central + 24u64] = zip[central + 24u64] - 1u8
+    assert read_zip(zip.view_of()).is_err()
+
+    let two: Vec<ZipEntry> = [entry("a", "0123456789"), entry("b", "0123456789")]
+    let small = match move write_zip(two.view_of()) { .Ok(z) => move z, .Err(_) => [] }
+    assert read_zip_within(small.view_of(), 10u64, 20u64).is_ok()
+    assert read_zip_within(small.view_of(), 9u64, 100u64).is_err()
+    assert read_zip_within(small.view_of(), 10u64, 19u64).is_err()
+}
+
+test "reading stops just past the cap, devices are refused, and saving replaces the file whole" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-")?
+        defer { tmp.close() ?? () }
+        let big = std.path.join(tmp.path(), "big.bin")
+        std.sys.Fs.write_atomic(big, std.bytes.of_str("0123456789").view_of())?
+        let got = read_capped(big, 4u64)?
+        assert got.len() == 5u64
+        assert open_document("/dev/zero").is_err()
+
+        let doc = PhotoDocument.new_blank(4u32, 4u32, [1u8, 2u8, 3u8, 255u8])
+        let path = std.path.join(tmp.path(), "a.sxpe")
+        assert save_project(doc, path).is_ok()
+        assert save_project(doc, path).is_ok()
+        assert open_document(path).is_ok()
+        assert open_document(std.path.join(tmp.path(), "a.sxpe.tmp")).is_err()
+    }
+}
+
+test "a transform that cannot happen adds no undo step, and transforms keep the layers" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let doc = PhotoDocument.new_blank(8u32, 4u32, [9u8, 9u8, 9u8, 255u8])
+        assert doc.transform("CropSelection", 0u32, 0u32).is_err()
+        assert doc.transform("Sideways", 0u32, 0u32).is_err()
+        assert doc.transform("Resize", 0u32, 4u32).is_err()
+        assert doc.transform("Resize", 40000u32, 4u32).is_err()
+        assert doc.undo_stack.is_empty()
+
+        assert doc.add_shape(.Box, [Vertex { x: 0i32, y: 0i32 }, Vertex { x: 2i32, y: 1i32 }], .None, [200u8, 0u8, 0u8, 255u8]).is_ok()
+        assert doc.transform("Rotate90", 0u32, 0u32).is_ok()
+        assert doc.width == 4u32 && doc.height == 8u32 && doc.layers.len() == 2u64
+        assert doc.layers[1].kind == .Shape
+        // The top left block is now at the top right.
+        assert red_at(doc.composite(), 3u32, 0u32) == 200u8 && red_at(doc.composite(), 0u32, 0u32) == 9u8
+
+        assert doc.transform("Resize", 8u32, 16u32).is_ok()
+        assert doc.layers.len() == 2u64 && red_at(doc.composite(), 7u32, 0u32) == 200u8
+
+        doc.select_rect(4i32, 0i32, 8i32, 8i32)
+        assert doc.transform("CropSelection", 0u32, 0u32).is_ok()
+        assert doc.width == 4u32 && doc.height == 8u32 && doc.layers.len() == 2u64
+        assert red_at(doc.composite(), 3u32, 0u32) == 200u8
+    }
+}
+
+test "text layers draw real glyphs, not solid blocks, and can be edited" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let doc = PhotoDocument.new_blank(160u32, 80u32, [0u8, 0u8, 0u8, 0u8])
+        assert doc.add_text_layer("Ab", 8i32, 8i32, 48.0, [255u8, 0u8, 0u8, 255u8]) != 0u64
+        let pic = doc.composite()
+        let inked: u64 = 0u64
+        let soft: u64 = 0u64
+        for y in 8u32..60u32 {
+            for x in 8u32..64u32 {
+                let a = alpha_at(pic, x, y)
+                if a > 0u8 { inked += 1u64 }
+                if a > 0u8 && a < 255u8 { soft += 1u64 }
+            }
+        }
+        // Letters cover part of their box and have anti-aliased edges.
+        assert inked > 50u64 && inked < 2000u64 && soft > 0u64
+        assert doc.edit_text("Abc", 24.0, [0u8, 0u8, 255u8, 255u8]).is_ok()
+        assert doc.layers[1].text == "Abc" && doc.layers[1].font_size == 24.0
+        assert doc.transform("FlipH", 0u32, 0u32).is_ok()
+        assert doc.layers[1].kind == .Pixel
+    }
+}
+
+test "shape layers combine by union, subtract, intersect and exclude" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let doc = PhotoDocument.new_blank(12u32, 4u32, [0u8, 0u8, 0u8, 0u8])
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        assert doc.add_shape(.Box, [Vertex { x: 0i32, y: 0i32 }, Vertex { x: 8i32, y: 4i32 }], .None, red).is_ok()
+        assert doc.add_shape(.Box, [Vertex { x: 2i32, y: 0i32 }, Vertex { x: 4i32, y: 4i32 }], .Some(.Subtract), red).is_ok()
+        let pic = doc.composite()
+        assert alpha_at(pic, 1u32, 1u32) == 255u8 && alpha_at(pic, 3u32, 1u32) == 0u8 && alpha_at(pic, 6u32, 1u32) == 255u8
+        assert doc.add_shape(.Box, [Vertex { x: 6i32, y: 0i32 }, Vertex { x: 12i32, y: 4i32 }], .Some(.Xor), red).is_ok()
+        let pic2 = doc.composite()
+        assert alpha_at(pic2, 7u32, 1u32) == 0u8 && alpha_at(pic2, 10u32, 1u32) == 255u8
+        assert doc.add_shape(.Polygon, [Vertex { x: 0i32, y: 0i32 }, Vertex { x: 2i32, y: 0i32 }, Vertex { x: 2i32, y: 4i32 }, Vertex { x: 0i32, y: 4i32 }], .Some(.Intersect), red).is_ok()
+        let pic3 = doc.composite()
+        assert alpha_at(pic3, 1u32, 1u32) == 255u8 && alpha_at(pic3, 10u32, 1u32) == 0u8
+        assert doc.layers.len() == 2u64
+    }
+}
+
+test "fill bucket stays in the connected area and the selection, and a lock stops every change" {
+    let doc = PhotoDocument.new_blank(6u32, 2u32, [255u8, 255u8, 255u8, 255u8])
+    // A black column at x = 3 splits the canvas.
+    doc.select_rect(3i32, 0i32, 4i32, 2i32)
+    assert doc.flood_fill(3i32, 0i32, [0u8, 0u8, 0u8, 255u8], 0u8).is_ok()
+    doc.selection = .None
+    assert doc.flood_fill(0i32, 0i32, [200u8, 0u8, 0u8, 255u8], 16u8).is_ok()
+    assert red_at(doc.layers[0].pixels, 2u32, 1u32) == 200u8 && red_at(doc.layers[0].pixels, 3u32, 1u32) == 0u8
+    assert red_at(doc.layers[0].pixels, 4u32, 1u32) == 255u8
+    doc.select_rect(0i32, 0i32, 1i32, 1i32)
+    assert doc.flood_fill(0i32, 0i32, [50u8, 0u8, 0u8, 255u8], 0u8).is_ok()
+    assert red_at(doc.layers[0].pixels, 0u32, 0u32) == 50u8 && red_at(doc.layers[0].pixels, 1u32, 0u32) == 200u8
+    doc.selection = .None
+
+    let _ = doc.add_pixel_layer("top")
+    assert doc.toggle_lock()
+    let steps = doc.undo_stack.len()
+    assert click(mut doc, 1i32, 1i32, Brush {}).is_err()
+    assert doc.flood_fill(1i32, 1i32, [0u8, 0u8, 0u8, 255u8], 0u8).is_err()
+    assert doc.begin_move().is_err()
+    assert doc.add_mask().is_err()
+    assert !doc.delete_active() && !doc.set_opacity(0.5) && !doc.cycle_blend(true)
+    assert doc.undo_stack.len() == steps
+    assert doc.toggle_lock() && doc.delete_active()
+}
+
+test "a brush stroke has no gaps, does not build up, and soft edges and the eraser work" {
+    let doc = PhotoDocument.new_blank(40u32, 9u32, [0u8, 0u8, 0u8, 0u8])
+    let brush = Brush { size: 5i32, opacity: 0.5, color: [255u8, 0u8, 0u8, 255u8] }
+    assert doc.begin_stroke("s").is_ok()
+    doc.stroke_to(2i32, 4i32, 2i32, 4i32, brush)
+    doc.stroke_to(2i32, 4i32, 36i32, 4i32, brush)
+    doc.stroke_to(36i32, 4i32, 2i32, 4i32, brush)
+    doc.end_stroke()
+    for x in 3u32..36u32 { assert alpha_at(doc.layers[0].pixels, x, 4u32) == 128u8 }
+    assert click(mut doc, 20i32, 4i32, Brush { size: 9i32, hardness: 0.0, erase: true }).is_ok()
+    let middle = alpha_at(doc.layers[0].pixels, 20u32, 4u32)
+    let edge = alpha_at(doc.layers[0].pixels, 23u32, 4u32)
+    assert middle == 0u8 && edge > middle && edge < 128u8
+}
+
+test "masks hide, invert, take paint, and survive saving" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-")?
+        defer { tmp.close() ?? () }
+        let doc = PhotoDocument.new_blank(8u32, 4u32, [100u8, 0u8, 0u8, 255u8])
+        doc.select_rect(0i32, 0i32, 4i32, 4i32)
+        assert doc.add_mask().is_ok()
+        assert alpha_at(doc.composite(), 1u32, 1u32) == 255u8 && alpha_at(doc.composite(), 6u32, 1u32) == 0u8
+        assert doc.invert_mask().is_ok()
+        assert alpha_at(doc.composite(), 1u32, 1u32) == 0u8 && alpha_at(doc.composite(), 6u32, 1u32) == 255u8
+        doc.selection = .None
+        doc.edit_mask = true
+        assert click(mut doc, 1i32, 1i32, Brush { size: 1i32, color: [255u8, 255u8, 255u8, 255u8] }).is_ok()
+        assert alpha_at(doc.composite(), 1u32, 1u32) == 255u8
+        let path = std.path.join(tmp.path(), "m.sxpe")
+        assert save_project(doc, path).is_ok()
+        let back = match open_document(path) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert alpha_at(back.composite(), 1u32, 1u32) == 255u8 && alpha_at(back.composite(), 2u32, 2u32) == 0u8
+        assert doc.delete_mask().is_ok() && alpha_at(doc.composite(), 2u32, 2u32) == 255u8
+    }
+}
+
+test "hue rotation, colour balance channels and adjustment alpha" {
+    let img = blank_rgba(1u32, 1u32, [200u8, 40u8, 40u8, 77u8])
+    apply_adjustment_pixels(mut img, .HueSaturation, 0.0, 0.0, 120.0, [0u8, 0u8, 0u8, 255u8])
+    assert img.pixels[1] > img.pixels[0] && img.pixels[1] > img.pixels[2] && img.pixels[3] == 77u8
+    let gray = blank_rgba(1u32, 1u32, [100u8, 100u8, 100u8, 255u8])
+    apply_adjustment_pixels(mut gray, .ColorBalance, 0.0, 0.0, 40.0, [0u8, 0u8, 0u8, 255u8])
+    assert gray.pixels[0] == 100u8 && gray.pixels[1] == 100u8 && gray.pixels[2] == 202u8
+    let doc = PhotoDocument.new_blank(2u32, 1u32, [100u8, 100u8, 100u8, 255u8])
+    let _ = doc.add_adjustment_layer(.HueSaturation, 0.0, 0.0)
+    assert doc.step_param(2u32, true) && doc.layers[1].adjust_third == 15.0
+    assert !doc.step_param(3u32, true)
+}
+
+test "gradients are dithered, linear or radial, and stay in the selection" {
+    let doc = PhotoDocument.new_blank(64u32, 8u32, [0u8, 0u8, 0u8, 0u8])
+    let dark: [u8; 4] = [100u8, 100u8, 100u8, 255u8]
+    let light: [u8; 4] = [102u8, 102u8, 102u8, 255u8]
+    assert doc.add_gradient(0i32, 0i32, 64i32, 0i32, dark, light, false, true).is_ok()
+    // Between two shades a dithered column mixes both; a plain one is a single shade.
+    let pic = doc.layers[1].pixels
+    let mixed = false
+    for y in 1u32..8u32 { if red_at(pic, 16u32, y) != red_at(pic, 16u32, 0u32) { mixed = true } }
+    assert mixed
+    assert doc.add_gradient(0i32, 0i32, 64i32, 0i32, dark, light, false, false).is_ok()
+    let flat = doc.layers[2].pixels
+    for y in 1u32..8u32 { assert red_at(flat, 16u32, y) == red_at(flat, 16u32, 0u32) }
+    doc.select_rect(0i32, 0i32, 4i32, 4i32)
+    assert doc.add_gradient(2i32, 2i32, 10i32, 2i32, dark, light, true, false).is_ok()
+    assert alpha_at(doc.layers[3].pixels, 2u32, 2u32) == 255u8 && alpha_at(doc.layers[3].pixels, 5u32, 2u32) == 0u8
+    assert doc.add_gradient(1i32, 1i32, 1i32, 1i32, dark, light, false, true).is_err()
+}
