@@ -1,0 +1,176 @@
+namespace effects
+
+test "all 51 Canary effects exist in schema" {
+    let defs = all_effect_defs()
+    std.test.assert_eq("51 effects", defs.len(), 51u64)
+    let adj: u64 = 0
+    let drw: u64 = 0
+    let flt: u64 = 0
+    let mnp: u64 = 0
+    for d in defs {
+        match d.group {
+            .Adjustments => adj += 1,
+            .Drawings => drw += 1,
+            .Filters => flt += 1,
+            .Manipulations => mnp += 1,
+        }
+        assert(is_ported(d.type_name))
+    }
+    std.test.assert_eq("15 adjustments", adj, 15u64)
+    std.test.assert_eq("8 drawings", drw, 8u64)
+    std.test.assert_eq("18 filters", flt, 18u64)
+    std.test.assert_eq("10 manipulations", mnp, 10u64)
+}
+
+test "color, margins, font, and gradient round trip" {
+    let c = parse_color("125, 10, 20, 30")
+    assert(c is .Some(cc) && cc.a == 125 && cc.r == 10 && cc.g == 20 && cc.b == 30)
+    std.test.assert_eq("color fmt", format_color(draw.Color { r: 10, g: 20, b: 30, a: 255 }), "10, 20, 30")
+    assert(parse_color("#FF0080") is .Some(hc) && hc.r == 255 && hc.g == 0 && hc.b == 128 && hc.a == 255)
+    assert(parse_color("LightGray") is .Some(lg) && lg.r == 211 && lg.g == 211 && lg.b == 211)
+    let m = parse_margins("0, 0, 0, 30")
+    assert(m is .Some(mm) && mm.bottom == 30 && mm.uniform() == -1)
+    let f = parse_font("Arial, 12pt, style=Bold, Italic")
+    assert(f is .Some(ff) && ff.name == "Arial" && ff.style == (FONT_BOLD | FONT_ITALIC))
+    let f2 = parse_font("Arial, 12pt, style=Bold, Italic")
+    assert(f2 is .Some(ff2) && ff2.format() == "Arial, 12pt, style=Bold, Italic")
+}
+
+test "dotnet random matches known .NET sequence" {
+    let rng = DotNetRandom.new(42)
+    std.test.assert_eq("s1", rng.internal_sample(), 1434747710)
+    std.test.assert_eq("s2", rng.internal_sample(), 302596119)
+    std.test.assert_eq("s3", rng.internal_sample(), 269548474)
+    let rng2 = DotNetRandom.new(42)
+    std.test.assert_eq("max100", rng2.next_max(100), 66)
+}
+
+test "preset JSON round trips with short and full types" {
+    let pr = default_preset()
+    let full = preset_to_json(pr)
+    let back = preset_from_json(full)?
+    std.test.assert_eq("2 effects", back.effects.len(), 2u64)
+    std.test.assert_eq("canvas", back.effects[0].type_name(), "Canvas")
+    std.test.assert_eq("drawtext", back.effects[1].type_name(), "DrawText")
+    let pkg = package_json(pr)
+    assert(pkg.contains("\"Canvas\""))
+    let back2 = preset_from_json(pkg)?
+    std.test.assert_eq("short canvas", back2.effects[0].type_name(), "Canvas")
+}
+
+test "sxie package round trip and path traversal block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-sxie-")?
+        defer { let _ = try tmp.close() }
+        let assets = std.path.join(tmp.path(), "Frame")
+        std.sys.Fs.make_dir_all(assets)?
+        std.sys.Fs.write(std.path.join(assets, "logo.png"), [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write(std.path.join(assets, "notes.txt"), std.bytes.of_str("skip me"))?
+        let out_sxie = std.path.join(tmp.path(), "Frame.sxie")
+        package_sxie(out_sxie, "{\"Name\":\"Frame\",\"Effects\":[]}", assets)?
+        let dest = std.path.join(tmp.path(), "out")
+        let cfg = extract_sxie(out_sxie, dest)?
+        assert(cfg is .Some(text) && text.contains("Frame"))
+        assert(std.sys.Fs.exists(std.path.join(dest, "Frame/logo.png"))?)
+        assert(!(std.sys.Fs.exists(std.path.join(dest, "Frame/notes.txt"))?))
+        let evil_bytes = build_sxie_bytes("{}", [("../escape.png", [1u8, 2u8, 3u8])])?
+        let dest2 = std.path.join(tmp.path(), "out2")
+        let _ = extract_sxie_bytes_within(evil_bytes.view_of(), dest2, 100000)?
+        assert(!(std.sys.Fs.exists(std.path.join(tmp.path(), "escape.png"))?))
+    }
+}
+
+test "sxie rejects oversized extraction budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-sxie-big-")?
+        defer { let _ = try tmp.close() }
+        let big: Vec<u8> = Vec.filled(600, 7u8)
+        let bytes = build_sxie_bytes("{\"Name\":\"Big\"}", [("a.png", big)])?
+        let dest = std.path.join(tmp.path(), "out")
+        let res = (try extract_sxie_bytes_within(bytes.view_of(), dest, 400u64)).ok()
+        assert(res.is_none())
+    }
+}
+
+test "untrusted preset JSON extreme ints do not overflow trap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let src = blank_rgba(8, 8)?
+        let huge_crop = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Crop\",\"Margin\":\"2000000000, 2000000000, 2000000000, 2000000000\"}]}")?
+        assert((try apply_manipulation(huge_crop.effects[0], src)) is .Ok(.None))
+        let huge_outline = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Outline\",\"Size\":2000000000,\"Padding\":2000000000}]}")?
+        assert(apply_filter(huge_outline.effects[0], src, .None)? is .Some(out_o) && out_o.w == 8u32)
+        let huge_rgb = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"RGBSplit\",\"OffsetRed\":\"-2147483648, 2147483647\"}]}")?
+        assert(apply_filter(huge_rgb.effects[0], src, .None)? is .Some(out_rgb) && out_rgb.w == 8u32)
+        let huge_slice = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Slice\",\"MinSliceHeight\":1,\"MaxSliceHeight\":2,\"MinSliceShift\":-2147483648,\"MaxSliceShift\":2147483647}]}")?
+        assert(apply_filter(huge_slice.effects[0], src, .Some(42))? is .Some(out_sl) && out_sl.w == 8u32)
+        let huge_shadow = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Shadow\",\"Size\":10,\"Offset\":\"-2147483648, 2147483647\",\"AutoResize\":false}]}")?
+        assert(apply_filter(huge_shadow.effects[0], src, .None)? is .Some(out_sh) && out_sh.w == 8u32)
+        let too_big_shadow = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Shadow\",\"Size\":100000,\"AutoResize\":false}]}")?
+        assert((try apply_filter(too_big_shadow.effects[0], src, .None)).is_err())
+        let huge_float = preset_from_json("{\"Name\":\"X\",\"Effects\":[{\"$$type\":\"Blur\",\"Radius\":1e30}]}")?
+        let r = huge_float.effects[0].get_int("Radius")
+        assert(r >= 1)
+    }
+}
+
+test "expand_name_pattern handles %% escape single-pass" {
+    std.test.assert_eq("pct pct", expand_name_pattern("%%", 640, 480), "%")
+    std.test.assert_eq("escaped token", expand_name_pattern("%%width x %%h = %wx%h", 640, 480), "%width x %h = 640x480")
+    std.test.assert_eq("full token", expand_name_pattern("%widthx%height", 640, 480), "640x480")
+}
+
+test "draw image tile respects opacity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-tile-")?
+        defer { let _ = try tmp.close() }
+        let wm = blank_rgba(2, 2)?
+        let wp = wm.pixels.view_of_mut()
+        for i in 0..4u64 {
+            wp[i * 4] = 255u8
+            wp[i * 4 + 3] = 255u8
+        }
+        let wm_path = std.path.join(tmp.path(), "wm.png")
+        imaging.save(wm_path, wm, .Png)?
+        let src = blank_rgba(4, 4)?
+        let eff = Effect.new("DrawImage")?
+        eff.set_text("ImageLocation", wm_path)
+        eff.set_bool("Tile", true)
+        eff.set_int("Opacity", 50)
+        eff.set_int("SizeMode", 1)
+        eff.set_pair("Size", 4, 4)
+        let out = draw_image_watermark(eff, src, tmp.path())?
+        let a = out.pixels[3]
+        assert(a > 100u8 && a < 160u8)
+    }
+}
+
+test "safe_local_path supports Windows drive paths and symlinked base ancestors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let win = safe_local_path("C:\\effects\\logo.png", "C:\\effects", false)
+        assert(win is .Some(wp) && wp == "C:/effects/logo.png")
+        let win_uri = safe_local_path("file:///c:/effects/logo.png", "C:/effects", false)
+        assert(win_uri is .Some(up) && up == "c:/effects/logo.png")
+        let esc = safe_local_path("C:\\other\\logo.png", "C:\\effects", false)
+        assert(esc.is_none())
+        let tmp = std.r#test.TempDir.with_prefix("sxb-sym-")?
+        defer { let _ = try tmp.close() }
+        let real_base = std.path.join(tmp.path(), "real")
+        std.sys.Fs.make_dir_all(real_base)?
+        let img_path = std.path.join(real_base, "a.png")
+        std.sys.Fs.write(img_path, [1u8, 2u8])?
+        let link_base = std.path.join(tmp.path(), "linkbase")
+        if (try std.sys.Fs.symlink(real_base, link_base)).is_ok() {
+            let via_link = safe_local_path(std.path.join(link_base, "a.png"), link_base, false)
+            assert(via_link.is_some())
+            let inner_sym = std.path.join(real_base, "evil.png")
+            let _ = try std.sys.Fs.symlink(img_path, inner_sym)
+            assert(safe_local_path(inner_sym, real_base, false).is_none())
+            let dest = std.path.join(tmp.path(), "extract_dest")
+            std.sys.Fs.make_dir_all(dest)?
+            let dest_sym = std.path.join(dest, "out.png")
+            let _ = try std.sys.Fs.symlink(img_path, dest_sym)
+            let z = build_sxie_bytes("{}", [("out.png", [9u8, 9u8, 9u8])])?
+            assert((try extract_sxie_bytes_within(z.view_of(), dest, 10000)).is_err())
+        }
+    }
+}

@@ -1,0 +1,353 @@
+namespace effects
+
+// `SkiaColorMatrixManager`'s grayscale weights (matches ShareX Canary exactly).
+priv const RW: f32 = 0.212671
+priv const GW: f32 = 0.715160
+priv const BW: f32 = 0.072169
+
+/// Applies a Skia 4 x 5 row-major color matrix over straight RGBA8 pixels (matching `skia::color_matrix`).
+pub fn apply_color_matrix(src: view image.Image, m: [f32; 20]) -> image.Image fails { Error } {
+    check_image(src)?
+    let out = clone_image(src)?
+    let px = out.pixels.view_of_mut()
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let a_in = px[p + 3]
+        let r: f32 = if a_in == 0 { 0.0 } else { px[p].to_f32() / 255.0 }
+        let g: f32 = if a_in == 0 { 0.0 } else { px[p + 1].to_f32() / 255.0 }
+        let b: f32 = if a_in == 0 { 0.0 } else { px[p + 2].to_f32() / 255.0 }
+        let a: f32 = a_in.to_f32() / 255.0
+        let oa = clamp_f32(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0, 1.0)
+        if oa <= 0.0 {
+            px[p] = 0
+            px[p + 1] = 0
+            px[p + 2] = 0
+            px[p + 3] = 0
+        } else {
+            let or = clamp_f32(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0, 1.0)
+            let og = clamp_f32(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0, 1.0)
+            let ob = clamp_f32(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0, 1.0)
+            px[p] = to_byte_f32(or * 255.0)
+            px[p + 1] = to_byte_f32(og * 255.0)
+            px[p + 2] = to_byte_f32(ob * 255.0)
+            px[p + 3] = to_byte_f32(oa * 255.0)
+        }
+    }
+    out
+}
+
+/// Transpose GDI+ 5 x 5 row-vector matrix into Skia 4 x 5 column-vector matrix.
+priv fn gdi_to_skia(
+    m00: f32, m01: f32, m02: f32, m03: f32,
+    m10: f32, m11: f32, m12: f32, m13: f32,
+    m20: f32, m21: f32, m22: f32, m23: f32,
+    m30: f32, m31: f32, m32: f32, m33: f32,
+    m40: f32, m41: f32, m42: f32, m43: f32,
+) -> [f32; 20] {
+    [
+        m00, m10, m20, m30, m40,
+        m01, m11, m21, m31, m41,
+        m02, m12, m22, m32, m42,
+        m03, m13, m23, m33, m43,
+    ]
+}
+
+priv fn diag_rgb(
+    r0: f32, r1: f32, r2: f32,
+    g0: f32, g1: f32, g2: f32,
+    b0: f32, b1: f32, b2: f32,
+) -> [f32; 20] {
+    gdi_to_skia(
+        r0, r1, r2, 0.0,
+        g0, g1, g2, 0.0,
+        b0, b1, b2, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0,
+    )
+}
+
+priv fn change_gamma(src: view image.Image, value_in: f32) -> image.Image fails { Error } {
+    check_image(src)?
+    let value = clamp_f32(value_in, 0.1, 5.0).to_f64()
+    let inv = 1.0 / value
+    let table: Vec<u8> = Vec.filled(256, 0u8)
+    for x in 0..256u64 {
+        let f = 255.0 * std.f64.pow(x.to_f64() / 255.0, inv)
+        table[x] = clamp_f64(std.f64.round_ties_even(f), 0.0, 255.0).to_u8()
+    }
+    let out = clone_image(src)?
+    let px = out.pixels.view_of_mut()
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        px[p] = table[px[p].to_u64()]
+        px[p + 1] = table[px[p + 1].to_u64()]
+        px[p + 2] = table[px[p + 2].to_u64()]
+    }
+    out
+}
+
+priv fn replace_color(
+    src: view image.Image,
+    source_in: draw.Color,
+    target: draw.Color,
+    auto_source: bool,
+    threshold: i32,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let out = clone_image(src)?
+    let px = out.pixels.view_of_mut()
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let (rr, rg, rb, ra) = skia_round_trip(px[p], px[p + 1], px[p + 2], px[p + 3])
+        px[p] = rr
+        px[p + 1] = rg
+        px[p + 2] = rb
+        px[p + 3] = ra
+    }
+    let s = if auto_source && n > 0 {
+        draw.Color { r: px[0], g: px[1], b: px[2], a: px[3] }
+    } else {
+        source_in
+    }
+    for i in 0..n {
+        let p = i * 4
+        let hit = if threshold == 0 {
+            px[p] == s.r && px[p + 1] == s.g && px[p + 2] == s.b && px[p + 3] == s.a
+        } else {
+            let dr = px[p].to_i32() - s.r.to_i32()
+            let dg = px[p + 1].to_i32() - s.g.to_i32()
+            let db = px[p + 2].to_i32() - s.b.to_i32()
+            let adr = if dr < 0 { -dr } else { dr }
+            let adg = if dg < 0 { -dg } else { dg }
+            let adb = if db < 0 { -db } else { db }
+            adr + adg + adb <= threshold
+        }
+        if hit {
+            px[p] = target.r
+            px[p + 1] = target.g
+            px[p + 2] = target.b
+            px[p + 3] = target.a
+        }
+    }
+    for i in 0..n {
+        let p = i * 4
+        let (rr, rg, rb, ra) = skia_round_trip(px[p], px[p + 1], px[p + 2], px[p + 3])
+        px[p] = rr
+        px[p + 1] = rg
+        px[p + 2] = rb
+        px[p + 3] = ra
+    }
+    out
+}
+
+priv fn perceived_brightness(r: u8, g: u8, b: u8) -> i32 {
+    let rf = r.to_f64()
+    let gf = g.to_f64()
+    let bf = b.to_f64()
+    std.f64.sqrt(rf * rf * 0.299 + gf * gf * 0.587 + bf * bf * 0.114).to_i32()
+}
+
+priv fn selective_color(
+    src: view image.Image,
+    light: draw.Color,
+    dark: draw.Color,
+    palette_size_in: i32,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let size = clamp_i32(palette_size_in, 2, 100)
+    let pal_k: Vec<i32> = []
+    let pal_r: Vec<u8> = []
+    let pal_g: Vec<u8> = []
+    let pal_b: Vec<u8> = []
+    for i in 0..size {
+        let t = i.to_f32() / (size - 1).to_f32()
+        let cr = (light.r.to_f32() + (dark.r.to_f32() - light.r.to_f32()) * t).to_i32().to_u8()
+        let cg = (light.g.to_f32() + (dark.g.to_f32() - light.g.to_f32()) * t).to_i32().to_u8()
+        let cb = (light.b.to_f32() + (dark.b.to_f32() - light.b.to_f32()) * t).to_i32().to_u8()
+        let key = perceived_brightness(cr, cg, cb)
+        let dup = false
+        for existing in pal_k {
+            if existing == key {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            pal_k.push(key)
+            pal_r.push(cr)
+            pal_g.push(cg)
+            pal_b.push(cb)
+        }
+    }
+    let out = clone_image(src)?
+    let px = out.pixels.view_of_mut()
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let (rr, rg, rb, ra) = skia_round_trip(px[p], px[p + 1], px[p + 2], px[p + 3])
+        let b = perceived_brightness(rr, rg, rb)
+        let best_idx: u64 = 0
+        let best_diff = pal_k[0] - b
+        if best_diff < 0 { best_diff = -best_diff }
+        for j in 1..pal_k.len() {
+            let d = pal_k[j] - b
+            if d < 0 { d = -d }
+            if best_diff >= d {
+                best_diff = d
+                best_idx = j
+            }
+        }
+        let (wr, wg, wb, wa) = skia_round_trip(pal_r[best_idx], pal_g[best_idx], pal_b[best_idx], ra)
+        px[p] = wr
+        px[p + 1] = wg
+        px[p + 2] = wb
+        px[p + 3] = wa
+    }
+    out
+}
+
+pub fn apply_adjustment(e: Effect, src: view image.Image) -> Option<image.Image> fails { Error } {
+    let t = e.type_name()
+    if t == "Alpha" {
+        let v = e.get_float("Value")
+        let add = e.get_float("Addition")
+        let m = gdi_to_skia(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, v,
+            0.0, 0.0, 0.0, add,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "BlackWhite" {
+        let m = gdi_to_skia(
+            1.5, 1.5, 1.5, 0.0,
+            1.5, 1.5, 1.5, 0.0,
+            1.5, 1.5, 1.5, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            -1.0, -1.0, -1.0, 0.0,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Brightness" {
+        let v = e.get_float("Value")
+        let m = gdi_to_skia(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            v, v, v, 0.0,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Colorize" {
+        let c = e.get_color("Color")
+        let v = e.get_float("Value")
+        let r = c.r.to_f32() / 255.0
+        let g = c.g.to_f32() / 255.0
+        let b = c.b.to_f32() / 255.0
+        let inv = 1.0 - v
+        let m = diag_rgb(
+            inv + v * r * RW, v * g * RW, v * b * RW,
+            v * r * GW, inv + v * g * GW, v * b * GW,
+            v * r * BW, v * g * BW, inv + v * b * BW,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Contrast" {
+        let v = e.get_float("Value")
+        let m = diag_rgb(v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v)
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Grayscale" {
+        let v = e.get_float("Value")
+        let m = diag_rgb(RW * v, RW * v, RW * v, GW * v, GW * v, GW * v, BW * v, BW * v, BW * v)
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Hue" {
+        let angle = e.get_float("Angle")
+        let a = (angle.to_f64() * (std.f64.PI / 180.0))
+        let c = std.f64.cos(a).to_f32()
+        let s = std.f64.sin(a).to_f32()
+        let m = diag_rgb(
+            RW + c * (1.0 - RW) + s * -RW, RW + c * -RW + s * 0.143, RW + c * -RW + s * -(1.0 - RW),
+            GW + c * -GW + s * -GW, GW + c * (1.0 - GW) + s * 0.14, GW + c * -GW + s * GW,
+            BW + c * -BW + s * (1.0 - BW), BW + c * -BW + s * -0.283, BW + c * (1.0 - BW) + s * BW,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Inverse" {
+        let m = gdi_to_skia(
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 1.0, 0.0,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "MatrixColor" {
+        let m = gdi_to_skia(
+            e.get_float("Rr"), e.get_float("Gr"), e.get_float("Br"), e.get_float("Ar"),
+            e.get_float("Rg"), e.get_float("Gg"), e.get_float("Bg"), e.get_float("Ag"),
+            e.get_float("Rb"), e.get_float("Gb"), e.get_float("Bb"), e.get_float("Ab"),
+            e.get_float("Ra"), e.get_float("Ga"), e.get_float("Ba"), e.get_float("Aa"),
+            e.get_float("Ro"), e.get_float("Go"), e.get_float("Bo"), e.get_float("Ao"),
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Polaroid" {
+        let m = gdi_to_skia(
+            1.438, -0.062, -0.062, 0.0,
+            -0.122, 1.378, -0.122, 0.0,
+            -0.016, -0.016, 1.483, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            -0.03, 0.05, -0.02, 0.0,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Saturation" {
+        let v = e.get_float("Value")
+        let i = 1.0 - v
+        let m = diag_rgb(
+            i * RW + v, i * RW, i * RW,
+            i * GW, i * GW + v, i * GW,
+            i * BW, i * BW, i * BW + v,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Sepia" {
+        let v = e.get_float("Value")
+        let m = diag_rgb(
+            0.393 * v, 0.349 * v, 0.272 * v,
+            0.769 * v, 0.686 * v, 0.534 * v,
+            0.189 * v, 0.168 * v, 0.131 * v,
+        )
+        return .Some(apply_color_matrix(src, m)?)
+    }
+    if t == "Gamma" {
+        return .Some(change_gamma(src, e.get_float("Value"))?)
+    }
+    if t == "ReplaceColor" {
+        return .Some(replace_color(
+            src,
+            e.get_color("SourceColor"),
+            e.get_color("TargetColor"),
+            e.get_bool("AutoSourceColor"),
+            e.get_int("Threshold"),
+        )?)
+    }
+    if t == "SelectiveColor" {
+        return .Some(selective_color(
+            src,
+            e.get_color("LightColor"),
+            e.get_color("DarkColor"),
+            e.get_int("PaletteSize"),
+        )?)
+    }
+    .None
+}

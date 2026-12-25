@@ -1,0 +1,579 @@
+namespace effects
+
+priv const SIDE_TOP: i64 = 1
+priv const SIDE_BOTTOM: i64 = 2
+priv const SIDE_LEFT: i64 = 4
+priv const SIDE_RIGHT: i64 = 8
+
+priv fn cubic_weight(x_in: f32, b: f32, c: f32) -> f32 {
+    let x = if x_in < 0.0 { -x_in } else { x_in }
+    if x < 1.0 {
+        ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b)) / 6.0
+    } else if x < 2.0 {
+        ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c)) / 6.0
+    } else {
+        0.0
+    }
+}
+
+/// Samples premultiplied source at `(u, v)` with Mitchell-Netravali cubic (`B=C=1/3`), clamped edges.
+pub fn sample_mitchell(src_pm: [f32], w: i32, h: i32, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let b: f32 = 1.0 / 3.0
+    let c: f32 = 1.0 / 3.0
+    let cx = u - 0.5
+    let cy = v - 0.5
+    let x0f = std.f32.floor(cx)
+    let y0f = std.f32.floor(cy)
+    let tx = cx - x0f
+    let ty = cy - y0f
+    let x0 = x0f.to_i32()
+    let y0 = y0f.to_i32()
+    let wx: [f32; 4] = [cubic_weight(1.0 + tx, b, c), cubic_weight(tx, b, c), cubic_weight(1.0 - tx, b, c), cubic_weight(2.0 - tx, b, c)]
+    let wy: [f32; 4] = [cubic_weight(1.0 + ty, b, c), cubic_weight(ty, b, c), cubic_weight(1.0 - ty, b, c), cubic_weight(2.0 - ty, b, c)]
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let bl: f32 = 0.0
+    let a: f32 = 0.0
+    for j in 0..4i32 {
+        let sy = clamp_i32(y0 - 1 + j, 0, h - 1).to_u64()
+        let wyj = wy[j.to_u64()]
+        let rr: f32 = 0.0
+        let rg: f32 = 0.0
+        let rb: f32 = 0.0
+        let ra: f32 = 0.0
+        for i in 0..4i32 {
+            let sx = clamp_i32(x0 - 1 + i, 0, w - 1).to_u64()
+            let idx = (sy * w.to_u64() + sx) * 4
+            let wxi = wx[i.to_u64()]
+            rr += src_pm[idx] * wxi
+            rg += src_pm[idx + 1] * wxi
+            rb += src_pm[idx + 2] * wxi
+            ra += src_pm[idx + 3] * wxi
+        }
+        r += rr * wyj
+        g += rg * wyj
+        bl += rb * wyj
+        a += ra * wyj
+    }
+    let oa = clamp_f32(a, 0.0, 255.0)
+    (clamp_f32(r, 0.0, oa), clamp_f32(g, 0.0, oa), clamp_f32(bl, 0.0, oa), oa)
+}
+
+pub fn to_premul_f32(src: view image.Image) -> Vec<f32> {
+    let sp = src.pixels.view_of()
+    let out: Vec<f32> = Vec.filled(sp.len(), 0.0f32)
+    let n = sp.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let a = sp[p + 3].to_u32()
+        if a == 0 { continue }
+        let pr = ((sp[p].to_u32() * a + 127) / 255).to_f32()
+        let pg = ((sp[p + 1].to_u32() * a + 127) / 255).to_f32()
+        let pb = ((sp[p + 2].to_u32() * a + 127) / 255).to_f32()
+        out[p] = pr
+        out[p + 1] = pg
+        out[p + 2] = pb
+        out[p + 3] = a.to_f32()
+    }
+    out
+}
+
+priv fn write_premul_f32(mut dst: [u8], idx: u64, r: f32, g: f32, b: f32, a: f32) {
+    let ab = clamp_i32(std.f32.round_ties_even(a).to_i32(), 0, 255).to_u8()
+    if ab == 0 {
+        dst[idx] = 0
+        dst[idx + 1] = 0
+        dst[idx + 2] = 0
+        dst[idx + 3] = 0
+        return
+    }
+    let af = ab.to_f32()
+    dst[idx] = to_byte_f32((r / af) * 255.0)
+    dst[idx + 1] = to_byte_f32((g / af) * 255.0)
+    dst[idx + 2] = to_byte_f32((b / af) * 255.0)
+    dst[idx + 3] = ab
+}
+
+/// Resizes `src` to `nw x nh` with Mitchell cubic sampling (Skia's `HighQualitySampling`).
+pub fn resize_mitchell(src: view image.Image, nw: i32, nh: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    let sw = src.w.to_i32()
+    let sh = src.h.to_i32()
+    if nw < 1 || nh < 1 || (sw == nw && sh == nh) { return clone_image(src)? }
+    let out = blank_rgba(nw.to_i64(), nh.to_i64())?
+    let pm = to_premul_f32(src)
+    let sx = sw.to_f32() / nw.to_f32()
+    let sy = sh.to_f32() / nh.to_f32()
+    let dp = out.pixels.view_of_mut()
+    for y in 0..nh {
+        let v = (y.to_f32() + 0.5) * sy
+        for x in 0..nw {
+            let u = (x.to_f32() + 0.5) * sx
+            let (r, g, b, a) = sample_mitchell(pm.view_of(), sw, sh, u, v)
+            let idx = (y.to_u64() * nw.to_u64() + x.to_u64()) * 4
+            write_premul_f32(mut dp, idx, r, g, b, a)
+        }
+    }
+    out
+}
+
+priv fn crop_exact(src: view image.Image, x64: i64, y64: i64, w64: i64, h64: i64) -> Option<image.Image> fails { Error } {
+    let iw = src.w.to_i64()
+    let ih = src.h.to_i64()
+    if w64 <= 0 || h64 <= 0 || x64 < 0 || y64 < 0 || x64 + w64 > iw || y64 + h64 > ih {
+        return .None
+    }
+    let out = blank_rgba(w64, h64)?
+    let sp = src.pixels.view_of()
+    let dp = out.pixels.view_of_mut()
+    let row_bytes = w64.to_u64() * 4
+    let spitch = iw.to_u64() * 4
+    for row in 0..h64.to_u64() {
+        let sf = (y64.to_u64() + row) * spitch + x64.to_u64() * 4
+        let df = row * row_bytes
+        for k in 0..row_bytes { dp[df + k] = sp[sf + k] }
+    }
+    .Some(out)
+}
+
+pub fn add_canvas_margins(src: view image.Image, m: Margins, color: draw.Color) -> Option<image.Image> fails { Error } {
+    check_image(src)?
+    if m.uniform() == 0 { return .None }
+    let iw = src.w.to_i64()
+    let ih = src.h.to_i64()
+    let horiz = m.left.to_i64() + m.right.to_i64()
+    let vert = m.top.to_i64() + m.bottom.to_i64()
+    let nw = iw + horiz
+    let nh = ih + vert
+    if nw < 1 || nh < 1 { return .None }
+    let out = blank_rgba(nw, nh)?
+    let dp = out.pixels.view_of_mut()
+    let sp = src.pixels.view_of()
+    let mtop = m.top.to_i64()
+    let mleft = m.left.to_i64()
+    let mright = m.right.to_i64()
+    let mbottom = m.bottom.to_i64()
+    // Copy source at (left, top), clipped.
+    for sy in 0..ih {
+        let dy = sy + mtop
+        if dy < 0 || dy >= nh { continue }
+        for sx in 0..iw {
+            let dx = sx + mleft
+            if dx < 0 || dx >= nw { continue }
+            let si = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4
+            let di = (dy.to_u64() * nw.to_u64() + dx.to_u64()) * 4
+            dp[di] = sp[si]
+            dp[di + 1] = sp[si + 1]
+            dp[di + 2] = sp[si + 2]
+            dp[di + 3] = sp[si + 3]
+        }
+    }
+    if color.a > 0 {
+        if mleft > 0 { fill_rect_raw(mut dp, nw, nh, 0, 0, mleft, nh, color) }
+        if mtop > 0 { fill_rect_raw(mut dp, nw, nh, 0, 0, nw, mtop, color) }
+        if mright > 0 { fill_rect_raw(mut dp, nw, nh, nw - mright, 0, mright, nh, color) }
+        if mbottom > 0 { fill_rect_raw(mut dp, nw, nh, 0, nh - mbottom, nw, mbottom, color) }
+    }
+    .Some(out)
+}
+
+priv fn fill_rect_raw(mut dp: [u8], w: i64, h: i64, x: i64, y: i64, fw: i64, fh: i64, c: draw.Color) {
+    let x0 = clamp_i64(x, 0, w)
+    let y0 = clamp_i64(y, 0, h)
+    let x1 = clamp_i64(x + fw, 0, w)
+    let y1 = clamp_i64(y + fh, 0, h)
+    let wu = w.to_u64()
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let di = (yy.to_u64() * wu + xx.to_u64()) * 4
+            dp[di] = c.r
+            dp[di + 1] = c.g
+            dp[di + 2] = c.b
+            dp[di + 3] = c.a
+        }
+    }
+}
+
+priv fn px_eq_masked(sp: [u8], i: u64, tr: u8, tg: u8, tb: u8, ta: u8, check_rgb: bool) -> bool {
+    let (r, g, b, a) = skia_round_trip(sp[i], sp[i + 1], sp[i + 2], sp[i + 3])
+    if a != ta { return false }
+    if !check_rgb { return true }
+    r == tr && g == tg && b == tb
+}
+
+priv fn auto_crop(src: view image.Image, sides: i64, padding: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_i32()
+    let h = src.h.to_i32()
+    if sides == 0 { return clone_image(src)? }
+    let sp = src.pixels.view_of()
+    let (tr, tg, tb, ta) = skia_round_trip(sp[0], sp[1], sp[2], sp[3])
+    let check_rgb = ta != 0
+    let cx = 0
+    let cy = 0
+    let cw = w
+    let ch = h
+    if (sides & SIDE_LEFT) != 0 {
+        let found = false
+        for x in 0..w {
+            if found { break }
+            for y in 0..h {
+                let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                if !px_eq_masked(sp, i, tr, tg, tb, ta, check_rgb) {
+                    cx = x
+                    cw -= x
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { return clone_image(src)? }
+    }
+    if (sides & SIDE_TOP) != 0 {
+        let found = false
+        for y in 0..h {
+            if found { break }
+            for x in 0..w {
+                let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                if !px_eq_masked(sp, i, tr, tg, tb, ta, check_rgb) {
+                    cy = y
+                    ch -= y
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+    if (sides & SIDE_RIGHT) != 0 {
+        let found = false
+        let x = w - 1
+        while x >= 0 && !found {
+            for y in 0..h {
+                let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                if !px_eq_masked(sp, i, tr, tg, tb, ta, check_rgb) {
+                    cw = x - cx + 1
+                    found = true
+                    break
+                }
+            }
+            x -= 1
+        }
+    }
+    if (sides & SIDE_BOTTOM) != 0 {
+        let found = false
+        let y = h - 1
+        while y >= 0 && !found {
+            for x in 0..w {
+                let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                if !px_eq_masked(sp, i, tr, tg, tb, ta, check_rgb) {
+                    ch = y - cy + 1
+                    found = true
+                    break
+                }
+            }
+            y -= 1
+        }
+    }
+    if cx == 0 && cy == 0 && cw == w && ch == h { return clone_image(src)? }
+    let .Some(cropped) = crop_exact(src, cx.to_i64(), cy.to_i64(), cw.to_i64(), ch.to_i64())? else { return clone_image(src)? }
+    if padding > 0 {
+        let col = draw.Color { r: tr, g: tg, b: tb, a: ta }
+        return add_canvas_margins(cropped, Margins.all(padding), col)? ?? cropped
+    }
+    cropped
+}
+
+priv fn flip_image(src: view image.Image, horiz: bool, vert: bool) -> image.Image fails { Error } {
+    check_image(src)?
+    if !horiz && !vert { return clone_image(src)? }
+    let way: imaging.Flip = if horiz && vert { .Both } else if horiz { .Horizontal } else { .Vertical }
+    match (try imaging.flip(src, way)).ok() {
+        .Some(img) => img,
+        .None => fail Error.Failed,
+    }
+}
+
+priv fn rotate_image(src: view image.Image, angle: f32, upsize: bool, clip: bool) -> image.Image fails { Error } {
+    check_image(src)?
+    if !std.f32.is_finite(angle) { fail Error.Failed }
+    if angle == 0.0 { return clone_image(src)? }
+    let ow = src.w.to_i32()
+    let oh = src.h.to_i32()
+    let nw = ow
+    let nh = oh
+    let scale: f32 = 1.0
+    if upsize || !clip {
+        let rad = angle.to_f64() * std.f64.PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        let abs_c = if ca < 0.0 { -ca } else { ca }
+        let abs_s = if sa < 0.0 { -sa } else { sa }
+        nw = std.f64.round_ties_even(ow.to_f64() * abs_c + oh.to_f64() * abs_s).to_i32()
+        nh = std.f64.round_ties_even(ow.to_f64() * abs_s + oh.to_f64() * abs_c).to_i32()
+    }
+    if !upsize && !clip {
+        let sx = ow.to_f32() / std.num.max(nw, 1).to_f32()
+        let sy = oh.to_f32() / std.num.max(nh, 1).to_f32()
+        scale = std.f32.min(sx, sy)
+        nw = ow
+        nh = oh
+    }
+    if nw < 1 { nw = 1 }
+    if nh < 1 { nh = 1 }
+    let rad_f = angle * (std.f32.PI / 180.0)
+    let raw_s = std.f32.sin(rad_f)
+    let raw_c = std.f32.cos(rad_f)
+    let snap: f32 = 1.0 / 4096.0
+    let s = if (if raw_s < 0.0 { -raw_s } else { raw_s }) <= snap { 0.0 } else { raw_s }
+    let c = if (if raw_c < 0.0 { -raw_c } else { raw_c }) <= snap { 0.0 } else { raw_c }
+    // Exact same-size identity (whole turn).
+    if nw == ow && nh == oh && scale == 1.0 && s == 0.0 && c == 1.0 {
+        return clone_image(src)?
+    }
+    let out = blank_rgba(nw.to_i64(), nh.to_i64())?
+    let pm = to_premul_f32(src)
+    let dp = out.pixels.view_of_mut()
+    let hw = nw.to_f32() * 0.5
+    let hh = nh.to_f32() * 0.5
+    let ohw = ow.to_f32() * 0.5
+    let ohh = oh.to_f32() * 0.5
+    let inv_scale = 1.0 / scale
+    let owf = ow.to_f32()
+    let ohf = oh.to_f32()
+    for y in 0..nh {
+        let dy = (y.to_f32() + 0.5 - hh) * inv_scale
+        for x in 0..nw {
+            let dx = (x.to_f32() + 0.5 - hw) * inv_scale
+            let u = c * dx + s * dy + ohw
+            let v = -s * dx + c * dy + ohh
+            if u < 0.0 || u >= owf || v < 0.0 || v >= ohf { continue }
+            let (r, g, b, a) = sample_mitchell(pm.view_of(), ow, oh, u, v)
+            let idx = (y.to_u64() * nw.to_u64() + x.to_u64()) * 4
+            write_premul_f32(mut dp, idx, r, g, b, a)
+        }
+    }
+    out
+}
+
+/// Rounded corners with exact circle coverage (8x8 stratified) and Skia premul/demul zeroing RGB at alpha 0.
+priv fn rounded_corners_effect(src: view image.Image, radius: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    let out = clone_image(src)?
+    if radius <= 0 { return out }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let rf = std.f64.min(radius.to_f64(), std.f64.min(w.to_f64(), h.to_f64()) * 0.5)
+    if rf <= 0.0 { return out }
+    let r_lim = std.num.min(std.f64.ceil(rf).to_u64(), std.num.min(w, h))
+    let dp = out.pixels.view_of_mut()
+    let r2 = rf * rf
+    for y in 0..r_lim {
+        for x in 0..r_lim {
+            let inside: u32 = 0
+            for j in 0..8u32 {
+                let dy = rf - (y.to_f64() + (j.to_f64() + 0.5) / 8.0)
+                let ddy = if dy > 0.0 { dy } else { 0.0 }
+                for i in 0..8u32 {
+                    let dx = rf - (x.to_f64() + (i.to_f64() + 0.5) / 8.0)
+                    let ddx = if dx > 0.0 { dx } else { 0.0 }
+                    if ddx * ddx + ddy * ddy <= r2 { inside += 1 }
+                }
+            }
+            if inside == 64u32 { continue }
+            let cov = (inside * 255u32 + 32u32) / 64u32
+            for corner in 0..4u32 {
+                let cx = if (corner & 1u32) == 0u32 { x } else { w - 1 - x }
+                let cy = if (corner & 2u32) == 0u32 { y } else { h - 1 - y }
+                let di = (cy * w + cx) * 4
+                if cov == 0u32 {
+                    dp[di] = 0u8
+                    dp[di + 1] = 0u8
+                    dp[di + 2] = 0u8
+                    dp[di + 3] = 0u8
+                } else {
+                    let (pr, pg, pb, pa) = premul_u8(dp[di], dp[di + 1], dp[di + 2], dp[di + 3])
+                    let scale = cov + 1u32
+                    let sr = ((pr.to_u32() * scale) >> 8).to_u8()
+                    let sg = ((pg.to_u32() * scale) >> 8).to_u8()
+                    let sb = ((pb.to_u32() * scale) >> 8).to_u8()
+                    let sa = ((pa.to_u32() * scale) >> 8).to_u8()
+                    let (ur, ug, ub, ua) = unpremul_u8(sr, sg, sb, sa)
+                    dp[di] = ur
+                    dp[di + 1] = ug
+                    dp[di + 2] = ub
+                    dp[di + 3] = ua
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parallelogram skew matching Skia's `AddSkew` (nearest sampling, clamped edges).
+pub fn add_skew(src: view image.Image, x_skew: i32, y_skew: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_i32()
+    let h = src.h.to_i32()
+    let ax = if x_skew < 0 { -x_skew.to_i64() } else { x_skew.to_i64() }
+    let ay = if y_skew < 0 { -y_skew.to_i64() } else { y_skew.to_i64() }
+    let tw = std.num.max(w.to_i64() + ax, 1)
+    let th = std.num.max(h.to_i64() + ay, 1)
+    let out = blank_rgba(tw, th)?
+    let xs64 = x_skew.to_i64()
+    let ys64 = y_skew.to_i64()
+    let start_x: i64 = if xs64 < 0 { -xs64 } else { 0 }
+    let start_y: i64 = if ys64 < 0 { -ys64 } else { 0 }
+    let end_x: i64 = if xs64 > 0 { xs64 } else { 0 }
+    let end_y: i64 = if ys64 > 0 { ys64 } else { 0 }
+    let p0x = start_x.to_f64()
+    let p0y = start_y.to_f64()
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let sx = ((start_x + w.to_i64() - 1) - start_x).to_f64() / wf
+    let ky = (end_y - start_y).to_f64() / wf
+    let kx = (end_x - start_x).to_f64() / hf
+    let sy = ((start_y + h.to_i64() - 1) - start_y).to_f64() / hf
+    let det = sx * sy - kx * ky
+    if det == 0.0 || (if det < 0.0 { -det } else { det }) < 1e-12 { return out }
+    let inv_det = 1.0 / det
+    let i0 = sy * inv_det
+    let i1 = -kx * inv_det
+    let i2 = (kx * p0y - sy * p0x) * inv_det
+    let i3 = -ky * inv_det
+    let i4 = sx * inv_det
+    let i5 = (ky * p0x - sx * p0y) * inv_det
+    let sp = src.pixels.view_of()
+    let dp = out.pixels.view_of_mut()
+    let twu = tw.to_u64()
+    let wu = w.to_u64()
+    let bias: f64 = 1.0 / 65536.0
+    for py_i in 0..th.to_i32() {
+        let py = py_i.to_f64() + 0.5
+        for px_i in 0..tw.to_i32() {
+            let px = px_i.to_f64() + 0.5
+            let u = i0 * px + i1 * py + i2
+            let v = i3 * px + i4 * py + i5
+            if u < 0.0 || u >= wf || v < 0.0 || v >= hf { continue }
+            let su = clamp_i32(std.f64.floor(u - bias).to_i32(), 0, w - 1).to_u64()
+            let sv = clamp_i32(std.f64.floor(v - bias).to_i32(), 0, h - 1).to_u64()
+            let si = (sv * wu + su) * 4
+            let di = (py_i.to_u64() * twu + px_i.to_u64()) * 4
+            dp[di] = sp[si]
+            dp[di + 1] = sp[si + 1]
+            dp[di + 2] = sp[si + 2]
+            dp[di + 3] = sp[si + 3]
+        }
+    }
+    out
+}
+
+pub fn apply_manipulation(e: Effect, src: view image.Image) -> Option<image.Image> fails { Error } {
+    let t = e.type_name()
+    if t == "AutoCrop" {
+        return .Some(auto_crop(src, e.get_enum_value("Sides"), e.get_int("Padding"))?)
+    }
+    if t == "Canvas" {
+        let m = e.get_margins("Margin")
+        if e.get_enum_name("MarginMode") == "PercentageOfCanvas" {
+            let w = src.w.to_f32()
+            let h = src.h.to_f32()
+            m = Margins {
+                left: round_f32(m.left.to_f32() / 100.0 * w),
+                right: round_f32(m.right.to_f32() / 100.0 * w),
+                top: round_f32(m.top.to_f32() / 100.0 * h),
+                bottom: round_f32(m.bottom.to_f32() / 100.0 * h),
+            }
+        }
+        return .Some(add_canvas_margins(src, m, e.get_color("Color"))? ?? clone_image(src)?)
+    }
+    if t == "Crop" {
+        let m = e.get_margins("Margin")
+        if m.uniform() == 0 { return .Some(clone_image(src)?) }
+        let w = src.w.to_i64()
+        let h = src.h.to_i64()
+        return crop_exact(src, m.left.to_i64(), m.top.to_i64(), w - (m.left.to_i64() + m.right.to_i64()), h - (m.top.to_i64() + m.bottom.to_i64()))?
+    }
+    if t == "Flip" {
+        return .Some(flip_image(src, e.get_bool("Horizontally"), e.get_bool("Vertically"))?)
+    }
+    if t == "ForceProportions" {
+        let w = src.w.to_i32()
+        let h = src.h.to_i32()
+        let cur = w.to_f32() / h.to_f32()
+        let pw = std.num.max(e.get_int("ProportionalWidth"), 1).to_f32()
+        let ph = std.num.max(e.get_int("ProportionalHeight"), 1).to_f32()
+        let target = pw / ph
+        let wider = target > cur
+        let method = e.get_enum_name("Method")
+        if method == "Crop" {
+            let tw = w
+            let th = h
+            let left = 0
+            let top = 0
+            if wider {
+                th = round_f32(w.to_f32() / target)
+                top = (h - th) / 2
+            } else {
+                tw = round_f32(h.to_f32() * target)
+                left = (w - tw) / 2
+            }
+            return crop_exact(src, left.to_i64(), top.to_i64(), tw.to_i64(), th.to_i64())?
+        }
+        if method == "Grow" {
+            let tw = w
+            let th = h
+            if wider { tw = round_f32(h.to_f32() * target) } else { th = round_f32(w.to_f32() / target) }
+            let scale = std.f64.min(tw.to_f64() / w.to_f64(), th.to_f64() / h.to_f64())
+            if scale > 1.0 { scale = 1.0 }
+            let rw = std.num.max((w.to_f64() * scale).to_i32(), 1)
+            let rh = std.num.max((h.to_f64() * scale).to_i32(), 1)
+            let ox = (tw - rw) / 2
+            let oy = (th - rh) / 2
+            let out = blank_rgba(std.num.max(tw, 1).to_i64(), std.num.max(th, 1).to_i64())?
+            let bg = e.get_color("GrowFillColor")
+            if bg.a > 0 {
+                fill_rect_raw(mut out.pixels.view_of_mut(), out.w.to_i64(), out.h.to_i64(), 0, 0, out.w.to_i64(), out.h.to_i64(), bg)
+            }
+            let scaled = resize_mitchell(src, rw, rh)?
+            blit_over(mut out, scaled, ox, oy)
+            return .Some(out)
+        }
+        return .Some(clone_image(src)?)
+    }
+    if t == "Resize" {
+        let w_req = e.get_int("Width")
+        let h_req = e.get_int("Height")
+        if w_req <= 0 && h_req <= 0 { return .Some(clone_image(src)?) }
+        let iw = src.w.to_i32()
+        let ih = src.h.to_i32()
+        let (nw, nh) = apply_aspect_ratio(w_req, h_req, iw, ih)
+        let mode = e.get_enum_name("Mode")
+        if mode == "ResizeIfBigger" && iw <= nw && ih <= nh { return .Some(clone_image(src)?) }
+        if mode == "ResizeIfSmaller" && iw >= nw && ih >= nh { return .Some(clone_image(src)?) }
+        return .Some(resize_mitchell(src, nw, nh)?)
+    }
+    if t == "Rotate" {
+        return .Some(rotate_image(src, e.get_float("Angle"), e.get_bool("Upsize"), e.get_bool("Clip"))?)
+    }
+    if t == "RoundedCorners" {
+        return .Some(rounded_corners_effect(src, e.get_int("CornerRadius"))?)
+    }
+    if t == "Scale" {
+        let wp = e.get_float("WidthPercentage")
+        let hp = e.get_float("HeightPercentage")
+        if wp <= 0.0 && hp <= 0.0 { return .Some(clone_image(src)?) }
+        let iw = src.w.to_i32()
+        let ih = src.h.to_i32()
+        let w = round_f32(wp / 100.0 * iw.to_f32())
+        let h = round_f32(hp / 100.0 * ih.to_f32())
+        let (nw, nh) = apply_aspect_ratio(w, h, iw, ih)
+        return .Some(resize_mitchell(src, nw, nh)?)
+    }
+    if t == "Skew" {
+        let x = e.get_int("Horizontally")
+        let y = e.get_int("Vertically")
+        if x == 0 && y == 0 { return .Some(clone_image(src)?) }
+        return .Some(add_skew(src, x, y)?)
+    }
+    .None
+}

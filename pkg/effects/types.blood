@@ -1,0 +1,836 @@
+namespace effects
+
+/// Most pixels one effect output may have (256 MiB of RGBA8).
+pub const MAX_PIXELS: u64 = 67_108_864
+/// Largest width or height any effect may allocate.
+pub const MAX_SIDE: u64 = 32_768
+/// Most unpacked bytes allowed in a `.sxie` package.
+pub const MAX_PACKAGE_BYTES: u64 = 100_000_000
+/// Most entries allowed in a `.sxie` package.
+pub const MAX_PACKAGE_ENTRIES: u64 = 1_024
+
+pub const FONT_BOLD: u8 = 1
+pub const FONT_ITALIC: u8 = 2
+pub const FONT_UNDERLINE: u8 = 4
+pub const FONT_STRIKEOUT: u8 = 8
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Failed,
+    BadImage,
+    TooLarge,
+    BadPreset,
+    BadPackage,
+    PathRejected,
+    NoFont,
+    Io,
+}
+
+@derive(Eq, Show, Copy)
+pub enum EffectGroup {
+    Adjustments,
+    Drawings,
+    Filters,
+    Manipulations,
+}
+
+pub fn EffectGroup.label(g: EffectGroup) -> str {
+    match g {
+        .Adjustments => "Adjustments",
+        .Drawings => "Drawings",
+        .Filters => "Filters",
+        .Manipulations => "Manipulations",
+    }
+}
+
+@derive(Eq, Show)
+pub struct EnumValue {
+    pub name: str,
+    pub value: i64,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub enum PropKind {
+    Int { min: Option<f64>, max: Option<f64> },
+    Byte { min: Option<f64>, max: Option<f64> },
+    Float { min: Option<f64>, max: Option<f64> },
+    Bool,
+    Text,
+    Color,
+    Point,
+    Size,
+    Margins,
+    Font,
+    Gradient,
+    Enum { resource: str, flags: bool },
+}
+
+pub struct PropDef {
+    pub name: str,
+    pub label: str,
+    pub description: str,
+    pub kind: PropKind,
+    pub default_json: str,
+}
+
+pub struct EffectDef {
+    pub type_name: str,
+    pub name: str,
+    pub group: EffectGroup,
+    pub null_name: bool,
+    pub props: Vec<PropDef>,
+}
+
+/// Checks that `w x h` fits within `MAX_SIDE` and `MAX_PIXELS`.
+pub fn check_size(w: i64, h: i64) fails { Error } {
+    if w <= 0 || h <= 0 { fail Error.TooLarge }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu > MAX_SIDE || hu > MAX_SIDE || wu > MAX_PIXELS / hu { fail Error.TooLarge }
+}
+
+/// Checks that an image has valid dimensions and exact RGBA8 length.
+pub fn check_image(img: view image.Image) fails { Error } {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || w > MAX_PIXELS / h { fail Error.BadImage }
+    if img.pixels.len() != w * h * 4 { fail Error.BadImage }
+}
+
+/// Allocates a transparent RGBA8 image of `w x h` after checking bounds.
+pub fn blank_rgba(w: i64, h: i64) -> image.Image fails { Error } {
+    check_size(w, h)?
+    let wu = w.to_u32()
+    let hu = h.to_u32()
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    image.Image { w: wu, h: hu, pixels }
+}
+
+/// Copies an RGBA8 image.
+pub fn clone_image(src: view image.Image) -> image.Image fails { Error } {
+    check_image(src)?
+    let sp = src.pixels.view_of()
+    let pixels: Vec<u8> = Vec.with_capacity(sp.len())
+    for i in 0..sp.len() { pixels.push(sp[i]) }
+    image.Image { w: src.w, h: src.h, pixels }
+}
+
+/// Appends raw bytes from a slice into a `Vec<u8>`.
+pub fn push_slice_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+/// `Math.Round` ties to even.
+pub fn round_f32(v: f32) -> i32 {
+    if !std.f32.is_finite(v) { return 0 }
+    let r = std.f64.round_ties_even(v.to_f64())
+    let clamped = clamp_f64(r, -2147483648.0, 2147483647.0)
+    clamped.to_i64().to_i32()
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_u8_i64(v: i64) -> u8 {
+    clamp_i64(v, 0, 255).to_u8()
+}
+
+pub fn to_byte_f32(v: f32) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 255.0 { return 255 }
+    std.f32.round_ties_even(v).to_u8()
+}
+
+pub fn trunc_byte_f32(v: f32) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 255.0 { return 255 }
+    v.to_u8()
+}
+
+pub fn trunc_byte_f64(v: f64) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 255.0 { return 255 }
+    v.to_u8()
+}
+
+/// Premultiply and unpremultiply round-trip matching Skia's `SkiaPixelBuffer`.
+pub fn skia_round_trip(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8, u8) {
+    if a == 0 { return (0, 0, 0, 0) }
+    if a == 255 { return (r, g, b, 255) }
+    let af: f32 = a.to_f32() / 255.0
+    let inv: f32 = 1.0 / af
+    (rt_ch(r, a, inv), rt_ch(g, a, inv), rt_ch(b, a, inv), a)
+}
+
+priv fn rt_ch(v: u8, a: u8, inv: f32) -> u8 {
+    let p: u32 = ((v.to_u32() * a.to_u32() + 128) * 257) >> 16
+    let s: f32 = clamp_f32((p.to_f32() / 255.0) * inv, 0.0, 1.0)
+    (s * 255.0 + 0.5).to_u8()
+}
+
+/// Premultiplied source-over matching Skia's sprite blitter `(d * (255 - sa) + 255) >> 8`.
+pub fn src_over_lowp_px(sr: u8, sg: u8, sb: u8, sa: u8, dr: u8, dg: u8, db: u8, da: u8) -> (u8, u8, u8, u8) {
+    let inv: u32 = 255 - sa.to_u32()
+    let oa = std.num.min(sa.to_u32() + ((da.to_u32() * inv + 255) >> 8), 255)
+    let r = std.num.min(sr.to_u32() + ((dr.to_u32() * inv + 255) >> 8), oa)
+    let g = std.num.min(sg.to_u32() + ((dg.to_u32() * inv + 255) >> 8), oa)
+    let b = std.num.min(sb.to_u32() + ((db.to_u32() * inv + 255) >> 8), oa)
+    (r.to_u8(), g.to_u8(), b.to_u8(), oa.to_u8())
+}
+
+pub fn premul_u8(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8, u8) {
+    if a == 255 { return (r, g, b, 255) }
+    if a == 0 { return (0, 0, 0, 0) }
+    let au = a.to_u32()
+    let pr = ((r.to_u32() * au + 127) / 255).to_u8()
+    let pg = ((g.to_u32() * au + 127) / 255).to_u8()
+    let pb = ((b.to_u32() * au + 127) / 255).to_u8()
+    (pr, pg, pb, a)
+}
+
+pub fn unpremul_u8(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8, u8) {
+    if a == 255 { return (r, g, b, 255) }
+    if a == 0 { return (0, 0, 0, 0) }
+    let au = a.to_u32()
+    let ur = std.num.min((r.to_u32() * 255 + au / 2) / au, 255).to_u8()
+    let ug = std.num.min((g.to_u32() * 255 + au / 2) / au, 255).to_u8()
+    let ub = std.num.min((b.to_u32() * 255 + au / 2) / au, 255).to_u8()
+    (ur, ug, ub, a)
+}
+
+/// Converts a nanosecond clock reading to a non-negative `i32` seed for random effects.
+pub fn seed_from_nanos(now_ns: u64) -> i32 {
+    let mixed = now_ns ^ (now_ns >> 17) ^ (now_ns >> 33)
+    (mixed & 0x7FFF_FFFFu64).to_i32()
+}
+
+/// Blit straight `src` over straight `dst` at `(ox, oy)` using Skia's lowp sprite blitter.
+pub fn blit_over(mut dst: image.Image, src: view image.Image, ox: i32, oy: i32) {
+    blit_over_i64(mut dst, src, ox.to_i64(), oy.to_i64())
+}
+
+/// Overflow-safe `i64` offset variant of `blit_over`.
+pub fn blit_over_i64(mut dst: image.Image, src: view image.Image, ox: i64, oy: i64) {
+    let dw = dst.w.to_i64()
+    let dh = dst.h.to_i64()
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let dp = dst.pixels.view_of_mut()
+    let sp = src.pixels.view_of()
+    for sy in 0..sh {
+        let dy = oy + sy
+        if dy < 0 || dy >= dh { continue }
+        for sx in 0..sw {
+            let dx = ox + sx
+            if dx < 0 || dx >= dw { continue }
+            let si = (sy.to_u64() * sw.to_u64() + sx.to_u64()) * 4
+            let sa = sp[si + 3]
+            if sa == 0 { continue }
+            let di = (dy.to_u64() * dw.to_u64() + dx.to_u64()) * 4
+            if sa == 255 {
+                dp[di] = sp[si]
+                dp[di + 1] = sp[si + 1]
+                dp[di + 2] = sp[si + 2]
+                dp[di + 3] = 255
+                continue
+            }
+            let (sr, sg, sb, sa2) = premul_u8(sp[si], sp[si + 1], sp[si + 2], sa)
+            let (dr, dg, db, da) = premul_u8(dp[di], dp[di + 1], dp[di + 2], dp[di + 3])
+            let (or, og, ob, oa) = src_over_lowp_px(sr, sg, sb, sa2, dr, dg, db, da)
+            let (ur, ug, ub, ua) = unpremul_u8(or, og, ob, oa)
+            dp[di] = ur
+            dp[di + 1] = ug
+            dp[di + 2] = ub
+            dp[di + 3] = ua
+        }
+    }
+}
+
+/// Blit straight `src` over straight `dst` using float blending (for anti-aliased/scaled overlays).
+pub fn blend_over_f32(dr: u8, dg: u8, db: u8, da: u8, sr: u8, sg: u8, sb: u8, sa: u8, opacity: f32) -> (u8, u8, u8, u8) {
+    let op = clamp_f32(opacity, 0.0, 1.0)
+    let saf: f32 = (sa.to_f32() / 255.0) * op
+    if saf <= 0.0 { return (dr, dg, db, da) }
+    let daf: f32 = da.to_f32() / 255.0
+    let inv: f32 = 1.0 - saf
+    let oa: f32 = saf + daf * inv
+    if oa <= 0.0 { return (0, 0, 0, 0) }
+    let or = (sr.to_f32() * saf + dr.to_f32() * daf * inv) / oa
+    let og = (sg.to_f32() * saf + dg.to_f32() * daf * inv) / oa
+    let ob = (sb.to_f32() * saf + db.to_f32() * daf * inv) / oa
+    (to_byte_f32(or), to_byte_f32(og), to_byte_f32(ob), to_byte_f32(oa * 255.0))
+}
+
+/// Zero width or height follows the source aspect ratio (`SkiaImageHelpers.ApplyAspectRatio`).
+pub fn apply_aspect_ratio(width: i32, height: i32, iw: i32, ih: i32) -> (i32, i32) {
+    if iw <= 0 || ih <= 0 { return (width, height) }
+    if width == 0 {
+        (round_f32(height.to_f32() / ih.to_f32() * iw.to_f32()), height)
+    } else if height == 0 {
+        (width, round_f32(width.to_f32() / iw.to_f32() * ih.to_f32()))
+    } else {
+        (width, height)
+    }
+}
+
+/// `ImageMargins`: left, top, right, bottom.
+@derive(Eq, Show, Copy)
+pub struct Margins {
+    pub left: i32 = 0,
+    pub top: i32 = 0,
+    pub right: i32 = 0,
+    pub bottom: i32 = 0,
+}
+
+pub fn Margins.all(v: i32) -> Margins {
+    Margins { left: v, top: v, right: v, bottom: v }
+}
+
+pub fn Margins.uniform(m: Margins) -> i32 {
+    if m.left == m.top && m.top == m.right && m.right == m.bottom { m.left } else { -1 }
+}
+
+pub fn Margins.has_negative(m: Margins) -> bool {
+    m.left < 0 || m.top < 0 || m.right < 0 || m.bottom < 0
+}
+
+pub fn Margins.format(m: Margins) -> str {
+    "${m.left}, ${m.top}, ${m.right}, ${m.bottom}"
+}
+
+pub fn parse_margins(text: str) -> Option<Margins> {
+    let parts = text.split(",")
+    if parts.len() == 1 {
+        let v = parse_i32_trimmed(parts[0])?
+        return .Some(Margins.all(v))
+    }
+    if parts.len() == 4 {
+        let l = parse_i32_trimmed(parts[0])?
+        let t = parse_i32_trimmed(parts[1])?
+        let r = parse_i32_trimmed(parts[2])?
+        let b = parse_i32_trimmed(parts[3])?
+        return .Some(Margins { left: l, top: t, right: r, bottom: b })
+    }
+    .None
+}
+
+@derive(Eq, Show, Copy)
+pub enum FontUnit { World, Display, Pixel, Point, Inch, Document, Millimeter }
+
+pub fn FontUnit.suffix(u: FontUnit) -> str {
+    match u {
+        .World => "world",
+        .Display => "display",
+        .Pixel => "px",
+        .Point => "pt",
+        .Inch => "in",
+        .Document => "doc",
+        .Millimeter => "mm",
+    }
+}
+
+pub struct Font {
+    pub name: str = "Arial",
+    pub size: f32 = 8.25,
+    pub unit: FontUnit = .Point,
+    pub style: u8 = 0,
+}
+
+pub fn Font.pixel_size(f: Font) -> f32 {
+    match f.unit {
+        .Point => f.size * 96.0 / 72.0,
+        .Inch => f.size * 96.0,
+        .Document => f.size * 96.0 / 300.0,
+        .Millimeter => f.size * 96.0 / 25.4,
+        _ => f.size,
+    }
+}
+
+pub fn format_f32_short(v: f32) -> str {
+    let s = "${v}"
+    if s.ends_with(".0") && s.len() > 2 {
+        let head: view str = s[0..s.len() - 2]
+        return head.to_owned()
+    }
+    s
+}
+
+pub fn Font.format(f: Font) -> str {
+    let s = "${f.name}, ${format_f32_short(f.size)}${f.unit.suffix()}"
+    if f.style != 0 {
+        let names: Vec<str> = []
+        if (f.style & FONT_BOLD) != 0 { names.push("Bold") }
+        if (f.style & FONT_ITALIC) != 0 { names.push("Italic") }
+        if (f.style & FONT_UNDERLINE) != 0 { names.push("Underline") }
+        if (f.style & FONT_STRIKEOUT) != 0 { names.push("Strikeout") }
+        if !names.is_empty() {
+            s.push(", style=")
+            s.push(std.text.join(names, ", "))
+        }
+    }
+    s
+}
+
+pub fn parse_font(text: str) -> Option<Font> {
+    let pieces = text.split(",")
+    if pieces.is_empty() { return .None }
+    let name = pieces[0].trim()
+    let size_text: str = if pieces.len() > 1 { pieces[1].trim() } else { "8.25pt" }
+    let unit: FontUnit = .Point
+    let units: [FontUnit; 7] = [.World, .Display, .Pixel, .Point, .Inch, .Document, .Millimeter]
+    for cand in units {
+        let suf = cand.suffix()
+        if size_text.len() >= suf.len() {
+            let at = size_text.len() - suf.len()
+            if size_text.is_char_boundary(at) {
+                let tail: view str = size_text[at..size_text.len()]
+                if eq_ascii_ci(tail, suf) {
+                    unit = cand
+                    let head: view str = size_text[0..at]
+                    size_text = head.trim()
+                    break
+                }
+            }
+        }
+    }
+    let size_f64 = (try std.num.parse_f64(size_text)).ok()?
+    if !std.f64.is_finite(size_f64) { return .None }
+    let style: u8 = 0
+    if pieces.len() > 2 {
+        let ok = true
+        for i in 2..pieces.len() {
+            let token = pieces[i].trim().replace("style=", "").trim()
+            if token.is_empty() || eq_ascii_ci(token, "Regular") {
+                continue
+            } else if eq_ascii_ci(token, "Bold") {
+                style = style | FONT_BOLD
+            } else if eq_ascii_ci(token, "Italic") {
+                style = style | FONT_ITALIC
+            } else if eq_ascii_ci(token, "Underline") {
+                style = style | FONT_UNDERLINE
+            } else if eq_ascii_ci(token, "Strikeout") {
+                style = style | FONT_STRIKEOUT
+            } else {
+                ok = false
+            }
+        }
+        if !ok { style = 0 }
+    }
+    .Some(Font { name, size: size_f64.to_f32(), unit, style })
+}
+
+@derive(Eq, Show, Copy)
+pub enum GradientMode {
+    Horizontal,
+    Vertical,
+    ForwardDiagonal,
+    BackwardDiagonal,
+}
+
+pub fn GradientMode.name(m: GradientMode) -> str {
+    match m {
+        .Horizontal => "Horizontal",
+        .Vertical => "Vertical",
+        .ForwardDiagonal => "ForwardDiagonal",
+        .BackwardDiagonal => "BackwardDiagonal",
+    }
+}
+
+pub fn parse_gradient_mode(s: str) -> GradientMode {
+    if eq_ascii_ci(s, "Horizontal") { .Horizontal }
+    else if eq_ascii_ci(s, "ForwardDiagonal") { .ForwardDiagonal }
+    else if eq_ascii_ci(s, "BackwardDiagonal") { .BackwardDiagonal }
+    else { .Vertical }
+}
+
+@derive(Copy)
+pub struct GradientStop {
+    pub color: draw.Color = draw.Color { r: 0, g: 0, b: 0, a: 255 },
+    pub location: f32 = 0.0,
+}
+
+pub struct Gradient {
+    pub mode: GradientMode = .Vertical,
+    pub stops: Vec<GradientStop> = [],
+}
+
+pub fn Gradient.duplicate(g: Gradient) -> Gradient {
+    let stops: Vec<GradientStop> = []
+    for s in g.stops { stops.push(s) }
+    Gradient { mode: g.mode, stops }
+}
+
+pub fn Gradient.sort(mut g: Gradient) {
+    let n = g.stops.len()
+    if n < 2 { return }
+    // Stable insertion sort keeps order of equal locations (as OrderBy does).
+    for i in 1..n {
+        let key = g.stops[i]
+        let j = i
+        while j > 0 && g.stops[j - 1].location > key.location {
+            g.stops[j] = g.stops[j - 1]
+            j -= 1
+        }
+        g.stops[j] = key
+    }
+}
+
+pub fn Gradient.from_json_value(v: view std.json.Value) -> Option<Gradient> {
+    let mode: GradientMode = .Vertical
+    if v.get_view("Type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            mode = parse_gradient_mode(s)
+        } else if tv.as_u64() is .Some(idx) {
+            mode = match idx {
+                0 => .Horizontal,
+                1 => .Vertical,
+                2 => .ForwardDiagonal,
+                3 => .BackwardDiagonal,
+                _ => .Vertical,
+            }
+        }
+    }
+    let stops: Vec<GradientStop> = []
+    if v.get_view("Colors") is .Some(cv) {
+        let n = cv.len()
+        for i in 0..n {
+            if cv.at_view(i) is .Some(sv) && sv.is_object() {
+                let col = draw.Color { r: 0, g: 0, b: 0, a: 255 }
+                if sv.get_view("Color") is .Some(cval) {
+                    if cval.as_str() is .Some(cs) {
+                        if parse_color(cs) is .Some(parsed) { col = parsed }
+                    }
+                }
+                let loc: f32 = 0.0
+                if sv.get_view("Location") is .Some(lval) {
+                    if lval.as_f64() is .Some(lf) { loc = clamp_f32(lf.to_f32(), 0.0, 100.0) }
+                }
+                stops.push(GradientStop { color: col, location: loc })
+            }
+        }
+    }
+    .Some(Gradient { mode, stops })
+}
+
+pub fn Gradient.to_json_value(g: Gradient) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("Type", std.json.Value.Str { value: g.mode.name() })
+    let arr: Vec<std.json.Value> = []
+    for s in g.stops {
+        let so = std.json.object()
+        so.push("Color", std.json.Value.Str { value: format_color(s.color) })
+        so.push("Location", std.json.Value.from_f64(s.location.to_f64()))
+        arr.push(so.finish())
+    }
+    obj.push("Colors", std.json.Value.List { items: arr.items })
+    obj.finish()
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(ascii_lower(s.byte(i))) }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_i32_trimmed(s: str) -> Option<i32> {
+    let t = s.trim()
+    let v = (try std.num.parse_i64(t)).ok()?
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v.to_i32())
+}
+
+pub fn parse_pair(text: str) -> Option<(i32, i32)> {
+    let parts = text.split(",")
+    if parts.len() != 2 { return .None }
+    let x = parse_i32_trimmed(parts[0])?
+    let y = parse_i32_trimmed(parts[1])?
+    .Some((x, y))
+}
+
+pub fn format_pair(x: i32, y: i32) -> str {
+    "${x}, ${y}"
+}
+
+pub fn format_color(c: draw.Color) -> str {
+    if c.a == 255 {
+        "${c.r}, ${c.g}, ${c.b}"
+    } else {
+        "${c.a}, ${c.r}, ${c.g}, ${c.b}"
+    }
+}
+
+pub fn format_hex(c: draw.Color) -> str {
+    if c.a == 255 {
+        "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
+    } else {
+        "#${hex2(c.a)}${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
+    }
+}
+
+priv fn hex2(v: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(digits.byte((v >> 4).to_u64()))
+    out.push_byte(digits.byte((v & 15).to_u64()))
+    out.to_str() ?? "00"
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Parses `"R, G, B"`, `"A, R, G, B"`, `#RRGGBB`, `#AARRGGBB`, `#RGB`, or common .NET named colors.
+pub fn parse_color(text: str) -> Option<draw.Color> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    if t.contains(",") {
+        let parts = t.split(",")
+        if parts.len() == 3 {
+            let r = parse_u8_trimmed(parts[0])?
+            let g = parse_u8_trimmed(parts[1])?
+            let b = parse_u8_trimmed(parts[2])?
+            return .Some(draw.Color { r, g, b, a: 255 })
+        }
+        if parts.len() == 4 {
+            let a = parse_u8_trimmed(parts[0])?
+            let r = parse_u8_trimmed(parts[1])?
+            let g = parse_u8_trimmed(parts[2])?
+            let b = parse_u8_trimmed(parts[3])?
+            return .Some(draw.Color { r, g, b, a })
+        }
+        return .None
+    }
+    if t.starts_with("#") {
+        let h: view str = t[1..t.len()]
+        if h.len() == 6 {
+            let r = (hex_val(h.byte(0))? << 4) | hex_val(h.byte(1))?
+            let g = (hex_val(h.byte(2))? << 4) | hex_val(h.byte(3))?
+            let b = (hex_val(h.byte(4))? << 4) | hex_val(h.byte(5))?
+            return .Some(draw.Color { r, g, b, a: 255 })
+        }
+        if h.len() == 8 {
+            let a = (hex_val(h.byte(0))? << 4) | hex_val(h.byte(1))?
+            let r = (hex_val(h.byte(2))? << 4) | hex_val(h.byte(3))?
+            let g = (hex_val(h.byte(4))? << 4) | hex_val(h.byte(5))?
+            let b = (hex_val(h.byte(6))? << 4) | hex_val(h.byte(7))?
+            return .Some(draw.Color { r, g, b, a })
+        }
+        if h.len() == 3 {
+            let r = hex_val(h.byte(0))? * 17
+            let g = hex_val(h.byte(1))? * 17
+            let b = hex_val(h.byte(2))? * 17
+            return .Some(draw.Color { r, g, b, a: 255 })
+        }
+        return .None
+    }
+    known_color(t)
+}
+
+priv fn parse_u8_trimmed(s: str) -> Option<u8> {
+    let v = parse_i32_trimmed(s)?
+    if v < 0 || v > 255 { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn known_color(name: str) -> Option<draw.Color> {
+    let n = to_lower_ascii(name)
+    if n == "transparent" { return .Some(draw.Color { r: 0, g: 0, b: 0, a: 0 }) }
+    if n == "black" { return .Some(draw.Color { r: 0, g: 0, b: 0, a: 255 }) }
+    if n == "white" { return .Some(draw.Color { r: 255, g: 255, b: 255, a: 255 }) }
+    if n == "red" { return .Some(draw.Color { r: 255, g: 0, b: 0, a: 255 }) }
+    if n == "green" { return .Some(draw.Color { r: 0, g: 128, b: 0, a: 255 }) }
+    if n == "lime" { return .Some(draw.Color { r: 0, g: 255, b: 0, a: 255 }) }
+    if n == "blue" { return .Some(draw.Color { r: 0, g: 0, b: 255, a: 255 }) }
+    if n == "yellow" { return .Some(draw.Color { r: 255, g: 255, b: 0, a: 255 }) }
+    if n == "cyan" || n == "aqua" { return .Some(draw.Color { r: 0, g: 255, b: 255, a: 255 }) }
+    if n == "magenta" || n == "fuchsia" { return .Some(draw.Color { r: 255, g: 0, b: 255, a: 255 }) }
+    if n == "gray" || n == "grey" { return .Some(draw.Color { r: 128, g: 128, b: 128, a: 255 }) }
+    if n == "lightgray" || n == "lightgrey" { return .Some(draw.Color { r: 211, g: 211, b: 211, a: 255 }) }
+    if n == "darkgray" || n == "darkgrey" { return .Some(draw.Color { r: 169, g: 169, b: 169, a: 255 }) }
+    if n == "silver" { return .Some(draw.Color { r: 192, g: 192, b: 192, a: 255 }) }
+    if n == "orange" { return .Some(draw.Color { r: 255, g: 165, b: 0, a: 255 }) }
+    if n == "purple" { return .Some(draw.Color { r: 128, g: 0, b: 128, a: 255 }) }
+    if n == "pink" { return .Some(draw.Color { r: 255, g: 192, b: 203, a: 255 }) }
+    if n == "brown" { return .Some(draw.Color { r: 165, g: 42, b: 42, a: 255 }) }
+    if n == "navy" { return .Some(draw.Color { r: 0, g: 0, b: 128, a: 255 }) }
+    if n == "teal" { return .Some(draw.Color { r: 0, g: 128, b: 128, a: 255 }) }
+    if n == "maroon" { return .Some(draw.Color { r: 128, g: 0, b: 0, a: 255 }) }
+    if n == "olive" { return .Some(draw.Color { r: 128, g: 128, b: 0, a: 255 }) }
+    if n == "gold" { return .Some(draw.Color { r: 255, g: 215, b: 0, a: 255 }) }
+    if n == "indigo" { return .Some(draw.Color { r: 75, g: 0, b: 130, a: 255 }) }
+    if n == "violet" { return .Some(draw.Color { r: 238, g: 130, b: 238, a: 255 }) }
+    if n == "coral" { return .Some(draw.Color { r: 255, g: 127, b: 80, a: 255 }) }
+    if n == "salmon" { return .Some(draw.Color { r: 250, g: 128, b: 114, a: 255 }) }
+    if n == "beige" { return .Some(draw.Color { r: 245, g: 245, b: 220, a: 255 }) }
+    if n == "ivory" { return .Some(draw.Color { r: 255, g: 255, b: 240, a: 255 }) }
+    if n == "crimson" { return .Some(draw.Color { r: 220, g: 20, b: 60, a: 255 }) }
+    if n == "dodgerblue" { return .Some(draw.Color { r: 30, g: 144, b: 255, a: 255 }) }
+    if n == "royalblue" { return .Some(draw.Color { r: 65, g: 105, b: 225, a: 255 }) }
+    if n == "skyblue" { return .Some(draw.Color { r: 135, g: 206, b: 235, a: 255 }) }
+    .None
+}
+
+/// Exact .NET `System.Random` (`Net5CompatSeedImpl`) subtractive generator.
+pub struct DotNetRandom {
+    seed_array: Vec<i32>,
+    inext: u64,
+    inextp: u64,
+}
+
+const MBIG: i32 = 2147483647
+const MSEED: i32 = 161803398
+
+@overflow(wrap)
+pub fn DotNetRandom.new(seed: i32) -> DotNetRandom {
+    let arr: Vec<i32> = Vec.filled(56, 0i32)
+    let sub: i32 = if seed == -2147483648 { MBIG } else if seed < 0 { -seed } else { seed }
+    let mj: i32 = MSEED - sub
+    arr[55] = mj
+    let mk: i32 = 1
+    let ii: u64 = 0
+    for _ in 1..55 {
+        ii += 21
+        if ii >= 55 { ii -= 55 }
+        arr[ii] = mk
+        mk = mj - mk
+        if mk < 0 { mk += MBIG }
+        mj = arr[ii]
+    }
+    for _ in 1..5 {
+        for i in 1..56u64 {
+            let n = i + 30
+            if n >= 55 { n -= 55 }
+            let v = arr[i] - arr[1 + n]
+            if v < 0 { v += MBIG }
+            arr[i] = v
+        }
+    }
+    DotNetRandom { seed_array: arr, inext: 0, inextp: 21 }
+}
+
+@overflow(wrap)
+pub fn DotNetRandom.internal_sample(mut rng: DotNetRandom) -> i32 {
+    let inext = rng.inext + 1
+    if inext >= 56 { inext = 1 }
+    let inextp = rng.inextp + 1
+    if inextp >= 56 { inextp = 1 }
+    let ret = rng.seed_array[inext] - rng.seed_array[inextp]
+    if ret == MBIG { ret -= 1 }
+    if ret < 0 { ret += MBIG }
+    rng.seed_array[inext] = ret
+    rng.inext = inext
+    rng.inextp = inextp
+    ret
+}
+
+pub fn DotNetRandom.sample(mut rng: DotNetRandom) -> f64 {
+    rng.internal_sample().to_f64() * (1.0 / MBIG.to_f64())
+}
+
+pub fn DotNetRandom.next_max(mut rng: DotNetRandom, max: i32) -> i32 {
+    if max <= 0 { return 0 }
+    (rng.sample() * max.to_f64()).to_i32()
+}
+
+pub fn DotNetRandom.next_range(mut rng: DotNetRandom, min: i32, max: i32) -> i32 {
+    if max <= min { return min }
+    let range = max.to_i64() - min.to_i64()
+    if range <= MBIG.to_i64() {
+        (rng.sample() * range.to_f64()).to_i32() + min
+    } else {
+        let a = rng.internal_sample()
+        let b = rng.internal_sample()
+        if b % 2 == 0 { a = -a }
+        let d = (a.to_f64() + (MBIG - 1).to_f64()) / (2.0 * MBIG.to_f64() - 1.0)
+        ((d * range.to_f64()).to_i64() + min.to_i64()).to_i32()
+    }
+}
+
+pub fn DotNetRandom.next_inclusive(mut rng: DotNetRandom, min: i32, max: i32) -> i32 {
+    if min >= max { return min }
+    let upper = if max == MBIG { MBIG } else { max + 1 }
+    rng.next_range(min, upper)
+}
+
+/// Parses an enum JSON value (name or integer; comma-separated names for flags).
+pub fn parse_enum_value(v: view std.json.Value, values: [EnumValue], flags: bool) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) {
+        if flags {
+            let acc: i64 = 0
+            let parts = s.split(",")
+            for part in parts {
+                let name = part.trim()
+                let found = false
+                for ev in values {
+                    if eq_ascii_ci(ev.name, name) {
+                        acc = acc | ev.value
+                        found = true
+                        break
+                    }
+                }
+                if !found { return .None }
+            }
+            return .Some(acc)
+        }
+        let name = s.trim()
+        for ev in values {
+            if eq_ascii_ci(ev.name, name) { return .Some(ev.value) }
+        }
+    }
+    .None
+}
+
+pub fn format_enum_value(value: i64, values: [EnumValue], flags: bool) -> std.json.Value {
+    for ev in values {
+        if ev.value == value { return std.json.Value.Str { value: ev.name.clone() } }
+    }
+    if flags {
+        let names: Vec<str> = []
+        for ev in values {
+            if ev.value != 0 && (value & ev.value) == ev.value {
+                names.push(ev.name.clone())
+            }
+        }
+        if !names.is_empty() {
+            return std.json.Value.Str { value: std.text.join(names, ", ") }
+        }
+    }
+    std.json.Value.from_i64(value)
+}
+
+pub fn is_image_extension(path: str) -> bool {
+    let lower = to_lower_ascii(path)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+        || lower.ends_with(".bmp") || lower.ends_with(".gif") || lower.ends_with(".tif")
+        || lower.ends_with(".tiff") || lower.ends_with(".webp") || lower.ends_with(".ico")
+}

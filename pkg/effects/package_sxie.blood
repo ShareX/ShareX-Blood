@@ -1,0 +1,541 @@
+namespace effects
+
+/// Name of the preset JSON inside a `.sxie` package.
+pub const CONFIG_FILE_NAME: str = "Config.json"
+
+priv const ZIP_LOCAL_SIG: u32 = 0x04034B50
+priv const ZIP_CENTRAL_SIG: u32 = 0x02014B50
+priv const ZIP_END_SIG: u32 = 0x06054B50
+priv const METHOD_STORED: u16 = 0
+priv const METHOD_DEFLATE: u16 = 8
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn is_safe_entry_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 1024 { return false }
+    if name.starts_with("/") || name.ends_with("/") { return false }
+    // Reject NUL, backslashes (already normalised), and Windows drive letters.
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == ':' { return false }
+    }
+    let parts = name.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn normalize_zip_name(raw: str) -> str {
+    raw.replace("\\", "/")
+}
+
+priv struct ZipRecord {
+    name: str,
+    method: u16,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    local_offset: u64,
+    flags: u16,
+}
+
+priv fn find_eocd(data: [u8]) -> Option<u64> {
+    if data.len() < 22 { return .None }
+    let max_back = std.num.min(data.len(), 65557u64)
+    let start = data.len() - max_back
+    let i = data.len() - 22
+    loop {
+        if read_u32_le(data, i) == ZIP_END_SIG {
+            let comment_len = read_u16_le(data, i + 20).to_u64()
+            if i + 22 + comment_len == data.len() {
+                return .Some(i)
+            }
+        }
+        if i == start { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn read_central_dir(data: [u8], max_bytes: u64, max_entries: u64) -> Vec<ZipRecord> fails { Error } {
+    if data.len() > max_bytes { fail Error.BadPackage }
+    let .Some(eocd) = find_eocd(data) else { fail Error.BadPackage }
+    let disk_no = read_u16_le(data, eocd + 4)
+    let cd_disk = read_u16_le(data, eocd + 6)
+    let total_entries = read_u16_le(data, eocd + 10).to_u64()
+    let cd_size = read_u32_le(data, eocd + 12).to_u64()
+    let cd_offset = read_u32_le(data, eocd + 16).to_u64()
+    if disk_no != 0 || cd_disk != 0 { fail Error.BadPackage }
+    if total_entries > max_entries || total_entries == 65535 { fail Error.BadPackage }
+    if cd_offset == 0xFFFFFFFF || cd_size == 0xFFFFFFFF { fail Error.BadPackage }
+    if cd_offset > eocd || cd_size > eocd - cd_offset { fail Error.BadPackage }
+    let out: Vec<ZipRecord> = []
+    let pos = cd_offset
+    let declared_total: u64 = 0
+    for _ in 0..total_entries {
+        if pos + 46 > cd_offset + cd_size { fail Error.BadPackage }
+        if read_u32_le(data, pos) != ZIP_CENTRAL_SIG { fail Error.BadPackage }
+        let flags = read_u16_le(data, pos + 8)
+        let method = read_u16_le(data, pos + 10)
+        let crc = read_u32_le(data, pos + 16)
+        let comp = read_u32_le(data, pos + 20).to_u64()
+        let uncomp = read_u32_le(data, pos + 24).to_u64()
+        let name_len = read_u16_le(data, pos + 28).to_u64()
+        let extra_len = read_u16_le(data, pos + 30).to_u64()
+        let comment_len = read_u16_le(data, pos + 32).to_u64()
+        let ext_attr = read_u32_le(data, pos + 38)
+        let local_offset = read_u32_le(data, pos + 42).to_u64()
+        let header_end = pos + 46
+        if header_end + name_len + extra_len + comment_len > cd_offset + cd_size { fail Error.BadPackage }
+        // Refuse encrypted entries.
+        if (flags & 1) != 0 { fail Error.BadPackage }
+        // Skip symlinks (POSIX mode 0120000 in upper 16 bits of external attributes).
+        let mode = (ext_attr >> 16) & 0xF000
+        let name_bytes = data[header_end..header_end + name_len]
+        let name_opt = (try std.text.from_utf8_slice(name_bytes)).ok()
+        pos = header_end + name_len + extra_len + comment_len
+        if mode == 0xA000 { continue }
+        let .Some(raw_name) = name_opt else { fail Error.BadPackage }
+        let name = normalize_zip_name(raw_name)
+        if name.ends_with("/") { continue }
+        if comp == 0xFFFFFFFF || uncomp == 0xFFFFFFFF || local_offset == 0xFFFFFFFF { fail Error.BadPackage }
+        if uncomp > max_bytes - declared_total { fail Error.BadPackage }
+        declared_total += uncomp
+        out.push(ZipRecord { name, method, crc32: crc, comp_size: comp, uncomp_size: uncomp, local_offset, flags })
+    }
+    out
+}
+
+priv fn extract_entry_bytes(data: [u8], rec: view ZipRecord, budget: u64) -> Vec<u8> fails { Error } {
+    if rec.local_offset + 30 > data.len() { fail Error.BadPackage }
+    if read_u32_le(data, rec.local_offset) != ZIP_LOCAL_SIG { fail Error.BadPackage }
+    let name_len = read_u16_le(data, rec.local_offset + 26).to_u64()
+    let extra_len = read_u16_le(data, rec.local_offset + 28).to_u64()
+    let start = rec.local_offset + 30 + name_len + extra_len
+    if start > data.len() || rec.comp_size > data.len() - start { fail Error.BadPackage }
+    let payload = data[start..start + rec.comp_size]
+    let out: Vec<u8> = []
+    if rec.method == METHOD_STORED {
+        if rec.comp_size > budget { fail Error.BadPackage }
+        push_slice_bytes(mut out, payload)
+    } else if rec.method == METHOD_DEFLATE {
+        let opts = std.compress.deflate.Options { max_out: budget, size_hint: std.num.min(rec.uncomp_size, budget) }
+        let inflated = (try std.compress.deflate.inflate_consumed(payload, opts, std.compress.deflate.WINDOW)).ok()
+        let .Some(inf) = move inflated else { fail Error.BadPackage }
+        out = inf.bytes
+    } else {
+        fail Error.BadPackage
+    }
+    if out.len() > budget { fail Error.BadPackage }
+    if std.hash.crc32(out.view_of()) != rec.crc32 { fail Error.BadPackage }
+    out
+}
+
+/// Extracts a `.sxie` package into `destination` within `limit` bytes.
+/// Returns `Config.json` text (BOM stripped) if present.
+pub fn extract_sxie_within(package_path: str, destination: str, limit: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let st = (try std.sys.Fs.lstat(package_path)).ok()
+    let .Some(info) = st else { fail Error.Io }
+    if info.kind == .Symlink || info.len > limit { fail Error.BadPackage }
+    let raw = (try std.sys.Fs.read(package_path)).ok()
+    let .Some(bytes) = move raw else { fail Error.Io }
+    extract_sxie_bytes_within(bytes.view_of(), destination, limit)?
+}
+
+/// Extracts a `.sxie` package with `MAX_PACKAGE_BYTES`.
+pub fn extract_sxie(package_path: str, destination: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    extract_sxie_within(package_path, destination, MAX_PACKAGE_BYTES)?
+}
+
+priv fn check_no_symlink_under(dest: str, target: str) -> bool needs { std.sys.Fs } {
+    let dest_norm = trim_slash(normalize_abs(dest))
+    let cur = trim_slash(normalize_abs(target))
+    loop {
+        if (try std.sys.Fs.lstat(cur)).ok() is .Some(st) {
+            if st.kind == .Symlink { return false }
+            if cur == trim_slash(normalize_abs(target)) && target != dest && st.kind != .File {
+                return false
+            }
+            if cur == dest_norm && st.kind != .Dir {
+                return false
+            }
+        }
+        if cur == dest_norm || is_path_root(cur) { break }
+        match (try std.path.parent(cur)).ok() {
+            .Some(parent) => {
+                let pn = trim_slash(normalize_abs(parent))
+                if pn == cur { break }
+                cur = pn
+            }
+            .None => break,
+        }
+    }
+    true
+}
+
+/// Extracts an in-memory `.sxie` archive into `destination` within `limit` bytes.
+pub fn extract_sxie_bytes_within(data: [u8], destination: str, limit: u64) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let records = read_central_dir(data, limit, MAX_PACKAGE_ENTRIES)?
+    if (try std.sys.Fs.lstat(destination)).ok() is .Some(dst_st) {
+        if dst_st.kind == .Symlink || dst_st.kind != .Dir { fail Error.BadPackage }
+    }
+    if (try std.sys.Fs.make_dir_all(destination)).is_err() { fail Error.Io }
+    let budget: u64 = limit
+    let config: Option<str> = .None
+    for rec in records {
+        let base = base_file_name(rec.name)
+        if config.is_none() && eq_ascii_ci(rec.name, CONFIG_FILE_NAME) {
+            let entry_bytes = extract_entry_bytes(data, rec, budget)?
+            budget -= entry_bytes.len()
+            let text_opt = (try std.text.from_utf8(entry_bytes)).ok()
+            let .Some(text) = text_opt else { fail Error.BadPackage }
+            config = .Some(strip_bom(text))
+        } else if is_image_extension(base) && is_safe_entry_name(rec.name) {
+            let entry_bytes = extract_entry_bytes(data, rec, budget)?
+            budget -= entry_bytes.len()
+            let target = std.path.join(destination, rec.name)
+            if !check_no_symlink_under(destination, target) { fail Error.BadPackage }
+            if (try std.path.parent(target)).ok() is .Some(parent) {
+                if !parent.is_empty() {
+                    if (try std.sys.Fs.make_dir_all(parent)).is_err() { fail Error.Io }
+                }
+            }
+            if !check_no_symlink_under(destination, target) { fail Error.BadPackage }
+            if (try std.sys.Fs.write(target, entry_bytes)).is_err() { fail Error.Io }
+        }
+    }
+    config
+}
+
+priv struct ZipWriteItem {
+    name: str,
+    crc: u32,
+    method: u16,
+    uncomp_len: u32,
+    comp: Vec<u8>,
+    offset: u32,
+}
+
+/// Builds a `.sxie` ZIP archive containing `Config.json` and optional `(relative_path, bytes)` images.
+pub fn build_sxie_bytes(config_json: str, assets: [(str, Vec<u8>)]) -> Vec<u8> fails { Error } {
+    if config_json.len() > MAX_PACKAGE_BYTES { fail Error.BadPackage }
+    let items: Vec<ZipWriteItem> = []
+    let total_uncomp: u64 = config_json.len()
+    let cfg_bytes = std.bytes.of_str(config_json)
+    let cfg_crc = std.hash.crc32(cfg_bytes.view_of())
+    let cfg_comp = std.compress.deflate.deflate_level(cfg_bytes.view_of(), 6u8)
+    let cfg_method = METHOD_DEFLATE
+    if cfg_comp.len() >= cfg_bytes.len() {
+        cfg_comp = cfg_bytes
+        cfg_method = METHOD_STORED
+    }
+    items.push(ZipWriteItem {
+        name: CONFIG_FILE_NAME,
+        crc: cfg_crc,
+        method: cfg_method,
+        uncomp_len: config_json.len().to_u32(),
+        comp: cfg_comp,
+        offset: 0,
+    })
+    for asset in assets {
+        let raw_name = normalize_zip_name(asset.0)
+        if !is_safe_entry_name(raw_name) || !is_image_extension(raw_name) { continue }
+        let raw = asset.1.view_of()
+        if raw.len() > MAX_PACKAGE_BYTES - total_uncomp { fail Error.BadPackage }
+        total_uncomp += raw.len()
+        if items.len() >= MAX_PACKAGE_ENTRIES { fail Error.BadPackage }
+        let crc = std.hash.crc32(raw)
+        let comp = std.compress.deflate.deflate_level(raw, 6u8)
+        let method = METHOD_DEFLATE
+        if comp.len() >= raw.len() {
+            comp = []
+            push_slice_bytes(mut comp, raw)
+            method = METHOD_STORED
+        }
+        items.push(ZipWriteItem {
+            name: raw_name,
+            crc,
+            method,
+            uncomp_len: raw.len().to_u32(),
+            comp,
+            offset: 0,
+        })
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let off = out.len().to_u32()
+        items[i].offset = off
+        let name_b = std.bytes.of_str(items[i].name)
+        let comp_len = items[i].comp.len().to_u32()
+        out.push_u32_le(ZIP_LOCAL_SIG)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(items[i].method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0x5421u16)
+        out.push_u32_le(items[i].crc)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(items[i].uncomp_len)
+        out.push_u16_le(name_b.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_b.view_of())
+        out.push_bytes(items[i].comp.view_of())
+    }
+    let cd_start = out.len().to_u32()
+    for item in items {
+        let name_b = std.bytes.of_str(item.name)
+        let comp_len = item.comp.len().to_u32()
+        out.push_u32_le(ZIP_CENTRAL_SIG)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(item.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0x5421u16)
+        out.push_u32_le(item.crc)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(item.uncomp_len)
+        out.push_u16_le(name_b.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(item.offset)
+        out.push_bytes(name_b.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = items.len().to_u16()
+    out.push_u32_le(ZIP_END_SIG)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Packages `config_json` and all image files under `assets_dir` (if non-empty) into `output_path`.
+pub fn package_sxie(output_path: str, config_json: str, assets_dir: str) needs { std.sys.Fs } fails { Error } {
+    if config_json.len() > MAX_PACKAGE_BYTES { fail Error.BadPackage }
+    let budget: u64 = MAX_PACKAGE_BYTES - config_json.len()
+    let count: u64 = 1
+    let assets: Vec<(str, Vec<u8>)> = []
+    if !assets_dir.is_empty() && ((try std.sys.Fs.exists(assets_dir)).ok() ?? false) {
+        let root_name = base_file_name(assets_dir)
+        collect_asset_files(assets_dir, root_name, mut assets, mut budget, mut count)?
+    }
+    let zip_bytes = build_sxie_bytes(config_json, assets.view_of())?
+    if (try std.sys.Fs.write_atomic(output_path, zip_bytes.view_of())).is_err() { fail Error.Io }
+}
+
+priv fn collect_asset_files(
+    dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, Vec<u8>)>,
+    mut budget: u64,
+    mut count: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let entries_opt = (try std.sys.Fs.list(dir)).ok()
+    let .Some(entries) = entries_opt else { return }
+    for entry in entries {
+        let name = entry.name
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let full = std.path.join(dir, name)
+        let st_opt = (try std.sys.Fs.lstat(full)).ok()
+        let .Some(st) = st_opt else { continue }
+        if st.kind == .Symlink { continue }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
+        if st.kind == .Dir {
+            collect_asset_files(full, rel, mut out, mut budget, mut count)?
+        } else if st.kind == .File && is_image_extension(name) {
+            if count >= MAX_PACKAGE_ENTRIES || st.len > budget { fail Error.BadPackage }
+            let data = (try std.sys.Fs.read(full)).ok()
+            let .Some(bytes) = move data else { fail Error.Io }
+            if bytes.len() > budget { fail Error.BadPackage }
+            budget -= bytes.len()
+            count += 1
+            out.push((rel, bytes))
+        }
+    }
+}
+
+priv fn base_file_name(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    while clean.ends_with("/") && clean.len() > 1 {
+        let sub: view str = clean[0..clean.len() - 1]
+        clean = sub.to_owned()
+    }
+    let parts = clean.split("/")
+    if parts.is_empty() { clean } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_win_abs_path(p: str) -> bool {
+    p.len() >= 3 && is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && p.byte(2) == '/'
+}
+
+priv fn is_path_root(p: str) -> bool {
+    if p.is_empty() || p == "/" { return true }
+    if p.len() == 2 && is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' { return true }
+    if p.len() == 3 && is_win_abs_path(p) { return true }
+    false
+}
+
+priv fn canon_drive_for_cmp(p: str) -> str {
+    if p.len() >= 2 && is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' {
+        let head = std.bytes.Bytes.with_capacity(p.len())
+        head.push_byte(ascii_lower(p.byte(0)))
+        let rest: view str = p[1..p.len()]
+        head.push_str(rest)
+        return head.to_str() ?? p.clone()
+    }
+    p.clone()
+}
+
+/// Checks whether `path` is a safe local path inside `folder` (no traversal, URI, UNC, or symlinks).
+pub fn is_path_in_folder(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let .Some(full) = safe_local_path(path, folder, false) else { return false }
+    let norm_folder = canon_drive_for_cmp(trim_slash(normalize_abs(folder)))
+    let p_trim = canon_drive_for_cmp(trim_slash(full))
+    p_trim == norm_folder || p_trim.starts_with("${norm_folder}/")
+}
+
+priv fn trim_slash(s: str) -> str {
+    let out = s.clone()
+    while out.len() > 1 && out.ends_with("/") {
+        if out.len() == 3 && is_win_abs_path(out) { break }
+        let sub: view str = out[0..out.len() - 1]
+        out = sub.to_owned()
+    }
+    out
+}
+
+priv fn normalize_abs(p: str) -> str {
+    let s = p.replace("\\", "/")
+    if is_win_abs_path(s) {
+        let drive: view str = s[0..2]
+        let rest: view str = s[2..s.len()]
+        let norm_rest = std.path.normalize(rest.to_owned())
+        if norm_rest.starts_with("/") {
+            return "${drive}${norm_rest}"
+        }
+        return "${drive}/${norm_rest}"
+    }
+    std.path.normalize(s)
+}
+
+/// Validates a path from an effect or preset: refuses empty, remote/UNC, device, non-file URI,
+/// symlink segments inside `base_dir`, and paths outside `base_dir` (when non-empty).
+pub fn safe_local_path(raw: str, base_dir: str, is_folder: bool) -> Option<str> needs { std.sys.Fs } {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    // Refuse NUL, UNC, device paths.
+    for i in 0..t.len() {
+        if t.byte(i) == 0 { return .None }
+    }
+    if t.starts_with("\\\\") || t.starts_with("//") { return .None }
+    let path = t.replace("\\", "/")
+    // Check URI schemes (ignore single-letter drive prefix like C:).
+    if (try path.find(":")).ok() is .Some(colon) {
+        if colon > 1 {
+            let scheme: view str = path[0..colon]
+            if !eq_ascii_ci(scheme, "file") { return .None }
+            let rest: view str = path[colon + 1..path.len()]
+            if rest.starts_with("//") {
+                let after: view str = rest[2..rest.len()]
+                if (try after.find("/")).ok() is .Some(sl) {
+                    let host: view str = after[0..sl]
+                    if !host.is_empty() && !eq_ascii_ci(host, "localhost") { return .None }
+                    let p: view str = after[sl..after.len()]
+                    path = p.to_owned()
+                } else {
+                    return .None
+                }
+            } else {
+                path = rest.to_owned()
+            }
+            // Strip leading slash from file:///C:/...
+            if path.len() >= 4 && path.byte(0) == '/' && is_ascii_alpha(path.byte(1)) && path.byte(2) == ':' && path.byte(3) == '/' {
+                let sub: view str = path[1..path.len()]
+                path = sub.to_owned()
+            }
+        }
+    }
+    let full = if path.starts_with("/") || is_win_abs_path(path) {
+        normalize_abs(path)
+    } else if !base_dir.is_empty() {
+        normalize_abs(std.path.join(base_dir, path))
+    } else {
+        return .None
+    }
+    if full.starts_with("//") { return .None }
+    let base_cmp: str = ""
+    if !base_dir.is_empty() {
+        let base_norm = trim_slash(normalize_abs(base_dir))
+        base_cmp = canon_drive_for_cmp(base_norm)
+        let full_cmp = canon_drive_for_cmp(trim_slash(full))
+        if full_cmp != base_cmp && !full_cmp.starts_with("${base_cmp}/") {
+            return .None
+        }
+    }
+    // Check that neither the target nor any existing parent inside base_dir is a symlink.
+    let check = trim_slash(full)
+    loop {
+        if !base_cmp.is_empty() && canon_drive_for_cmp(check) == base_cmp {
+            if check == trim_slash(full) {
+                if (try std.sys.Fs.lstat(check)).ok() is .Some(st) {
+                    if !is_folder && st.kind != .File { return .None }
+                    if is_folder && st.kind != .Dir { return .None }
+                }
+            }
+            break
+        }
+        if (try std.sys.Fs.lstat(check)).ok() is .Some(st) {
+            if st.kind == .Symlink { return .None }
+            if !is_folder && check == trim_slash(full) && st.kind != .File { return .None }
+            if is_folder && check == trim_slash(full) && st.kind != .Dir { return .None }
+        }
+        if is_path_root(check) { break }
+        match (try std.path.parent(check)).ok() {
+            .Some(parent) => {
+                let pn = trim_slash(normalize_abs(parent))
+                if pn == check { break }
+                check = pn
+            }
+            .None => break,
+        }
+    }
+    .Some(full)
+}
+
+/// Clears image/folder paths on imported effects if they point outside `effects_folder`.
+pub fn sanitize_imported(mut pr: Preset, effects_folder: str) needs { std.sys.Fs } {
+    for i in 0..pr.effects.len() {
+        let t = pr.effects[i].type_name()
+        let prop = if t == "DrawImage" { "ImageLocation" }
+            else if t == "DrawBackgroundImage" { "ImageFilePath" }
+            else if t == "DrawParticles" { "ImageFolder" }
+            else { "" }
+        if prop.is_empty() { continue }
+        let p = pr.effects[i].get_text(prop)
+        if !p.is_empty() && !is_path_in_folder(p, effects_folder) {
+            pr.effects[i].set_text(prop, "")
+        }
+    }
+}

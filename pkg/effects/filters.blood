@@ -1,0 +1,1008 @@
+namespace effects
+
+priv const SIDE_TOP_F: i64 = 1
+priv const SIDE_BOTTOM_F: i64 = 2
+priv const SIDE_LEFT_F: i64 = 4
+priv const SIDE_RIGHT_F: i64 = 8
+
+priv fn lock_round_trip(src: view image.Image) -> Vec<u8> {
+    let sp = src.pixels.view_of()
+    let out: Vec<u8> = Vec.filled(sp.len(), 0u8)
+    let n = sp.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let (r, g, b, a) = skia_round_trip(sp[p], sp[p + 1], sp[p + 2], sp[p + 3])
+        out[p] = r
+        out[p + 1] = g
+        out[p + 2] = b
+        out[p + 3] = a
+    }
+    out
+}
+
+priv fn unlock_round_trip(w: u32, h: u32, px: Vec<u8>) -> image.Image {
+    let out: Vec<u8> = Vec.filled(px.len(), 0u8)
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let (r, g, b, a) = skia_round_trip(px[p], px[p + 1], px[p + 2], px[p + 3])
+        out[p] = r
+        out[p + 1] = g
+        out[p + 2] = b
+        out[p + 3] = a
+    }
+    image.Image { w, h, pixels: out }
+}
+
+/// Mask color matrix matching `SkiaColorMatrixManager.Mask(opacity, color)`.
+priv fn apply_mask_color(src: view image.Image, opacity: f32, color: draw.Color) -> image.Image fails { Error } {
+    let a = (color.a.to_f32() / 255.0) * opacity
+    let m: [f32; 20] = [
+        0.0, 0.0, 0.0, 0.0, color.r.to_f32() / 255.0,
+        0.0, 0.0, 0.0, 0.0, color.g.to_f32() / 255.0,
+        0.0, 0.0, 0.0, 0.0, color.b.to_f32() / 255.0,
+        0.0, 0.0, 0.0, a, 0.0,
+    ]
+    let locked = image.Image { w: src.w, h: src.h, pixels: lock_round_trip(src) }
+    apply_color_matrix(locked, m)?
+}
+
+/// Two-pass running-sum box blur (`SkiaImageHelpers.BoxBlur`), pixels outside image ignored.
+pub fn box_blur_inplace(mut px: [u8], w: u64, h: u64, range_in: i32) {
+    if range_in <= 1 || w == 0 || h == 0 { return }
+    let range = if (range_in % 2) == 0 { range_in.to_i64() + 1 } else { range_in.to_i64() }
+    let max_dim = std.num.max(w, h).to_i64()
+    let half = std.num.min(range / 2, max_dim)
+    let line_h: Vec<u8> = Vec.filled(w * 4, 0u8)
+    let line_v: Vec<u8> = Vec.filled(h * 4, 0u8)
+    for _ in 0..2 {
+        // Horizontal pass
+        for y in 0..h {
+            let row_off = y * w * 4
+            let hits: i32 = 0
+            let sr: i32 = 0
+            let sg: i32 = 0
+            let sb: i32 = 0
+            let sa: i32 = 0
+            let wi = w.to_i64()
+            let x = -half
+            while x < wi {
+                let old = x - half - 1
+                if old >= 0 {
+                    let oi = row_off + old.to_u64() * 4
+                    sr -= px[oi].to_i32()
+                    sg -= px[oi + 1].to_i32()
+                    sb -= px[oi + 2].to_i32()
+                    sa -= px[oi + 3].to_i32()
+                    hits -= 1
+                }
+                let nw = x + half
+                if nw < wi {
+                    let ni = row_off + nw.to_u64() * 4
+                    sr += px[ni].to_i32()
+                    sg += px[ni + 1].to_i32()
+                    sb += px[ni + 2].to_i32()
+                    sa += px[ni + 3].to_i32()
+                    hits += 1
+                }
+                if x >= 0 {
+                    let li = x.to_u64() * 4
+                    line_h[li] = (sr / hits).to_u8()
+                    line_h[li + 1] = (sg / hits).to_u8()
+                    line_h[li + 2] = (sb / hits).to_u8()
+                    line_h[li + 3] = (sa / hits).to_u8()
+                }
+                x += 1
+            }
+            for k in 0..w * 4 { px[row_off + k] = line_h[k] }
+        }
+        // Vertical pass
+        let hi = h.to_i64()
+        for x in 0..w {
+            let hits: i32 = 0
+            let sr: i32 = 0
+            let sg: i32 = 0
+            let sb: i32 = 0
+            let sa: i32 = 0
+            let y = -half
+            while y < hi {
+                let old = y - half - 1
+                if old >= 0 {
+                    let oi = (old.to_u64() * w + x) * 4
+                    sr -= px[oi].to_i32()
+                    sg -= px[oi + 1].to_i32()
+                    sb -= px[oi + 2].to_i32()
+                    sa -= px[oi + 3].to_i32()
+                    hits -= 1
+                }
+                let nw = y + half
+                if nw < hi {
+                    let ni = (nw.to_u64() * w + x) * 4
+                    sr += px[ni].to_i32()
+                    sg += px[ni + 1].to_i32()
+                    sb += px[ni + 2].to_i32()
+                    sa += px[ni + 3].to_i32()
+                    hits += 1
+                }
+                if y >= 0 {
+                    let li = y.to_u64() * 4
+                    line_v[li] = (sr / hits).to_u8()
+                    line_v[li + 1] = (sg / hits).to_u8()
+                    line_v[li + 2] = (sb / hits).to_u8()
+                    line_v[li + 3] = (sa / hits).to_u8()
+                }
+                y += 1
+            }
+            for yy in 0..h {
+                let di = (yy * w + x) * 4
+                let li = yy * 4
+                px[di] = line_v[li]
+                px[di + 1] = line_v[li + 1]
+                px[di + 2] = line_v[li + 2]
+                px[di + 3] = line_v[li + 3]
+            }
+        }
+    }
+}
+
+priv fn color_depth(src: view image.Image, bits: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    if bits < 1 || bits > 8 { return clone_image(src)? }
+    let colors = std.f64.pow(2.0, bits.to_f64())
+    let interval = 255.0 / (colors - 1.0)
+    let table: Vec<u8> = Vec.filled(256, 0u8)
+    for c in 0..256u64 {
+        let q = std.f64.round_ties_even(c.to_f64() / interval) * interval
+        table[c] = std.f64.round_ties_even(q).to_u8()
+    }
+    let px = lock_round_trip(src)
+    let n = px.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        px[p] = table[px[p].to_u64()]
+        px[p + 1] = table[px[p + 1].to_u64()]
+        px[p + 2] = table[px[p + 2].to_u64()]
+    }
+    unlock_round_trip(src.w, src.h, px)
+}
+
+priv fn convolve_image(
+    src: view image.Image,
+    kw: u64,
+    kh: u64,
+    weights: [f64],
+    offset: f64,
+    consider_alpha: bool,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let src_px = lock_round_trip(src)
+    let dst_px: Vec<u8> = Vec.filled(src_px.len(), 0u8)
+    let ox_mid = (kw.to_i64() - 1) / 2
+    let oy_mid = (kh.to_i64() - 1) / 2
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for y in 0..hi {
+        for x in 0..wi {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let a: f64 = 0.0
+            for fy in 0..kh {
+                let sy = clamp_i64(y + fy.to_i64() - oy_mid, 0, hi - 1).to_u64()
+                for fx in 0..kw {
+                    let sx = clamp_i64(x + fx.to_i64() - ox_mid, 0, wi - 1).to_u64()
+                    let si = (sy * w + sx) * 4
+                    let kv = weights[fy * kw + fx]
+                    r += kv * src_px[si].to_f64()
+                    g += kv * src_px[si + 1].to_f64()
+                    b += kv * src_px[si + 2].to_f64()
+                    if consider_alpha { a += kv * src_px[si + 3].to_f64() }
+                }
+            }
+            let di = (y.to_u64() * w + x.to_u64()) * 4
+            dst_px[di] = trunc_byte_f64(r + offset)
+            dst_px[di + 1] = trunc_byte_f64(g + offset)
+            dst_px[di + 2] = trunc_byte_f64(b + offset)
+            dst_px[di + 3] = if consider_alpha { trunc_byte_f64(a + offset) } else { src_px[di + 3] }
+        }
+    }
+    unlock_round_trip(src.w, src.h, dst_px)
+}
+
+priv fn gaussian_kernel_1d(radius: i32) -> Vec<f64> {
+    let size = (radius * 2 + 1).to_u64()
+    let sigma = radius.to_f64() / 3.0
+    let mid = (size.to_f64() - 1.0) / 2.0
+    let out: Vec<f64> = Vec.filled(size, 0.0f64)
+    if sigma <= 0.0 {
+        out[size / 2] = 1.0
+        return out
+    }
+    let left = 1.0 / (std.f64.sqrt(2.0 * std.f64.PI) * sigma)
+    let denom = 2.0 * sigma * sigma
+    let sum: f64 = 0.0
+    for i in 0..size {
+        let d = i.to_f64() - mid
+        let v = left * std.f64.exp(-(d * d) / denom)
+        out[i] = v
+        sum += v
+    }
+    for i in 0..size { out[i] = out[i] / sum }
+    out
+}
+
+priv fn gaussian_blur_filter(src: view image.Image, radius_in: i32) -> image.Image fails { Error } {
+    check_image(src)?
+    let radius = std.num.max(radius_in, 0)
+    if radius == 0 { return clone_image(src)? }
+    if radius > 1000 { fail Error.TooLarge }
+    let size = (radius * 2 + 1).to_u64()
+    let k = gaussian_kernel_1d(radius)
+    let pass1 = convolve_image(src, size, 1, k.view_of(), 0.0, true)?
+    convolve_image(pass1, 1, size, k.view_of(), 0.0, true)?
+}
+
+priv fn add_glow(
+    src: view image.Image,
+    size: i32,
+    strength: f32,
+    color: draw.Color,
+    ox: i32,
+    oy: i32,
+    use_grad: bool,
+    grad: Gradient,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    if size < 0 || strength < 0.1 { return clone_image(src)? }
+    let blurred = if size > 0 {
+        let padded = add_canvas_margins(src, Margins.all(size), draw.Color {})? ?? clone_image(src)?
+        let px = lock_round_trip(padded)
+        box_blur_inplace(mut px.view_of_mut(), padded.w.to_u64(), padded.h.to_u64(), size)
+        unlock_round_trip(padded.w, padded.h, px)
+    } else {
+        clone_image(src)?
+    }
+    let mask = if use_grad && !grad.stops.is_empty() {
+        create_gradient_mask(blurred, grad, strength)?
+    } else {
+        apply_mask_color(blurred, strength, color)?
+    }
+    let ax = if ox < 0 { -ox.to_i64() } else { ox.to_i64() }
+    let ay = if oy < 0 { -oy.to_i64() } else { oy.to_i64() }
+    let rw = mask.w.to_i64() + ax
+    let rh = mask.h.to_i64() + ay
+    let out = blank_rgba(rw, rh)?
+    let size64 = size.to_i64()
+    let ox64 = ox.to_i64()
+    let oy64 = oy.to_i64()
+    blit_over_i64(mut out, mask, std.num.max(ox64, 0), std.num.max(oy64, 0))
+    let img_x = std.num.max(size64, -ox64 + size64)
+    let img_y = std.num.max(size64, -oy64 + size64)
+    blit_over_i64(mut out, src, img_x, img_y)
+    out
+}
+
+priv fn create_gradient_mask(src: view image.Image, grad: Gradient, opacity: f32) -> image.Image fails { Error } {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    if opacity <= 0.0 { return blank_rgba(w.to_i64(), h.to_i64())? }
+    let mask = blank_rgba(w.to_i64(), h.to_i64())?
+    fill_gradient_rect(mut mask, 0, 0, src.w.to_i32(), src.h.to_i32(), grad)
+    let src_px = lock_round_trip(src)
+    let mp = lock_round_trip(mask)
+    let n = mp.len() / 4
+    for i in 0..n {
+        let p = i * 4
+        let sa = src_px[p + 3].to_f32()
+        let ma = mp[p + 3].to_f32() / 255.0
+        mp[p + 3] = clamp_f32(sa * ma * opacity, 0.0, 255.0).to_u8()
+    }
+    unlock_round_trip(src.w, src.h, mp)
+}
+
+/// 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher).
+priv fn distance_1d(f: Vec<f64>, mut d: Vec<f64>, mut v: Vec<u64>, mut z: Vec<f64>, n: u64) {
+    if n == 0 { return }
+    let k: u64 = 0
+    v[0] = 0
+    z[0] = std.f64.NEG_INFINITY
+    z[1] = std.f64.INFINITY
+    for q in 1..n {
+        let qf = q.to_f64()
+        let vk = v[k]
+        let vkf = vk.to_f64()
+        let s = ((f[q] + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * qf - 2.0 * vkf)
+        while s <= z[k] {
+            k -= 1
+            let vk2 = v[k]
+            let vk2f = vk2.to_f64()
+            s = ((f[q] + qf * qf) - (f[vk2] + vk2f * vk2f)) / (2.0 * qf - 2.0 * vk2f)
+        }
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = std.f64.INFINITY
+    }
+    k = 0
+    for q in 0..n {
+        let qf = q.to_f64()
+        while z[k + 1] < qf { k += 1 }
+        let dq = qf - v[k].to_f64()
+        d[q] = dq * dq + f[v[k]]
+    }
+}
+
+priv fn outline_effect(
+    src: view image.Image,
+    size: i32,
+    color: draw.Color,
+    padding: i32,
+    outline_only: bool,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let min_r64 = padding.to_i64()
+    let max_r64 = padding.to_i64() + size.to_i64() + 1
+    if max_r64 <= 0 || min_r64 >= max_r64 {
+        return if outline_only { blank_rgba(w.to_i64(), h.to_i64())? } else { clone_image(src)? }
+    }
+    let sp = lock_round_trip(src)
+    let big: f64 = 1e15
+    let grid: Vec<f64> = Vec.filled(w * h, 0.0f64)
+    for i in 0..w * h {
+        grid[i] = if sp[i * 4 + 3] == 255 { 0.0 } else { big }
+    }
+    let n = std.num.max(w, h)
+    let fbuf: Vec<f64> = Vec.filled(n, 0.0f64)
+    let dbuf: Vec<f64> = Vec.filled(n, 0.0f64)
+    let vbuf: Vec<u64> = Vec.filled(n, 0u64)
+    let zbuf: Vec<f64> = Vec.filled(n + 1, 0.0f64)
+    for x in 0..w {
+        for y in 0..h { fbuf[y] = grid[y * w + x] }
+        distance_1d(fbuf, mut dbuf, mut vbuf, mut zbuf, h)
+        for y in 0..h { grid[y * w + x] = dbuf[y] }
+    }
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w { fbuf[x] = grid[row + x] }
+        distance_1d(fbuf, mut dbuf, mut vbuf, mut zbuf, w)
+        for x in 0..w { grid[row + x] = dbuf[x] }
+    }
+    let max_dim = std.num.max(w, h).to_i64() * 2
+    let max_r_cap = std.num.min(max_r64, max_dim)
+    let cap = max_r_cap * max_r_cap + 1
+    let ring_px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let min_rf = min_r64.to_f32()
+    let max_rf = max_r64.to_f32()
+    for i in 0..w * h {
+        let g = grid[i]
+        let d2 = if g >= big / 2.0 { cap } else { std.num.min(std.f64.round_ties_even(g).to_i64(), cap) }
+        let dist = std.f64.sqrt(d2.to_f64()).to_f32()
+        if dist > min_rf && dist < max_rf {
+            let alpha: u8 = if dist - min_rf < 1.0 {
+                (255.0 * (dist - min_rf)).to_u8()
+            } else if max_rf - dist < 1.0 {
+                (255.0 * (max_rf - dist)).to_u8()
+            } else {
+                255
+            }
+            let p = i * 4
+            ring_px[p] = color.r
+            ring_px[p + 1] = color.g
+            ring_px[p + 2] = color.b
+            ring_px[p + 3] = alpha
+        }
+    }
+    let ring = unlock_round_trip(src.w, src.h, ring_px)
+    if outline_only { return ring }
+    let out = clone_image(src)?
+    blit_over(mut out, ring, 0, 0)
+    out
+}
+
+priv fn pixelate_effect(src: view image.Image, size: i32, border_size: i32, border_color: draw.Color) -> image.Image fails { Error } {
+    check_image(src)?
+    if size <= 1 { return clone_image(src)? }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let ps = size.to_u64()
+    let px = lock_round_trip(src)
+    let y: u64 = 0
+    while y < h {
+        let y_end = std.num.min(y + ps, h)
+        let x: u64 = 0
+        while x < w {
+            let x_end = std.num.min(x + ps, w)
+            let count = ((x_end - x) * (y_end - y)).to_f32()
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            let a: f32 = 0.0
+            let wt: f32 = 0.0
+            for y2 in y..y_end {
+                for x2 in x..x_end {
+                    let i = (y2 * w + x2) * 4
+                    let weight = px[i + 3].to_f32() / 255.0
+                    r += px[i].to_f32() * weight
+                    g += px[i + 1].to_f32() * weight
+                    b += px[i + 2].to_f32() * weight
+                    a += px[i + 3].to_f32() * weight
+                    wt += weight
+                }
+            }
+            let ar: u8 = if wt > 0.0 { trunc_byte_f32(r / wt) } else { 0 }
+            let ag: u8 = if wt > 0.0 { trunc_byte_f32(g / wt) } else { 0 }
+            let ab: u8 = if wt > 0.0 { trunc_byte_f32(b / wt) } else { 0 }
+            let aa: u8 = trunc_byte_f32(a / count)
+            for y2 in y..y_end {
+                for x2 in x..x_end {
+                    let i = (y2 * w + x2) * 4
+                    px[i] = ar
+                    px[i + 1] = ag
+                    px[i + 2] = ab
+                    px[i + 3] = aa
+                }
+            }
+            x += ps
+        }
+        y += ps
+    }
+    let out = unlock_round_trip(src.w, src.h, px)
+    if border_size > 0 && border_color.a > 0 {
+        let bs = border_size.to_u64()
+        let dp = out.pixels.view_of_mut()
+        let by: u64 = 0
+        while by < h {
+            let bx: u64 = 0
+            while bx < w {
+                let lx = bx % ps
+                let ly = by % ps
+                if lx < bs || ly < bs || (ps > bs && lx >= ps - bs) || (ps > bs && ly >= ps - bs) {
+                    let di = (by * w + bx) * 4
+                    let (rr, rg, rb, ra) = blend_over_f32(dp[di], dp[di + 1], dp[di + 2], dp[di + 3], border_color.r, border_color.g, border_color.b, border_color.a, 1.0)
+                    dp[di] = rr
+                    dp[di + 1] = rg
+                    dp[di + 2] = rb
+                    dp[di + 3] = ra
+                }
+                bx += 1
+            }
+            by += 1
+        }
+    }
+    out
+}
+
+priv fn rgb_split(src: view image.Image, red: (i32, i32), green: (i32, i32), blue: (i32, i32)) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_i64()
+    let h = src.h.to_i64()
+    let sp = lock_round_trip(src)
+    let dp: Vec<u8> = Vec.filled(sp.len(), 0u8)
+    let wu = src.w.to_u64()
+    let rx0 = red.0.to_i64()
+    let ry0 = red.1.to_i64()
+    let gx0 = green.0.to_i64()
+    let gy0 = green.1.to_i64()
+    let bx0 = blue.0.to_i64()
+    let by0 = blue.1.to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let r_i = (clamp_i64(y - ry0, 0, h - 1).to_u64() * wu + clamp_i64(x - rx0, 0, w - 1).to_u64()) * 4
+            let g_i = (clamp_i64(y - gy0, 0, h - 1).to_u64() * wu + clamp_i64(x - gx0, 0, w - 1).to_u64()) * 4
+            let b_i = (clamp_i64(y - by0, 0, h - 1).to_u64() * wu + clamp_i64(x - bx0, 0, w - 1).to_u64()) * 4
+            let ra = sp[r_i + 3].to_u32()
+            let ga = sp[g_i + 3].to_u32()
+            let ba = sp[b_i + 3].to_u32()
+            let di = (y.to_u64() * wu + x.to_u64()) * 4
+            dp[di] = ((sp[r_i].to_u32() * ra) / 255).to_u8()
+            dp[di + 1] = ((sp[g_i + 1].to_u32() * ga) / 255).to_u8()
+            dp[di + 2] = ((sp[b_i + 2].to_u32() * ba) / 255).to_u8()
+            dp[di + 3] = ((ra + ga + ba) / 3).to_u8()
+        }
+    }
+    unlock_round_trip(src.w, src.h, dp)
+}
+
+priv fn draw_reflection(
+    src: view image.Image,
+    percentage: i32,
+    max_alpha: i32,
+    min_alpha: i32,
+    offset: i32,
+    skew: bool,
+    skew_size: i32,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_u64()
+    let h = src.h.to_i32()
+    let pct = clamp_i32(percentage, 1, 100)
+    let rh = std.num.max(((h.to_i64() * pct.to_i64()).to_f32() / 100.0).to_i32(), 1)
+    let refl = blank_rgba(w.to_i64(), rh.to_i64())?
+    let sp = lock_round_trip(src)
+    let rp = refl.pixels.view_of_mut()
+    let span = std.num.max(rh - 1, 1).to_f32()
+    let alpha_span = max_alpha.to_i64() - min_alpha.to_i64()
+    for y in 0..rh {
+        let sy = h - 1 - y
+        let af = max_alpha.to_f32() - (alpha_span * y.to_i64()).to_f32() / span
+        let a_cap = clamp_i32(af.to_i32(), 0, 255).to_u8()
+        if sy < 0 || sy >= h { continue }
+        for x in 0..w {
+            let si = (sy.to_u64() * w + x) * 4
+            let di = (y.to_u64() * w + x) * 4
+            rp[di] = sp[si]
+            rp[di + 1] = sp[si + 1]
+            rp[di + 2] = sp[si + 2]
+            rp[di + 3] = std.num.min(sp[si + 3], a_cap)
+        }
+    }
+    let refl_final = unlock_round_trip(refl.w, refl.h, refl.pixels)
+    if skew && skew_size != 0 {
+        refl_final = add_skew(refl_final, skew_size, 0)?
+    }
+    let out_w = refl_final.w.to_i64()
+    let out_h = h.to_i64() + refl_final.h.to_i64() + offset.to_i64()
+    let out = blank_rgba(out_w, out_h)?
+    blit_over_i64(mut out, src, 0, 0)
+    blit_over_i64(mut out, refl_final, 0, h.to_i64() + offset.to_i64())
+    out
+}
+
+priv fn add_shadow(
+    src: view image.Image,
+    opacity: f32,
+    size: i32,
+    darkness: f32,
+    color: draw.Color,
+    ox: i32,
+    oy: i32,
+    auto_resize: bool,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let w = src.w.to_i32()
+    let h = src.h.to_i32()
+    let mask = apply_mask_color(src, opacity, color)?
+    let shadow = if size > 0 {
+        let padded = add_canvas_margins(mask, Margins.all(size), draw.Color {})? ?? mask
+        let px = lock_round_trip(padded)
+        box_blur_inplace(mut px.view_of_mut(), padded.w.to_u64(), padded.h.to_u64(), size)
+        unlock_round_trip(padded.w, padded.h, px)
+    } else {
+        mask
+    }
+    if darkness > 1.0 {
+        let dm: [f32; 20] = [
+            1.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, darkness, 0.0,
+        ]
+        shadow = apply_color_matrix(shadow, dm)?
+    }
+    let size64 = size.to_i64()
+    let ox64 = ox.to_i64()
+    let oy64 = oy.to_i64()
+    if auto_resize {
+        let ax = if ox64 < 0 { -ox64 } else { ox64 }
+        let ay = if oy64 < 0 { -oy64 } else { oy64 }
+        let out = blank_rgba(shadow.w.to_i64() + ax, shadow.h.to_i64() + ay)?
+        blit_over_i64(mut out, shadow, std.num.max(ox64, 0), std.num.max(oy64, 0))
+        blit_over_i64(mut out, src, std.num.max(size64, -ox64 + size64), std.num.max(size64, -oy64 + size64))
+        out
+    } else {
+        let out = blank_rgba(w.to_i64(), h.to_i64())?
+        blit_over_i64(mut out, shadow, -size64 + ox64, -size64 + oy64)
+        blit_over_i64(mut out, src, 0, 0)
+        out
+    }
+}
+
+pub fn slice_seeded(
+    src: view image.Image,
+    min_h_in: i32,
+    max_h_in: i32,
+    min_s_in: i32,
+    max_s_in: i32,
+    mut rng: DotNetRandom,
+) -> image.Image fails { Error } {
+    check_image(src)?
+    let w64 = src.w.to_i64()
+    let h64 = src.h.to_i64()
+    let min_h = std.num.max(std.num.min(min_h_in.to_i64(), max_h_in.to_i64()), 1)
+    let max_h = std.num.min(std.num.max(std.num.max(min_h_in.to_i64(), max_h_in.to_i64()), 1), h64)
+    let min_h_c = std.num.min(min_h, max_h).to_i32()
+    let max_h_c = max_h.to_i32()
+    let lo_s = clamp_i64(std.num.min(min_s_in.to_i64(), max_s_in.to_i64()), -w64, w64).to_i32()
+    let hi_s = clamp_i64(std.num.max(min_s_in.to_i64(), max_s_in.to_i64()), -w64, w64).to_i32()
+    let out = blank_rgba(w64, h64)?
+    let sp = src.pixels.view_of()
+    let dp = out.pixels.view_of_mut()
+    let wu = src.w.to_u64()
+    let y: i64 = 0
+    while y < h64 {
+        let sh = rng.next_inclusive(min_h_c, max_h_c).to_i64()
+        if sh < 1 { sh = 1 }
+        let shift = if rng.next_inclusive(0, 1) == 0 {
+            rng.next_inclusive(-hi_s, -lo_s).to_i64()
+        } else {
+            rng.next_inclusive(lo_s, hi_s).to_i64()
+        }
+        let y_end = std.num.min(y + sh, h64)
+        for sy in y..y_end {
+            for sx in 0..w64 {
+                let dx = sx + shift
+                if dx >= 0 && dx < w64 {
+                    let si = (sy.to_u64() * wu + sx.to_u64()) * 4
+                    let di = (sy.to_u64() * wu + dx.to_u64()) * 4
+                    dp[di] = sp[si]
+                    dp[di + 1] = sp[si + 1]
+                    dp[di + 2] = sp[si + 2]
+                    dp[di + 3] = sp[si + 3]
+                }
+            }
+        }
+        y += sh
+    }
+    out
+}
+
+priv fn mask_image_by_path(src: view image.Image, path: draw.Path) -> image.Image needs { std.tasks.Tasks } fails { Error } {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let m = draw.fill_mask(path, src.w, src.h)
+    let out = blank_rgba(w.to_i64(), h.to_i64())?
+    if m.w == 0 || m.h == 0 { return out }
+    let sp = src.pixels.view_of()
+    let dp = out.pixels.view_of_mut()
+    for my in 0..m.h {
+        let iy = m.y + my
+        if iy >= h { continue }
+        for mx in 0..m.w {
+            let ix = m.x + mx
+            if ix >= w { continue }
+            let cov = m.data[my * m.w + mx]
+            if cov == 0 { continue }
+            let di = (iy * w + ix) * 4
+            if cov == 255 {
+                dp[di] = sp[di]
+                dp[di + 1] = sp[di + 1]
+                dp[di + 2] = sp[di + 2]
+                dp[di + 3] = sp[di + 3]
+            } else {
+                let (pr, pg, pb, pa) = premul_u8(sp[di], sp[di + 1], sp[di + 2], sp[di + 3])
+                let scale = cov.to_u32() + 1
+                let cr = ((pr.to_u32() * scale) >> 8).to_u8()
+                let cg = ((pg.to_u32() * scale) >> 8).to_u8()
+                let cb = ((pb.to_u32() * scale) >> 8).to_u8()
+                let ca = ((pa.to_u32() * scale) >> 8).to_u8()
+                let (ur, ug, ub, ua) = unpremul_u8(cr, cg, cb, ca)
+                dp[di] = ur
+                dp[di + 1] = ug
+                dp[di + 2] = ub
+                dp[di + 3] = ua
+            }
+        }
+    }
+    out
+}
+
+priv fn closed_spline_path(points: [(i32, i32)]) -> draw.Path {
+    let n = points.len()
+    let p = draw.path_new()
+    if n == 0 { return p }
+    if n < 3 {
+        draw.Path.move_to(mut p, draw.point(points[0].0.to_f32(), points[0].1.to_f32()))
+        for i in 1..n {
+            draw.Path.line_to(mut p, draw.point(points[i].0.to_f32(), points[i].1.to_f32()))
+        }
+        draw.Path.close(mut p)
+        return p
+    }
+    draw.Path.move_to(mut p, draw.point(points[0].0.to_f32(), points[0].1.to_f32()))
+    for i in 0..n {
+        let prev = points[(i + n - 1) % n]
+        let cur = points[i]
+        let next = points[(i + 1) % n]
+        let after = points[(i + 2) % n]
+        let c1x = cur.0.to_f32() + (next.0 - prev.0).to_f32() / 6.0
+        let c1y = cur.1.to_f32() + (next.1 - prev.1).to_f32() / 6.0
+        let c2x = next.0.to_f32() - (after.0 - cur.0).to_f32() / 6.0
+        let c2y = next.1.to_f32() - (after.1 - cur.1).to_f32() / 6.0
+        draw.Path.cubic_to(mut p, draw.point(c1x, c1y), draw.point(c2x, c2y), draw.point(next.0.to_f32(), next.1.to_f32()))
+    }
+    draw.Path.close(mut p)
+    p
+}
+
+priv fn poly_path_i32(points: [(i32, i32)]) -> draw.Path {
+    let p = draw.path_new()
+    if points.is_empty() { return p }
+    draw.Path.move_to(mut p, draw.point(points[0].0.to_f32(), points[0].1.to_f32()))
+    for i in 1..points.len() {
+        draw.Path.line_to(mut p, draw.point(points[i].0.to_f32(), points[i].1.to_f32()))
+    }
+    draw.Path.close(mut p)
+    p
+}
+
+pub fn torn_edges_seeded(
+    src: view image.Image,
+    depth: i32,
+    range: i32,
+    sides: i64,
+    curved: bool,
+    mut rng: DotNetRandom,
+) -> image.Image needs { std.tasks.Tasks } fails { Error } {
+    check_image(src)?
+    if depth < 1 || range < 1 || sides == 0 { return clone_image(src)? }
+    let w64 = src.w.to_i64()
+    let h64 = src.h.to_i64()
+    let d64 = std.num.min(depth.to_i64(), std.num.max(w64, h64))
+    let r64 = range.to_i64()
+    let d_i32 = d64.to_i32()
+    let hc = w64 / r64
+    let vc = h64 / r64
+    if hc < 2 && vc < 2 { return clone_image(src)? }
+    let w = w64.to_i32()
+    let h = h64.to_i32()
+    let has_top = (sides & SIDE_TOP_F) != 0
+    let has_bot = (sides & SIDE_BOTTOM_F) != 0
+    let has_left = (sides & SIDE_LEFT_F) != 0
+    let has_right = (sides & SIDE_RIGHT_F) != 0
+    let pts: Vec<(i32, i32)> = []
+    if has_top && hc > 1 {
+        let sx: i64 = if has_left && vc > 1 { d64 } else { 0 }
+        let ex: i64 = if has_right && vc > 1 { w64 - d64 } else { w64 }
+        let x = sx
+        while x < ex {
+            pts.push((x.to_i32(), rng.next_inclusive(0, d_i32)))
+            x += r64
+        }
+    } else {
+        pts.push((0, 0))
+        pts.push((w, 0))
+    }
+    if has_right && vc > 1 {
+        let sy: i64 = if has_top && hc > 1 { d64 } else { 0 }
+        let ey: i64 = if has_bot && hc > 1 { h64 - d64 } else { h64 }
+        let y = sy
+        while y < ey {
+            pts.push(((w64 - d64 + rng.next_inclusive(0, d_i32).to_i64()).to_i32(), y.to_i32()))
+            y += r64
+        }
+    } else {
+        pts.push((w, 0))
+        pts.push((w, h))
+    }
+    if has_bot && hc > 1 {
+        let sx: i64 = if has_right && vc > 1 { w64 - d64 } else { w64 }
+        let ex: i64 = if has_left && vc > 1 { d64 } else { 0 }
+        let x = sx
+        while x >= ex {
+            pts.push((x.to_i32(), (h64 - d64 + rng.next_inclusive(0, d_i32).to_i64()).to_i32()))
+            x = (x / r64 - 1) * r64
+        }
+    } else {
+        pts.push((w, h))
+        pts.push((0, h))
+    }
+    if has_left && vc > 1 {
+        let sy: i64 = if has_bot && hc > 1 { h64 - d64 } else { h64 }
+        let ey: i64 = if has_top && hc > 1 { d64 } else { 0 }
+        let y = sy
+        while y >= ey {
+            pts.push((rng.next_inclusive(0, d_i32), y.to_i32()))
+            y = (y / r64 - 1) * r64
+        }
+    } else {
+        pts.push((0, h))
+        pts.push((0, 0))
+    }
+    // Distinct preserving order.
+    let distinct: Vec<(i32, i32)> = []
+    for p in pts {
+        let seen = false
+        for d in distinct {
+            if d.0 == p.0 && d.1 == p.1 {
+                seen = true
+                break
+            }
+        }
+        if !seen { distinct.push(p) }
+    }
+    let path = if curved { closed_spline_path(distinct.view_of()) } else { poly_path_i32(distinct.view_of()) }
+    mask_image_by_path(src, path)?
+}
+
+priv fn wave_edges(src: view image.Image, depth: i32, range: i32, sides: i64) -> image.Image needs { std.tasks.Tasks } fails { Error } {
+    check_image(src)?
+    if depth < 1 || range < 1 || sides == 0 { return clone_image(src)? }
+    if depth > 1_000_000 { fail Error.TooLarge }
+    let w64 = src.w.to_i64()
+    let h64 = src.h.to_i64()
+    let d64 = std.num.min(depth.to_i64(), std.num.max(w64, h64))
+    let r64 = range.to_i64()
+    let d_i32 = d64.to_i32()
+    let has_top = (sides & SIDE_TOP_F) != 0
+    let has_bot = (sides & SIDE_BOTTOM_F) != 0
+    let has_left = (sides & SIDE_LEFT_F) != 0
+    let has_right = (sides & SIDE_RIGHT_F) != 0
+    let hc = std.num.max(2, ((w64 / r64 + 1) / 2) * 2) - 1
+    let vc = std.num.max(2, ((h64 / r64 + 1) / 2) * 2) - 1
+    let hr = (w64 / hc).to_i32()
+    let vr = (h64 / vc).to_i32()
+    let step = clamp_i64(r64 / d64, 1, 10)
+    let pts: Vec<(i32, i32)> = []
+    if has_top {
+        let sx: i64 = if has_left { d64 } else { 0 }
+        let ex: i64 = if has_right { w64 - d64 } else { w64 }
+        let x = sx
+        while x < ex {
+            pts.push((x.to_i32(), wave_val(x.to_i32(), hr, d_i32)))
+            x += step
+        }
+        pts.push((ex.to_i32(), wave_val(ex.to_i32(), hr, d_i32)))
+    } else {
+        pts.push((0, 0))
+    }
+    if has_right {
+        let sy: i64 = if has_top { d64 } else { 0 }
+        let ey: i64 = if has_bot { h64 - d64 } else { h64 }
+        let y = sy
+        while y < ey {
+            pts.push(((w64 - d64 + wave_val(y.to_i32(), vr, d_i32).to_i64()).to_i32(), y.to_i32()))
+            y += step
+        }
+        pts.push(((w64 - d64 + wave_val(ey.to_i32(), vr, d_i32).to_i64()).to_i32(), ey.to_i32()))
+    } else {
+        let last_y = pts[pts.len() - 1].1
+        pts.push((w64.to_i32(), last_y))
+    }
+    if has_bot {
+        let sx: i64 = if has_right { w64 - d64 } else { w64 }
+        let ex: i64 = if has_left { d64 } else { 0 }
+        let x = sx
+        while x >= ex {
+            pts.push((x.to_i32(), (h64 - d64 + wave_val(x.to_i32(), hr, d_i32).to_i64()).to_i32()))
+            x -= step
+        }
+        pts.push((ex.to_i32(), (h64 - d64 + wave_val(ex.to_i32(), hr, d_i32).to_i64()).to_i32()))
+    } else {
+        let last_x = pts[pts.len() - 1].0
+        pts.push((last_x, h64.to_i32()))
+    }
+    if has_left {
+        let sy: i64 = if has_bot { h64 - d64 } else { h64 }
+        let ey: i64 = if has_top { d64 } else { 0 }
+        let y = sy
+        while y >= ey {
+            pts.push((wave_val(y.to_i32(), vr, d_i32), y.to_i32()))
+            y -= step
+        }
+        pts.push((wave_val(ey.to_i32(), vr, d_i32), ey.to_i32()))
+    } else {
+        let last_y = pts[pts.len() - 1].1
+        pts.push((0, last_y))
+    }
+    if !has_top && !pts.is_empty() {
+        pts[0] = (pts[pts.len() - 1].0, 0)
+    }
+    mask_image_by_path(src, poly_path_i32(pts.view_of()))?
+}
+
+priv fn wave_val(t: i32, max_v: i32, depth: i32) -> i32 {
+    if max_v == 0 { return 0 }
+    ((1.0 - std.f64.cos(t.to_f64() * std.f64.PI / max_v.to_f64())) * depth.to_f64() / 2.0).to_i32()
+}
+
+pub fn apply_filter(e: Effect, src: view image.Image, seed: Option<i32>) -> Option<image.Image> needs { std.tasks.Tasks } fails { Error } {
+    let t = e.type_name()
+    if t == "Blur" {
+        let px = lock_round_trip(src)
+        box_blur_inplace(mut px.view_of_mut(), src.w.to_u64(), src.h.to_u64(), e.get_int("Radius"))
+        return .Some(unlock_round_trip(src.w, src.h, px))
+    }
+    if t == "ColorDepth" {
+        return .Some(color_depth(src, e.get_int("BitsPerChannel"))?)
+    }
+    if t == "EdgeDetect" {
+        let k: [f64; 9] = [-1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        return .Some(convolve_image(src, 3, 3, k, 127.0, false)?)
+    }
+    if t == "Emboss" {
+        let k: [f64; 9] = [-1.0, 0.0, -1.0, 0.0, 4.0, 0.0, -1.0, 0.0, -1.0]
+        return .Some(convolve_image(src, 3, 3, k, 127.0, false)?)
+    }
+    if t == "GaussianBlur" {
+        return .Some(gaussian_blur_filter(src, e.get_int("Radius"))?)
+    }
+    if t == "Glow" {
+        return .Some(add_glow(
+            src,
+            e.get_int("Size"),
+            e.get_float("Strength"),
+            e.get_color("Color"),
+            e.get_pair("Offset").0,
+            e.get_pair("Offset").1,
+            e.get_bool("UseGradient"),
+            e.get_gradient("Gradient"),
+        )?)
+    }
+    if t == "MatrixConvolution" {
+        let factor = e.get_f64("Factor")
+        if factor == 0.0 || !std.f64.is_finite(factor) { fail Error.Failed }
+        let k: [f64; 9] = [
+            e.get_int("X0Y0").to_f64() / factor, e.get_int("X1Y0").to_f64() / factor, e.get_int("X2Y0").to_f64() / factor,
+            e.get_int("X0Y1").to_f64() / factor, e.get_int("X1Y1").to_f64() / factor, e.get_int("X2Y1").to_f64() / factor,
+            e.get_int("X0Y2").to_f64() / factor, e.get_int("X1Y2").to_f64() / factor, e.get_int("X2Y2").to_f64() / factor,
+        ]
+        let off = clamp_i32(e.get_int("Offset"), 0, 255).to_f64()
+        return .Some(convolve_image(src, 3, 3, k, off, false)?)
+    }
+    if t == "MeanRemoval" {
+        let w = 9.0
+        let f = w - 8.0
+        let k: [f64; 9] = [-1.0/f, -1.0/f, -1.0/f, -1.0/f, w/f, -1.0/f, -1.0/f, -1.0/f, -1.0/f]
+        return .Some(convolve_image(src, 3, 3, k, 0.0, false)?)
+    }
+    if t == "Outline" {
+        return .Some(outline_effect(src, e.get_int("Size"), e.get_color("Color"), e.get_int("Padding"), e.get_bool("OutlineOnly"))?)
+    }
+    if t == "Pixelate" {
+        return .Some(pixelate_effect(src, e.get_int("Size"), e.get_int("BorderSize"), e.get_color("BorderColor"))?)
+    }
+    if t == "RGBSplit" {
+        return .Some(rgb_split(src, e.get_pair("OffsetRed"), e.get_pair("OffsetGreen"), e.get_pair("OffsetBlue"))?)
+    }
+    if t == "Reflection" {
+        return .Some(draw_reflection(
+            src,
+            e.get_int("Percentage"),
+            e.get_int("MaxAlpha"),
+            e.get_int("MinAlpha"),
+            e.get_int("Offset"),
+            e.get_bool("Skew"),
+            e.get_int("SkewSize"),
+        )?)
+    }
+    if t == "Shadow" {
+        let off = e.get_pair("Offset")
+        return .Some(add_shadow(
+            src,
+            e.get_float("Opacity"),
+            e.get_int("Size"),
+            e.get_float("Darkness") + 1.0,
+            e.get_color("Color"),
+            off.0,
+            off.1,
+            e.get_bool("AutoResize"),
+        )?)
+    }
+    if t == "Sharpen" {
+        let w = 11.0
+        let f = w - 8.0
+        let k: [f64; 9] = [0.0, -2.0/f, 0.0, -2.0/f, w/f, -2.0/f, 0.0, -2.0/f, 0.0]
+        return .Some(convolve_image(src, 3, 3, k, 0.0, false)?)
+    }
+    if t == "Slice" {
+        let rng = DotNetRandom.new(seed ?? 42)
+        return .Some(slice_seeded(src, e.get_int("MinSliceHeight"), e.get_int("MaxSliceHeight"), e.get_int("MinSliceShift"), e.get_int("MaxSliceShift"), mut rng)?)
+    }
+    if t == "Smooth" {
+        let f = 9.0
+        let k: [f64; 9] = [1.0/f, 1.0/f, 1.0/f, 1.0/f, 1.0/f, 1.0/f, 1.0/f, 1.0/f, 1.0/f]
+        return .Some(convolve_image(src, 3, 3, k, 0.0, false)?)
+    }
+    if t == "TornEdge" {
+        let rng = DotNetRandom.new(seed ?? 42)
+        return .Some(torn_edges_seeded(src, e.get_int("Depth"), e.get_int("Range"), e.get_enum_value("Sides"), e.get_bool("CurvedEdges"), mut rng)?)
+    }
+    if t == "WaveEdge" {
+        return .Some(wave_edges(src, e.get_int("Depth"), e.get_int("Range"), e.get_enum_value("Sides"))?)
+    }
+    .None
+}
