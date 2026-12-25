@@ -93,7 +93,7 @@ bind by hand in the desktop's settings.
 | `OpenMainWindow`, `DisableHotkeys`, `OpenScreenshotsFolder`, `ExitShareX` | handled in-process by `sharex` |
 | `PixelEditor` (retired in Canary/GPUI), `ShortenURL` (outside img.fish + S3 scope), unknown future jobs | kept in `HotkeysConfig.json`, never bound |
 
-After-Capture pipeline switches (`AfterCaptureOpenEditor`, `AfterCaptureUpload` in `state.json`) automatically chain `image-editor <file>` and/or a headless background `uploader --job` (`UploadFile`) when a capture finishes, copying the returned URL straight to the clipboard without opening the Uploader window. A file path that starts with a dash is never passed on. The **Tools & Pipeline** tab launches any of the 31 interactive standalone binaries with one click.
+After-Capture pipeline switches (`AfterCaptureOpenEditor`, `AfterCaptureUpload` in `state.json`) automatically chain `image-editor <file>` and/or a headless background `uploader --job` (`UploadFile`) when a capture finishes, copying the returned URL straight to the clipboard without opening the Uploader window. A file path that starts with a dash is never passed on. An always-visible left launch sidebar (Capture, History & Upload, Editors, popular Tools, and `All Tools (31)...`), a direct `History` button in the title bar, and the categorized, searchable **Tools** tab launch any of the 31 interactive standalone binaries with one click.
 
 Tools are looked for next to `sharex` itself, then in the tools folder set in the window, and are
 started directly, never through a shell. A capture request is
@@ -143,8 +143,9 @@ ExitShareX are sent to the running program. Failures are
 - **Tray icon & menu (Blood fork patch #26):** Linux registers `org.kde.StatusNotifierItem` and
   `com.canonical.dbusmenu` over D-Bus; Windows uses `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`)
   with a popup menu and `TaskbarCreated` recovery. Left-click raises the main window; the menu
-  offers Capture Region/Fullscreen/Window, Screen Recorder, Quick Task Menu, Actions Toolbar,
-  Hotkeys toggle, Auto-Upload toggle, Open Screenshots Folder, Open ShareX, and Exit ShareX.
+  offers Capture Region/Fullscreen/Window, Screen Recorder, History, Image Editor, Uploader, OCR,
+  Color Picker, All Tools..., Quick Task Menu, Actions Toolbar, Hotkeys toggle, Auto-Upload toggle,
+  Open Screenshots Folder, Open ShareX, and Exit ShareX.
 - **Raising an already visible window (Blood fork patch #27):** Launching `sharex` a second time,
   triggering `OpenMainWindow`, or activating the tray icon shows and raises the window even when it
   is already visible or minimized (Wayland `xdg-activation-v1`, X11 `_NET_ACTIVE_WINDOW` + stack
@@ -164,8 +165,10 @@ ExitShareX are sent to the running program. Failures are
   (`UploadFile`, img.fish & Amazon S3 only) with direct clipboard link copy (`6d95df1`), plus
   Quick Task Menu trigger, Image Editor launch, Copy File Path, Open URL, and per-hotkey overrides.
 - **Quick Task Menu & Actions Toolbar:** Visible Quick Task Menu panel on the latest capture
-  (Upload, Image Editor, Photo Editor, Effects, OCR, Analyze, Pin, Copy Path, Open Folder) and
-  toggleable Actions Toolbar strip (`ToggleActionsToolbar` / `ToggleTrayMenu` hotkeys & tray).
+  (Upload, Image Editor, Photo Editor, Image Effects, OCR, Analyze Image, Pin to Screen, History,
+  Copy Path, Open Folder) and toggleable Actions Toolbar strip (`ToggleActionsToolbar` /
+  `ToggleTrayMenu` hotkeys & tray) with one-click Capture, Record, History, Upload, Editor, OCR,
+  Color Picker, and All Tools buttons.
 - **Watch Folders:** Persisted `WatchFolderList` with Canary wildcard filtering (`*`, `?`, `*.*`),
   optional subdirectories, optional move-to-screenshots, and 2-poll size stability before feeding
   new files into the After-Capture / silent upload pipeline.
