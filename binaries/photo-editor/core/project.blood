@@ -1,8 +1,9 @@
-/// `.sxpe` layered ZIP archive save/load and flat image I/O for `photo-editor`.
-/// A project file is untrusted: every size is checked before it is used.
+/// `.sxpe` layered ZIP archive save/load (Canary C#/Rust schema + legacy v1 schema) and flat image I/O.
+/// Unknown JSON fields and extra ZIP entries are preserved verbatim on round-trip.
 namespace photo_editor.core
 
 pub const FORMAT_VERSION: i64 = 1i64
+pub const MAX_GROUP_DEPTH: u32 = 32u32
 priv const ZIP_LOCAL_SIG: u32 = 0x04034B50u32
 priv const ZIP_CENTRAL_SIG: u32 = 0x02014B50u32
 priv const ZIP_END_SIG: u32 = 0x06054B50u32
@@ -28,16 +29,9 @@ priv fn crc32(data: [u8]) -> u32 {
     crc ^ 0xFFFFFFFFu32
 }
 
-pub struct ZipEntry {
-    pub name: str
-    pub data: Vec<u8>
-}
-
 priv fn write_zip(entries: [ZipEntry]) -> Result<Vec<u8>, str> {
     let total: u64 = 22u64
     for i in 0u64..entries.len { total += entries[i].data.len() + 2u64 * entries[i].name.len() + 76u64 }
-    // The limit for reading, so nothing is written that could not be opened again. It also
-    // keeps every ZIP32 field in range.
     if total > MAX_FILE_BYTES || entries.len > MAX_ENTRIES { return .Err("The project is too large to save.") }
     let out = std.bytes.Bytes.new()
     let offsets: Vec<u32> = []
@@ -52,7 +46,7 @@ priv fn write_zip(entries: [ZipEntry]) -> Result<Vec<u8>, str> {
         out.push_u32_le(ZIP_LOCAL_SIG)
         out.push_u16_le(20u16)
         out.push_u16_le(0u16)
-        out.push_u16_le(0u16) // stored
+        out.push_u16_le(0u16)
         out.push_u16_le(0u16)
         out.push_u16_le(0u16)
         out.push_u32_le(c)
@@ -110,7 +104,6 @@ priv fn is_safe_entry(name: str) -> bool {
     true
 }
 
-/// Reads stored and Deflate entries, holding each one and their sum to a limit.
 pub fn read_zip(raw: [u8]) -> Result<Vec<ZipEntry>, str> {
     read_zip_within(raw, MAX_ENTRY_BYTES, MAX_UNPACKED_BYTES)
 }
@@ -143,7 +136,7 @@ priv fn read_zip_within(raw: [u8], max_entry: u64, max_total: u64) -> Result<Vec
         let comm_len = u16_le(raw, cur + 32u64).to_u64()
         let local_off = u32_le(raw, cur + 42u64).to_u64()
         if cur + 46u64 + name_len > raw.len { return .Err("Truncated ZIP entry name.") }
-        let name = std.text.from_utf8_slice(raw[(cur + 46u64)..(cur + 46u64 + name_len)]) catch { _ => return .Err("Non-UTF-8 entry name.") }
+        let name = std.text.from_utf8_slice(raw[(cur + 46u64)..(cur + 46u64 + name_len)]) catch { std.Malformed { .. } => return .Err("Non-UTF-8 entry name.") }
         if !is_safe_entry(name) { return .Err("Unsafe entry path in .sxpe: $name") }
         if method != 0u16 && method != 8u16 { return .Err("Unsupported compression method $method in .sxpe entry $name.") }
         if uncomp_sz > max_entry || comp_sz > max_entry || (method == 0u16 && uncomp_sz != comp_sz) { return .Err("Entry size out of bounds in .sxpe.") }
@@ -159,7 +152,9 @@ priv fn read_zip_within(raw: [u8], max_entry: u64, max_total: u64) -> Result<Vec
         if method == 0u16 {
             payload.push_bytes(slice)
         } else {
-            payload = std.compress.deflate.inflate_raw(slice, uncomp_sz) catch { _ => return .Err("Damaged compressed entry in .sxpe: $name") }
+            payload = std.compress.deflate.inflate_raw(slice, uncomp_sz) catch {
+                std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .Err("Damaged compressed entry in .sxpe: $name")
+            }
         }
         if payload.len() != uncomp_sz { return .Err("Wrong entry size in .sxpe: $name") }
         if crc32(payload.view_of()) != crc_want { return .Err("CRC mismatch in .sxpe entry $name.") }
@@ -195,100 +190,364 @@ priv fn parse_color_hex(s: str) -> [u8; 4] {
         let a = (hex_nibble(s.byte(7u64)) << 4u8) | hex_nibble(s.byte(8u64))
         return [r, g, b, a]
     }
+    if s.len() == 7u64 && s.byte(0u64) == 35u8 {
+        let r = (hex_nibble(s.byte(1u64)) << 4u8) | hex_nibble(s.byte(2u64))
+        let g = (hex_nibble(s.byte(3u64)) << 4u8) | hex_nibble(s.byte(4u64))
+        let b = (hex_nibble(s.byte(5u64)) << 4u8) | hex_nibble(s.byte(6u64))
+        return [r, g, b, 255u8]
+    }
     [255u8, 255u8, 255u8, 255u8]
 }
 
-priv fn hundredths(v: f32) -> i64 {
-    std.f32.floor(v * 100.0 + 0.5).to_i64()
+priv fn push_f32(mut jb: std.bytes.Bytes, v: f32) {
+    let s = std.json.encode(v.to_f64())
+    jb.push_str(s)
 }
 
-priv fn encode_shapes(mut jb: std.bytes.Bytes, parts: [ShapePart]) {
-    jb.push_str("[")
-    for i in 0u64..parts.len {
+priv fn pad4(n: u32) -> str {
+    let s = "$n"
+    if s.len() == 1u64 { "000$s" }
+    else if s.len() == 2u64 { "00$s" }
+    else if s.len() == 3u64 { "0$s" }
+    else { s }
+}
+
+priv fn encode_gradient(mut jb: std.bytes.Bytes, g: GradientDef) {
+    jb.push_str("{\"Name\":"); jb.push_str(std.json.encode(g.name))
+    jb.push_str(",\"Stops\":[")
+    for i in 0u64..g.stops.len() {
         if i > 0u64 { jb.push_str(",") }
-        jb.push_str("{\"Op\":"); jb.push_str(std.json.encode(parts[i].op.id()))
-        jb.push_str(",\"Form\":"); jb.push_str(std.json.encode(parts[i].form.id()))
-        jb.push_str(",\"Points\":[")
-        for k in 0u64..parts[i].points.len() {
+        jb.push_str("{\"Position\":"); push_f32(mut jb, g.stops[i].position)
+        jb.push_str(",\"Color\":"); jb.push_str(std.json.encode(color_hex(g.stops[i].color)))
+        jb.push_str("}")
+    }
+    jb.push_str("],\"Type\":"); jb.push_str(std.json.encode(g.gradient_type.id()))
+    jb.push_str(",\"Angle\":"); push_f32(mut jb, g.angle)
+    jb.push_str(",\"Reverse\":"); jb.push_str(if g.reverse { "true" } else { "false" })
+    jb.push_str(",\"Dither\":"); jb.push_str(if g.dither { "true" } else { "false" })
+    jb.push_str("}")
+}
+
+priv fn encode_vector_path(mut jb: std.bytes.Bytes, vp: VectorPath) {
+    jb.push_str("{\"FillType\":"); jb.push_str(std.json.encode(vp.fill_type.id()))
+    jb.push_str(",\"SubPaths\":[")
+    for i in 0u64..vp.sub_paths.len() {
+        if i > 0u64 { jb.push_str(",") }
+        let sp = vp.sub_paths[i]
+        jb.push_str("{\"Closed\":"); jb.push_str(if sp.closed { "true" } else { "false" })
+        jb.push_str(",\"Anchors\":[")
+        for k in 0u64..sp.anchors.len() {
             if k > 0u64 { jb.push_str(",") }
-            jb.push_i64(parts[i].points[k].x.to_i64()); jb.push_str(",")
-            jb.push_i64(parts[i].points[k].y.to_i64())
+            let a = sp.anchors[k]
+            jb.push_str("[")
+            push_f32(mut jb, a.x); jb.push_str(",")
+            push_f32(mut jb, a.y); jb.push_str(",")
+            push_f32(mut jb, a.in_x); jb.push_str(",")
+            push_f32(mut jb, a.in_y); jb.push_str(",")
+            push_f32(mut jb, a.out_x); jb.push_str(",")
+            push_f32(mut jb, a.out_y); jb.push_str(",")
+            jb.push_str(if a.smooth { "1]" } else { "0]" })
         }
         jb.push_str("]}")
     }
-    jb.push_str("]")
+    jb.push_str("]}")
 }
 
-/// Saves a `PhotoDocument` as an `.sxpe` ZIP archive. The old file stays until the new one is whole.
+priv fn encode_style(mut jb: std.bytes.Bytes, st: LayerStyle) {
+    jb.push_str("{\"DropShadow\":"); jb.push_str(if st.drop_shadow { "true" } else { "false" })
+    jb.push_str(",\"ShadowColor\":"); jb.push_str(std.json.encode(color_hex(st.shadow_color)))
+    jb.push_str(",\"ShadowOpacity\":"); push_f32(mut jb, st.shadow_opacity)
+    jb.push_str(",\"ShadowAngle\":"); push_f32(mut jb, st.shadow_angle)
+    jb.push_str(",\"ShadowDistance\":"); push_f32(mut jb, st.shadow_distance)
+    jb.push_str(",\"ShadowSize\":"); push_f32(mut jb, st.shadow_size)
+    jb.push_str(",\"Stroke\":"); jb.push_str(if st.stroke { "true" } else { "false" })
+    jb.push_str(",\"StrokeColor\":"); jb.push_str(std.json.encode(color_hex(st.stroke_color)))
+    jb.push_str(",\"StrokeSize\":"); push_f32(mut jb, st.stroke_size)
+    jb.push_str(",\"StrokeOpacity\":"); push_f32(mut jb, st.stroke_opacity)
+    jb.push_str(",\"StrokePosition\":"); jb.push_str(std.json.encode(st.stroke_position.id()))
+    jb.push_str(",\"OuterGlow\":"); jb.push_str(if st.outer_glow { "true" } else { "false" })
+    jb.push_str(",\"GlowColor\":"); jb.push_str(std.json.encode(color_hex(st.glow_color)))
+    jb.push_str(",\"GlowOpacity\":"); push_f32(mut jb, st.glow_opacity)
+    jb.push_str(",\"GlowSize\":"); push_f32(mut jb, st.glow_size)
+    jb.push_str(",\"ColorOverlay\":"); jb.push_str(if st.color_overlay { "true" } else { "false" })
+    jb.push_str(",\"OverlayColor\":"); jb.push_str(std.json.encode(color_hex(st.overlay_color)))
+    jb.push_str(",\"OverlayOpacity\":"); push_f32(mut jb, st.overlay_opacity)
+    jb.push_str(",\"InnerShadow\":"); jb.push_str(if st.inner_shadow { "true" } else { "false" })
+    jb.push_str(",\"InnerShadowColor\":"); jb.push_str(std.json.encode(color_hex(st.inner_shadow_color)))
+    jb.push_str(",\"InnerShadowOpacity\":"); push_f32(mut jb, st.inner_shadow_opacity)
+    jb.push_str(",\"InnerShadowDistance\":"); push_f32(mut jb, st.inner_shadow_distance)
+    jb.push_str(",\"InnerShadowSize\":"); push_f32(mut jb, st.inner_shadow_size)
+    jb.push_str(",\"HasAny\":"); jb.push_str(if st.has_any() { "true" } else { "false" })
+    jb.push_str(",\"Extent\":"); push_f32(mut jb, st.extent())
+    jb.push_str("}")
+}
+
+priv fn encode_adjustment(mut jb: std.bytes.Bytes, l: Layer) {
+    let d = match l.adjust_data { .Some(ad) => ad.clone(), .None => AdjustmentData.new(l.adjust_kind) }
+    sync_scalar_adjust_values(mut d, l.adjust_kind, l.adjust_amount, l.adjust_secondary, l.adjust_third, l.fill_color)
+    jb.push_str("{\"Kind\":"); jb.push_str(std.json.encode(l.adjust_kind.id()))
+    jb.push_str(",\"Values\":{")
+    for i in 0u64..d.values.len() {
+        if i > 0u64 { jb.push_str(",") }
+        jb.push_str(std.json.encode(d.values[i].key)); jb.push_str(":")
+        push_f32(mut jb, d.values[i].value)
+    }
+    jb.push_str("},\"Curves\":[")
+    for c in 0u64..4u64 {
+        if c > 0u64 { jb.push_str(",") }
+        let opt: Option<Vec<CurvePoint>> = if c < d.curves.len() { d.curves[c].clone() } else { .None }
+        match opt {
+            .Some(pts) => {
+                jb.push_str("[")
+                for k in 0u64..pts.len() {
+                    if k > 0u64 { jb.push_str(",") }
+                    jb.push_str("["); push_f32(mut jb, pts[k].x); jb.push_str(","); push_f32(mut jb, pts[k].y); jb.push_str("]")
+                }
+                jb.push_str("]")
+            }
+            .None => jb.push_str("null")
+        }
+    }
+    jb.push_str("],\"Color\":"); jb.push_str(std.json.encode(color_hex(if l.adjust_kind == .PhotoFilter { l.fill_color } else { d.color })))
+    if d.gradient is .Some(g) {
+        jb.push_str(",\"Gradient\":")
+        encode_gradient(mut jb, g)
+    }
+    for ex in d.extra_json {
+        jb.push_str(","); jb.push_str(std.json.encode(ex.key)); jb.push_str(":"); jb.push_str(ex.raw)
+    }
+    jb.push_str("}")
+}
+
+priv fn has_extra(extras: [ExtraJson], key: str) -> bool {
+    for i in 0u64..extras.len {
+        if extras[i].key == key { return true }
+    }
+    false
+}
+
+priv fn encode_layer(mut jb: std.bytes.Bytes, l: Layer, doc_w: u32, doc_h: u32, mut entries: Vec<ZipEntry>, mut counter: u32) -> Result<(), str> {
+    jb.push_str("{\"Kind\":"); jb.push_str(std.json.encode(l.kind.canary_id()))
+    jb.push_str(",\"Name\":"); jb.push_str(std.json.encode(l.name))
+    jb.push_str(",\"Visible\":"); jb.push_str(if l.visible { "true" } else { "false" })
+    jb.push_str(",\"Opacity\":"); push_f32(mut jb, l.opacity)
+    jb.push_str(",\"FillOpacity\":"); push_f32(mut jb, l.fill_opacity)
+    jb.push_str(",\"BlendMode\":"); jb.push_str(std.json.encode(l.blend_mode.id()))
+    jb.push_str(",\"Clipped\":"); jb.push_str(if l.is_clipped { "true" } else { "false" })
+    jb.push_str(",\"LockTransparency\":"); jb.push_str(if l.lock_transparency { "true" } else { "false" })
+    jb.push_str(",\"LockPixels\":"); jb.push_str(if l.lock_pixels { "true" } else { "false" })
+    jb.push_str(",\"LockPosition\":"); jb.push_str(if l.lock_position { "true" } else { "false" })
+    jb.push_str(",\"LockAll\":"); jb.push_str(if l.lock_all || l.locked { "true" } else { "false" })
+    jb.push_str(",\"LinkId\":"); jb.push_i64(l.link_id.to_i64())
+    jb.push_str(",\"Background\":"); jb.push_str(if l.is_background { "true" } else { "false" })
+    if l.mask.w != 0u32 {
+        let mask_ref = "masks/${pad4(counter)}.png"
+        counter += 1u32
+        let mask_img = if l.mask_doc {
+            l.mask.clone()
+        } else {
+            let doc_mask = blank_rgba(doc_w, doc_h, [0u8, 0u8, 0u8, 255u8])
+            for y in 0u32..doc_h {
+                for x in 0u32..doc_w {
+                    let lx = x.to_i32() - l.offset_x
+                    let ly = y.to_i32() - l.offset_y
+                    if lx < 0i32 || ly < 0i32 || lx >= l.mask.w.to_i32() || ly >= l.mask.h.to_i32() { continue }
+                    let si = (ly.to_u64() * l.mask.w.to_u64() + lx.to_u64()) * 4u64
+                    let v = l.mask.pixels[si]
+                    let di = (y.to_u64() * doc_w.to_u64() + x.to_u64()) * 4u64
+                    doc_mask.pixels[di] = v; doc_mask.pixels[di + 1u64] = v; doc_mask.pixels[di + 2u64] = v
+                }
+            }
+            move doc_mask
+        }
+        let png = imaging.encode(mask_img, .Png) catch { imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return .Err("Could not encode mask as PNG.") }
+        entries.push(ZipEntry { name: mask_ref.clone(), data: move png })
+        jb.push_str(",\"Mask\":"); jb.push_str(std.json.encode(mask_ref))
+    }
+    jb.push_str(",\"MaskEnabled\":"); jb.push_str(if l.mask_enabled { "true" } else { "false" })
+    if l.style is .Some(st) {
+        jb.push_str(",\"Style\":"); encode_style(mut jb, st)
+    }
+    if l.label_color is .Some(lc) {
+        jb.push_str(",\"LabelColor\":"); jb.push_str(std.json.encode(color_hex(lc)))
+    }
+    if l.kind == .Pixel {
+        let pix_ref = "layers/${pad4(counter)}.png"
+        counter += 1u32
+        let png = imaging.encode(l.pixels, .Png) catch { imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return .Err("Could not encode layer as PNG.") }
+        entries.push(ZipEntry { name: pix_ref.clone(), data: move png })
+        jb.push_str(",\"Pixels\":"); jb.push_str(std.json.encode(pix_ref))
+    }
+    jb.push_str(",\"OffsetX\":"); jb.push_i64(l.offset_x.to_i64())
+    jb.push_str(",\"OffsetY\":"); jb.push_i64(l.offset_y.to_i64())
+    if l.kind == .Text {
+        jb.push_str(",\"Text\":"); jb.push_str(std.json.encode(l.text))
+        jb.push_str(",\"FontSize\":"); push_f32(mut jb, l.font_size)
+        jb.push_str(",\"Color\":"); jb.push_str(std.json.encode(color_hex(l.fill_color)))
+        if !has_extra(l.extra_json.view_of(), "Position") {
+            jb.push_str(",\"Position\":["); jb.push_i64(l.offset_x.to_i64()); jb.push_str(","); jb.push_i64(l.offset_y.to_i64()); jb.push_str("]")
+        }
+    } else if l.kind == .Fill {
+        jb.push_str(",\"FillKind\":"); jb.push_str(std.json.encode(l.fill_kind.id()))
+        jb.push_str(",\"Color\":"); jb.push_str(std.json.encode(color_hex(l.fill_color)))
+        if l.gradient_def is .Some(g) {
+            jb.push_str(",\"Gradient\":"); encode_gradient(mut jb, g)
+        }
+    }
+    if l.kind == .Shape {
+        if l.vector_path is .Some(vp) {
+            jb.push_str(",\"Path\":"); encode_vector_path(mut jb, vp)
+        } else if !l.shapes.is_empty() {
+            jb.push_str(",\"Shapes\":[")
+            for i in 0u64..l.shapes.len() {
+                if i > 0u64 { jb.push_str(",") }
+                let part = l.shapes[i]
+                jb.push_str("{\"Op\":"); jb.push_str(std.json.encode(part.op.id()))
+                jb.push_str(",\"Form\":"); jb.push_str(std.json.encode(part.form.id()))
+                jb.push_str(",\"Points\":[")
+                for k in 0u64..part.points.len() {
+                    if k > 0u64 { jb.push_str(",") }
+                    jb.push_i64(part.points[k].x.to_i64())
+                    jb.push_str(",")
+                    jb.push_i64(part.points[k].y.to_i64())
+                }
+                jb.push_str("]}")
+            }
+            jb.push_str("]")
+        }
+        if l.shape_fill_on {
+            jb.push_str(",\"FillColor\":"); jb.push_str(std.json.encode(color_hex(l.fill_color)))
+        }
+        if l.shape_stroke_color is .Some(sc) {
+            jb.push_str(",\"StrokeColor\":"); jb.push_str(std.json.encode(color_hex(sc)))
+        }
+        jb.push_str(",\"StrokeWidth\":"); push_f32(mut jb, l.shape_stroke_width)
+        jb.push_str(",\"StrokeAlignment\":"); jb.push_str(std.json.encode(l.shape_stroke_align.id()))
+        jb.push_str(",\"Dashed\":"); jb.push_str(if l.shape_dashed { "true" } else { "false" })
+    }
+    if l.kind == .Group {
+        jb.push_str(",\"Children\":[")
+        for i in 0u64..l.children.len() {
+            if i > 0u64 { jb.push_str(",") }
+            match encode_layer(mut jb, l.children[i], doc_w, doc_h, mut entries, mut counter) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        jb.push_str("],\"Expanded\":"); jb.push_str(if l.expanded { "true" } else { "false" })
+        if l.artboard is .Some(ab) {
+            jb.push_str(",\"Artboard\":["); jb.push_i64(ab[0].to_i64()); jb.push_str(","); jb.push_i64(ab[1].to_i64()); jb.push_str(","); jb.push_i64(ab[2].to_i64()); jb.push_str(","); jb.push_i64(ab[3].to_i64()); jb.push_str("]")
+            jb.push_str(",\"ArtboardBackground\":"); jb.push_str(std.json.encode(color_hex(l.artboard_bg)))
+        }
+    }
+    if l.kind == .Adjustment {
+        jb.push_str(",\"Adjustment\":"); encode_adjustment(mut jb, l)
+    }
+    // Preserve every unknown/unmodified JSON field verbatim (SmartObject Source/SmartFilters, Frame rects, Text fonts, etc.)
+    for ex in l.extra_json {
+        jb.push_str(","); jb.push_str(std.json.encode(ex.key)); jb.push_str(":"); jb.push_str(ex.raw)
+    }
+    jb.push_str("}")
+    .Ok(())
+}
+
+/// Saves a `PhotoDocument` as a Canary-compatible `.sxpe` archive, keeping unknown JSON fields and extra ZIP entries.
 pub fn save_project(doc: PhotoDocument, path: str) -> Result<(), str> needs { std.sys.Fs } {
     let entries: Vec<ZipEntry> = []
+    let counter: u32 = 0u32
     let jb = std.bytes.Bytes.new()
     jb.push_str("{\"Version\":1,\"Application\":\"ShareX Photo editor\",\"Width\":")
     jb.push_u64(doc.width.to_u64())
     jb.push_str(",\"Height\":")
     jb.push_u64(doc.height.to_u64())
-    jb.push_str(",\"Resolution\":72,\"ActiveLayerIndex\":")
+    jb.push_str(",\"Resolution\":"); push_f32(mut jb, doc.resolution)
+    jb.push_str(",\"ActiveLayerIndex\":")
     jb.push_u64(doc.active_index)
     jb.push_str(",\"Layers\":[")
     for i in 0u64..doc.layers.len() {
         if i > 0u64 { jb.push_str(",") }
-        let l = doc.layers[i]
-        let file_ref = if l.kind == .Pixel { "layers/layer_$i.png" } else { "" }
-        if l.kind == .Pixel {
-            let png = imaging.encode(l.pixels, .Png) catch { _ => return .Err("Could not encode layer $i as PNG.") }
-            entries.push(ZipEntry { name: file_ref.clone(), data: move png })
+        match encode_layer(mut jb, doc.layers[i], doc.width, doc.height, mut entries, mut counter) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
         }
-        let mask_ref = if l.mask.w != 0u32 { "layers/mask_$i.png" } else { "" }
-        if l.mask.w != 0u32 {
-            let png = imaging.encode(l.mask, .Png) catch { _ => return .Err("Could not encode the mask of layer $i as PNG.") }
-            entries.push(ZipEntry { name: mask_ref.clone(), data: move png })
-        }
-        jb.push_str("{\"Name\":"); jb.push_str(std.json.encode(l.name))
-        jb.push_str(",\"Kind\":"); jb.push_str(std.json.encode(l.kind.id()))
-        jb.push_str(",\"Visible\":"); jb.push_str(if l.visible { "true" } else { "false" })
-        jb.push_str(",\"Locked\":"); jb.push_str(if l.locked { "true" } else { "false" })
-        jb.push_str(",\"OpacityPct\":"); jb.push_i64(hundredths(l.opacity))
-        jb.push_str(",\"BlendMode\":"); jb.push_str(std.json.encode(l.blend_mode.id()))
-        jb.push_str(",\"OffsetX\":"); jb.push_i64(l.offset_x.to_i64())
-        jb.push_str(",\"OffsetY\":"); jb.push_i64(l.offset_y.to_i64())
-        jb.push_str(",\"File\":"); jb.push_str(std.json.encode(file_ref))
-        jb.push_str(",\"Mask\":"); jb.push_str(std.json.encode(mask_ref))
-        jb.push_str(",\"FillColor\":"); jb.push_str(std.json.encode(color_hex(l.fill_color)))
-        jb.push_str(",\"AdjustKind\":"); jb.push_str(std.json.encode(l.adjust_kind.id()))
-        jb.push_str(",\"AdjustAmount100\":"); jb.push_i64(hundredths(l.adjust_amount))
-        jb.push_str(",\"AdjustSecondary100\":"); jb.push_i64(hundredths(l.adjust_secondary))
-        jb.push_str(",\"AdjustThird100\":"); jb.push_i64(hundredths(l.adjust_third))
-        jb.push_str(",\"Text\":"); jb.push_str(std.json.encode(l.text))
-        jb.push_str(",\"FontSize\":"); jb.push_i64(std.f32.floor(l.font_size + 0.5).to_i64())
-        jb.push_str(",\"Shapes\":"); encode_shapes(mut jb, l.shapes.view_of())
-        jb.push_str("}")
     }
-    jb.push_str("]}")
+    jb.push_str("]")
+    for ex in doc.extra_json {
+        jb.push_str(","); jb.push_str(std.json.encode(ex.key)); jb.push_str(":"); jb.push_str(ex.raw)
+    }
+    jb.push_str("}")
     let doc_json = std.bytes.Bytes.into_vec(move jb)
     if doc_json.len() > MAX_JSON_BYTES { return .Err("The project is too large to save.") }
     let all_entries: Vec<ZipEntry> = [ZipEntry { name: "document.json", data: move doc_json }]
-    for e in entries { all_entries.push(e.clone()) }
+    let seen_names: Vec<str> = ["document.json"]
+    for e in entries {
+        seen_names.push(e.name.clone())
+        all_entries.push(e.clone())
+    }
+    for e in doc.extra_entries {
+        let dup = for nm in seen_names { if nm == e.name { break true } } else { false }
+        if !dup {
+            seen_names.push(e.name.clone())
+            all_entries.push(e.clone())
+        }
+    }
     let archive = match move write_zip(all_entries.view_of()) { .Ok(a) => move a, .Err(e) => return .Err(e) }
-    try { std.sys.Fs.write_atomic(path, archive.view_of())? } catch { _ => return .Err("Could not write the project file.") }
+    try { std.sys.Fs.write_atomic(path, archive.view_of())? } catch { std.sys.IoError { .. } => return .Err("Could not write the project file.") }
     .Ok(())
 }
 
-priv fn j_str(v: std.json.Value, k: str, fb: str) -> str {
-    match v.get_view(k) { .Some(.Str { value }) => value.clone(), _ => fb }
+// --- Reading helpers using lossless `std.json.Doc` / `DocNode` ---
+
+priv fn n_str(n: std.json.DocNode, k: str, fb: str) -> str {
+    match n.get(k) {
+        .Some(v) => v.as_str() ?? fb
+        .None => fb
+    }
 }
 
-priv fn j_bool(v: std.json.Value, k: str, fb: bool) -> bool {
-    match v.get_view(k) { .Some(.Bool { value }) => value, _ => fb }
+priv fn n_bool(n: std.json.DocNode, k: str, fb: bool) -> bool {
+    match n.get(k) {
+        .Some(v) => v.as_bool() ?? fb
+        .None => fb
+    }
 }
 
-priv fn j_i64(v: std.json.Value, k: str, fb: i64) -> i64 {
-    match v.get_view(k) { .Some(.Number { value }) => std.num.parse_i64(value.text) catch { _ => fb }, _ => fb }
+priv fn n_i64(n: std.json.DocNode, k: str, fb: i64) -> i64 {
+    match n.get(k) {
+        .Some(v) => {
+            if v.as_i64() is .Some(i) { return i }
+            if v.as_f64() is .Some(f) { return std.f64.floor(f + 0.5).to_i64() }
+            fb
+        }
+        .None => fb
+    }
 }
 
-/// An adjustment parameter stored in hundredths, held to its range.
-priv fn j_param(v: std.json.Value, k: str, kind: AdjustmentKind, slot: u32) -> f32 {
-    let fb = hundredths(param_default(kind, slot))
-    param_value(kind, slot, j_i64(v, k, fb).to_f32() / 100.0)
+priv fn n_f32(n: std.json.DocNode, k: str, fb: f32) -> f32 {
+    match n.get(k) {
+        .Some(v) => {
+            if v.as_f64() is .Some(f) { return f.to_f32() }
+            if v.as_i64() is .Some(i) { return i.to_f32() }
+            fb
+        }
+        .None => fb
+    }
+}
+
+priv fn elem_f32(n: std.json.DocNode, fb: f32) -> f32 {
+    if n.as_f64() is .Some(f) { return f.to_f32() }
+    if n.as_i64() is .Some(i) { return i.to_f32() }
+    fb
+}
+
+priv fn elem_i64(n: std.json.DocNode, fb: i64) -> i64 {
+    if n.as_i64() is .Some(i) { return i }
+    if n.as_f64() is .Some(f) { return std.f64.floor(f + 0.5).to_i64() }
+    fb
+}
+
+priv fn raw_str(n: std.json.DocNode) -> str {
+    std.text.from_utf8_slice(n.raw_bytes()) catch { std.Malformed { .. } => "null" }
 }
 
 priv fn find_entry(entries: [ZipEntry], name: str) -> Option<Vec<u8>> {
@@ -298,33 +557,156 @@ priv fn find_entry(entries: [ZipEntry], name: str) -> Option<Vec<u8>> {
     .None
 }
 
-/// Decodes a layer picture and counts it against the document's memory limit.
 priv fn layer_png(entries: [ZipEntry], name: str, mut used: u64) -> Result<image.Image, str> {
     let .Some(bytes) = find_entry(entries, name) else { return .Err("Missing layer PNG: $name") }
-    let pic = imaging.decode(bytes.view_of(), imaging.Options {}) catch { _ => return .Err("Invalid layer PNG: $name") }
+    let pic = imaging.decode(bytes.view_of(), imaging.Options {}) catch { imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return .Err("Invalid layer PNG: $name") }
     if check_size(pic.w.to_u64(), pic.h.to_u64()) is .Err(e) { return .Err(e) }
     used += pic.pixels.len()
     if used > MAX_DECODED_BYTES { return .Err("The project needs more memory than the limit.") }
     .Ok(move pic)
 }
 
-priv fn decode_shapes(lv: std.json.Value) -> Result<Vec<ShapePart>, str> {
+priv fn decode_gradient(gn: std.json.DocNode) -> GradientDef {
+    let g = GradientDef {
+        name: n_str(gn, "Name", "Custom")
+        stops: []
+        gradient_type: parse_gradient_type(n_str(gn, "Type", "Linear")) ?? .Linear
+        angle: n_f32(gn, "Angle", 90.0)
+        reverse: n_bool(gn, "Reverse", false)
+        dither: n_bool(gn, "Dither", true)
+    }
+    if gn.get("Stops") is .Some(sn) {
+        let it = sn.elems()
+        while it.next(sn) is .Some(st) {
+            g.stops.push(GradientStop {
+                position: n_f32(st, "Position", 0.0)
+                color: parse_color_hex(n_str(st, "Color", "#FFFFFFFF"))
+            })
+        }
+    }
+    if g.stops.is_empty() {
+        g.stops = [GradientStop { position: 0.0, color: [0u8, 0u8, 0u8, 255u8] }, GradientStop { position: 1.0, color: [255u8, 255u8, 255u8, 255u8] }]
+    }
+    g
+}
+
+priv fn decode_vector_path(pn: std.json.DocNode) -> VectorPath {
+    let vp = VectorPath {
+        sub_paths: []
+        fill_type: parse_fill_type(n_str(pn, "FillType", "Winding")) ?? .Winding
+    }
+    if pn.get("SubPaths") is .Some(sps) {
+        let sit = sps.elems()
+        while sit.next(sps) is .Some(spn) {
+            let sp = SubPath { anchors: [], closed: n_bool(spn, "Closed", false) }
+            if spn.get("Anchors") is .Some(ans) {
+                let ait = ans.elems()
+                while ait.next(ans) is .Some(an) {
+                    if an.len() >= 2u64 {
+                        let ax = match an.at(0u64) { .Some(e) => elem_f32(e, 0.0), .None => 0.0 }
+                        let ay = match an.at(1u64) { .Some(e) => elem_f32(e, 0.0), .None => 0.0 }
+                        let ix = match an.at(2u64) { .Some(e) => elem_f32(e, ax), .None => ax }
+                        let iy = match an.at(3u64) { .Some(e) => elem_f32(e, ay), .None => ay }
+                        let ox = match an.at(4u64) { .Some(e) => elem_f32(e, ax), .None => ax }
+                        let oy = match an.at(5u64) { .Some(e) => elem_f32(e, ay), .None => ay }
+                        let sm = match an.at(6u64) { .Some(e) => elem_i64(e, 0i64) != 0i64, .None => false }
+                        sp.anchors.push(PathAnchor { x: ax, y: ay, in_x: ix, in_y: iy, out_x: ox, out_y: oy, smooth: sm })
+                    }
+                }
+            }
+            vp.sub_paths.push(move sp)
+        }
+    }
+    vp
+}
+
+priv fn decode_style(sn: std.json.DocNode) -> LayerStyle {
+    LayerStyle {
+        drop_shadow: n_bool(sn, "DropShadow", false)
+        shadow_color: parse_color_hex(n_str(sn, "ShadowColor", "#000000FF"))
+        shadow_opacity: n_f32(sn, "ShadowOpacity", 0.75)
+        shadow_angle: n_f32(sn, "ShadowAngle", 120.0)
+        shadow_distance: n_f32(sn, "ShadowDistance", 5.0)
+        shadow_size: n_f32(sn, "ShadowSize", 5.0)
+        stroke: n_bool(sn, "Stroke", false)
+        stroke_color: parse_color_hex(n_str(sn, "StrokeColor", "#000000FF"))
+        stroke_size: n_f32(sn, "StrokeSize", 3.0)
+        stroke_opacity: n_f32(sn, "StrokeOpacity", 1.0)
+        stroke_position: parse_stroke_position(n_str(sn, "StrokePosition", "Outside")) ?? .Outside
+        outer_glow: n_bool(sn, "OuterGlow", false)
+        glow_color: parse_color_hex(n_str(sn, "GlowColor", "#FFFFBEFF"))
+        glow_opacity: n_f32(sn, "GlowOpacity", 0.75)
+        glow_size: n_f32(sn, "GlowSize", 10.0)
+        color_overlay: n_bool(sn, "ColorOverlay", false)
+        overlay_color: parse_color_hex(n_str(sn, "OverlayColor", "#FF0000FF"))
+        overlay_opacity: n_f32(sn, "OverlayOpacity", 1.0)
+        inner_shadow: n_bool(sn, "InnerShadow", false)
+        inner_shadow_color: parse_color_hex(n_str(sn, "InnerShadowColor", "#000000FF"))
+        inner_shadow_opacity: n_f32(sn, "InnerShadowOpacity", 0.75)
+        inner_shadow_distance: n_f32(sn, "InnerShadowDistance", 5.0)
+        inner_shadow_size: n_f32(sn, "InnerShadowSize", 5.0)
+    }
+}
+
+priv fn decode_adjustment(an: std.json.DocNode) -> AdjustmentData {
+    let kind = parse_adjustment(n_str(an, "Kind", "BrightnessContrast")) ?? .BrightnessContrast
+    let ad = AdjustmentData { kind, curves: [.None, .None, .None, .None] }
+    if an.get("Values") is .Some(vn) {
+        let fit = vn.fields()
+        while fit.next(vn) is .Some(f) {
+            let k = std.text.from_utf8_slice(f.key()) catch { std.Malformed { .. } => continue }
+            ad.set(k, elem_f32(f.value, 0.0))
+        }
+    }
+    if an.get("Curves") is .Some(cn) {
+        let ci: u64 = 0u64
+        let it = cn.elems()
+        while it.next(cn) is .Some(ch) {
+            if ci >= 4u64 { break }
+            if ch.is_array() {
+                let pts: Vec<CurvePoint> = []
+                let pit = ch.elems()
+                while pit.next(ch) is .Some(pt) {
+                    if pt.len() >= 2u64 {
+                        let px = match pt.at(0u64) { .Some(e) => elem_f32(e, 0.0), .None => 0.0 }
+                        let py = match pt.at(1u64) { .Some(e) => elem_f32(e, 0.0), .None => 0.0 }
+                        pts.push(CurvePoint { x: px, y: py })
+                    }
+                }
+                ad.curves[ci] = .Some(move pts)
+            }
+            ci += 1u64
+        }
+    }
+    ad.color = parse_color_hex(n_str(an, "Color", "#808080FF"))
+    if an.get("Gradient") is .Some(gn) && gn.is_object() {
+        ad.gradient = .Some(decode_gradient(gn))
+    }
+    let fit = an.fields()
+    while fit.next(an) is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key()) catch { std.Malformed { .. } => continue }
+        if k != "Kind" && k != "Values" && k != "Curves" && k != "Color" && k != "Gradient" {
+            ad.extra_json.push(ExtraJson { key: k, raw: raw_str(f.value) })
+        }
+    }
+    ad
+}
+
+priv fn decode_legacy_shapes(lv: std.json.DocNode) -> Result<Vec<ShapePart>, str> {
     let out: Vec<ShapePart> = []
-    if lv.get_view("Shapes") is .Some(.List { items }) {
-        if items.len() > MAX_SHAPE_PARTS { return .Err("Too many shape parts in a layer.") }
-        for i in 0u64..items.len() {
-            let pv = items.get(i)
-            let .Some(op) = parse_bool_op(j_str(pv, "Op", "Union")) else { return .Err("Unknown shape operation.") }
-            let .Some(form) = parse_shape_form(j_str(pv, "Form", "Rectangle")) else { return .Err("Unknown shape form.") }
+    if lv.get("Shapes") is .Some(sv) && sv.is_array() {
+        if sv.len() > MAX_SHAPE_PARTS { return .Err("Too many shape parts in a layer.") }
+        let it = sv.elems()
+        while it.next(sv) is .Some(pv) {
+            let .Some(op) = parse_bool_op(n_str(pv, "Op", "Union")) else { return .Err("Unknown shape operation.") }
+            let .Some(form) = parse_shape_form(n_str(pv, "Form", "Rectangle")) else { return .Err("Unknown shape form.") }
             let points: Vec<Vertex> = []
-            if pv.get_view("Points") is .Some(.List { items: numbers }) {
-                if numbers.len() % 2u64 != 0u64 || numbers.len() > 2u64 * MAX_SHAPE_POINTS { return .Err("Bad shape points.") }
+            if pv.get("Points") is .Some(nums) && nums.is_array() {
+                if nums.len() % 2u64 != 0u64 || nums.len() > 2u64 * MAX_SHAPE_POINTS { return .Err("Bad shape points.") }
                 let k: u64 = 0u64
-                while k < numbers.len() {
-                    let xv = numbers.get(k)
-                    let yv = numbers.get(k + 1u64)
-                    let x = match xv { .Number { value } => std.num.parse_i64(value.text) catch { _ => 0i64 }, _ => 0i64 }
-                    let y = match yv { .Number { value } => std.num.parse_i64(value.text) catch { _ => 0i64 }, _ => 0i64 }
+                while k < nums.len() {
+                    let x = match nums.at(k) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }
+                    let y = match nums.at(k + 1u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }
                     points.push(Vertex { x: clamp_offset(x), y: clamp_offset(y) })
                     k += 2u64
                 }
@@ -335,85 +717,310 @@ priv fn decode_shapes(lv: std.json.Value) -> Result<Vec<ShapePart>, str> {
     .Ok(move out)
 }
 
-/// Parses the bytes of an `.sxpe` archive.
+priv fn is_known_layer_key(k: str) -> bool {
+    k == "Kind" || k == "Name" || k == "Visible" || k == "Locked" ||
+    k == "Opacity" || k == "OpacityPct" || k == "FillOpacity" || k == "BlendMode" ||
+    k == "Clipped" || k == "LockTransparency" || k == "LockPixels" || k == "LockPosition" ||
+    k == "LockAll" || k == "LinkId" || k == "Background" || k == "Mask" || k == "MaskEnabled" ||
+    k == "Style" || k == "LabelColor" || k == "File" || k == "Pixels" || k == "OffsetX" ||
+    k == "OffsetY" || k == "Text" || k == "FontSize" || k == "Color" || k == "FillKind" ||
+    k == "Gradient" || k == "Path" || k == "FillColor" || k == "StrokeColor" ||
+    k == "StrokeWidth" || k == "StrokeAlignment" || k == "Dashed" || k == "Children" ||
+    k == "Expanded" || k == "Artboard" || k == "ArtboardBackground" || k == "Adjustment" ||
+    k == "AdjustKind" || k == "AdjustAmount100" || k == "AdjustSecondary100" || k == "AdjustThird100" ||
+    k == "Shapes"
+}
+
+priv fn is_known_top_key(k: str) -> bool {
+    k == "Version" || k == "Application" || k == "Width" || k == "Height" || k == "Resolution" || k == "ActiveLayerIndex" || k == "Layers"
+}
+
+priv fn decode_layer(lv: std.json.DocNode, entries: [ZipEntry], doc_w: u32, doc_h: u32, mut used: u64, mut next_id: u64, mut next_link: i32, mut consumed: Vec<str>, mut total_layers: u64, depth: u32) -> Result<Layer, str> {
+    if depth > MAX_GROUP_DEPTH { return .Err("Layer groups are nested too deeply.") }
+    if total_layers >= MAX_LAYERS { return .Err("Too many layers in the project.") }
+    total_layers += 1u64
+    let kind_id = n_str(lv, "Kind", "Pixel")
+    let .Some(kind) = parse_layer_kind(kind_id) else { return .Err("This editor can't open '$kind_id' layers yet.") }
+    let id = next_id; next_id += 1u64
+    let file_ref = n_str(lv, "Pixels", "")
+    if file_ref.is_empty() { file_ref = n_str(lv, "File", "") }
+    let is_canary_mask = lv.get("Pixels") is .Some(_) || kind_id == "Raster" || lv.get("FillOpacity") is .Some(_)
+    let pix = if kind == .Pixel {
+        if file_ref.is_empty() { return .Err("A pixel layer has no picture.") }
+        consumed.push(file_ref.clone())
+        match move layer_png(entries, file_ref, mut used) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    } else {
+        image.Image { w: 0u32, h: 0u32, pixels: [] }
+    }
+    let mask_ref = n_str(lv, "Mask", "")
+    let mask = if !mask_ref.is_empty() {
+        consumed.push(mask_ref.clone())
+        match move layer_png(entries, mask_ref, mut used) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    } else {
+        image.Image { w: 0u32, h: 0u32, pixels: [] }
+    }
+    let text = n_str(lv, "Text", "")
+    if text.len() > MAX_LAYER_TEXT { return .Err("A text layer is too long.") }
+    let shapes = match move decode_legacy_shapes(lv) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let vp: Option<VectorPath> = if lv.get("Path") is .Some(pn) && pn.is_object() { .Some(decode_vector_path(pn)) } else { .None }
+    let opacity: f32 = if lv.get("Opacity") is .Some(_) {
+        let f = n_f32(lv, "Opacity", 1.0)
+        if !(f > 0.0) { 0.0 } else if f > 1.0 { 1.0 } else { f }
+    } else {
+        let op_pct = std.num.max<i64>(0i64, std.num.min<i64>(100i64, n_i64(lv, "OpacityPct", 100i64)))
+        op_pct.to_f32() / 100.0
+    }
+    let fill_opacity: f32 = {
+        let f = n_f32(lv, "FillOpacity", 1.0)
+        if !(f > 0.0) { 0.0 } else if f > 1.0 { 1.0 } else { f }
+    }
+    let lock_all = n_bool(lv, "LockAll", n_bool(lv, "Locked", false))
+    let link_id = n_i64(lv, "LinkId", 0i64).to_i32()
+    if link_id >= next_link { next_link = link_id + 1i32 }
+    let style: Option<LayerStyle> = if lv.get("Style") is .Some(sn) && sn.is_object() { .Some(decode_style(sn)) } else { .None }
+    let label_color: Option<[u8; 4]> = if lv.get("LabelColor") is .Some(lcn) && lcn.is_str() { .Some(parse_color_hex(lcn.as_str() ?? "#FFFFFFFF")) } else { .None }
+    let fill_kind = parse_fill_kind(n_str(lv, "FillKind", "SolidColor")) ?? .SolidColor
+    let grad_def: Option<GradientDef> = if lv.get("Gradient") is .Some(gn) && gn.is_object() { .Some(decode_gradient(gn)) } else { .None }
+    let fill_color: [u8; 4] = if kind == .Shape {
+        if lv.get("FillColor") is .Some(_) { parse_color_hex(n_str(lv, "FillColor", "#FFFFFFFF")) } else { [0x80u8, 0x80u8, 0x80u8, 255u8] }
+    } else if lv.get("Color") is .Some(_) {
+        parse_color_hex(n_str(lv, "Color", "#FFFFFFFF"))
+    } else {
+        parse_color_hex(n_str(lv, "FillColor", "#FFFFFFFF"))
+    }
+    let shape_fill_on = if kind == .Shape { lv.get("FillColor") is .Some(_) || vp is .None } else { true }
+    let stroke_color: Option<[u8; 4]> = if kind == .Shape && lv.get("StrokeColor") is .Some(scn) && scn.is_str() {
+        .Some(parse_color_hex(scn.as_str() ?? "#000000FF"))
+    } else { .None }
+    let stroke_width = n_f32(lv, "StrokeWidth", 3.0)
+    let stroke_align = parse_stroke_position(n_str(lv, "StrokeAlignment", "Outside")) ?? .Outside
+    let dashed = n_bool(lv, "Dashed", false)
+    let adj_kind = parse_adjustment(n_str(lv, "AdjustKind", "BrightnessContrast")) ?? .BrightnessContrast
+    let adj_data: Option<AdjustmentData> = .None
+    let adj_amt = param_value(adj_kind, 0u32, n_i64(lv, "AdjustAmount100", 0i64).to_f32() / 100.0)
+    let adj_sec = param_value(adj_kind, 1u32, n_i64(lv, "AdjustSecondary100", 0i64).to_f32() / 100.0)
+    let adj_thd = param_value(adj_kind, 2u32, n_i64(lv, "AdjustThird100", 0i64).to_f32() / 100.0)
+    if lv.get("Adjustment") is .Some(an) && an.is_object() {
+        let ad = decode_adjustment(an)
+        adj_kind = ad.kind
+        match adj_kind {
+            .BrightnessContrast => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("brightness", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("contrast", param_default(adj_kind, 1u32)))
+                adj_thd = 0.0
+            }
+            .Exposure => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("exposure", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("offset", param_default(adj_kind, 1u32)))
+                adj_thd = param_value(adj_kind, 2u32, ad.get("gamma", param_default(adj_kind, 2u32)))
+            }
+            .Vibrance => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("vibrance", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("saturation", param_default(adj_kind, 1u32)))
+                adj_thd = 0.0
+            }
+            .HueSaturation => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("saturation", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("lightness", param_default(adj_kind, 1u32)))
+                adj_thd = param_value(adj_kind, 2u32, ad.get("hue", param_default(adj_kind, 2u32)))
+            }
+            .Posterize => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("levels", param_default(adj_kind, 0u32)))
+                adj_sec = 0.0
+                adj_thd = 0.0
+            }
+            .Threshold => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("level", param_default(adj_kind, 0u32)))
+                adj_sec = 0.0
+                adj_thd = 0.0
+            }
+            .PhotoFilter => {
+                fill_color = ad.color
+                adj_amt = param_value(adj_kind, 0u32, ad.get("density", param_default(adj_kind, 0u32)))
+                adj_sec = 0.0
+                adj_thd = 0.0
+            }
+            .Levels => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("rgb.inBlack", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("rgb.inWhite", param_default(adj_kind, 1u32)))
+                adj_thd = param_value(adj_kind, 2u32, ad.get("rgb.gamma", param_default(adj_kind, 2u32)))
+            }
+            .ColorBalance => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("midtones.cr", param_default(adj_kind, 0u32)))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("midtones.mg", param_default(adj_kind, 1u32)))
+                adj_thd = param_value(adj_kind, 2u32, ad.get("midtones.yb", param_default(adj_kind, 2u32)))
+            }
+            _ => {
+                adj_amt = param_value(adj_kind, 0u32, ad.get("brightness", ad.get("exposure", ad.get("vibrance", ad.get("saturation", ad.get("levels", ad.get("level", ad.get("density", param_default(adj_kind, 0u32)))))))))
+                adj_sec = param_value(adj_kind, 1u32, ad.get("contrast", ad.get("lightness", ad.get("offset", param_default(adj_kind, 1u32)))))
+                adj_thd = param_value(adj_kind, 2u32, ad.get("hue", ad.get("gamma", param_default(adj_kind, 2u32))))
+            }
+        }
+        adj_data = .Some(move ad)
+    } else if kind == .Adjustment {
+        let ad = AdjustmentData.new(adj_kind)
+        sync_adjust_values(mut ad, adj_kind, adj_amt, adj_sec, adj_thd, fill_color)
+        adj_data = .Some(move ad)
+    }
+    let children: Vec<Layer> = []
+    if kind == .Group {
+        if lv.get("Children") is .Some(cv) && cv.is_array() {
+            let cit = cv.elems()
+            while cit.next(cv) is .Some(clv) {
+                match move decode_layer(clv, entries, doc_w, doc_h, mut used, mut next_id, mut next_link, mut consumed, mut total_layers, depth + 1u32) {
+                    .Ok(ch) => children.push(move ch)
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    let artboard: Option<[i32; 4]> = if lv.get("Artboard") is .Some(ab) && ab.is_array() && ab.len() >= 4u64 {
+        .Some([
+            (match ab.at(0u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }).to_i32(),
+            (match ab.at(1u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }).to_i32(),
+            (match ab.at(2u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }).to_i32(),
+            (match ab.at(3u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 }).to_i32(),
+        ])
+    } else { .None }
+    let extras: Vec<ExtraJson> = []
+    let fit = lv.fields()
+    while fit.next(lv) is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key()) catch { std.Malformed { .. } => continue }
+        if !is_known_layer_key(k) {
+            extras.push(ExtraJson { key: k, raw: raw_str(f.value) })
+        }
+    }
+    let ox = clamp_offset(n_i64(lv, "OffsetX", 0i64))
+    let oy = clamp_offset(n_i64(lv, "OffsetY", 0i64))
+    if kind == .Text && lv.get("Position") is .Some(posn) && posn.is_array() && posn.len() >= 2u64 && ox == 0i32 && oy == 0i32 {
+        ox = clamp_offset(match posn.at(0u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 })
+        oy = clamp_offset(match posn.at(1u64) { .Some(e) => elem_i64(e, 0i64), .None => 0i64 })
+    }
+    // Unify legacy layer-local masks to document coordinates on load so save/reload never drifts.
+    let norm_mask = if mask.w != 0u32 && !is_canary_mask {
+        let doc_mask = blank_rgba(doc_w, doc_h, [0u8, 0u8, 0u8, 255u8])
+        for y in 0u32..doc_h {
+            for x in 0u32..doc_w {
+                let lx = x.to_i32() - ox
+                let ly = y.to_i32() - oy
+                if lx < 0i32 || ly < 0i32 || lx >= mask.w.to_i32() || ly >= mask.h.to_i32() { continue }
+                let si = (ly.to_u64() * mask.w.to_u64() + lx.to_u64()) * 4u64
+                let v = mask.pixels[si]
+                let di = (y.to_u64() * doc_w.to_u64() + x.to_u64()) * 4u64
+                doc_mask.pixels[di] = v; doc_mask.pixels[di + 1u64] = v; doc_mask.pixels[di + 2u64] = v
+            }
+        }
+        move doc_mask
+    } else {
+        move mask
+    }
+    .Ok(Layer {
+        id
+        name: n_str(lv, "Name", "Layer $id")
+        kind
+        visible: n_bool(lv, "Visible", true)
+        locked: lock_all
+        lock_transparency: n_bool(lv, "LockTransparency", false)
+        lock_pixels: n_bool(lv, "LockPixels", false)
+        lock_position: n_bool(lv, "LockPosition", false)
+        lock_all
+        is_clipped: n_bool(lv, "Clipped", false)
+        is_background: n_bool(lv, "Background", false)
+        link_id
+        opacity
+        fill_opacity
+        blend_mode: parse_blend_mode(n_str(lv, "BlendMode", "Normal"))
+        offset_x: ox
+        offset_y: oy
+        label_color
+        pixels: move pix
+        mask: move norm_mask
+        mask_enabled: n_bool(lv, "MaskEnabled", true)
+        mask_doc: true
+        style
+        fill_color
+        fill_kind
+        gradient_def: grad_def
+        adjust_kind: adj_kind
+        adjust_amount: adj_amt
+        adjust_secondary: adj_sec
+        adjust_third: adj_thd
+        adjust_data: adj_data
+        text
+        font_size: clamp_font_size(n_f32(lv, "FontSize", 32.0))
+        shapes: move shapes
+        vector_path: vp
+        shape_fill_on
+        shape_stroke_color: stroke_color
+        shape_stroke_width: stroke_width
+        shape_stroke_align: stroke_align
+        shape_dashed: dashed
+        children: move children
+        expanded: n_bool(lv, "Expanded", true)
+        artboard
+        artboard_bg: parse_color_hex(n_str(lv, "ArtboardBackground", "#FFFFFFFF"))
+        extra_json: move extras
+    })
+}
+
+/// Parses the bytes of an `.sxpe` archive (both Canary C#/Rust and legacy v1 schemas).
 pub fn parse_project(raw: [u8]) -> Result<PhotoDocument, str> {
     let entries = match read_zip(raw) { .Ok(es) => es, .Err(e) => return .Err(e) }
     let .Some(json_bytes) = find_entry(entries.view_of(), "document.json") else {
         return .Err("Project archive is missing document.json.")
     }
     if json_bytes.len() > MAX_JSON_BYTES { return .Err("document.json is too large.") }
-    let json_text = std.text.from_utf8_slice(json_bytes.view_of()) catch { _ => return .Err("document.json is not UTF-8.") }
-    let root = std.json.decode<std.json.Value>(json_text) catch { _ => return .Err("document.json is not valid JSON.") }
-    let ver = j_i64(root, "Version", 0i64)
+    let jdoc = std.json.Doc.parse_bytes(json_bytes.view_of()) catch { std.json.Bad { .. } => return .Err("document.json is not valid JSON.") }
+    let root = jdoc.root()
+    let ver = n_i64(root, "Version", 0i64)
     if ver > FORMAT_VERSION { return .Err("This project was saved by a newer version of ShareX Photo Editor.") }
-    let wide = j_i64(root, "Width", 0i64)
-    let high = j_i64(root, "Height", 0i64)
+    let wide = n_i64(root, "Width", 0i64)
+    let high = n_i64(root, "Height", 0i64)
     if wide < 1i64 || high < 1i64 { return .Err("The project has no size.") }
     if check_size(wide.to_u64(), high.to_u64()) is .Err(e) { return .Err(e) }
     let w = wide.to_u32()
     let h = high.to_u32()
-    let active_raw = j_i64(root, "ActiveLayerIndex", 0i64)
+    let resolution = n_f32(root, "Resolution", 72.0)
+    let active_raw = n_i64(root, "ActiveLayerIndex", 0i64)
     let active: u64 = if active_raw < 0i64 { 0u64 } else { active_raw.to_u64() }
     let layers: Vec<Layer> = []
+    let consumed: Vec<str> = ["document.json"]
     let next_id: u64 = 1u64
+    let next_link: i32 = 1i32
     let used: u64 = 0u64
-    if root.get_view("Layers") is .Some(.List { items }) {
-        if items.len() > MAX_LAYERS { return .Err("Too many layers in the project.") }
-        for i in 0u64..items.len() {
-            let lv = items.get(i)
-            let kind_id = j_str(lv, "Kind", "Pixel")
-            let .Some(kind) = parse_layer_kind(kind_id) else { return .Err("This editor can't open '$kind_id' layers yet.") }
-            let file_ref = j_str(lv, "File", "")
-            let pix = if kind == .Pixel {
-                if file_ref.is_empty() { return .Err("A pixel layer has no picture. Projects from ShareX Canary can't be opened yet.") }
-                match move layer_png(entries.view_of(), file_ref, mut used) { .Ok(p) => move p, .Err(e) => return .Err(e) }
-            } else {
-                image.Image { w: 0u32, h: 0u32, pixels: [] }
+    let total_layers: u64 = 0u64
+    if root.get("Layers") is .Some(lv_arr) && lv_arr.is_array() {
+        let it = lv_arr.elems()
+        while it.next(lv_arr) is .Some(lv) {
+            if total_layers >= MAX_LAYERS { return .Err("Too many layers in the project.") }
+            match move decode_layer(lv, entries.view_of(), w, h, mut used, mut next_id, mut next_link, mut consumed, mut total_layers, 0u32) {
+                .Ok(l) => layers.push(move l)
+                .Err(e) => return .Err(e)
             }
-            let mask_ref = j_str(lv, "Mask", "")
-            let mask = if !mask_ref.is_empty() {
-                let m = match move layer_png(entries.view_of(), mask_ref, mut used) { .Ok(p) => move p, .Err(e) => return .Err(e) }
-                if kind == .Pixel && (m.w != pix.w || m.h != pix.h) { return .Err("A mask does not match its layer.") }
-                m
-            } else {
-                image.Image { w: 0u32, h: 0u32, pixels: [] }
-            }
-            let text = j_str(lv, "Text", "")
-            if text.len() > MAX_LAYER_TEXT { return .Err("A text layer is too long.") }
-            let shapes = match move decode_shapes(lv) { .Ok(s) => move s, .Err(e) => return .Err(e) }
-            let op_pct = std.num.max<i64>(0i64, std.num.min<i64>(100i64, j_i64(lv, "OpacityPct", 100i64)))
-            let adjust = parse_adjustment(j_str(lv, "AdjustKind", "BrightnessContrast")) ?? .BrightnessContrast
-            let l = Layer {
-                id: next_id
-                name: j_str(lv, "Name", "Layer $next_id")
-                kind
-                visible: j_bool(lv, "Visible", true)
-                locked: j_bool(lv, "Locked", false)
-                opacity: op_pct.to_f32() / 100.0
-                blend_mode: parse_blend_mode(j_str(lv, "BlendMode", "Normal"))
-                offset_x: clamp_offset(j_i64(lv, "OffsetX", 0i64))
-                offset_y: clamp_offset(j_i64(lv, "OffsetY", 0i64))
-                pixels: move pix
-                mask: move mask
-                fill_color: parse_color_hex(j_str(lv, "FillColor", "#FFFFFFFF"))
-                adjust_kind: adjust
-                adjust_amount: j_param(lv, "AdjustAmount100", adjust, 0u32)
-                adjust_secondary: j_param(lv, "AdjustSecondary100", adjust, 1u32)
-                adjust_third: j_param(lv, "AdjustThird100", adjust, 2u32)
-                text
-                font_size: clamp_font_size(j_i64(lv, "FontSize", 32i64).to_f32())
-                shapes: move shapes
-            }
-            layers.push(move l)
-            next_id += 1u64
         }
     }
     if layers.is_empty() { return .Err("The project has no layers.") }
+    let top_extras: Vec<ExtraJson> = []
+    let fit = root.fields()
+    while fit.next(root) is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key()) catch { std.Malformed { .. } => continue }
+        if !is_known_top_key(k) {
+            top_extras.push(ExtraJson { key: k, raw: raw_str(f.value) })
+        }
+    }
+    let extra_entries: Vec<ZipEntry> = []
+    for e in entries {
+        let is_used = for nm in consumed { if nm == e.name { break true } } else { false }
+        if !is_used { extra_entries.push(e.clone()) }
+    }
     let use_active = if active < layers.len() { active } else { layers.len() - 1u64 }
-    .Ok(PhotoDocument { width: w, height: h, layers: move layers, active_index: use_active, next_id })
+    .Ok(PhotoDocument {
+        width: w, height: h, resolution, layers: move layers, active_index: use_active,
+        next_id, next_link_id: next_link, extra_json: move top_extras, extra_entries: move extra_entries,
+        canary_schema: true,
+    })
 }
 
-/// Reads a regular file, stopping just past `cap` so a larger one is refused.
 priv fn read_capped(path: str, cap: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     let os = std.path.OsPath.from_str(path)
     if !(std.sys.Fs.stat_follow_os(os)?.kind is .File) { fail std.sys.io(.Invalid, path) }
@@ -426,13 +1033,12 @@ priv fn read_capped(path: str, cap: u64) -> std.bytes.Bytes needs { std.sys.Fs }
     out
 }
 
-/// Loads an `.sxpe` project archive or a flat image file into a `PhotoDocument`.
 pub fn open_document(path: str) -> Result<PhotoDocument, str> needs { std.sys.Fs } {
     let project = path.ends_with(".sxpe") || path.ends_with(".SXPE")
-    let raw = read_capped(path, MAX_FILE_BYTES) catch { _ => return .Err("Could not read the file: $path") }
+    let raw = read_capped(path, MAX_FILE_BYTES) catch { std.sys.IoError { .. } => return .Err("Could not read the file: $path") }
     if raw.len() > MAX_FILE_BYTES { return .Err("The file is larger than the 512 MiB limit.") }
     if project { return parse_project(raw.view_of()) }
-    let pic = imaging.decode(raw.view_of(), imaging.Options {}) catch { _ => return .Err("Could not load image: $path") }
+    let pic = imaging.decode(raw.view_of(), imaging.Options {}) catch { imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return .Err("Could not load image: $path") }
     if check_size(pic.w.to_u64(), pic.h.to_u64()) is .Err(e) { return .Err(e) }
     let name = std.path.file_name(path) ?? "Background"
     .Ok(PhotoDocument.from_image(pic, name))
@@ -441,7 +1047,7 @@ pub fn open_document(path: str) -> Result<PhotoDocument, str> needs { std.sys.Fs
 pub fn export_flat(doc: PhotoDocument, path: str) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
     let flat = doc.composite()
     let fmt = imaging.format_for(path, 92u32)
-    let data = imaging.encode(flat, fmt) catch { _ => return .Err("Could not encode the picture for $path") }
-    try { std.sys.Fs.write_atomic(path, data.view_of())? } catch { _ => return .Err("Could not save image to $path") }
+    let data = imaging.encode(flat, fmt) catch { imaging.Error.Malformed | imaging.Error.Unsupported | imaging.Error.TooLarge { .. } | imaging.Error.Io => return .Err("Could not encode the picture for $path") }
+    try { std.sys.Fs.write_atomic(path, data.view_of())? } catch { std.sys.IoError { .. } => return .Err("Could not save image to $path") }
     .Ok(())
 }

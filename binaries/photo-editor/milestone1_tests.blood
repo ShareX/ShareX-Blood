@@ -1,0 +1,440 @@
+/// Milestone 1 tests: Canary .sxpe round-trip, groups, linking, align, styles, Bezier paths,
+/// brush presets/pencil/mixer, multi-stop gradients, curves/per-channel adjustments, close guard.
+namespace photo_editor
+
+priv fn px_rgba(img: image.Image, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    (img.pixels[i], img.pixels[i + 1u64], img.pixels[i + 2u64], img.pixels[i + 3u64])
+}
+
+test "real Canary project_cs.sxpe and project_rs.sxpe open, composite, and preserve unknown fields and entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-can-")?
+        defer { tmp.close() ?? () }
+        for fname in ["project_cs.sxpe", "project_rs.sxpe"] {
+            let src = "fixtures/photo-editor/$fname"
+            let doc = match core.open_document(src) {
+                .Ok(d) => d
+                .Err(e) => { dbg(e); assert false; return }
+            }
+            assert doc.width == 20u32 && doc.height == 14u32 && doc.resolution == 96.0
+            // Top-level has 12 layers; nested Art -> Inner + Closed -> Deep gives 15 total.
+            assert doc.layers.len() == 12u64
+            assert doc.total_layer_count() == 15u64
+            // Paint layer (index 1) has link_id=3, mask, and LayerStyle.
+            assert doc.layers[1].link_id == 3i32
+            assert doc.layers[1].mask.w > 0u32 && doc.layers[1].mask_doc
+            assert doc.layers[1].style is .Some(st) && st.drop_shadow && st.stroke && st.inner_shadow
+            // Shape layer (index 3) has Bezier vector path + stroke.
+            assert doc.layers[3].kind == .Shape
+            assert doc.layers[3].vector_path is .Some(vp) && vp.sub_paths.len() == 2u64
+            assert doc.layers[3].shape_stroke_color is .Some(_) && doc.layers[3].shape_dashed
+            // Curves (index 9) and GradientMap (index 10).
+            assert doc.layers[9].kind == .Adjustment && doc.layers[9].adjust_kind == .Curves
+            assert doc.layers[10].kind == .Adjustment && doc.layers[10].adjust_kind == .GradientMap
+            // Group nesting (index 11).
+            assert doc.layers[11].kind == .Group && doc.layers[11].children.len() == 2u64
+            assert doc.layers[11].children[1].kind == .Group && doc.layers[11].children[1].children.len() == 1u64
+            // Compositing succeeds with all Canary layer kinds.
+            let comp = doc.composite()
+            assert comp.w == 20u32 && comp.h == 14u32
+            // Round-trip save and re-open preserves unknown JSON fields and extra ZIP entries.
+            let dst = std.path.join(tmp.path(), "rt_$fname")
+            assert core.save_project(doc, dst).is_ok()
+            let reloaded = match core.open_document(dst) { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+            assert reloaded.total_layer_count() == 15u64
+            assert reloaded.resolution == 96.0
+            let raw_bytes = std.sys.Fs.read(dst)?
+            let zentries = match core.read_zip(raw_bytes.view_of()) { .Ok(es) => es, .Err(_) => { assert false; return } }
+            let has_smart = false; let has_frame = false; let has_sel = false; let has_chan = false; let has_pat = false; let has_json = false
+            for e in zentries {
+                if e.name == "smart/0004.png" { has_smart = true }
+                if e.name == "frames/0005.png" { has_frame = true }
+                if e.name == "selection/0009.png" { has_sel = true }
+                if e.name == "channels/0010.png" { has_chan = true }
+                if e.name == "patterns/0006.png" { has_pat = true }
+                if e.name == "document.json" {
+                    has_json = true
+                    let jt = std.text.from_utf8_slice(e.data.view_of()) ?? ""
+                    assert jt.contains("\"Guides\"") && jt.contains("\"Notes\"") && jt.contains("\"Slices\"")
+                    assert jt.contains("\"Paths\"") && jt.contains("\"WorkPath\"") && jt.contains("\"SmartFilters\"")
+                    assert jt.contains("\"FontFamily\"") && jt.contains("\"CountGroups\"") && jt.contains("\"Samplers\"")
+                }
+            }
+            assert has_smart && has_frame && has_sel && has_chan && has_pat && has_json
+        }
+    }
+}
+
+test "layer groups, linking, clipping, alignment, and layer styles work cleanly" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let doc = core.PhotoDocument.new_blank(32u32, 32u32, [0u8, 0u8, 0u8, 0u8])
+        // Draw a 6x6 red square at (10,10) on a new layer.
+        let _ = doc.add_pixel_layer("Box")
+        doc.select_rect(10i32, 10i32, 16i32, 16i32)
+        assert doc.flood_fill(10i32, 10i32, [255u8, 0u8, 0u8, 255u8], 0u8).is_ok()
+        doc.selection = .None
+        // Align Right puts x=15 edge at x=31.
+        assert doc.align_active(.Right).is_ok()
+        let (_, _, _, a_r) = px_rgba(doc.composite(), 31u32, 12u32)
+        assert a_r == 255u8
+        // Layer style: Drop Shadow adds non-zero pixels outside the box; Stroke adds outside rim.
+        assert doc.ensure_style()
+        doc.layers[doc.active_index].style = .Some(core.LayerStyle {
+            drop_shadow: true, shadow_opacity: 1.0, shadow_angle: 180.0, shadow_distance: 4.0, shadow_size: 2.0,
+            stroke: true, stroke_color: [0u8, 0u8, 255u8, 255u8], stroke_size: 2.0, stroke_position: .Outside,
+        })
+        let styled = doc.composite()
+        let (_, _, sb, sa) = px_rgba(styled, 25u32, 12u32)
+        assert sa > 0u8 && sb > 0u8
+        // Fill opacity 0 hides red body while keeping effects.
+        assert doc.set_fill_opacity(0.0)
+        let fx_only = doc.composite()
+        let (br, _, _, ba) = px_rgba(fx_only, 28u32, 12u32)
+        assert ba == 0u8 || br < 50u8
+        // Group & ungroup.
+        assert doc.group_active().is_ok()
+        assert doc.layers[doc.active_index].kind == .Group && doc.layers[doc.active_index].children.len() == 1u64
+        assert doc.ungroup_active().is_ok()
+        assert doc.layers[doc.active_index].name == "Box"
+        // Linking: add a second layer, link it to Box, move together.
+        let _ = doc.add_pixel_layer("Partner")
+        let linked = doc.toggle_link()
+        assert linked is .Ok(true)
+        assert doc.layers[1].link_id != 0i32 && doc.layers[1].link_id == doc.layers[2].link_id
+        doc.move_by(3i32, -2i32)
+        assert doc.layers[1].offset_x == 19i32 && doc.layers[2].offset_x == 3i32
+    }
+}
+
+test "Bezier paths, node editing, smooth mirroring, and shape stroke rendering" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let sp = core.rect_sub_path(10.0, 10.0, 30.0, 30.0)
+        assert sp.closed && sp.anchors.len() == 4u64
+        assert sp.insert_on_segment(0u64, 0.5) is .Some(1u64)
+        assert sp.anchors.len() == 5u64
+        assert sp.delete_anchor(1u64) && sp.anchors.len() == 4u64
+        let a = core.PathAnchor { x: 20.0, y: 20.0, in_x: 10.0, in_y: 20.0, out_x: 30.0, out_y: 20.0, smooth: true }
+        a.move_out(30.0, 30.0)
+        assert a.in_y < 15.0
+        let doc = core.PhotoDocument.new_blank(48u32, 48u32, [0u8, 0u8, 0u8, 0u8])
+        let oval = core.ellipse_sub_path(8.0, 8.0, 40.0, 40.0)
+        let vp = core.VectorPath { sub_paths: [move oval], fill_type: .Winding }
+        assert core.hit_test_path(vp, 24.0, 8.0, 4.0, 0u64, 0u64) is .Some(h) && h.part == .Anchor
+        assert doc.add_vector_shape("Oval", move vp, [255u8, 0u8, 0u8, 255u8], .Some([0u8, 255u8, 0u8, 255u8]), 4.0).is_ok()
+        let pic = doc.composite()
+        let (cr, _, _, ca) = px_rgba(pic, 24u32, 24u32)
+        assert ca == 255u8 && cr == 255u8
+        let (_, eg, _, ea) = px_rgba(pic, 24u32, 8u32)
+        assert ea > 0u8 && eg > 0u8
+    }
+}
+
+test "brush presets, pencil aliased edges, and mixer pigment blending" {
+    let presets = core.built_in_brush_presets()
+    assert presets.len() >= 8u64
+    let doc = core.PhotoDocument.new_blank(32u32, 16u32, [0u8, 0u8, 255u8, 255u8])
+    let _ = doc.add_pixel_layer("Ink")
+    // Pencil: every painted alpha is strictly 0 or 255 (no anti-aliased fringes).
+    assert doc.begin_stroke("Pencil").is_ok()
+    doc.stroke_to(4i32, 4i32, 14i32, 8i32, core.Brush { size: 5i32, tip: .Square, mode: .Pencil, hardness: 0.0, color: [255u8, 0u8, 0u8, 255u8] })
+    doc.end_stroke()
+    for p in 0u64..(32u64 * 16u64) {
+        let a = doc.layers[1].pixels.pixels[p * 4u64 + 3u64]
+        assert a == 0u8 || a == 255u8
+    }
+    // Mixer brush blends red under the brush with green paint -> noticeable yellow/mixed pixel.
+    doc.active_index = 0u64
+    assert doc.begin_stroke("Mix").is_ok()
+    doc.stroke_to(4i32, 4i32, 20i32, 4i32, core.Brush { size: 8i32, mode: .Mixer, mix_wet: 0.6, mix_load: 0.4, mix_amount: 0.8, color: [255u8, 255u8, 0u8, 255u8] })
+    doc.end_stroke()
+    let (mr, mg, mb, _) = px_rgba(doc.layers[0].pixels, 10u32, 4u32)
+    assert mr > 20u8 && mg > 20u8 && mb < 250u8
+}
+
+test "multi-stop gradients cover all 5 types, reverse, and previews" {
+    let presets = core.gradient_presets([255u8, 0u8, 0u8, 255u8], [0u8, 0u8, 255u8, 255u8])
+    assert presets.len() >= 8u64
+    let spec = presets[3].clone()
+    assert spec.name == "Spectrum" && spec.stops.len() == 7u64
+    let c0 = spec.sample(0.0)
+    let c_mid = spec.sample(0.5)
+    assert c0[0] == 255u8 && c0[2] == 0u8 && c_mid[1] > 200u8
+    for gt in core.all_gradient_types() {
+        let g = spec.clone()
+        g.gradient_type = gt
+        let img = core.blank_rgba(16u32, 16u32, [0u8, 0u8, 0u8, 0u8])
+        core.render_gradient_into(mut img, g, 8.0, 8.0, 15.0, 8.0)
+        let (_, _, _, a) = px_rgba(img, 8u32, 8u32)
+        assert a == 255u8
+    }
+    let prev = core.render_gradient_preview(spec, 64u32, 12u32)
+    assert prev.w == 64u32 && prev.h == 12u32
+}
+
+test "curves spline, per-channel levels, color balance ranges, channel mixer, and gradient map" {
+    let neg_ad = core.AdjustmentData.new(.Curves)
+    neg_ad.curves[0] = .Some([core.CurvePoint { x: 0.0, y: 255.0 }, core.CurvePoint { x: 255.0, y: 0.0 }])
+    let img = core.blank_rgba(2u32, 1u32, [40u8, 120u8, 200u8, 255u8])
+    core.apply_adjustment_data(mut img, neg_ad, 0.0, 0.0, 0.0, [0u8, 0u8, 0u8, 255u8])
+    assert img.pixels[0] == 215u8 && img.pixels[1] == 135u8 && img.pixels[2] == 55u8
+
+    // Per-channel red curve only affects red.
+    let rc_ad = core.AdjustmentData.new(.Curves)
+    rc_ad.curves[1] = .Some([core.CurvePoint { x: 0.0, y: 0.0 }, core.CurvePoint { x: 128.0, y: 220.0 }, core.CurvePoint { x: 255.0, y: 255.0 }])
+    let rimg = core.blank_rgba(1u32, 1u32, [128u8, 128u8, 128u8, 255u8])
+    core.apply_adjustment_data(mut rimg, rc_ad, 0.0, 0.0, 0.0, [0u8, 0u8, 0u8, 255u8])
+    assert rimg.pixels[0] > 200u8 && rimg.pixels[1] == 128u8 && rimg.pixels[2] == 128u8
+
+    // Per-channel Levels.
+    let lv = core.AdjustmentData.new(.Levels)
+    lv.set("r.outBlack", 100.0)
+    let limg = core.blank_rgba(1u32, 1u32, [0u8, 0u8, 0u8, 255u8])
+    core.apply_adjustment_data(mut limg, lv, 0.0, 0.0, 0.0, [0u8, 0u8, 0u8, 255u8])
+    assert limg.pixels[0] >= 99u8 && limg.pixels[1] == 0u8 && limg.pixels[2] == 0u8
+
+    // Channel mixer mono.
+    let cm = core.AdjustmentData.new(.ChannelMixer)
+    cm.set("monochrome", 1.0)
+    let cimg = core.blank_rgba(1u32, 1u32, [120u8, 30u8, 200u8, 255u8])
+    core.apply_adjustment_data(mut cimg, cm, 0.0, 0.0, 0.0, [0u8, 0u8, 0u8, 255u8])
+    assert cimg.pixels[0] == cimg.pixels[1] && cimg.pixels[1] == cimg.pixels[2]
+
+    // Gradient Map.
+    let gm = core.AdjustmentData.new(.GradientMap)
+    let gimg = core.blank_rgba(2u32, 1u32, [0u8, 0u8, 0u8, 255u8])
+    gimg.pixels[4] = 255u8; gimg.pixels[5] = 255u8; gimg.pixels[6] = 255u8
+    core.apply_adjustment_data(mut gimg, gm, 0.0, 0.0, 0.0, [0u8, 0u8, 0u8, 255u8])
+    assert gimg.pixels[0] == 0u8 && gimg.pixels[4] == 255u8
+
+    // Curves preview renders cleanly.
+    let cprev = core.render_curves_preview(neg_ad, 0u32, 90u32, 60u32, true)
+    assert cprev.w == 90u32 && cprev.h == 60u32
+}
+
+test "window unsaved close guard, pen Bezier commits, and Milestone 1 panels render cleanly" {
+    provide { std.tasks.PoolTasks, draw.TextSys } {
+        let doc = core.PhotoDocument.new_blank(40u32, 24u32, [255u8, 255u8, 255u8, 255u8])
+        let s = window.State { doc: move doc }
+        // Close with clean document allows close immediately.
+        s.edit(.CloseRequested)
+        assert s.allow_close
+        s.allow_close = false
+        // Paint -> unsaved -> CloseRequested opens warning instead of closing.
+        s.edit(.CanvasPaint { x: 4i32, y: 4i32, first: true })
+        s.edit(.CanvasEnd)
+        assert s.unsaved
+        s.edit(.CloseRequested)
+        assert !s.allow_close && s.panel == .UnsavedClose
+        s.edit(.CancelClose)
+        assert s.panel == .None && !s.allow_close
+        s.edit(.CloseRequested)
+        s.edit(.DiscardAndClose)
+        assert s.allow_close
+        // Pen Bezier clicks + commit closed path.
+        s.edit(.SelectTool { tool: .Pen })
+        s.edit(.CanvasPaint { x: 2i32, y: 2i32, first: true })
+        s.edit(.CanvasEnd)
+        s.edit(.CanvasPaint { x: 20i32, y: 2i32, first: true })
+        s.edit(.CanvasPaint { x: 25i32, y: 10i32, first: false })
+        s.edit(.CanvasEnd)
+        s.edit(.CanvasPaint { x: 10i32, y: 20i32, first: true })
+        s.edit(.CanvasEnd)
+        s.edit(.PenCommit { closed: true })
+        assert s.doc.layers.len() == 2u64 && s.doc.layers[1].kind == .Shape
+        assert s.doc.layers[1].vector_path is .Some(vp) && vp.sub_paths[0].anchors[1].smooth
+    }
+}
+
+test "regression: boolean shape round-trip, Nodes guard, and 7 adjustment kinds round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-reg1-")?
+        defer { tmp.close() ?? () }
+
+        // 1. Boolean-combined shape saves/reloads "Shapes" and refuses destructive Nodes conversion.
+        let sdoc = core.PhotoDocument.new_blank(16u32, 12u32, [0u8, 0u8, 0u8, 0u8])
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        assert sdoc.add_shape(.Box, [core.Vertex { x: 1i32, y: 1i32 }, core.Vertex { x: 11i32, y: 9i32 }], .None, red).is_ok()
+        assert sdoc.add_shape(.Box, [core.Vertex { x: 4i32, y: 3i32 }, core.Vertex { x: 7i32, y: 6i32 }], .Some(.Subtract), red).is_ok()
+        assert sdoc.shapes_have_boolean_ops()
+        assert !sdoc.ensure_vector_path()
+        assert sdoc.layers[1].vector_path is .None
+        let spath = std.path.join(tmp.path(), "bool.sxpe")
+        assert core.save_project(sdoc, spath).is_ok()
+        let sback = match core.open_document(spath) { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+        assert sback.layers.len() == 2u64 && sback.layers[1].kind == .Shape
+        assert sback.layers[1].shapes.len() == 2u64 && sback.layers[1].shapes[1].op == .Subtract
+        let sflat = sback.composite()
+        let (_, _, _, a_solid) = px_rgba(sflat, 2u32, 2u32)
+        let (_, _, _, a_hole) = px_rgba(sflat, 5u32, 4u32)
+        assert a_solid == 255u8 && a_hole == 0u8
+
+        // 2. All 7 scalar adjustment kinds keep parameter edits across save/reload.
+        let adoc = core.PhotoDocument.new_blank(8u32, 8u32, [120u8, 120u8, 120u8, 255u8])
+        let _ = adoc.add_adjustment_layer(.BrightnessContrast, 0.0, 0.0)
+        assert adoc.step_param(0u32, true) && adoc.step_param(1u32, false)
+        let _ = adoc.add_adjustment_layer(.Exposure, 0.0, 0.0)
+        assert adoc.step_param(0u32, true) && adoc.step_param(1u32, true) && adoc.step_param(2u32, true)
+        let _ = adoc.add_adjustment_layer(.Vibrance, 0.0, 0.0)
+        assert adoc.step_param(0u32, true) && adoc.step_param(1u32, false)
+        let _ = adoc.add_adjustment_layer(.HueSaturation, 0.0, 0.0)
+        assert adoc.step_param(0u32, true) && adoc.step_param(1u32, false) && adoc.step_param(2u32, true)
+        let _ = adoc.add_adjustment_layer(.Posterize, 4.0, 0.0)
+        assert adoc.step_param(0u32, true)
+        let _ = adoc.add_adjustment_layer(.Threshold, 128.0, 0.0)
+        assert adoc.step_param(0u32, true)
+        let _ = adoc.add_adjustment_layer(.PhotoFilter, 25.0, 0.0)
+        assert adoc.step_param(0u32, true)
+        assert adoc.recolor([10u8, 200u8, 50u8, 255u8]).is_ok()
+
+        let apath = std.path.join(tmp.path(), "adj.sxpe")
+        assert core.save_project(adoc, apath).is_ok()
+        let aback = match core.open_document(apath) { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+        assert aback.layers[1].adjust_amount == 10.0 && aback.layers[1].adjust_secondary == -10.0
+        assert aback.layers[2].adjust_amount == 0.25 && aback.layers[2].adjust_secondary == 0.05 && aback.layers[2].adjust_third > 1.05
+        assert aback.layers[3].adjust_amount == 10.0 && aback.layers[3].adjust_secondary == -10.0
+        assert aback.layers[4].adjust_amount == 10.0 && aback.layers[4].adjust_secondary == -10.0 && aback.layers[4].adjust_third == 15.0
+        assert aback.layers[5].adjust_amount == 5.0
+        assert aback.layers[6].adjust_amount == 136.0
+        assert aback.layers[7].adjust_amount == 30.0
+        assert aback.layers[7].fill_color[0] == 10u8 && aback.layers[7].fill_color[1] == 200u8 && aback.layers[7].fill_color[2] == 50u8
+    }
+}
+
+test "regression: moved-layer mask save/reload, Canary mask stroke, and clipped adjustments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sxb-pe-reg2-")?
+        defer { tmp.close() ?? () }
+
+        // 1. Moved layer mask created in doc coords survives save/reload with zero drift.
+        let doc = core.PhotoDocument.new_blank(16u32, 12u32, [0u8, 0u8, 0u8, 0u8])
+        let _ = doc.add_pixel_layer("Moved")
+        assert doc.flood_fill(0i32, 0i32, [255u8, 0u8, 0u8, 255u8], 0u8).is_ok()
+        doc.move_by(5i32, 3i32)
+        doc.select_rect(7i32, 4i32, 12i32, 8i32)
+        assert doc.add_mask().is_ok()
+        assert doc.layers[1].mask.w == 16u32 && doc.layers[1].mask.h == 12u32 && doc.layers[1].mask_doc
+        doc.selection = .None
+        doc.edit_mask = true
+        assert doc.begin_stroke("mask").is_ok()
+        doc.stroke_to(8i32, 5i32, 8i32, 5i32, core.Brush { size: 1i32, color: [0u8, 0u8, 0u8, 255u8] })
+        doc.end_stroke()
+        let before = doc.composite()
+        let mpath = std.path.join(tmp.path(), "moved_mask.sxpe")
+        assert core.save_project(doc, mpath).is_ok()
+        let reloaded = match core.open_document(mpath) { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+        let after = reloaded.composite()
+        assert before.pixels.len() == after.pixels.len()
+        for k in 0u64..before.pixels.len() {
+            assert before.pixels[k] == after.pixels[k]
+        }
+        let (_, _, _, a_in) = px_rgba(after, 10u32, 6u32)
+        let (_, _, _, a_cut) = px_rgba(after, 8u32, 5u32)
+        let (_, _, _, a_out) = px_rgba(after, 6u32, 4u32)
+        assert a_in == 255u8 && a_cut == 0u8 && a_out == 0u8
+
+        // 2. Canary project mask brush stroke paints in doc coordinates (not shifted by offset 6,4).
+        let cdoc = match core.open_document("fixtures/photo-editor/project_cs.sxpe") { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+        cdoc.active_index = 1u64
+        cdoc.active_path = []
+        cdoc.edit_mask = true
+        let orig_4_4 = cdoc.layers[1].mask.pixels[(4u64 * 20u64 + 4u64) * 4u64]
+        assert cdoc.begin_stroke("canary mask").is_ok()
+        cdoc.stroke_to(10i32, 8i32, 10i32, 8i32, core.Brush { size: 1i32, color: [0u8, 0u8, 0u8, 255u8] })
+        cdoc.end_stroke()
+        let after_10_8 = cdoc.layers[1].mask.pixels[(8u64 * 20u64 + 10u64) * 4u64]
+        let after_4_4 = cdoc.layers[1].mask.pixels[(4u64 * 20u64 + 4u64) * 4u64]
+        assert after_10_8 == 0u8 && after_4_4 == orig_4_4
+
+        // 3. Clipped adjustment layer clips to base layer alpha.
+        let clip_doc = core.PhotoDocument.new_blank(8u32, 4u32, [0u8, 0u8, 0u8, 0u8])
+        let _ = clip_doc.add_pixel_layer("Base")
+        clip_doc.select_rect(0i32, 0i32, 4i32, 4i32)
+        assert clip_doc.flood_fill(1i32, 1i32, [255u8, 0u8, 0u8, 255u8], 0u8).is_ok()
+        clip_doc.selection = .None
+        let _ = clip_doc.add_adjustment_layer(.Invert, 0.0, 0.0)
+        assert clip_doc.toggle_clip()
+        let cflat = clip_doc.composite()
+        let (cr, cg, cb, ca) = px_rgba(cflat, 1u32, 1u32)
+        let (or, og, ob, oa) = px_rgba(cflat, 6u32, 1u32)
+        assert cr == 0u8 && cg == 255u8 && cb == 255u8 && ca == 255u8
+        assert or == 0u8 && og == 0u8 && ob == 0u8 && oa == 0u8
+    }
+}
+
+test "regression: nested UI selection, panel close, fx controls, zoom cap/reset, and undo steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, draw.TextSys } {
+        let cdoc = match core.open_document("fixtures/photo-editor/project_cs.sxpe") { .Ok(d) => d, .Err(e) => { dbg(e); assert false; return } }
+        let s = window.State { doc: move cdoc }
+        // Expand Art -> Closed and select Deep.
+        let art_id = s.doc.layers[11].id
+        let closed_id = s.doc.layers[11].children[1].id
+        let deep_id = s.doc.layers[11].children[1].children[0].id
+        s.edit(.ToggleGroupExpandById { id: closed_id })
+        assert s.doc.layers[11].children[1].expanded
+        s.edit(.SelectLayerById { id: deep_id })
+        assert s.doc.active_layer_id() == deep_id && s.doc.active_layer_id() != art_id
+        let before_vis = s.doc.layers[11].children[1].children[0].visible
+        s.edit(.ToggleVisibleById { id: deep_id })
+        assert s.doc.layers[11].children[1].children[0].visible != before_vis
+        s.edit(.LayerOpacity { up: false })
+        assert s.doc.layers[11].children[1].children[0].opacity < 1.0
+
+        // Zoom cap > 400% (up to 1600%) and reset to 100% on NewDoc.
+        for _ in 0u32..20u32 { s.edit(.ZoomIn) }
+        assert s.zoom == 16.0
+        s.edit(.NewDoc)
+        assert s.zoom == 1.0
+
+        // Sub-panel Close button works even when switched away from Curves layer.
+        s.edit(.AddAdjustLayer { kind: .Curves })
+        assert s.panel == .CurvesEditor
+        let u0 = s.doc.undo_stack.len()
+        s.edit(.ApplyCurvePreset { preset: .SCurve })
+        assert s.doc.undo_stack.len() == u0 + 1u64
+        s.edit(.AddCurvePoint)
+        assert s.doc.undo_stack.len() == u0 + 2u64
+        s.edit(.StepCurvePoint { axis_y: true, up: true })
+        assert s.doc.undo_stack.len() == u0 + 3u64
+        s.edit(.DeleteCurvePoint)
+        assert s.doc.undo_stack.len() == u0 + 4u64
+        s.edit(.SelectLayer { index: 0u64 })
+        s.edit(.OpenPanel { panel: .CurvesEditor })
+        assert s.panel == .None
+
+        // Undo history for LayerStyle, Adjust toggles, and Shape stroke actions.
+        let u1 = s.doc.undo_stack.len()
+        s.edit(.StepStyleParam { effect: .DropShadow, field: 0u32, up: false })
+        assert s.doc.undo_stack.len() == u1 + 1u64
+        s.edit(.StyleUseColor { effect: .InnerShadow })
+        assert s.doc.undo_stack.len() == u1 + 2u64
+        s.edit(.CycleStyleStrokePos)
+        assert s.doc.undo_stack.len() == u1 + 3u64
+
+        let _ = s.doc.add_adjustment_layer(.ColorBalance, 0.0, 0.0)
+        let u2 = s.doc.undo_stack.len()
+        s.edit(.ToggleAdjustPreserve)
+        assert s.doc.undo_stack.len() == u2 + 1u64
+        let _ = s.doc.add_adjustment_layer(.ChannelMixer, 100.0, 100.0)
+        let u3 = s.doc.undo_stack.len()
+        s.edit(.ToggleAdjustMono)
+        assert s.doc.undo_stack.len() == u3 + 1u64
+
+        assert s.doc.add_shape(.Box, [core.Vertex { x: 0i32, y: 0i32 }, core.Vertex { x: 10i32, y: 10i32 }], .None, [255u8, 0u8, 0u8, 255u8]).is_ok()
+        let u4 = s.doc.undo_stack.len()
+        s.edit(.CycleShapeStrokeAlign)
+        assert s.doc.undo_stack.len() == u4 + 1u64
+        s.edit(.ToggleShapeDashed)
+        assert s.doc.undo_stack.len() == u4 + 2u64
+
+        // Scene layout verifies LayerStyle panel has Close, DropShadow O-/O+, and Inner Shadow row.
+        s.edit(.OpenPanel { panel: .LayerStyle })
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<window.Msg>(16384u64, 1280.0, 800.0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, window.draw_window)
+        let p = ui.key("page").child("main").child("middle").child("panel")
+        for id in [p.child("hdr").child("close"), p.child("ds").child("om"), p.child("ds").child("op"), p.child("is").child("dm"), p.child("is").child("om"), p.child("is").child("c")] {
+            assert w.rect_of(id) is .Some(_)
+        }
+    }
+}

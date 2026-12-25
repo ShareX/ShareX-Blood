@@ -16,7 +16,7 @@ pub enum Next {
 
 priv const HELP: str = "photo-editor: standalone layered photo editor\n\nUsage:\n  photo-editor [FILE]                                     Open the window\n  photo-editor new W H [--out FILE.sxpe]                  Create a new project\n  photo-editor flatten INPUT OUTPUT                       Composite layers to image\n  photo-editor info INPUT [--json]                        Inspect document and layers\n  photo-editor adjust INPUT --kind KIND [--amount N] --out OUTPUT\n  photo-editor --job                                      JSON stdin/stdout mode\n  photo-editor --version                                  Print version\n"
 
-pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
     let args: Vec<str> = []
     for a in raw {
         if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("argument is not valid UTF-8") } }
@@ -45,29 +45,38 @@ pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.
     .Window { ask }
 }
 
-priv fn doc_info_json(doc: photo_editor.core.PhotoDocument) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Info\",\"Width\":"); b.push_u64(doc.width.to_u64())
-    b.push_str(",\"Height\":"); b.push_u64(doc.height.to_u64())
-    b.push_str(",\"LayerCount\":"); b.push_u64(doc.layers.len())
-    b.push_str(",\"Layers\":[")
-    for i in 0u64..doc.layers.len() {
-        if i > 0u64 { b.push_str(",") }
-        let l = doc.layers[i]
+priv fn push_layer_info(mut b: std.bytes.Bytes, layers: [photo_editor.core.Layer], mut first: bool) {
+    for i in 0u64..layers.len {
+        if !first { b.push_str(",") }
+        first = false
+        let l = layers[i]
         b.push_str("{\"Name\":"); b.push_str(std.json.encode(l.name))
         b.push_str(",\"Kind\":"); b.push_str(std.json.encode(l.kind.id()))
         b.push_str(",\"BlendMode\":"); b.push_str(std.json.encode(l.blend_mode.id()))
         b.push_str(",\"Visible\":"); b.push_str(if l.visible { "true" } else { "false" })
         b.push_str("}")
+        if !l.children.is_empty() {
+            push_layer_info(mut b, l.children.view_of(), mut first)
+        }
     }
+}
+
+priv fn doc_info_json(doc: photo_editor.core.PhotoDocument) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Info\",\"Width\":"); b.push_u64(doc.width.to_u64())
+    b.push_str(",\"Height\":"); b.push_u64(doc.height.to_u64())
+    b.push_str(",\"LayerCount\":"); b.push_u64(doc.total_layer_count())
+    b.push_str(",\"Layers\":[")
+    let first = true
+    push_layer_info(mut b, doc.layers.view_of(), mut first)
     b.push_str("]}")
     b.to_str() ?? "{}"
 }
 
 priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3u64 { return refuse("new requires W H") }
-    let w = std.num.parse_u64(args[1]) catch { _ => return refuse("invalid width") }
-    let h = std.num.parse_u64(args[2]) catch { _ => return refuse("invalid height") }
+    let w = std.num.parse_u64(args[1]) catch { std.Malformed { .. } => return refuse("invalid width"), std.Overflow { .. } => return refuse("invalid width") }
+    let h = std.num.parse_u64(args[2]) catch { std.Malformed { .. } => return refuse("invalid height"), std.Overflow { .. } => return refuse("invalid height") }
     let out = ""
     let i: u64 = 3u64
     while i < args.len() {
@@ -108,7 +117,7 @@ priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Err(e) => { std.sys.Stdio.eprintln("photo-editor: $e"); return EXIT_FAILED }
     }
     if as_json { say("${doc_info_json(doc)}\n") }
-    else { say("${doc.width}x${doc.height} (${doc.layers.len()} layers)\n") }
+    else { say("${doc.width}x${doc.height} (${doc.total_layer_count()} layers)\n") }
 }
 
 priv fn cmd_adjust(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
@@ -117,7 +126,7 @@ priv fn cmd_adjust(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     while i < args.len() {
         let a = args[i].clone(); i += 1u64
         if a == "--kind" && i < args.len() { kind_s = args[i].clone(); i += 1u64 }
-        else if a == "--amount" && i < args.len() { amount = .Some((std.num.parse_f64(args[i]) catch { _ => return refuse("invalid amount") }).to_f32()); i += 1u64 }
+        else if a == "--amount" && i < args.len() { amount = .Some((std.num.parse_f64(args[i]) catch { std.Malformed { .. } => return refuse("invalid amount") }).to_f32()); i += 1u64 }
         else if a == "--out" && i < args.len() { out = args[i].clone(); i += 1u64 }
         else if file.is_empty() { file = a }
         else { return refuse("unknown option $a") }
@@ -144,11 +153,17 @@ priv fn job_str(obj: std.json.Value, k: str) -> str {
 }
 
 priv fn job_i64(obj: std.json.Value, k: str) -> Option<i64> {
-    match obj.get_view(k) { .Some(.Number { value }) => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None }, _ => .None }
+    match obj.get_view(k) {
+        .Some(.Number { value }) => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        _ => .None
+    }
 }
 
 priv fn job_f32(obj: std.json.Value, k: str, fallback: f32) -> f32 {
-    match obj.get_view(k) { .Some(.Number { value }) => (std.num.parse_f64(value.text) catch { _ => return fallback }).to_f32(), _ => fallback }
+    match obj.get_view(k) {
+        .Some(.Number { value }) => (std.num.parse_f64(value.text) catch { std.Malformed { .. } => return fallback }).to_f32()
+        _ => fallback
+    }
 }
 
 /// `Width` and `Height`, checked before they are narrowed. A missing one takes the fallback.
@@ -162,7 +177,7 @@ priv fn job_size(obj: std.json.Value, fw: i64, fh: i64) -> Result<(u32, u32), st
 
 pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
     if input.len() > MAX_JOB_BYTES { return (EXIT_USAGE, job_err("bad-request", "Request exceeds 64 KiB.")) }
-    let root = std.json.decode<std.json.Value>(input) catch { _ => return (EXIT_USAGE, job_err("bad-request", "Invalid JSON.")) }
+    let root = std.json.decode<std.json.Value>(input) catch { std.json.Bad { .. } => return (EXIT_USAGE, job_err("bad-request", "Invalid JSON.")) }
     if !(root is .Object { .. }) { return (EXIT_USAGE, job_err("bad-request", "Request must be an object.")) }
     let .Some(contract) = job_i64(root, "Contract") else { return (EXIT_USAGE, job_err("bad-request", "Missing Contract.")) }
     if contract != 1i64 { return (EXIT_USAGE, job_err("unsupported-contract", "Unsupported Contract $contract.")) }
@@ -234,11 +249,11 @@ priv fn job_err(code: str, msg: str) -> str {
 priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
     let b = std.bytes.Bytes.new()
     loop {
-        let n = std.sys.Stdio.read_in(mut b) catch { _ => { let _ = say("${job_err("io-error", "stdin read failed")}\n"); return EXIT_FAILED } }
+        let n = std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { .. } => { let _ = say("${job_err("io-error", "stdin read failed")}\n"); return EXIT_FAILED } }
         if n == 0u64 { break }
         if b.len() > MAX_JOB_BYTES { let _ = say("${job_err("bad-request", "Request exceeds 64 KiB.")}\n"); return EXIT_USAGE }
     }
-    let text = b.to_str() catch { _ => { let _ = say("${job_err("bad-request", "stdin is not UTF-8.")}\n"); return EXIT_USAGE } }
+    let text = b.to_str() catch { std.Malformed { .. } => { let _ = say("${job_err("bad-request", "stdin is not UTF-8.")}\n"); return EXIT_USAGE } }
     let (code, out) = handle_job_text(text)
     let _ = say("$out\n")
     code

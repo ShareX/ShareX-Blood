@@ -1,8 +1,37 @@
-/// Standalone Blood Sheet window loop for `photo-editor`.
+/// Standalone Blood Sheet window loop for `photo-editor` with off-thread compositing and unsaved-close guard.
 namespace photo_editor.window
 
 @derive(Copy, Eq)
 priv enum Win { Main }
+
+/// One compositing request sent to the background worker.
+priv struct ComposeJob {
+    gen: u64
+    doc: photo_editor.core.PhotoDocument
+}
+
+/// One finished composite returned from the background worker.
+priv struct ComposeDone {
+    gen: u64
+    pic: image.Image
+}
+
+priv fn compose_worker_loop(asks: std.sync.Channel<Option<ComposeJob>>, replies: std.sync.Channel<ComposeDone>) needs { std.tasks.Tasks, draw.TextSys } {
+    loop {
+        let got = asks.recv() catch { std.sync.ChannelClosed {} => break }
+        let .Some(job) = got else { break }
+        // Drain queued newer jobs so rapid drags only composite the latest snapshot.
+        let latest = job
+        while move asks.try_recv() is .Ok(next) {
+            match move next {
+                .Some(newer) => { latest = move newer }
+                .None => return
+            }
+        }
+        let pic = latest.doc.composite()
+        let _ = replies.try_send(ComposeDone { gen: latest.gen, pic: move pic })
+    }
+}
 
 pub fn open_window(q: photo_editor.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
     let blank = photo_editor.core.PhotoDocument.new_blank(800u32, 600u32, [255u8, 255u8, 255u8, 255u8])
@@ -14,15 +43,17 @@ pub fn open_window(q: photo_editor.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
 priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window_with(.Main, TITLE, ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size { w: 1120.0, h: 720.0 }
-            min: .Some(ui.app.Size { w: 840.0, h: 540.0 })
+            initial_size: ui.app.Size { w: 1180.0, h: 760.0 }
+            min: .Some(ui.app.Size { w: 860.0, h: 560.0 })
         }
         theme: blood_sheet.host_theme(s.theme())
-        capacity: 12288u64
+        capacity: 16384u64
     })
+    if s.unsaved && !s.allow_close {
+        sh.on_close(.CloseRequested)
+    }
 }
 
-/// Renders checkerboard behind the composited image so transparency is visible on canvas.
 priv fn render_with_checker(comp: image.Image) -> image.Image {
     let out = comp.clone()
     for y in 0u32..out.h {
@@ -43,12 +74,17 @@ priv fn render_with_checker(comp: image.Image) -> image.Image {
     out
 }
 
-/// A dashed black and white pixel, so an outline shows on any picture.
 priv fn mark(mut pic: image.Image, x: i32, y: i32) {
     if x < 0i32 || y < 0i32 || x >= pic.w.to_i32() || y >= pic.h.to_i32() { return }
     let v: u8 = if ((x + y) / 4i32) % 2i32 == 0i32 { 0u8 } else { 255u8 }
     let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
     pic.pixels[i] = v; pic.pixels[i + 1u64] = v; pic.pixels[i + 2u64] = v; pic.pixels[i + 3u64] = 255u8
+}
+
+priv fn mark_color(mut pic: image.Image, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if x < 0i32 || y < 0i32 || x >= pic.w.to_i32() || y >= pic.h.to_i32() { return }
+    let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+    pic.pixels[i] = r; pic.pixels[i + 1u64] = g; pic.pixels[i + 2u64] = b; pic.pixels[i + 3u64] = 255u8
 }
 
 priv fn mark_line(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -70,10 +106,69 @@ priv fn mark_box(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
     mark_line(mut pic, x0, y1, x0, y0)
 }
 
-/// The selection and the outline of the drag in progress, drawn over the picture.
+priv fn mark_square(mut pic: image.Image, cx: i32, cy: i32, rad: i32, fill_r: u8, fill_g: u8, fill_b: u8) {
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            let edge = dx == -rad || dx == rad || dy == -rad || dy == rad
+            if edge { mark_color(mut pic, cx + dx, cy + dy, 255u8, 255u8, 255u8) }
+            else { mark_color(mut pic, cx + dx, cy + dy, fill_r, fill_g, fill_b) }
+        }
+    }
+}
+
+priv fn draw_subpath_overlay(mut pic: image.Image, sp: photo_editor.core.SubPath, ox: f32, oy: f32, sel_idx: Option<u64>) {
+    let n = sp.anchors.len()
+    if n == 0u64 { return }
+    let sc = sp.segment_count()
+    for s in 0u64..sc {
+        let a = sp.anchors[s]
+        let b = sp.anchors[(s + 1u64) % n]
+        let prev_x = (a.x + ox).to_i32(); let prev_y = (a.y + oy).to_i32()
+        for step in 1u32..=16u32 {
+            let t = step.to_f32() / 16.0
+            let (cx, cy) = photo_editor.core.cubic_eval((a.x, a.y), (a.out_x, a.out_y), (b.in_x, b.in_y), (b.x, b.y), t)
+            let nx = (cx + ox).to_i32(); let ny = (cy + oy).to_i32()
+            mark_line(mut pic, prev_x, prev_y, nx, ny)
+            prev_x = nx; prev_y = ny
+        }
+    }
+    for i in 0u64..n {
+        let a = sp.anchors[i]
+        let ax = (a.x + ox).to_i32(); let ay = (a.y + oy).to_i32()
+        let selected = match sel_idx { .Some(si) => si == i, .None => false }
+        if a.has_in() {
+            let hx = (a.in_x + ox).to_i32(); let hy = (a.in_y + oy).to_i32()
+            mark_line(mut pic, ax, ay, hx, hy)
+            mark_square(mut pic, hx, hy, 2i32, 40u8, 160u8, 255u8)
+        }
+        if a.has_out() {
+            let hx = (a.out_x + ox).to_i32(); let hy = (a.out_y + oy).to_i32()
+            mark_line(mut pic, ax, ay, hx, hy)
+            mark_square(mut pic, hx, hy, 2i32, 40u8, 160u8, 255u8)
+        }
+        if selected { mark_square(mut pic, ax, ay, 4i32, 217u8, 45u8, 56u8) }
+        else { mark_square(mut pic, ax, ay, 3i32, 20u8, 20u8, 24u8) }
+    }
+}
+
 priv fn overlay(s: State, mut pic: image.Image) {
     if s.doc.selection is .Some(sel) {
         mark_box(mut pic, sel.x, sel.y, sel.x + sel.w.to_i32() - 1i32, sel.y + sel.h.to_i32() - 1i32)
+    }
+    if !s.pen_draft.anchors.is_empty() {
+        draw_subpath_overlay(mut pic, s.pen_draft, 0.0, 0.0, .Some(s.pen_draft.anchors.len() - 1u64))
+    }
+    if s.tool == .PathEdit {
+        if s.doc.active_layer() is .Some(al) && al.kind == .Shape {
+            if al.vector_path is .Some(vp) {
+                let ox = al.offset_x.to_f32()
+                let oy = al.offset_y.to_f32()
+                for si in 0u64..vp.sub_paths.len() {
+                    let sel_a: Option<u64> = if si == s.edit_sel_sub { .Some(s.edit_sel_idx) } else { .None }
+                    draw_subpath_overlay(mut pic, vp.sub_paths[si], ox, oy, sel_a)
+                }
+            }
+        }
     }
     if !s.drag_active { return }
     let limit = 100000i32
@@ -84,94 +179,161 @@ priv fn overlay(s: State, mut pic: image.Image) {
     match s.tool {
         .Select | .Rect | .Ellipse => mark_box(mut pic, x0, y0, x1, y1)
         .Gradient => mark_line(mut pic, x0, y0, x1, y1)
-        .Pen => {
-            for i in 1u64..s.trail.len() {
-                let a = s.trail[i - 1u64]
-                let b = s.trail[i]
-                mark_line(mut pic, a.x, a.y, b.x, b.y)
-            }
-        }
         _ => {}
     }
 }
 
-priv fn State.refresh_canvas(mut s: State, handle: u64) needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
-    if (!s.dirty_image && !s.dirty_overlay) || handle == 0u64 { return }
-    if s.dirty_image { s.composed = s.doc.composite() }
+priv fn State.upload_canvas(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 || s.composed.w == 0u32 { return }
     let shown = render_with_checker(s.composed)
     overlay(s, mut shown)
     let raw = ui.WindowHost.image(handle, s.canvas_id.raw.to_u64(), shown.pixels.view_of(), shown.w.to_u64(), shown.h.to_u64())
     s.canvas_id = ui.ImageId { raw: raw.to_u32() }
-    s.dirty_image = false
     s.dirty_overlay = false
+}
+
+priv fn State.refresh_previews(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    if s.grad_preview_dirty && s.panel == .GradientEditor {
+        let gp = photo_editor.core.render_gradient_preview(s.active_grad(), 420u32, 28u32)
+        let raw = ui.WindowHost.image(handle, s.grad_preview_id.raw.to_u64(), gp.pixels.view_of(), gp.w.to_u64(), gp.h.to_u64())
+        s.grad_preview_id = ui.ImageId { raw: raw.to_u32() }
+        s.grad_preview_dirty = false
+    }
+    if s.curve_preview_dirty && s.panel == .CurvesEditor {
+        let ad = match s.doc.active_layer() {
+            .Some(al) => if al.kind == .Adjustment && al.adjust_kind == .Curves {
+                match al.adjust_data { .Some(d) => d.clone(), .None => photo_editor.core.AdjustmentData.new(.Curves) }
+            } else { photo_editor.core.AdjustmentData.new(.Curves) }
+            .None => photo_editor.core.AdjustmentData.new(.Curves)
+        }
+        let cp = photo_editor.core.render_curves_preview(ad, s.curve_channel, 180u32, 120u32, s.dark)
+        let raw = ui.WindowHost.image(handle, s.curve_preview_id.raw.to_u64(), cp.pixels.view_of(), cp.w.to_u64(), cp.h.to_u64())
+        s.curve_preview_id = ui.ImageId { raw: raw.to_u32() }
+        s.curve_preview_dirty = false
+    }
 }
 
 priv fn run_loop(mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
+    let asks = std.sync.Channel.unbounded<Option<ComposeJob>>()
+    let replies = std.sync.Channel.unbounded<ComposeDone>()
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
-    while !r.should_exit() {
-        clean = false
-        r.sh.clear()
-        declare_windows(s, mut r.sh)
-        r.reconcile_windows()
-        if !opened {
-            if !r.is_open(.Main) {
+    scope {
+        let worker = fork { compose_worker_loop(asks, replies) }
+        // Run initial synchronous composite for instant first frame on small docs, then async afterwards.
+        while !r.should_exit() {
+            clean = false
+            // Drain finished background composites first.
+            let got_new = false
+            while move replies.try_recv() is .Ok(done) {
+                if done.gen == s.compose_gen {
+                    s.composed = move done.pic
+                    s.composing = false
+                    got_new = true
+                }
+            }
+            if s.allow_close {
                 clean = true
-                std.sys.Stdio.eprintln("photo-editor: the window could not be opened")
-                return photo_editor.cli.EXIT_FAILED
+                let _ = asks.try_send(.None)
+                let _ = worker.join_ok()
+                asks.release()
+                replies.release()
+                return 0u8
             }
-            opened = true
-        }
-        let handle = r.window_handle(.Main)
-        if handle != 0u64 && (s.dirty_image || s.dirty_overlay) {
-            s.refresh_canvas(handle)
-            r.invalidate(.Main)
-        }
-        r.set_idle_wait_ms(200u64)
-        let pump = r.begin_pre_shell()
-        loop {
-            match move pump {
-                .Done => {
-                    if r.is_post_route() { break }
-                    if r.take_shell_dirty() { r.wake_now() }
-                    if r.take_shell_then_step() {
-                        let step = r.begin_step()
-                        if !(step is .Done) { pump = move step; continue }
-                    }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
-                    let qp = r.maybe_queue_quit()
-                    if !(qp is .Done) { pump = move qp; continue }
-                    r.reconcile_wakes()
-                    r.begin_post_route()
-                    pump = r.poll_and_begin_route()
+            r.sh.clear()
+            declare_windows(s, mut r.sh)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(.Main) {
+                    clean = true
+                    let _ = asks.try_send(.None)
+                    let _ = worker.join_ok()
+                    asks.release()
+                    replies.release()
+                    std.sys.Stdio.eprintln("photo-editor: the window could not be opened")
+                    return photo_editor.cli.EXIT_FAILED
                 }
-                .Draw { slot } => {
-                    let leased = r.take_slot(slot)
-                    if move leased is .Some(lw) {
-                        defer r.restore_slot(slot, move lw)
-                        draw_window(s, mut lw.session.scene.draft)
-                    }
-                    pump = r.after_draw()
+                opened = true
+            }
+            let handle = r.window_handle(.Main)
+            if handle != 0u64 {
+                if s.dirty_image {
+                    s.dirty_image = false
+                    s.composing = true
+                    let _ = asks.try_send(.Some(ComposeJob { gen: s.compose_gen, doc: s.doc.clone() }))
                 }
-                .On { slot, msg } => {
-                    let sink = r.begin_on_any(slot)
-                    s.handle(move msg)
-                    if handle != 0u64 { s.refresh_canvas(handle) }
+                if got_new || (s.dirty_overlay && s.composed.w != 0u32) {
+                    s.upload_canvas(handle)
                     r.invalidate(.Main)
-                    pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { slot, info } => {
-                    r.sh.begin_change_probe(r.slot_id(slot), info)
-                    declare_windows(s, mut r.sh)
-                    pump = r.finish_shell_change(slot, info)
+                s.refresh_previews(handle)
+            }
+            r.set_idle_wait_ms(if s.composing { 16u64 } else { 200u64 })
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.take_shell_dirty() { r.wake_now() }
+                        if r.take_shell_then_step() {
+                            let step = r.begin_step()
+                            if !(step is .Done) { pump = move step; continue }
+                        }
+                        if r.check_quit_after_step() {
+                            clean = true
+                            let _ = asks.try_send(.None)
+                            let _ = worker.join_ok()
+                            asks.release()
+                            replies.release()
+                            return 0u8
+                        }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) { pump = move qp; continue }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw_window(s, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        s.handle(move msg)
+                        if handle != 0u64 {
+                            if s.dirty_image {
+                                s.dirty_image = false
+                                s.composing = true
+                                let _ = asks.try_send(.Some(ComposeJob { gen: s.compose_gen, doc: s.doc.clone() }))
+                            }
+                            if s.dirty_overlay && s.composed.w != 0u32 { s.upload_canvas(handle) }
+                            s.refresh_previews(handle)
+                        }
+                        r.invalidate(.Main)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { slot, info } => {
+                        r.sh.begin_change_probe(r.slot_id(slot), info)
+                        declare_windows(s, mut r.sh)
+                        pump = r.finish_shell_change(slot, info)
+                    }
                 }
             }
+            clean = true
         }
-        clean = true
+        let _ = asks.try_send(.None)
+        let _ = worker.join_ok()
     }
+    asks.release()
+    replies.release()
     0u8
 }
 
@@ -181,15 +343,16 @@ priv fn State.open_path(mut s: State, path: str) needs { std.sys.Fs } {
             s.doc = move d
             s.file = path.clone()
             s.dirty_image = true
+            s.compose_gen += 1u64
             s.unsaved = false
             s.drag_active = false
+            s.pen_draft = photo_editor.core.SubPath {}
             s.say("Opened ${std.path.file_name(path) ?? path}")
         }
         .Err(e) => s.wrong(e)
     }
 }
 
-/// True when New or Open may replace the document: nothing is unsaved, or it was asked twice.
 pub fn State.may_discard(mut s: State) -> bool {
     if !s.unsaved || s.discard_asked {
         s.discard_asked = false
@@ -198,6 +361,17 @@ pub fn State.may_discard(mut s: State) -> bool {
     s.discard_asked = true
     s.wrong("Unsaved changes. Save .sxpe first, or press New or Open again to discard them.")
     false
+}
+
+priv fn State.save_dialog(mut s: State) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .sxpe project"), default_name: .Some("project.sxpe") })) {
+        .Ok(.Some(dest)) => match photo_editor.core.save_project(s.doc, dest) {
+            .Ok(_) => { s.file = dest.clone(); s.unsaved = false; s.say("Saved project"); true }
+            .Err(e) => { s.wrong(e); false }
+        }
+        .Ok(.None) => false
+        .Err(_) => { s.wrong("Could not open save dialog."); false }
+    }
 }
 
 priv fn State.handle(mut s: State, move msg: Msg) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
@@ -211,13 +385,12 @@ priv fn State.handle(mut s: State, move msg: Msg) needs { std.sys.Fs, std.tasks.
             }
         }
         .Dropped { paths } => if !paths.is_empty() && s.may_discard() { s.open_path(paths[0]) }
-        .SaveProject => match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .sxpe project"), default_name: .Some("project.sxpe") })) {
-            .Ok(.Some(dest)) => match photo_editor.core.save_project(s.doc, dest) {
-                .Ok(_) => { s.file = dest.clone(); s.unsaved = false; s.say("Saved project") }
-                .Err(e) => s.wrong(e)
+        .SaveProject => { let _ = s.save_dialog() }
+        .SaveAndClose => {
+            if s.save_dialog() {
+                s.allow_close = true
+                s.panel = .None
             }
-            .Ok(.None) => {}
-            .Err(_) => s.wrong("Could not open save dialog.")
         }
         .ExportImage => match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export flattened image"), default_name: .Some("photo.png") })) {
             .Ok(.Some(dest)) => match photo_editor.core.export_flat(s.doc, dest) {

@@ -1,0 +1,288 @@
+/// Layer styles (`Core/LayerStyle.cs`): drop shadow, stroke, outer glow, color overlay, inner shadow.
+namespace photo_editor.core
+
+pub struct LayerStyle {
+    pub drop_shadow: bool = false
+    pub shadow_color: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    pub shadow_opacity: f32 = 0.75
+    pub shadow_angle: f32 = 120.0
+    pub shadow_distance: f32 = 5.0
+    pub shadow_size: f32 = 5.0
+
+    pub stroke: bool = false
+    pub stroke_color: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    pub stroke_size: f32 = 3.0
+    pub stroke_opacity: f32 = 1.0
+    pub stroke_position: StrokePosition = .Outside
+
+    pub outer_glow: bool = false
+    pub glow_color: [u8; 4] = [255u8, 255u8, 190u8, 255u8]
+    pub glow_opacity: f32 = 0.75
+    pub glow_size: f32 = 10.0
+
+    pub color_overlay: bool = false
+    pub overlay_color: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+    pub overlay_opacity: f32 = 1.0
+
+    pub inner_shadow: bool = false
+    pub inner_shadow_color: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    pub inner_shadow_opacity: f32 = 0.75
+    pub inner_shadow_distance: f32 = 5.0
+    pub inner_shadow_size: f32 = 5.0
+}
+
+pub fn LayerStyle.has_any(st: LayerStyle) -> bool {
+    st.drop_shadow || st.stroke || st.outer_glow || st.color_overlay || st.inner_shadow
+}
+
+pub fn LayerStyle.extent(st: LayerStyle) -> f32 {
+    let sh = if st.drop_shadow { st.shadow_distance + st.shadow_size * 3.0 } else { 0.0 }
+    let sk = if st.stroke { st.stroke_size + 2.0 } else { 0.0 }
+    let gl = if st.outer_glow { st.glow_size * 3.0 } else { 0.0 }
+    std.num.max<f32>(sh, std.num.max<f32>(sk, gl))
+}
+
+priv fn style_clamp01(v: f32) -> f32 {
+    if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn style_u8(v: f32) -> u8 {
+    let x = v + 0.5
+    if !(x > 0.0) { 0u8 } else if x >= 255.0 { 255u8 } else { x.to_u8() }
+}
+
+/// Fast 3-pass separable box blur approximating a Gaussian blur on a single alpha channel.
+priv fn blur_alpha(src: [u8], w: u64, h: u64, sigma: f32) -> Vec<u8> {
+    let r: i64 = std.f32.floor(sigma * 0.8 + 0.5).to_i64()
+    if r <= 0i64 || w == 0u64 || h == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity(src.len)
+        out.push_bytes(src)
+        return out
+    }
+    let rad = std.num.min<i64>(r, 48i64)
+    let cur: Vec<f32> = Vec.with_capacity(src.len)
+    for i in 0u64..src.len { cur.push(src[i].to_f32()) }
+    let tmp: Vec<f32> = Vec.filled(src.len, 0.0)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let span = (rad * 2i64 + 1i64).to_f32()
+    for _ in 0u32..3u32 {
+        // Horizontal pass
+        for y in 0i64..hi {
+            let row = y.to_u64() * w
+            let acc: f32 = 0.0
+            for dx in -rad..=rad {
+                let cx = if dx < 0i64 { 0i64 } else if dx >= wi { wi - 1i64 } else { dx }
+                acc += cur[row + cx.to_u64()]
+            }
+            for x in 0i64..wi {
+                tmp[row + x.to_u64()] = acc / span
+                let rem_x = x - rad
+                let add_x = x + rad + 1i64
+                let rcx = if rem_x < 0i64 { 0i64 } else { rem_x }
+                let acx = if add_x >= wi { wi - 1i64 } else { add_x }
+                acc += cur[row + acx.to_u64()] - cur[row + rcx.to_u64()]
+            }
+        }
+        // Vertical pass
+        for x in 0i64..wi {
+            let acc: f32 = 0.0
+            for dy in -rad..=rad {
+                let cy = if dy < 0i64 { 0i64 } else if dy >= hi { hi - 1i64 } else { dy }
+                acc += tmp[cy.to_u64() * w + x.to_u64()]
+            }
+            for y in 0i64..hi {
+                cur[y.to_u64() * w + x.to_u64()] = acc / span
+                let rem_y = y - rad
+                let add_y = y + rad + 1i64
+                let rcy = if rem_y < 0i64 { 0i64 } else { rem_y }
+                let acy = if add_y >= hi { hi - 1i64 } else { add_y }
+                acc += tmp[acy.to_u64() * w + x.to_u64()] - tmp[rcy.to_u64() * w + x.to_u64()]
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    for i in 0u64..cur.len() { out.push(style_u8(cur[i])) }
+    out
+}
+
+/// Separable square dilation (max) or erosion (min) on an alpha mask.
+priv fn morph_alpha(src: [u8], w: u64, h: u64, r: i64, dilate: bool) -> Vec<u8> {
+    if r <= 0i64 || w == 0u64 || h == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity(src.len)
+        out.push_bytes(src)
+        return out
+    }
+    let rad = std.num.min<i64>(r, 32i64)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let mid = Vec.filled(src.len, 0u8)
+    for y in 0i64..hi {
+        let row = y.to_u64() * w
+        for x in 0i64..wi {
+            let best: u8 = if dilate { 0u8 } else { 255u8 }
+            let x0 = x - rad
+            let x1 = x + rad
+            for sx in x0..=x1 {
+                let v: u8 = if sx < 0i64 || sx >= wi { 0u8 } else { src[row + sx.to_u64()] }
+                if dilate { if v > best { best = v } } else { if v < best { best = v } }
+            }
+            mid[row + x.to_u64()] = best
+        }
+    }
+    let out = Vec.filled(src.len, 0u8)
+    for y in 0i64..hi {
+        for x in 0i64..wi {
+            let best: u8 = if dilate { 0u8 } else { 255u8 }
+            let y0 = y - rad
+            let y1 = y + rad
+            for sy in y0..=y1 {
+                let v: u8 = if sy < 0i64 || sy >= hi { 0u8 } else { mid[sy.to_u64() * w + x.to_u64()] }
+                if dilate { if v > best { best = v } } else { if v < best { best = v } }
+            }
+            out[y.to_u64() * w + x.to_u64()] = best
+        }
+    }
+    out
+}
+
+priv fn shift_alpha(src: [u8], w: u64, h: u64, dx: f32, dy: f32) -> Vec<u8> {
+    let out = Vec.filled(src.len, 0u8)
+    let ix = std.f32.floor(dx).to_i64()
+    let iy = std.f32.floor(dy).to_i64()
+    let fx = dx - ix.to_f32()
+    let fy = dy - iy.to_f32()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for y in 0i64..hi {
+        for x in 0i64..wi {
+            let sx = x - ix
+            let sy = y - iy
+            let v00: f32 = if sx >= 0i64 && sx < wi && sy >= 0i64 && sy < hi { src[sy.to_u64() * w + sx.to_u64()].to_f32() } else { 0.0 }
+            let v10: f32 = if sx - 1i64 >= 0i64 && sx - 1i64 < wi && sy >= 0i64 && sy < hi { src[sy.to_u64() * w + (sx - 1i64).to_u64()].to_f32() } else { 0.0 }
+            let v01: f32 = if sx >= 0i64 && sx < wi && sy - 1i64 >= 0i64 && sy - 1i64 < hi { src[(sy - 1i64).to_u64() * w + sx.to_u64()].to_f32() } else { 0.0 }
+            let v11: f32 = if sx - 1i64 >= 0i64 && sx - 1i64 < wi && sy - 1i64 >= 0i64 && sy - 1i64 < hi { src[(sy - 1i64).to_u64() * w + (sx - 1i64).to_u64()].to_f32() } else { 0.0 }
+            let v = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) + fy * ((1.0 - fx) * v01 + fx * v11)
+            out[y.to_u64() * w + x.to_u64()] = style_u8(v)
+        }
+    }
+    out
+}
+
+priv fn over_pixel(mut img: image.Image, idx: u64, sr: u8, sg: u8, sb: u8, sa: u8, mode: BlendMode) {
+    if sa == 0u8 { return }
+    let (nr, ng, nb, na) = blend_pixel(
+        mode,
+        img.pixels[idx], img.pixels[idx + 1u64], img.pixels[idx + 2u64], img.pixels[idx + 3u64],
+        sr, sg, sb, sa,
+        1.0, 0u32, 0u32,
+    )
+    img.pixels[idx] = nr
+    img.pixels[idx + 1u64] = ng
+    img.pixels[idx + 2u64] = nb
+    img.pixels[idx + 3u64] = na
+}
+
+/// Applies active layer-style effects around and over a straight-RGBA layer buffer (`content`),
+/// scaling only the body (with overlay & inner shadow) by `fill_opacity`.
+pub fn apply_layer_style(content: image.Image, st: LayerStyle, fill_opacity: f32) -> image.Image {
+    let w = content.w.to_u64()
+    let h = content.h.to_u64()
+    let n = w * h
+    if n == 0u64 { return content.clone() }
+    let fo = style_clamp01(fill_opacity)
+    if !st.has_any() {
+        if fo >= 0.9999 { return content.clone() }
+        let out = content.clone()
+        for p in 0u64..n {
+            let i = p * 4u64 + 3u64
+            out.pixels[i] = style_u8(out.pixels[i].to_f32() * fo)
+        }
+        return out
+    }
+    let alpha: Vec<u8> = Vec.with_capacity(n)
+    for p in 0u64..n { alpha.push(content.pixels[p * 4u64 + 3u64]) }
+    let result = blank_rgba(content.w, content.h, [0u8, 0u8, 0u8, 0u8])
+
+    // 1. Outer Glow (Screen)
+    if st.outer_glow && st.glow_size > 0.0 && st.glow_opacity > 0.0 {
+        let ga = blur_alpha(alpha.view_of(), w, h, st.glow_size * 0.5)
+        let gm = style_clamp01(st.glow_opacity) * (st.glow_color[3].to_f32() / 255.0)
+        for p in 0u64..n {
+            let a = style_u8(ga[p].to_f32() * gm)
+            over_pixel(mut result, p * 4u64, st.glow_color[0], st.glow_color[1], st.glow_color[2], a, .Screen)
+        }
+    }
+
+    // 2. Drop Shadow (Normal)
+    if st.drop_shadow && st.shadow_opacity > 0.0 {
+        let rad = st.shadow_angle * 0.017453293
+        let dx = -std.f32.cos(rad) * st.shadow_distance
+        let dy = std.f32.sin(rad) * st.shadow_distance
+        let sa_blur = blur_alpha(alpha.view_of(), w, h, st.shadow_size * 0.5)
+        let sa_shift = shift_alpha(sa_blur.view_of(), w, h, dx, dy)
+        let sm = style_clamp01(st.shadow_opacity) * (st.shadow_color[3].to_f32() / 255.0)
+        for p in 0u64..n {
+            let a = style_u8(sa_shift[p].to_f32() * sm)
+            over_pixel(mut result, p * 4u64, st.shadow_color[0], st.shadow_color[1], st.shadow_color[2], a, .Normal)
+        }
+    }
+
+    // 3. Body with Color Overlay, Inner Shadow, and fill_opacity
+    let body = content.clone()
+    if st.color_overlay && st.overlay_opacity > 0.0 {
+        let om = style_clamp01(st.overlay_opacity) * (st.overlay_color[3].to_f32() / 255.0)
+        for p in 0u64..n {
+            let i = p * 4u64
+            if body.pixels[i + 3u64] == 0u8 { continue }
+            body.pixels[i] = style_u8(body.pixels[i].to_f32() * (1.0 - om) + st.overlay_color[0].to_f32() * om)
+            body.pixels[i + 1u64] = style_u8(body.pixels[i + 1u64].to_f32() * (1.0 - om) + st.overlay_color[1].to_f32() * om)
+            body.pixels[i + 2u64] = style_u8(body.pixels[i + 2u64].to_f32() * (1.0 - om) + st.overlay_color[2].to_f32() * om)
+        }
+    }
+    if st.inner_shadow && st.inner_shadow_opacity > 0.0 {
+        let inv: Vec<u8> = Vec.with_capacity(n)
+        for p in 0u64..n { inv.push(255u8 - alpha[p]) }
+        let ib = blur_alpha(inv.view_of(), w, h, st.inner_shadow_size * 0.5)
+        let is_a = shift_alpha(ib.view_of(), w, h, st.inner_shadow_distance, st.inner_shadow_distance)
+        let im = style_clamp01(st.inner_shadow_opacity) * (st.inner_shadow_color[3].to_f32() / 255.0)
+        for p in 0u64..n {
+            let i = p * 4u64
+            if body.pixels[i + 3u64] == 0u8 { continue }
+            let k = (is_a[p].to_f32() / 255.0) * im
+            body.pixels[i] = style_u8(body.pixels[i].to_f32() * (1.0 - k) + st.inner_shadow_color[0].to_f32() * k)
+            body.pixels[i + 1u64] = style_u8(body.pixels[i + 1u64].to_f32() * (1.0 - k) + st.inner_shadow_color[1].to_f32() * k)
+            body.pixels[i + 2u64] = style_u8(body.pixels[i + 2u64].to_f32() * (1.0 - k) + st.inner_shadow_color[2].to_f32() * k)
+        }
+    }
+    for p in 0u64..n {
+        let i = p * 4u64
+        let a = style_u8(body.pixels[i + 3u64].to_f32() * fo)
+        over_pixel(mut result, i, body.pixels[i], body.pixels[i + 1u64], body.pixels[i + 2u64], a, .Normal)
+    }
+
+    // 4. Stroke (Outside / Center / Inside)
+    if st.stroke && st.stroke_size > 0.0 && st.stroke_opacity > 0.0 {
+        let outer_r: i64 = match st.stroke_position {
+            .Outside => std.f32.floor(st.stroke_size + 0.5).to_i64()
+            .Center => std.f32.floor(st.stroke_size * 0.5 + 0.5).to_i64()
+            .Inside => 0i64
+        }
+        let inner_r: i64 = match st.stroke_position {
+            .Inside => std.f32.floor(st.stroke_size + 0.5).to_i64()
+            .Center => std.f32.floor(st.stroke_size * 0.5 + 0.5).to_i64()
+            .Outside => 0i64
+        }
+        let grown = if outer_r > 0i64 { morph_alpha(alpha.view_of(), w, h, outer_r, true) } else { alpha.clone() }
+        let cut = if inner_r > 0i64 { morph_alpha(alpha.view_of(), w, h, inner_r, false) } else { alpha.clone() }
+        let sm = style_clamp01(st.stroke_opacity) * (st.stroke_color[3].to_f32() / 255.0)
+        for p in 0u64..n {
+            let g = grown[p].to_f32()
+            let c = cut[p].to_f32()
+            let ring = g * (1.0 - c / 255.0)
+            let a = style_u8(ring * sm)
+            over_pixel(mut result, p * 4u64, st.stroke_color[0], st.stroke_color[1], st.stroke_color[2], a, .Normal)
+        }
+    }
+    result
+}

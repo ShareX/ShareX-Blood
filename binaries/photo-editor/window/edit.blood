@@ -1,4 +1,4 @@
-/// What each message does to the state. Nothing here opens a dialog or touches a file.
+/// Pure state transitions for `photo-editor` (Milestone 1). No dialogs or file I/O here.
 namespace photo_editor.window
 
 priv fn stepped(v: i32, up: bool, step: i32, low: i32, high: i32) -> i32 {
@@ -6,9 +6,16 @@ priv fn stepped(v: i32, up: bool, step: i32, low: i32, high: i32) -> i32 {
     if next < low { low } else if next > high { high } else { next }
 }
 
+priv fn step_f32(v: f32, up: bool, step: f32, low: f32, high: f32) -> f32 {
+    let next = if up { v + step } else { v - step }
+    if next < low { low } else if next > high { high } else { next }
+}
+
 priv fn State.changed(mut s: State) {
     s.dirty_image = true
     s.unsaved = true
+    s.compose_gen += 1u64
+    s.curve_preview_dirty = true
 }
 
 priv fn State.done(mut s: State, move result: Result<(), str>, ok: str) {
@@ -19,32 +26,72 @@ priv fn State.done(mut s: State, move result: Result<(), str>, ok: str) {
 }
 
 priv fn State.brush(s: State) -> photo_editor.core.Brush {
+    let mode: photo_editor.core.BrushMode = match s.tool {
+        .Pencil => .Pencil
+        .Mixer => .Mixer
+        _ => .Brush
+    }
     photo_editor.core.Brush {
         size: s.brush_size
         hardness: s.hardness.to_f32() / 100.0
         opacity: s.brush_opacity.to_f32() / 100.0
         color: s.color
         erase: s.tool == .Eraser
+        tip: s.brush_tip
+        mode
+        spacing: s.brush_spacing.to_f32() / 100.0
+        roundness: s.brush_roundness.to_f32() / 100.0
+        angle: s.brush_angle.to_f32()
+        size_jitter: s.brush_jitter.to_f32() / 100.0
+        scatter: s.brush_scatter.to_f32() / 100.0
+        flow: s.brush_flow.to_f32() / 100.0
+        pressure: 1.0
+        pressure_size: s.pressure_size
+        pressure_opacity: s.pressure_opacity
+        mix_wet: s.mix_wet.to_f32() / 100.0
+        mix_load: s.mix_load.to_f32() / 100.0
+        mix_amount: s.mix_amount.to_f32() / 100.0
     }
 }
 
-/// Puts the active text layer's words and size in the Text tool's controls.
 priv fn State.load_text(mut s: State) {
-    if !s.doc.has_active() || s.doc.layers[s.doc.active_index].kind != .Text { return }
-    s.text_field.set(s.doc.layers[s.doc.active_index].text)
-    s.text_size = s.doc.layers[s.doc.active_index].font_size.to_i32()
+    let .Some(l) = s.doc.active_layer() else { return }
+    if l.kind != .Text { return }
+    s.text_field.set(l.text)
+    s.text_size = l.font_size.to_i32()
 }
 
 priv fn number_in(field: ui.TextField) -> Option<u64> {
-    let v = std.num.parse_u64(field.value) catch { _ => return .None }
+    let v = std.num.parse_u64(field.value) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     .Some(v)
 }
 
-/// The other side for a resize that keeps the picture's shape.
 priv fn matched(value: u64, from: u32, to: u32) -> u64 {
     let v = if value > photo_editor.core.MAX_SIDE { photo_editor.core.MAX_SIDE } else { value }
     let out = (v * to.to_u64() + from.to_u64() / 2u64) / from.to_u64()
     if out < 1u64 { 1u64 } else { out }
+}
+
+pub fn State.active_grad(s: State) -> photo_editor.core.GradientDef {
+    let g = s.grad_def.resolve_colors(s.color, s.second)
+    g.dither = s.dither
+    if s.fade && g.name == "Custom" && g.stops.len() >= 2u64 {
+        let last = g.stops.len() - 1u64
+        g.stops[last].color = [g.stops[0u64].color[0], g.stops[0u64].color[1], g.stops[0u64].color[2], 0u8]
+    }
+    if s.radial && g.gradient_type == .Linear { g.gradient_type = .Radial }
+    g
+}
+
+priv fn State.ensure_curve_adj(mut s: State) -> bool {
+    let .Some(l) = s.doc.active_layer() else { return false }
+    if s.doc.active_locked() { return false }
+    if l.kind != .Adjustment || l.adjust_kind != .Curves { return false }
+    if l.adjust_data is .None {
+        l.adjust_data = .Some(photo_editor.core.AdjustmentData.new(.Curves))
+        let _ = s.doc.set_active_layer(move l)
+    }
+    true
 }
 
 priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.TextSys } {
@@ -52,9 +99,12 @@ priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.
     s.drag_start_x = x; s.drag_start_y = y
     s.drag_last_x = x; s.drag_last_y = y
     match s.tool {
-        .Brush | .Eraser => match s.doc.begin_stroke(if s.tool == .Brush { "Brush stroke" } else { "Eraser stroke" }) {
-            .Ok(_) => { s.doc.stroke_to(x, y, x, y, s.brush()); s.changed() }
-            .Err(e) => { s.drag_active = false; s.wrong(e) }
+        .Brush | .Pencil | .Mixer | .Eraser => {
+            let label = match s.tool { .Pencil => "Pencil stroke", .Mixer => "Mixer stroke", .Eraser => "Eraser stroke", _ => "Brush stroke" }
+            match s.doc.begin_stroke(label) {
+                .Ok(_) => { s.doc.stroke_to(x, y, x, y, s.brush()); s.changed() }
+                .Err(e) => { s.drag_active = false; s.wrong(e) }
+            }
         }
         .Move => if s.doc.begin_move() is .Err(e) { s.drag_active = false; s.wrong(e) }
         .Bucket => {
@@ -69,6 +119,7 @@ priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.
             if x >= 0i32 && y >= 0i32 && x < pic.w.to_i32() && y < pic.h.to_i32() {
                 let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
                 s.color = [pic.pixels[i], pic.pixels[i + 1u64], pic.pixels[i + 2u64], 255u8]
+                s.grad_preview_dirty = true
                 s.say("Picked RGB(${s.color[0]}, ${s.color[1]}, ${s.color[2]})")
             }
         }
@@ -83,7 +134,68 @@ priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.
                 s.say("Added text. Change the words above and press Apply.")
             }
         }
-        .Pen => { s.trail = [photo_editor.core.Vertex { x, y }]; s.dirty_overlay = true }
+        .Pen => {
+            let fx = x.to_f32(); let fy = y.to_f32()
+            // Clicking near the first anchor closes and commits the Bezier path.
+            if s.pen_draft.anchors.len() >= 3u64 {
+                let first = s.pen_draft.anchors[0u64]
+                let dx = fx - first.x; let dy = fy - first.y
+                if dx * dx + dy * dy <= 100.0 {
+                    s.drag_active = false
+                    s.pen_pulling = false
+                    s.commit_pen(true)
+                    return
+                }
+            }
+            s.pen_draft.anchors.push(photo_editor.core.PathAnchor.corner(fx, fy))
+            s.pen_pulling = true
+            s.dirty_overlay = true
+            s.say("Pen: ${s.pen_draft.anchors.len()} anchors. Drag to curve, click Close or first point to finish.")
+        }
+        .PathEdit => {
+            if !s.doc.ensure_vector_path() {
+                s.drag_active = false
+                if s.doc.shapes_have_boolean_ops() {
+                    s.wrong("Boolean-combined shape layers cannot be converted to Bezier nodes without losing boolean ops.")
+                } else {
+                    s.wrong("Select a Shape layer to edit its Bezier anchors.")
+                }
+                return
+            }
+            if s.doc.active_layer() is .Some(al) {
+                let ox = al.offset_x.to_f32()
+                let oy = al.offset_y.to_f32()
+                if al.vector_path is .Some(vp) {
+                    let hit = photo_editor.core.hit_test_path(vp, x.to_f32() - ox, y.to_f32() - oy, 10.0, s.edit_sel_sub, s.edit_sel_idx)
+                    match hit {
+                        .Some(h) => {
+                            s.doc.push_history("Edit path")
+                            if h.part == .Segment {
+                                let vpm = vp.clone()
+                                if vpm.sub_paths[h.sub].insert_on_segment(h.idx, h.t) is .Some(ni) {
+                                    s.edit_sel_sub = h.sub
+                                    s.edit_sel_idx = ni
+                                    s.edit_hit = .Some(photo_editor.core.PathHit { part: .Anchor, sub: h.sub, idx: ni, t: 0.0 })
+                                    al.vector_path = .Some(move vpm)
+                                    let _ = s.doc.set_active_layer(move al)
+                                    s.changed()
+                                    s.say("Added anchor on segment.")
+                                }
+                            } else {
+                                s.edit_sel_sub = h.sub
+                                s.edit_sel_idx = h.idx
+                                s.edit_hit = .Some(h)
+                                s.dirty_overlay = true
+                            }
+                        }
+                        .None => {
+                            s.drag_active = false
+                            s.edit_hit = .None
+                        }
+                    }
+                }
+            }
+        }
         .Select | .Gradient | .Rect | .Ellipse => { s.dirty_overlay = true }
     }
 }
@@ -91,30 +203,81 @@ priv fn State.press(mut s: State, x: i32, y: i32) needs { std.tasks.Tasks, draw.
 priv fn State.drag(mut s: State, x: i32, y: i32) {
     if !s.drag_active || (x == s.drag_last_x && y == s.drag_last_y) { return }
     match s.tool {
-        .Brush | .Eraser => { s.doc.stroke_to(s.drag_last_x, s.drag_last_y, x, y, s.brush()); s.changed() }
+        .Brush | .Pencil | .Mixer | .Eraser => {
+            s.doc.stroke_to(s.drag_last_x, s.drag_last_y, x, y, s.brush())
+            s.changed()
+        }
         .Move => {
             s.doc.move_by(photo_editor.core.clamp_offset(x.to_i64() - s.drag_last_x.to_i64()), photo_editor.core.clamp_offset(y.to_i64() - s.drag_last_y.to_i64()))
             s.changed()
         }
         .Pen => {
-            let last = s.trail[s.trail.len() - 1u64]
-            let dx = x - last.x; let dy = y - last.y
-            if dx < 3i32 && dx > -3i32 && dy < 3i32 && dy > -3i32 { return }
-            s.trail.push(photo_editor.core.Vertex { x, y })
-            s.dirty_overlay = true
+            if s.pen_pulling && !s.pen_draft.anchors.is_empty() {
+                let last = s.pen_draft.anchors.len() - 1u64
+                s.pen_draft.anchors[last].smooth = true
+                s.pen_draft.anchors[last].move_out(x.to_f32(), y.to_f32())
+                s.dirty_overlay = true
+            }
+        }
+        .PathEdit => {
+            if s.edit_hit is .Some(h) {
+                if s.doc.active_layer() is .Some(al) {
+                    let ox = al.offset_x.to_f32()
+                    let oy = al.offset_y.to_f32()
+                    let lx = x.to_f32() - ox
+                    let ly = y.to_f32() - oy
+                    if al.vector_path is .Some(vp_ref) {
+                        let vp = vp_ref.clone()
+                        if h.sub < vp.sub_paths.len() && h.idx < vp.sub_paths[h.sub].anchors.len() {
+                            match h.part {
+                                .Anchor => {
+                                    let a = vp.sub_paths[h.sub].anchors[h.idx]
+                                    vp.sub_paths[h.sub].anchors[h.idx].translate(lx - a.x, ly - a.y)
+                                }
+                                .InHandle => vp.sub_paths[h.sub].anchors[h.idx].move_in(lx, ly)
+                                .OutHandle => vp.sub_paths[h.sub].anchors[h.idx].move_out(lx, ly)
+                                .Segment => {}
+                            }
+                            al.vector_path = .Some(move vp)
+                            let _ = s.doc.set_active_layer(move al)
+                            s.changed()
+                        }
+                    }
+                }
+            }
         }
         _ => { s.dirty_overlay = true }
     }
     s.drag_last_x = x; s.drag_last_y = y
 }
 
-priv fn State.release(mut s: State) needs { std.tasks.Tasks, draw.TextSys } {
+priv fn State.commit_pen(mut s: State, closed: bool) {
+    if s.pen_draft.anchors.len() < 2u64 {
+        s.wrong("Place at least two anchors first.")
+        return
+    }
+    let sp = s.pen_draft.clone()
+    sp.closed = closed
+    s.pen_draft = photo_editor.core.SubPath {}
+    s.pen_pulling = false
+    let stroke: Option<[u8; 4]> = if closed { .None } else { .Some(s.color) }
+    let done = s.doc.add_vector_shape("Bezier Path", photo_editor.core.VectorPath { sub_paths: [move sp], fill_type: .Winding }, s.color, stroke, 3.0)
+    if done is .Ok(_) && !closed && s.doc.has_active() {
+        s.doc.layers[s.doc.active_index].shape_fill_on = false
+    }
+    s.dirty_overlay = true
+    s.done(move done, if closed { "Added closed Bezier path" } else { "Added open Bezier path" })
+}
+
+priv fn State.release(mut s: State) needs { draw.TextSys } {
     if !s.drag_active { return }
     s.drag_active = false
     let x0 = s.drag_start_x; let y0 = s.drag_start_y
     let x1 = s.drag_last_x; let y1 = s.drag_last_y
     match s.tool {
-        .Brush | .Eraser => s.doc.end_stroke()
+        .Brush | .Pencil | .Mixer | .Eraser => s.doc.end_stroke()
+        .Pen => { s.pen_pulling = false; s.dirty_overlay = true }
+        .PathEdit => { s.edit_hit = .None; s.dirty_overlay = true }
         .Select => {
             s.doc.select_rect(x0, y0, x1, y1)
             s.dirty_overlay = true
@@ -125,15 +288,13 @@ priv fn State.release(mut s: State) needs { std.tasks.Tasks, draw.TextSys } {
         }
         .Gradient => {
             s.dirty_overlay = true
-            let to: [u8; 4] = if s.fade { [s.color[0], s.color[1], s.color[2], 0u8] } else { s.second }
-            let done = s.doc.add_gradient(x0, y0, x1, y1, s.color, to, s.radial, s.dither)
+            let done = s.doc.add_gradient_def(x0, y0, x1, y1, s.active_grad())
             s.done(move done, "Added a gradient layer")
         }
-        .Rect | .Ellipse | .Pen => {
+        .Rect | .Ellipse => {
             s.dirty_overlay = true
-            let form: photo_editor.core.ShapeForm = if s.tool == .Rect { .Box } else if s.tool == .Ellipse { .Oval } else { .Polygon }
-            let points: Vec<photo_editor.core.Vertex> = if s.tool == .Pen { s.trail.clone() } else { [photo_editor.core.Vertex { x: x0, y: y0 }, photo_editor.core.Vertex { x: x1, y: y1 }] }
-            s.trail.clear()
+            let form: photo_editor.core.ShapeForm = if s.tool == .Rect { .Box } else { .Oval }
+            let points: Vec<photo_editor.core.Vertex> = [photo_editor.core.Vertex { x: x0, y: y0 }, photo_editor.core.Vertex { x: x1, y: y1 }]
             let done = s.doc.add_shape(form, points.view_of(), s.shape_op, s.color)
             s.done(move done, "Added a shape")
         }
@@ -141,33 +302,100 @@ priv fn State.release(mut s: State) needs { std.tasks.Tasks, draw.TextSys } {
     }
 }
 
+priv fn apply_preset_to_state(mut s: State, p: photo_editor.core.BrushPreset) {
+    s.brush_preset_name = p.name.clone()
+    s.brush_tip = p.tip
+    s.brush_size = p.size
+    s.hardness = (p.hardness * 100.0 + 0.5).to_i32()
+    s.brush_spacing = (p.spacing * 100.0 + 0.5).to_i32()
+    s.brush_roundness = (p.roundness * 100.0 + 0.5).to_i32()
+    s.brush_angle = p.angle.to_i32()
+    s.brush_jitter = (p.size_jitter * 100.0 + 0.5).to_i32()
+    s.brush_scatter = (p.scatter * 100.0 + 0.5).to_i32()
+    s.brush_flow = (p.flow * 100.0 + 0.5).to_i32()
+    s.brush_opacity = (p.opacity * 100.0 + 0.5).to_i32()
+    s.pressure_size = p.pressure_size
+    s.pressure_opacity = p.pressure_opacity
+    s.mix_wet = (p.mix_wet * 100.0 + 0.5).to_i32()
+    s.mix_load = (p.mix_load * 100.0 + 0.5).to_i32()
+    s.mix_amount = (p.mix_amount * 100.0 + 0.5).to_i32()
+    s.tool = match p.mode { .Pencil => .Pencil, .Mixer => .Mixer, .Brush => .Brush }
+    s.say("Brush preset: ${p.name}")
+}
+
 /// Handles every message that needs no dialog and no file.
 pub fn State.edit(mut s: State, move msg: Msg) needs { std.tasks.Tasks, draw.TextSys } {
     if !(msg is .NewDoc) && !(msg is .CanvasPaint { first: false, .. }) && !(msg is .CanvasEnd) { s.discard_asked = false }
     match move msg {
-        .Theme { mode } => { s.dark = mode is .Dark }
+        .Theme { mode } => { s.dark = mode is .Dark; s.curve_preview_dirty = true }
         .NewDoc => {
             s.doc = photo_editor.core.PhotoDocument.new_blank(800u32, 600u32, [255u8, 255u8, 255u8, 255u8])
-            s.file = ""; s.dirty_image = true; s.unsaved = false; s.drag_active = false; s.say("New 800x600 document")
+            s.file = ""; s.dirty_image = true; s.unsaved = false; s.drag_active = false
+            s.zoom = 1.0
+            s.compose_gen += 1u64
+            s.pen_draft = photo_editor.core.SubPath {}
+            s.say("New 800x600 document")
+        }
+        .CancelClose => { s.panel = .None; s.say("Close cancelled") }
+        .DiscardAndClose => { s.allow_close = true; s.panel = .None }
+        .CloseRequested => {
+            if s.unsaved && !s.allow_close {
+                s.panel = .UnsavedClose
+                s.wrong("Unsaved changes. Save, discard, or cancel closing.")
+            } else {
+                s.allow_close = true
+            }
         }
         .Undo => if s.doc.undo() { s.changed(); s.say("Undo") }
         .Redo => if s.doc.redo() { s.changed(); s.say("Redo") }
         .SelectTool { tool } => {
             s.tool = tool
             s.drag_active = false
+            s.pen_pulling = false
             s.trail.clear()
             if tool == .Text { s.load_text() }
+            s.dirty_overlay = true
         }
         .Step { setting, up } => match setting {
             .Size => { s.brush_size = stepped(s.brush_size, up, if s.brush_size < 10i32 || (!up && s.brush_size == 10i32) { 1i32 } else { 5i32 }, 1i32, photo_editor.core.MAX_BRUSH) }
             .Hardness => { s.hardness = stepped(s.hardness, up, 25i32, 0i32, 100i32) }
             .Opacity => { s.brush_opacity = stepped(s.brush_opacity, up, 10i32, 10i32, 100i32) }
+            .Flow => { s.brush_flow = stepped(s.brush_flow, up, 10i32, 10i32, 100i32) }
+            .Spacing => { s.brush_spacing = stepped(s.brush_spacing, up, 5i32, 5i32, 100i32) }
+            .Roundness => { s.brush_roundness = stepped(s.brush_roundness, up, 10i32, 10i32, 100i32) }
+            .Angle => { s.brush_angle = stepped(s.brush_angle, up, 15i32, -180i32, 180i32) }
+            .Jitter => { s.brush_jitter = stepped(s.brush_jitter, up, 10i32, 0i32, 100i32) }
+            .Scatter => { s.brush_scatter = stepped(s.brush_scatter, up, 10i32, 0i32, 100i32) }
             .Tolerance => { s.tolerance = stepped(s.tolerance, up, 16i32, 0i32, 240i32) }
             .TextSize => { s.text_size = stepped(s.text_size, up, 8i32, 8i32, 1000i32) }
+            .MixWet => { s.mix_wet = stepped(s.mix_wet, up, 10i32, 0i32, 100i32) }
+            .MixLoad => { s.mix_load = stepped(s.mix_load, up, 10i32, 0i32, 100i32) }
+            .MixAmount => { s.mix_amount = stepped(s.mix_amount, up, 10i32, 10i32, 100i32) }
+            .StrokeWidth => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+                s.doc.push_history("Shape stroke width")
+                al.shape_stroke_width = step_f32(al.shape_stroke_width, up, 1.0, 0.5, 64.0)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
         }
-        .PickColor { color } => { s.color = color }
-        .SwapColors => { let c = s.color; s.color = s.second; s.second = c }
-        .ZoomIn => { s.zoom = std.num.min<f32>(s.zoom * 1.25, 4.0) }
+        .ApplyBrushPreset { index } => {
+            let presets = photo_editor.core.built_in_brush_presets()
+            if index < presets.len() { apply_preset_to_state(mut s, presets[index]) }
+        }
+        .CycleTipShape => {
+            s.brush_tip = match s.brush_tip {
+                .Round => .Square
+                .Square => .Flat
+                .Flat => .Chisel
+                .Chisel => .Speckle
+                .Speckle => .Round
+            }
+        }
+        .TogglePressureSize => { s.pressure_size = !s.pressure_size }
+        .TogglePressureOpacity => { s.pressure_opacity = !s.pressure_opacity }
+        .PickColor { color } => { s.color = color; s.grad_preview_dirty = true }
+        .SwapColors => { let c = s.color; s.color = s.second; s.second = c; s.grad_preview_dirty = true }
+        .ZoomIn => { s.zoom = std.num.min<f32>(s.zoom * 1.25, 16.0) }
         .ZoomOut => { s.zoom = std.num.max<f32>(s.zoom / 1.25, 0.1) }
         .ZoomReset => { s.zoom = 1.0 }
         .OpenPanel { panel } => {
@@ -176,25 +404,73 @@ pub fn State.edit(mut s: State, move msg: Msg) needs { std.tasks.Tasks, draw.Tex
                 s.width_field.set("${s.doc.width}")
                 s.height_field.set("${s.doc.height}")
             }
+            if s.panel == .GradientEditor { s.grad_preview_dirty = true }
+            if s.panel == .CurvesEditor { s.curve_preview_dirty = true }
+            if s.panel == .LayerStyle && s.doc.has_active() { let _ = s.doc.ensure_style() }
         }
         .AddPixelLayer => if s.doc.add_pixel_layer("") != 0u64 { s.changed() } else { s.wrong("The document has too many layers.") }
         .AddFillLayer => if s.doc.add_fill_layer("", s.color) != 0u64 { s.changed() } else { s.wrong("The document has too many layers.") }
+        .AddGradientFillLayer => if s.doc.add_gradient_fill_layer("Gradient Fill", s.active_grad()) != 0u64 { s.changed(); s.say("Added non-destructive gradient fill layer") } else { s.wrong("The document has too many layers.") }
+        .AddGroupLayer => if s.doc.add_group_layer("") != 0u64 { s.changed(); s.say("Added layer group") } else { s.wrong("The document has too many layers.") }
+        .GroupActive => { let done = s.doc.group_active(); s.done(move done, "Grouped layer") }
+        .UngroupActive => { let done = s.doc.ungroup_active(); s.done(move done, "Ungrouped layer") }
+        .ToggleGroupExpand { index } => { let _ = s.doc.toggle_group_expand(index) }
+        .ToggleGroupExpandById { id } => { let _ = s.doc.toggle_group_expand_by_id(id) }
+        .MoveIntoGroup => {
+            let target: Option<u64> = .None
+            for i in 0u64..s.doc.layers.len() {
+                if i != s.doc.active_index && s.doc.layers[i].kind == .Group { target = .Some(i); break }
+            }
+            match target {
+                .Some(gi) => { let done = s.doc.move_active_into_group(gi); s.done(move done, "Moved into group") }
+                .None => s.wrong("Add a group first.")
+            }
+        }
+        .ExtractTopChild => {
+            if s.doc.has_active() && s.doc.layers[s.doc.active_index].kind == .Group && !s.doc.layers[s.doc.active_index].children.is_empty() {
+                let top = s.doc.layers[s.doc.active_index].children.len() - 1u64
+                let done = s.doc.extract_child_from_group(top)
+                s.done(move done, "Moved layer out of group")
+            } else {
+                s.wrong("Select a non-empty group.")
+            }
+        }
+        .ToggleLink => match s.doc.toggle_link() {
+            .Ok(on) => { s.unsaved = true; s.say(if on { "Linked with neighbour layer" } else { "Unlinked layer" }) }
+            .Err(e) => s.wrong(e)
+        }
+        .ToggleClip => if s.doc.toggle_clip() { s.changed(); s.say("Toggled clipping mask") } else { s.wrong("Bottom layer cannot be clipped.") }
+        .Align { mode } => { let done = s.doc.align_active(mode); s.done(move done, "Aligned layer") }
         .AddAdjustLayer { kind } => {
             let id = s.doc.add_adjustment_layer(kind, photo_editor.core.param_default(kind, 0u32), photo_editor.core.param_default(kind, 1u32))
             if id == 0u64 { s.wrong("The document has too many layers.") } else {
                 s.changed()
-                s.panel = .None
-                s.say("Added ${kind.id()}. Its settings are in the layer panel.")
+                s.panel = if kind == .Curves { .CurvesEditor } else { .None }
+                s.curve_preview_dirty = true
+                s.say("Added ${kind.id()}.")
             }
         }
         .SelectLayer { index } => if index < s.doc.layers.len() {
             s.doc.active_index = index
+            s.doc.active_path = []
             s.doc.edit_mask = false
+            s.curve_point_idx = 0u64
+            s.curve_preview_dirty = true
+            s.dirty_overlay = true
+            s.load_text()
+        }
+        .SelectLayerById { id } => if s.doc.select_layer_by_id(id) {
+            s.curve_point_idx = 0u64
+            s.curve_preview_dirty = true
+            s.dirty_overlay = true
             s.load_text()
         }
         .ToggleVisible { index } => if index < s.doc.layers.len() {
             s.doc.push_history("Show or hide layer")
             s.doc.layers[index].visible = !s.doc.layers[index].visible
+            s.changed()
+        }
+        .ToggleVisibleById { id } => if s.doc.toggle_visible_by_id(id) {
             s.changed()
         }
         .DuplicateLayer => if s.doc.duplicate_active() { s.changed() }
@@ -209,26 +485,222 @@ pub fn State.edit(mut s: State, move msg: Msg) needs { std.tasks.Tasks, draw.Tex
             s.doc.edit_mask = !s.doc.edit_mask
             s.say(if s.doc.edit_mask { "Painting the mask: black hides, white shows" } else { "Painting the layer" })
         }
+        .ToggleMaskEnabled => if s.doc.active_layer() is .Some(al) && al.mask.w != 0u32 {
+            s.doc.push_history("Toggle mask")
+            al.mask_enabled = !al.mask_enabled
+            let _ = s.doc.set_active_layer(move al)
+            s.changed()
+        }
         .InvertMask => { let done = s.doc.invert_mask(); s.done(move done, "Inverted the mask") }
         .DeleteMask => { let done = s.doc.delete_mask(); s.done(move done, "Removed the mask") }
         .CycleBlend { forward } => if s.doc.cycle_blend(forward) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
-        .LayerOpacity { up } => if s.doc.has_active() {
-            // Whole steps of ten, so repeated presses reach exactly 0 and 100.
-            let tenths = (s.doc.layers[s.doc.active_index].opacity * 10.0 + 0.5).to_i32()
+        .LayerOpacity { up } => if s.doc.active_layer() is .Some(al) {
+            let tenths = (al.opacity * 10.0 + 0.5).to_i32()
             let next = stepped(tenths, up, 1i32, 0i32, 10i32)
             if s.doc.set_opacity(next.to_f32() / 10.0) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
         }
+        .LayerFillOpacity { up } => if s.doc.active_layer() is .Some(al) {
+            let tenths = (al.fill_opacity * 10.0 + 0.5).to_i32()
+            let next = stepped(tenths, up, 1i32, 0i32, 10i32)
+            if s.doc.set_fill_opacity(next.to_f32() / 10.0) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        }
         .AdjustParam { slot, up } => if s.doc.step_param(slot, up) { s.changed() } else if s.doc.active_locked() { s.wrong("The layer is locked.") }
+        .SelectAdjustChannel { ch } => { s.adj_channel = ch }
+        .StepChannelParam { which, up } => if s.doc.active_layer() is .Some(l) && l.kind == .Adjustment && !s.doc.active_locked() {
+            let ad = match l.adjust_data { .Some(d) => d.clone(), .None => photo_editor.core.AdjustmentData.new(l.adjust_kind) }
+            if l.adjust_kind == .Levels {
+                let cn = photo_editor.core.levels_channel_name(s.adj_channel)
+                let key = if which == 0u32 { "$cn.inBlack" } else if which == 1u32 { "$cn.gamma" } else if which == 2u32 { "$cn.inWhite" } else if which == 3u32 { "$cn.outBlack" } else { "$cn.outWhite" }
+                let fb: f32 = if which == 1u32 { 1.0 } else if which == 2u32 || which == 4u32 { 255.0 } else { 0.0 }
+                let next: f32 = if which == 1u32 { step_f32(ad.get(key, fb), up, 0.1, 0.1, 5.0) } else { step_f32(ad.get(key, fb), up, 5.0, 0.0, 255.0) }
+                ad.set(key, next)
+            } else if l.adjust_kind == .ColorBalance {
+                let rn = photo_editor.core.balance_range_name(s.adj_channel)
+                let key = if which == 0u32 { "$rn.cr" } else if which == 1u32 { "$rn.mg" } else { "$rn.yb" }
+                ad.set(key, step_f32(ad.get(key, 0.0), up, 10.0, -100.0, 100.0))
+            } else if l.adjust_kind == .ChannelMixer {
+                let cn = if s.adj_channel == 1u32 { "g" } else if s.adj_channel == 2u32 { "b" } else { "r" }
+                let key = if which == 0u32 { "$cn.r" } else if which == 1u32 { "$cn.g" } else if which == 2u32 { "$cn.b" } else { "$cn.c" }
+                let fb: f32 = if (s.adj_channel == 0u32 && which == 0u32) || (s.adj_channel == 1u32 && which == 1u32) || (s.adj_channel == 2u32 && which == 2u32) { 100.0 } else { 0.0 }
+                ad.set(key, step_f32(ad.get(key, fb), up, 10.0, -200.0, 200.0))
+            }
+            s.doc.push_history("Channel adjust")
+            l.adjust_data = .Some(move ad)
+            let _ = s.doc.set_active_layer(move l)
+            s.changed()
+        }
+        .ToggleAdjustPreserve => if s.doc.active_layer() is .Some(l) && l.kind == .Adjustment && !s.doc.active_locked() {
+            let ad = match l.adjust_data { .Some(d) => d.clone(), .None => photo_editor.core.AdjustmentData.new(l.adjust_kind) }
+            let cur = ad.get("preserve", 1.0) > 0.0
+            s.doc.push_history("Toggle preserve luminosity")
+            ad.set("preserve", if cur { 0.0 } else { 1.0 })
+            l.adjust_data = .Some(move ad)
+            let _ = s.doc.set_active_layer(move l)
+            s.changed()
+        }
+        .ToggleAdjustMono => if s.doc.active_layer() is .Some(l) && l.kind == .Adjustment && !s.doc.active_locked() {
+            let ad = match l.adjust_data { .Some(d) => d.clone(), .None => photo_editor.core.AdjustmentData.new(l.adjust_kind) }
+            let cur = ad.get("monochrome", 0.0) > 0.0
+            s.doc.push_history("Toggle monochrome")
+            ad.set("monochrome", if cur { 0.0 } else { 1.0 })
+            l.adjust_data = .Some(move ad)
+            let _ = s.doc.set_active_layer(move l)
+            s.changed()
+        }
         .Recolor => { let done = s.doc.recolor(s.color); s.done(move done, "Changed the colour") }
-        .Transform { op } => {
-            let done = s.doc.transform(op, 0u32, 0u32)
-            s.done(move done, "Applied $op")
+        // Layer styles
+        .ToggleStyleEffect { effect } => if s.doc.has_active() && !s.doc.active_locked() {
+            let _ = s.doc.ensure_style()
+            if s.doc.active_layer() is .Some(al) && al.style is .Some(st_ref) {
+                let st = st_ref.clone()
+                s.doc.push_history("Layer style")
+                match effect {
+                    .DropShadow => { st.drop_shadow = !st.drop_shadow }
+                    .Stroke => { st.stroke = !st.stroke }
+                    .OuterGlow => { st.outer_glow = !st.outer_glow }
+                    .ColorOverlay => { st.color_overlay = !st.color_overlay }
+                    .InnerShadow => { st.inner_shadow = !st.inner_shadow }
+                }
+                al.style = .Some(st)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
         }
+        .StepStyleParam { effect, field, up } => if s.doc.has_active() && !s.doc.active_locked() {
+            let _ = s.doc.ensure_style()
+            if s.doc.active_layer() is .Some(al) && al.style is .Some(st_ref) {
+                let st = st_ref.clone()
+                s.doc.push_history("Layer style")
+                match effect {
+                    .DropShadow => {
+                        if field == 0u32 { st.shadow_opacity = step_f32(st.shadow_opacity, up, 0.1, 0.0, 1.0) }
+                        else if field == 1u32 { st.shadow_distance = step_f32(st.shadow_distance, up, 2.0, 0.0, 100.0) }
+                        else if field == 2u32 { st.shadow_size = step_f32(st.shadow_size, up, 2.0, 0.0, 64.0) }
+                        else { st.shadow_angle = step_f32(st.shadow_angle, up, 15.0, -180.0, 180.0) }
+                    }
+                    .Stroke => {
+                        if field == 0u32 { st.stroke_opacity = step_f32(st.stroke_opacity, up, 0.1, 0.0, 1.0) }
+                        else { st.stroke_size = step_f32(st.stroke_size, up, 1.0, 1.0, 48.0) }
+                    }
+                    .OuterGlow => {
+                        if field == 0u32 { st.glow_opacity = step_f32(st.glow_opacity, up, 0.1, 0.0, 1.0) }
+                        else { st.glow_size = step_f32(st.glow_size, up, 2.0, 1.0, 64.0) }
+                    }
+                    .ColorOverlay => { st.overlay_opacity = step_f32(st.overlay_opacity, up, 0.1, 0.0, 1.0) }
+                    .InnerShadow => {
+                        if field == 0u32 { st.inner_shadow_opacity = step_f32(st.inner_shadow_opacity, up, 0.1, 0.0, 1.0) }
+                        else if field == 1u32 { st.inner_shadow_distance = step_f32(st.inner_shadow_distance, up, 2.0, 0.0, 64.0) }
+                        else { st.inner_shadow_size = step_f32(st.inner_shadow_size, up, 2.0, 0.0, 64.0) }
+                    }
+                }
+                al.style = .Some(st)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
+        }
+        .StyleUseColor { effect } => if s.doc.has_active() && !s.doc.active_locked() {
+            let _ = s.doc.ensure_style()
+            if s.doc.active_layer() is .Some(al) && al.style is .Some(st_ref) {
+                let st = st_ref.clone()
+                s.doc.push_history("Layer style colour")
+                match effect {
+                    .DropShadow => { st.shadow_color = s.color }
+                    .Stroke => { st.stroke_color = s.color }
+                    .OuterGlow => { st.glow_color = s.color }
+                    .ColorOverlay => { st.overlay_color = s.color }
+                    .InnerShadow => { st.inner_shadow_color = s.color }
+                }
+                al.style = .Some(st)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
+        }
+        .CycleStyleStrokePos => if s.doc.has_active() && !s.doc.active_locked() {
+            let _ = s.doc.ensure_style()
+            if s.doc.active_layer() is .Some(al) && al.style is .Some(st_ref) {
+                let st = st_ref.clone()
+                s.doc.push_history("Stroke position")
+                st.stroke_position = match st.stroke_position { .Outside => .Center, .Center => .Inside, .Inside => .Outside }
+                al.style = .Some(st)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
+        }
+        .ClearStyle => if s.doc.clear_style() { s.changed(); s.say("Cleared layer style") }
+        // Curves editor
+        .SelectCurveChannel { ch } => { s.curve_channel = ch; s.curve_point_idx = 0u64; s.curve_preview_dirty = true }
+        .SelectCurvePoint { index } => { s.curve_point_idx = index }
+        .StepCurvePoint { axis_y, up } => if s.ensure_curve_adj() {
+            let ch = s.curve_channel.to_u64()
+            if s.doc.active_layer() is .Some(al) && al.adjust_data is .Some(ad_ref) {
+                let ad = ad_ref.clone()
+                let pts = match ad.curves[ch] { .Some(p) => p.clone(), .None => photo_editor.core.identity_curve() }
+                if s.curve_point_idx < pts.len() {
+                    s.doc.push_history("Edit curve")
+                    if axis_y { pts[s.curve_point_idx].y = step_f32(pts[s.curve_point_idx].y, up, 10.0, 0.0, 255.0) }
+                    else { pts[s.curve_point_idx].x = step_f32(pts[s.curve_point_idx].x, up, 10.0, 0.0, 255.0) }
+                    ad.curves[ch] = .Some(move pts)
+                    al.adjust_data = .Some(move ad)
+                    let _ = s.doc.set_active_layer(move al)
+                    s.changed()
+                }
+            }
+        }
+        .AddCurvePoint => if s.ensure_curve_adj() {
+            let ch = s.curve_channel.to_u64()
+            if s.doc.active_layer() is .Some(al) && al.adjust_data is .Some(ad_ref) {
+                let ad = ad_ref.clone()
+                let pts = match ad.curves[ch] { .Some(p) => p.clone(), .None => photo_editor.core.identity_curve() }
+                s.doc.push_history("Add curve point")
+                pts.push(photo_editor.core.CurvePoint { x: 128.0, y: 128.0 })
+                pts.sort_by(|a, b| { if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } })
+                s.curve_point_idx = 1u64
+                ad.curves[ch] = .Some(move pts)
+                al.adjust_data = .Some(move ad)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
+        }
+        .DeleteCurvePoint => if s.ensure_curve_adj() {
+            let ch = s.curve_channel.to_u64()
+            if s.doc.active_layer() is .Some(al) && al.adjust_data is .Some(ad_ref) {
+                let ad = ad_ref.clone()
+                let pts = match ad.curves[ch] { .Some(p) => p.clone(), .None => photo_editor.core.identity_curve() }
+                if pts.len() > 2u64 && s.curve_point_idx < pts.len() {
+                    s.doc.push_history("Delete curve point")
+                    let out: Vec<photo_editor.core.CurvePoint> = []
+                    for i in 0u64..pts.len() { if i != s.curve_point_idx { out.push(pts[i]) } }
+                    ad.curves[ch] = .Some(move out)
+                    if s.curve_point_idx > 0u64 { s.curve_point_idx -= 1u64 }
+                    al.adjust_data = .Some(move ad)
+                    let _ = s.doc.set_active_layer(move al)
+                    s.changed()
+                }
+            }
+        }
+        .ApplyCurvePreset { preset } => if s.ensure_curve_adj() {
+            let ch = s.curve_channel.to_u64()
+            if s.doc.active_layer() is .Some(al) && al.adjust_data is .Some(ad_ref) {
+                let ad = ad_ref.clone()
+                let pts: Vec<photo_editor.core.CurvePoint> = match preset {
+                    .Linear => photo_editor.core.identity_curve()
+                    .Lighten => [photo_editor.core.CurvePoint { x: 0.0, y: 0.0 }, photo_editor.core.CurvePoint { x: 128.0, y: 180.0 }, photo_editor.core.CurvePoint { x: 255.0, y: 255.0 }]
+                    .Darken => [photo_editor.core.CurvePoint { x: 0.0, y: 0.0 }, photo_editor.core.CurvePoint { x: 128.0, y: 78.0 }, photo_editor.core.CurvePoint { x: 255.0, y: 255.0 }]
+                    .SCurve => [photo_editor.core.CurvePoint { x: 0.0, y: 0.0 }, photo_editor.core.CurvePoint { x: 64.0, y: 42.0 }, photo_editor.core.CurvePoint { x: 192.0, y: 214.0 }, photo_editor.core.CurvePoint { x: 255.0, y: 255.0 }]
+                    .Negative => [photo_editor.core.CurvePoint { x: 0.0, y: 255.0 }, photo_editor.core.CurvePoint { x: 255.0, y: 0.0 }]
+                }
+                s.doc.push_history("Curve preset")
+                ad.curves[ch] = .Some(move pts)
+                s.curve_point_idx = 0u64
+                al.adjust_data = .Some(move ad)
+                let _ = s.doc.set_active_layer(move al)
+                s.changed()
+            }
+        }
+        // Transforms & selection
+        .Transform { op } => { let done = s.doc.transform(op, 0u32, 0u32); s.done(move done, "Applied $op") }
         .Crop => { let done = s.doc.transform("CropSelection", 0u32, 0u32); s.done(move done, "Cropped") }
-        .SelectAll => {
-            s.doc.select_rect(0i32, 0i32, s.doc.width.to_i32(), s.doc.height.to_i32())
-            s.dirty_overlay = true
-        }
+        .SelectAll => { s.doc.select_rect(0i32, 0i32, s.doc.width.to_i32(), s.doc.height.to_i32()); s.dirty_overlay = true }
         .Deselect => { s.doc.selection = .None; s.dirty_overlay = true }
         .WidthChanged { change } => {
             let _ = s.width_field.apply_change(change)
@@ -249,22 +721,136 @@ pub fn State.edit(mut s: State, move msg: Msg) needs { std.tasks.Tasks, draw.Tex
             }
         }
         .TextChanged { change } => { let _ = s.text_field.apply_change(change) }
-        .ApplyText => {
-            let done = s.doc.edit_text(s.text_field.value, s.text_size.to_f32(), s.color)
-            s.done(move done, "Changed the text")
-        }
+        .ApplyText => { let done = s.doc.edit_text(s.text_field.value, s.text_size.to_f32(), s.color); s.done(move done, "Changed the text") }
+        // Shapes & Bezier paths
         .ShapeOp { op } => { s.shape_op = op }
-        .ToggleRadial => { s.radial = !s.radial }
-        .ToggleDither => { s.dither = !s.dither }
-        .ToggleFade => { s.fade = !s.fade }
+        .ToggleShapeFill => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            s.doc.push_history("Shape fill")
+            al.shape_fill_on = !al.shape_fill_on
+            let _ = s.doc.set_active_layer(move al)
+            s.changed()
+        }
+        .ToggleShapeStroke => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            s.doc.push_history("Shape stroke")
+            let cur = al.shape_stroke_color
+            al.shape_stroke_color = if cur is .Some(_) { .None } else { .Some(s.color) }
+            let _ = s.doc.set_active_layer(move al)
+            s.changed()
+        }
+        .CycleShapeStrokeAlign => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            s.doc.push_history("Shape stroke alignment")
+            al.shape_stroke_align = match al.shape_stroke_align {
+                .Outside => .Center, .Center => .Inside, .Inside => .Outside
+            }
+            let _ = s.doc.set_active_layer(move al)
+            s.changed()
+        }
+        .ToggleShapeDashed => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            s.doc.push_history("Shape stroke dash")
+            al.shape_dashed = !al.shape_dashed
+            let _ = s.doc.set_active_layer(move al)
+            s.changed()
+        }
+        .PenCommit { closed } => s.commit_pen(closed)
+        .PenCancel => { s.pen_draft = photo_editor.core.SubPath {}; s.pen_pulling = false; s.dirty_overlay = true; s.say("Cancelled pen path") }
+        .PathToggleSmooth => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            if al.vector_path is .Some(vp_ref) {
+                let vp = vp_ref.clone()
+                if s.edit_sel_sub < vp.sub_paths.len() && s.edit_sel_idx < vp.sub_paths[s.edit_sel_sub].anchors.len() {
+                    let sp = vp.sub_paths[s.edit_sel_sub]
+                    let n = sp.anchors.len()
+                    let prev = sp.anchors[(s.edit_sel_idx + n - 1u64) % n]
+                    let next = sp.anchors[(s.edit_sel_idx + 1u64) % n]
+                    s.doc.push_history("Toggle smooth")
+                    vp.sub_paths[s.edit_sel_sub].anchors[s.edit_sel_idx].toggle_smooth(prev.x, prev.y, next.x, next.y)
+                    al.vector_path = .Some(move vp)
+                    let _ = s.doc.set_active_layer(move al)
+                    s.changed()
+                }
+            }
+        }
+        .PathDeleteAnchor => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            if al.vector_path is .Some(vp_ref) {
+                let vp = vp_ref.clone()
+                if s.edit_sel_sub < vp.sub_paths.len() && vp.sub_paths[s.edit_sel_sub].anchors.len() > 2u64 {
+                    s.doc.push_history("Delete anchor")
+                    let _ = vp.sub_paths[s.edit_sel_sub].delete_anchor(s.edit_sel_idx)
+                    if s.edit_sel_idx > 0u64 { s.edit_sel_idx -= 1u64 }
+                    al.vector_path = .Some(move vp)
+                    let _ = s.doc.set_active_layer(move al)
+                    s.changed()
+                }
+            }
+        }
+        .PathToggleClosed => if s.doc.active_layer() is .Some(al) && al.kind == .Shape && !s.doc.active_locked() {
+            if al.vector_path is .Some(vp_ref) {
+                let vp = vp_ref.clone()
+                if s.edit_sel_sub < vp.sub_paths.len() && vp.sub_paths[s.edit_sel_sub].anchors.len() >= 3u64 {
+                    s.doc.push_history("Toggle closed")
+                    vp.sub_paths[s.edit_sel_sub].closed = !vp.sub_paths[s.edit_sel_sub].closed
+                    al.vector_path = .Some(move vp)
+                    let _ = s.doc.set_active_layer(move al)
+                    s.changed()
+                }
+            }
+        }
+        // Gradients
+        .SelectGradientPreset { index } => {
+            let presets = photo_editor.core.gradient_presets(s.color, s.second)
+            if index < presets.len() {
+                s.grad_def = presets[index].clone()
+                s.grad_stop_idx = 0u64
+                s.grad_preview_dirty = true
+                s.say("Gradient: ${s.grad_def.name}")
+            }
+        }
+        .SelectGradientStop { index } => { if index < s.grad_def.stops.len() { s.grad_stop_idx = index } }
+        .StepGradientStopPos { up } => if s.grad_stop_idx < s.grad_def.stops.len() {
+            s.grad_def.stops[s.grad_stop_idx].position = step_f32(s.grad_def.stops[s.grad_stop_idx].position, up, 0.05, 0.0, 1.0)
+            s.grad_preview_dirty = true
+        }
+        .GradientStopUseColor => if s.grad_stop_idx < s.grad_def.stops.len() {
+            s.grad_def.name = "Custom"
+            s.grad_def.stops[s.grad_stop_idx].color = s.color
+            s.grad_preview_dirty = true
+        }
+        .AddGradientStop => {
+            s.grad_def.name = "Custom"
+            let c = s.grad_def.sample(0.5)
+            s.grad_def.stops.push(photo_editor.core.GradientStop { position: 0.5, color: c })
+            s.grad_stop_idx = s.grad_def.stops.len() - 1u64
+            s.grad_preview_dirty = true
+        }
+        .RemoveGradientStop => if s.grad_def.stops.len() > 2u64 && s.grad_stop_idx < s.grad_def.stops.len() {
+            s.grad_def.name = "Custom"
+            let out: Vec<photo_editor.core.GradientStop> = []
+            for i in 0u64..s.grad_def.stops.len() { if i != s.grad_stop_idx { out.push(s.grad_def.stops[i]) } }
+            s.grad_def.stops = move out
+            if s.grad_stop_idx >= s.grad_def.stops.len() { s.grad_stop_idx = s.grad_def.stops.len() - 1u64 }
+            s.grad_preview_dirty = true
+        }
+        .CycleGradientType => {
+            s.grad_def.gradient_type = match s.grad_def.gradient_type {
+                .Linear => .Radial, .Radial => .Angle, .Angle => .Reflected, .Reflected => .Diamond, .Diamond => .Linear
+            }
+            s.radial = s.grad_def.gradient_type == .Radial
+            s.grad_preview_dirty = true
+        }
+        .ToggleGradientReverse => { s.grad_def.reverse = !s.grad_def.reverse; s.grad_preview_dirty = true }
+        .ToggleRadial => {
+            s.radial = !s.radial
+            s.grad_def.gradient_type = if s.radial { .Radial } else { .Linear }
+            s.grad_preview_dirty = true
+        }
+        .ToggleDither => { s.dither = !s.dither; s.grad_def.dither = s.dither }
+        .ToggleFade => { s.fade = !s.fade; s.grad_preview_dirty = true }
         .CanvasEnd => s.release()
         .CanvasPaint { x, y, first } => if first {
-            // A drag whose button was released outside the canvas ends here.
             s.release()
             s.press(x, y)
         } else {
             s.drag(x, y)
         }
-        .OpenFile | .Dropped { .. } | .SaveProject | .ExportImage => {}
+        .OpenFile | .Dropped { .. } | .SaveProject | .SaveAndClose | .ExportImage => {}
     }
 }
