@@ -1,0 +1,270 @@
+/// The colours of one frame, as ShareX's adaptive GIF quantizer: exact colours when they fit,
+/// else the flat areas' own colours plus averages of split colour cubes.
+namespace gif
+
+priv const SIDE: u64 = 64
+priv const GRID: u64 = 65
+priv const MIN_FLAT_RUN: i64 = 8
+priv const MAX_FLAT: u64 = 64
+priv const MAX_KEPT: u64 = 32
+
+/// The grid is one past each edge for the cumulative sums.
+priv fn cell(r: u64, g: u64, b: u64) -> u64 { (r * GRID + g) * GRID + b }
+priv fn cell_of(color: u32) -> u64 {
+    cell(((color >> 18) & 63).to_u64() + 1, ((color >> 10) & 63).to_u64() + 1, ((color >> 2) & 63).to_u64() + 1)
+}
+
+/// A colour seen in runs: `count - error` pixels of it are certain.
+priv struct Flat {
+    color: Vec<u32>,
+    count: Vec<i64>,
+    error: Vec<i64>,
+    /// The count and turn each entry was queued with; the lowest pair leaves first.
+    queued: Vec<i64>,
+    turn: Vec<u64>,
+    next: u64,
+}
+
+priv fn Flat.add(mut f: Flat, color: u32, length: i64) {
+    for i in 0..f.color.len() {
+        if f.color[i] == color {
+            f.count[i] += length
+            return
+        }
+    }
+    let turn = f.next
+    if f.color.len() < MAX_FLAT {
+        f.color.push(color)
+        f.count.push(length)
+        f.error.push(0)
+        f.queued.push(length)
+        f.turn.push(turn)
+        f.next += 1
+        return
+    }
+    loop {
+        let low: u64 = 0
+        for i in 1..f.color.len() {
+            if f.queued[i] < f.queued[low] || (f.queued[i] == f.queued[low] && f.turn[i] < f.turn[low]) { low = i }
+        }
+        if f.queued[low] != f.count[low] {
+            f.queued[low] = f.count[low]
+            f.turn[low] = f.next
+            f.next += 1
+            continue
+        }
+        let least = f.count[low]
+        f.color[low] = color
+        f.count[low] = least + length
+        f.error[low] = least
+        f.queued[low] = least + length
+        f.turn[low] = f.next
+        f.next += 1
+        return
+    }
+}
+
+priv struct Moments {
+    weight: Vec<i64>,
+    red: Vec<i64>,
+    green: Vec<i64>,
+    blue: Vec<i64>,
+    opaque: i64,
+    distinct: u64,
+    transparent: bool,
+}
+
+/// A run of cells: above `low`, up to and with `high`, for each channel.
+@derive(Copy)
+priv struct Cube { low: [u64; 3], high: [u64; 3] }
+
+@derive(Copy)
+priv struct Split { gain: f64, first: Cube, second: Cube }
+
+priv fn volume(c: Cube, m: [i64]) -> i64 {
+    m[cell(c.high[0u64], c.high[1u64], c.high[2u64])]
+        - m[cell(c.high[0u64], c.high[1u64], c.low[2u64])]
+        - m[cell(c.high[0u64], c.low[1u64], c.high[2u64])]
+        + m[cell(c.high[0u64], c.low[1u64], c.low[2u64])]
+        - m[cell(c.low[0u64], c.high[1u64], c.high[2u64])]
+        + m[cell(c.low[0u64], c.high[1u64], c.low[2u64])]
+        + m[cell(c.low[0u64], c.low[1u64], c.high[2u64])]
+        - m[cell(c.low[0u64], c.low[1u64], c.low[2u64])]
+}
+
+priv fn score(r: i64, g: i64, b: i64, weight: i64) -> f64 {
+    (2.0 * r.to_f64() * r.to_f64() + 4.0 * g.to_f64() * g.to_f64() + 3.0 * b.to_f64() * b.to_f64()) / weight.to_f64()
+}
+
+/// The cut that tells the most, over red, green and blue in that order.
+priv fn best_split(m: view Moments, c: Cube) -> Option<Split> {
+    let w = volume(c, m.weight.view_of())
+    let r = volume(c, m.red.view_of())
+    let g = volume(c, m.green.view_of())
+    let b = volume(c, m.blue.view_of())
+    let best: f64 = -1.0
+    let found: Option<(u64, u64)> = .None
+    for axis in 0..3u64 {
+        for cut in c.low[axis] + 1..c.high[axis] {
+            let part = c
+            part.high[axis] = cut
+            let pw = volume(part, m.weight.view_of())
+            if pw == 0 || pw == w { continue }
+            let pr = volume(part, m.red.view_of())
+            let pg = volume(part, m.green.view_of())
+            let pb = volume(part, m.blue.view_of())
+            let s = score(pr, pg, pb, pw) + score(r - pr, g - pg, b - pb, w - pw)
+            if s > best {
+                best = s
+                found = .Some((axis, cut))
+            }
+        }
+    }
+    let .Some((axis, cut)) = found else { return .None }
+    let gain = best - score(r, g, b, w)
+    if !(gain > 0.0) { return .None }
+    let first = c
+    let second = c
+    first.high[axis] = cut
+    second.low[axis] = cut
+    .Some(Split { gain, first, second })
+}
+
+/// Turns the sums per cell into running sums over the three channels.
+priv fn accumulate(mut m: Vec<i64>) {
+    let area: Vec<i64> = Vec.filled(GRID, 0i64)
+    for r in 1..GRID {
+        for b in 0..GRID { area[b] = 0 }
+        for g in 1..GRID {
+            let line: i64 = 0
+            for b in 1..GRID {
+                let at = cell(r, g, b)
+                line += m[at]
+                area[b] += line
+                m[at] = m[cell(r - 1, g, b)] + area[b]
+            }
+        }
+    }
+}
+
+/// The colours to use for `source`, as `0xRRGGBB`, and whether any pixel is transparent.
+/// At most 256 together with the transparent one.
+priv fn choose_colors(source: view image.Image) -> (Vec<u32>, bool) {
+    let cells = GRID * GRID * GRID
+    let m = Moments {
+        weight: Vec.filled(cells, 0i64), red: Vec.filled(cells, 0i64), green: Vec.filled(cells, 0i64), blue: Vec.filled(cells, 0i64),
+        opaque: 0, distinct: 0, transparent: false,
+    }
+    let flat = Flat { color: [], count: [], error: [], queued: [], turn: [], next: 0 }
+    let exact: Map<u32, bool> = Map.new()
+    let few = true
+    let none: u32 = 0xffffffff
+    let previous = none
+    let src = source.pixels.view_of()
+    let width = source.w.to_u64()
+    for y in 0..source.h.to_u64() {
+        let run_color = none
+        let run: i64 = 0
+        for x in 0..width {
+            let at = (y * width + x) * 4
+            if src[at + 3] < 128 {
+                m.transparent = true
+                if run >= MIN_FLAT_RUN { flat.add(run_color, run) }
+                run_color = none
+                run = 0
+                continue
+            }
+            let color = (src[at].to_u32() << 16) | (src[at + 1].to_u32() << 8) | src[at + 2].to_u32()
+            m.opaque += 1
+            if color == run_color {
+                run += 1
+            } else {
+                if run >= MIN_FLAT_RUN { flat.add(run_color, run) }
+                run_color = color
+                run = 1
+            }
+            if few && color != previous {
+                exact.insert(color, true)
+                few = exact.len() <= 256
+            }
+            previous = color
+            let c = cell_of(color)
+            if m.weight[c] == 0 { m.distinct += 1 }
+            m.weight[c] += 1
+            m.red[c] += src[at].to_i64()
+            m.green[c] += src[at + 1].to_i64()
+            m.blue[c] += src[at + 2].to_i64()
+        }
+        if run >= MIN_FLAT_RUN { flat.add(run_color, run) }
+    }
+    let limit: u64 = if m.transparent { 255 } else { 256 }
+    if m.distinct == 0 { return ([0u32], m.transparent) }
+    if few && exact.len() <= limit {
+        let colors: Vec<u32> = exact.keys()
+        colors.sort()
+        return (move colors, m.transparent)
+    }
+    (split_colors(mut m, flat, limit), m.transparent)
+}
+
+priv fn split_colors(mut m: Moments, flat: view Flat, limit: u64) -> Vec<u32> {
+    // Flat colours are kept as they are: averaged, a plain background would need dithering.
+    let least = std.num.max<i64>(MIN_FLAT_RUN, m.opaque / 256)
+    let kept: Vec<(i64, u32)> = []
+    for i in 0..flat.color.len() {
+        let seen = flat.count[i] - flat.error[i]
+        if seen >= least { kept.push((seen, flat.color[i])) }
+    }
+    kept.sort_by(|a: (i64, u32), b: (i64, u32)| -> std.Ordering {
+        if a.0 != b.0 { return if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater } }
+        if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let colors: Vec<u32> = []
+    for i in 0..std.num.min<u64>(kept.len(), MAX_KEPT) {
+        let (seen, color) = kept[i]
+        let c = cell_of(color)
+        m.weight[c] -= seen
+        m.red[c] -= ((color >> 16) & 255).to_i64() * seen
+        m.green[c] -= ((color >> 8) & 255).to_i64() * seen
+        m.blue[c] -= (color & 255).to_i64() * seen
+        if m.weight[c] == 0 { m.distinct -= 1 }
+        colors.push(color)
+    }
+    if m.distinct == 0 { return colors }
+    accumulate(mut m.weight)
+    accumulate(mut m.red)
+    accumulate(mut m.green)
+    accumulate(mut m.blue)
+
+    let target = std.num.min<u64>(limit - colors.len(), m.distinct)
+    let whole = Cube { low: [0u64, 0u64, 0u64], high: [SIDE, SIDE, SIDE] }
+    let cubes: Vec<Cube> = [whole]
+    let splits: Vec<Option<Split>> = [best_split(m, whole)]
+    while cubes.len() < target {
+        let pick: Option<u64> = .None
+        let gain: f64 = 0.0
+        for i in 0..splits.len() {
+            if splits[i] is .Some(s) && s.gain > gain {
+                gain = s.gain
+                pick = .Some(i)
+            }
+        }
+        let .Some(at) = pick else { break }
+        let .Some(chosen) = splits[at] else { break }
+        cubes[at] = chosen.first
+        cubes.push(chosen.second)
+        splits[at] = best_split(m, chosen.first)
+        splits.push(best_split(m, chosen.second))
+    }
+    for i in 0..cubes.len() {
+        let c = cubes[i]
+        let w = volume(c, m.weight.view_of())
+        colors.push((mean(volume(c, m.red.view_of()), w) << 16) | (mean(volume(c, m.green.view_of()), w) << 8) | mean(volume(c, m.blue.view_of()), w))
+    }
+    colors
+}
+
+priv fn mean(sum: i64, weight: i64) -> u32 {
+    if weight <= 0 { return 0 }
+    std.num.clamp<i64>((sum + weight / 2) / weight, 0, 255).to_u64().to_u32()
+}

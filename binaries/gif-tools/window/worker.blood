@@ -1,0 +1,151 @@
+/// The second thread: it reads, draws and writes pictures, so the window never waits.
+namespace gif_tools.window
+
+pub const EV_ANSWER: u32 = 0x4401u32
+pub const THUMBS: u64 = 12u64
+priv const THUMB_W: u32 = 192u32
+priv const THUMB_H: u32 = 96u32
+/// Largest side of the pictures shown in the maker and the trimmer.
+priv const LOOK_SIDE: u32 = 640u32
+priv const FRAME_SIDE: u32 = 1280u32
+
+pub struct Shared {
+    pub run: gif_tools.core.Run = gif_tools.core.Run {},
+    /// The window closes; what is still asked is dropped.
+    pub leaving: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    /// Something was asked: the timeline pictures can wait.
+    pub hurry: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+}
+
+pub enum Ask {
+    Look { number: u64, path: str },
+    Open { path: str },
+    Render { index: u64 },
+    Make { request: gif_tools.core.MakeRequest },
+    Export { source: str, out: str, trim: gif_tools.core.Trim },
+    Quit,
+}
+
+pub enum Answer {
+    Looked { number: u64, w: u32, h: u32, picture: image.Image },
+    NotLooked { number: u64, message: str },
+    Opened { doc: gif_tools.core.Doc },
+    NotOpened { message: str },
+    Rendered { index: u64, picture: image.Image },
+    NotRendered { index: u64, message: str },
+    Thumb { slot: u64, picture: image.Image },
+    Written { path: str },
+    NotWritten { code: str, message: str },
+}
+
+pub struct Work {
+    file: Option<gif.File> = .None,
+    player: gif.Player = gif.Player.new(),
+    strip: gif.Player = gif.Player.new(),
+    /// Next timeline picture to draw.
+    slot: u64 = THUMBS,
+}
+
+pub fn worker_loop(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, wake_fd: i32, shared: Shared) needs { std.sys.Fs, std.os.Libc } {
+    let work = Work {}
+    let pending: Vec<Ask> = Vec.new()
+    loop {
+        if pending.is_empty() && work.slot >= THUMBS {
+            pending.push(try { asks.recv()? } catch { std.sync.ChannelClosed => return })
+        }
+        while move asks.try_recv() is .Ok(next) { pending.push(move next) }
+        if shared.leaving.load(std.sync.Ordering.Relaxed) { return }
+        if pending.is_empty() {
+            shared.hurry.store(false, std.sync.Ordering.Relaxed)
+            if move next_thumb(mut work, shared) is .Some(a) { tell(answers, wake_fd, move a) }
+            continue
+        }
+        // Pictures for the maker's list come after everything the user waits for.
+        let pick = 0u64
+        while pick < pending.len() && pending[pick] is .Look { .. } { pick += 1u64 }
+        let .Ok(ask) = move (try pending.remove(if pick < pending.len() { pick } else { 0u64 })) else { continue }
+        if ask is .Quit { return }
+        tell(answers, wake_fd, answer(mut work, move ask, shared))
+    }
+}
+
+priv fn tell(answers: std.sync.Channel<Answer>, wake_fd: i32, move a: Answer) needs { std.os.Libc } {
+    if move answers.try_send(move a) is .Ok(()) {
+        let byte: [u8; 1] = [1u8]
+        let _ = try std.os.Libc.write(wake_fd, byte)
+    }
+}
+
+pub fn answer(mut work: Work, move ask: Ask, shared: Shared) -> Answer needs { std.sys.Fs } {
+    match move ask {
+        .Look { number, path } => match move gif_tools.core.read_picture(path) {
+            .Ok(p) => .Looked { number, w: p.w, h: p.h, picture: gif_tools.core.preview(p, LOOK_SIDE) }
+            .Err(e) => .NotLooked { number, message: e.message }
+        }
+        .Open { path } => match move gif_tools.core.open(path, 2u64) {
+            .Ok(f) => {
+                let doc = gif_tools.core.doc_of(path, f)
+                work.file = .Some(move f)
+                work.player = gif.Player.new()
+                work.strip = gif.Player.new()
+                work.slot = 0u64
+                .Opened { doc: move doc }
+            }
+            .Err(e) => .NotOpened { message: e.message }
+        }
+        .Render { index } => {
+            let .Some(f) = work.file else { return .NotRendered { index, message: "No GIF is open" } }
+            match (try work.player.show(f, index, shared.leaving)) {
+                .Ok(_) => .Rendered { index, picture: gif_tools.core.preview(work.player.canvas, FRAME_SIDE) }
+                .Err(_) => .NotRendered { index, message: "Frame ${index + 1u64} of this GIF is damaged and cannot be shown" }
+            }
+        }
+        .Make { request } => written(request.out, gif_tools.core.make(request, shared.run))
+        .Export { source, out, trim } => {
+            let .Some(f) = work.file else { return .NotWritten { code: "bad-request", message: "No GIF is open" } }
+            written(out, gif_tools.core.export(f, source, out, trim, shared.run))
+        }
+        .Quit => .NotWritten { code: gif_tools.core.CANCELLED, message: "" }
+    }
+}
+
+priv fn written(path: str, result: Result<(), gif_tools.core.Fault>) -> Answer {
+    match result {
+        .Ok(_) => .Written { path: path.clone() }
+        .Err(e) => .NotWritten { code: e.code.clone(), message: e.message.clone() }
+    }
+}
+
+/// Draws the next timeline picture; `.None` when it was interrupted or cannot be drawn.
+priv fn next_thumb(mut work: Work, shared: Shared) -> Option<Answer> {
+    let slot = work.slot
+    let .Some(f) = work.file else {
+        work.slot = THUMBS
+        return .None
+    }
+    let index = f.frame_at(f.duration() * slot / THUMBS)
+    match (try work.strip.show(f, index, shared.hurry)) {
+        .Ok(_) => {}
+        .Err(.Stopped) => return .None
+        .Err(_) => {
+            work.slot = THUMBS
+            return .None
+        }
+    }
+    work.slot = slot + 1u64
+    match move (try imaging.resize(work.strip.canvas, THUMB_W, THUMB_H, .Fill, .Mitchell)) {
+        .Ok(picture) => .Some(.Thumb { slot, picture: move picture })
+        .Err(_) => .None
+    }
+}
+
+/// Empties the wake pipe.
+pub fn drain_wake(fd: i32) needs { std.os.Libc } {
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        match (try std.os.Libc.read(fd, mut buf)) {
+            .Ok(n) => if n <= 0i64 { break }
+            .Err(_) => break
+        }
+    }
+}

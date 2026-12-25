@@ -1,0 +1,289 @@
+/// The blocks of a GIF: read without decoding any picture data, so frames can be copied as they are.
+namespace gif
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Not a GIF, cut off or broken, or with fewer frames than asked for.
+    Invalid,
+    /// It has a plain text block, which draws on the picture and cannot be copied safely.
+    PlainText,
+    /// The picture is over the pixel limit of `pkg/imaging` (256 MiB of pixels).
+    TooLarge,
+    /// The stop flag was set.
+    Stopped,
+}
+
+@derive(Eq, Copy)
+pub enum BlockKind { Extension, Control, Picture }
+
+@derive(Copy)
+pub struct Block {
+    pub at: u64,
+    pub len: u64,
+    pub kind: BlockKind,
+    /// The frame a control or picture block belongs to; 0 for an extension.
+    pub frame: u64,
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub left: u32,
+    pub top: u32,
+    pub w: u32,
+    pub h: u32,
+    pub covers: bool,
+    pub transparent: bool,
+    /// What happens to it before the next frame: 2 clears its area, 3 brings back what was there.
+    pub disposal: u32,
+    control: Option<u64>,
+    picture: u64,
+}
+
+pub struct File {
+    pub data: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    pub header_len: u64,
+    pub blocks: Vec<Block>,
+    pub frames: Vec<Frame>,
+    /// How often the animation repeats, 0 for ever; `.None` when the file does not say.
+    pub repeat: Option<u32>,
+    /// When each frame starts in hundredths of a second, and the whole length as the last entry.
+    pub starts: Vec<u64>,
+    /// For each frame, the nearest one at or before it that needs nothing drawn earlier.
+    alone: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Reader { at: u64 }
+
+priv fn Reader.byte(mut r: Reader, d: [u8]) -> u32 fails { Error } {
+    if r.at >= d.len() { fail Error.Invalid }
+    r.at += 1
+    d[r.at - 1].to_u32()
+}
+
+priv fn Reader.skip(mut r: Reader, d: [u8], count: u64) -> u64 fails { Error } {
+    if count > d.len() - r.at { fail Error.Invalid }
+    r.at += count
+    r.at - count
+}
+
+priv fn Reader.skip_data(mut r: Reader, d: [u8]) fails { Error } {
+    loop {
+        let len = r.byte(d)?
+        if len == 0 { return }
+        let _ = r.skip(d, len.to_u64())?
+    }
+}
+
+priv fn word(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) }
+
+/// The repeat count when the data after an application label is a loop setting.
+priv fn loop_count(d: [u8], at: u64) -> Option<u32> {
+    if d.len() < 16 || at > d.len() - 16 { return .None }
+    let name = d[at + 1..at + 12]
+    if d[at] != 11 || !(name.eq(b"NETSCAPE2.0") || name.eq(b"ANIMEXTS1.0")) { return .None }
+    if d[at + 12] != 3 || d[at + 13] != 1 { return .None }
+    .Some(word(d, at + 14))
+}
+
+/// Reads the blocks of `data`, which must hold at least `min_frames` frames, and never none.
+pub fn read(move data: Vec<u8>, min_frames: u64) -> File fails { Error } {
+    let d = data.view_of()
+    let r = Reader { at: 0 }
+    let _ = r.skip(d, 13)?
+    if !(d[0..6].eq(b"GIF87a") || d[0..6].eq(b"GIF89a")) { fail Error.Invalid }
+    let w = word(d, 6)
+    let h = word(d, 8)
+    if w == 0 || h == 0 { fail Error.Invalid }
+    if (d[10] & 128) != 0 { let _ = r.skip(d, 3u64 << ((d[10] & 7).to_u64() + 1))? }
+    let header_len = r.at
+    let blocks: Vec<Block> = []
+    let frames: Vec<Frame> = []
+    let starts: Vec<u64> = [0u64]
+    let control: Option<u64> = .None
+    let delay: u32 = 10
+    let packed: u32 = 0
+    let repeat: Option<u32> = .None
+    loop {
+        let at = r.at
+        let kind = r.byte(d)?
+        if kind == 0x21 {
+            let label = r.byte(d)?
+            if label == 0xf9 {
+                if control is .Some(_) || r.byte(d)? != 4 { fail Error.Invalid }
+                let c = r.skip(d, 4)?
+                if r.byte(d)? != 0 { fail Error.Invalid }
+                control = .Some(blocks.len())
+                packed = d[c].to_u32()
+                delay = word(d, c + 1)
+                blocks.push(Block { at, len: r.at - at, kind: .Control, frame: frames.len() })
+            } else {
+                if label == 1 { fail Error.PlainText }
+                if label == 0xff && loop_count(d, r.at) is .Some(n) { repeat = .Some(n) }
+                r.skip_data(d)?
+                blocks.push(Block { at, len: r.at - at, kind: .Extension, frame: 0 })
+            }
+        } else if kind == 0x2c {
+            let p = r.skip(d, 9)?
+            let (left, top, fw, fh) = (word(d, p), word(d, p + 2), word(d, p + 4), word(d, p + 6))
+            if fw == 0 || fh == 0 || left + fw > w || top + fh > h { fail Error.Invalid }
+            if (d[p + 8] & 128) != 0 { let _ = r.skip(d, 3u64 << ((d[p + 8] & 7).to_u64() + 1))? }
+            let _ = r.byte(d)?
+            r.skip_data(d)?
+            frames.push(Frame {
+                left, top, w: fw, h: fh,
+                covers: left == 0 && top == 0 && fw == w && fh == h,
+                transparent: (packed & 1) != 0, disposal: (packed >> 2) & 7,
+                control, picture: blocks.len(),
+            })
+            blocks.push(Block { at, len: r.at - at, kind: .Picture, frame: frames.len() - 1 })
+            // A delay of 0 counts as 1.
+            starts.push(starts[starts.len() - 1] + std.num.max<u32>(delay, 1).to_u64())
+            control = .None
+            delay = 10
+            packed = 0
+        } else if kind == 0x3b {
+            if control is .Some(_) || frames.len() < std.num.max<u64>(min_frames, 1) { fail Error.Invalid }
+            break
+        } else {
+            fail Error.Invalid
+        }
+    }
+    if w.to_u64() * h.to_u64() > imaging.MAX_PIXELS { fail Error.TooLarge }
+    let alone: Vec<u64> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let own = i == 0 || (f.covers && !f.transparent && f.disposal != 3) || (frames[i - 1].disposal == 2 && frames[i - 1].covers)
+        alone.push(if own { i } else { alone[i - 1] })
+    }
+    File { data: move data, w, h, header_len, blocks: move blocks, frames: move frames, repeat, starts: move starts, alone: move alone }
+}
+
+pub fn File.duration(f: File) -> u64 { f.starts[f.frames.len()] }
+
+/// How long frame `i` shows, in hundredths of a second.
+pub fn File.delay(f: File, i: u64) -> u64 { f.starts[i + 1] - f.starts[i] }
+
+/// The frame showing at `at` hundredths of a second.
+pub fn File.frame_at(f: File, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = f.frames.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if f.starts[middle] <= at { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The bytes of frame `i` on its own, moved to the corner of a picture of its own size.
+priv fn single_frame(f: File, i: u64) -> Vec<u8> {
+    let frame = f.frames[i]
+    let picture = f.blocks[frame.picture]
+    let d = f.data.view_of()
+    let out: Vec<u8> = Vec.with_capacity_u8(f.header_len + picture.len + 16)
+    out.push_bytes(b"GIF89a")
+    push_word(mut out, frame.w)
+    push_word(mut out, frame.h)
+    out.push_bytes(d[10..f.header_len])
+    if frame.control is .Some(c) {
+        let block = f.blocks[c]
+        out.push_bytes(d[block.at..block.at + block.len])
+    }
+    out.push_bytes(b"\x2c\x00\x00\x00\x00")
+    out.push_bytes(d[picture.at + 5..picture.at + picture.len])
+    out.push(0x3bu8)
+    out
+}
+
+/// The picture as its frames build it up. Playing forward decodes each frame once.
+pub struct Player {
+    pub canvas: image.Image,
+    /// The canvas shows frame `next - 1` when `drawn`.
+    next: u64,
+    drawn: bool,
+    restore: Option<image.Image>,
+}
+
+pub fn Player.new() -> Player {
+    Player { canvas: image.Image { w: 0, h: 0, pixels: [] }, next: 0, drawn: false, restore: .None }
+}
+
+priv fn Player.draw_next(mut p: Player, f: File) fails { Error } {
+    let frame = f.frames[p.next]
+    let plain = imaging.Options { orient: false, color_manage: false }
+    let pixels = try { imaging.decode(single_frame(f, p.next).view_of(), plain)? } catch { _ => fail Error.Invalid }
+    if pixels.w != frame.w || pixels.h != frame.h { fail Error.Invalid }
+    let width = f.w.to_u64()
+    if p.drawn {
+        let before = f.frames[p.next - 1]
+        if before.disposal == 2 {
+            for y in before.top..before.top + before.h {
+                let at = (y.to_u64() * width + before.left.to_u64()) * 4
+                for i in at..at + before.w.to_u64() * 4 { p.canvas.pixels[i] = 0 }
+            }
+        } else if before.disposal == 3 {
+            if std.mem.replace<Option<image.Image>>(mut p.restore, .None) is .Some(old) { p.canvas = move old }
+        }
+    }
+    p.restore = if frame.disposal == 3 { .Some(imaging.copy(p.canvas)) } else { .None }
+    let src = pixels.pixels.view_of()
+    for y in 0..frame.h.to_u64() {
+        let from = y * frame.w.to_u64() * 4
+        let to = ((frame.top.to_u64() + y) * width + frame.left.to_u64()) * 4
+        for x in 0..frame.w.to_u64() {
+            if src[from + x * 4 + 3] == 0 { continue }
+            for c in 0..4u64 { p.canvas.pixels[to + x * 4 + c] = src[from + x * 4 + c] }
+        }
+    }
+    p.next += 1
+    p.drawn = true
+}
+
+/// Makes the canvas show frame `i`. After `Stopped` or an error it can still be used.
+pub fn Player.show(mut p: Player, f: File, i: u64, stop: std.sync.Atomic<bool>) fails { Error } {
+    if stop.load(std.sync.Ordering.Relaxed) { fail Error.Stopped }
+    let start = f.alone[i]
+    if !(p.drawn && p.canvas.w == f.w && p.canvas.h == f.h && p.next > start && p.next <= i + 1) {
+        p.canvas = try { imaging.blank(f.w, f.h)? } catch { _ => fail Error.TooLarge }
+        p.next = start
+        p.drawn = false
+        p.restore = .None
+    }
+    while p.next <= i {
+        if stop.load(std.sync.Ordering.Relaxed) { fail Error.Stopped }
+        p.draw_next(f)?
+    }
+}
+
+/// Whether frames `first` to before `end` can be copied: not when the first one brings back an
+/// older picture for a frame after it.
+pub fn File.can_copy(f: File, first: u64, end: u64) -> bool {
+    first == 0 || end == first + 1 || f.frames[first].disposal != 3
+}
+
+/// Frames `first` to before `end` byte for byte, with every setting of the file.
+pub fn File.copy_frames(f: File, first: u64, end: u64) -> Vec<u8> {
+    let d = f.data.view_of()
+    let out: Vec<u8> = []
+    out.push_bytes(d[0..f.header_len])
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        if b.kind == .Extension || (b.frame >= first && b.frame < end) { out.push_bytes(d[b.at..b.at + b.len]) }
+    }
+    out.push(0x3bu8)
+    out
+}
+
+/// Whether the copy `trimmed` starts with what frame `first` of `f` shows.
+pub fn File.copy_matches(f: File, move trimmed: Vec<u8>, first: u64, stop: std.sync.Atomic<bool>) -> bool fails { Error } {
+    let g = f.frames[first]
+    if first == 0 || (g.covers && !g.transparent) { return true }
+    let .Ok(copied) = move (try read(move trimmed, 1)) else { return false }
+    let before = Player.new()
+    before.show(f, first, stop)?
+    let after = Player.new()
+    after.show(copied, 0, stop)?
+    before.canvas.pixels.view_of().eq(after.canvas.pixels.view_of())
+}

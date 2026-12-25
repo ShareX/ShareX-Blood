@@ -1,0 +1,268 @@
+/// One frame with its own colours, and the GIF89a writer.
+namespace gif
+
+/// Palette numbers for every pixel. A transparent colour, when there is one, is the last.
+pub struct Indexed {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
+    /// `0xRRGGBB`.
+    pub colors: Vec<u32>,
+    pub transparent: Option<u8>,
+}
+
+/// A node of the search tree over the palette: child `NO_NODE` is none.
+@derive(Copy)
+priv struct Node { color: u32, index: u8, axis: u32, left: u64, right: u64 }
+
+priv const NO_NODE: u64 = 0xffffffff
+
+priv fn channel(color: u32, axis: u32) -> i32 { ((color >> (16 - 8 * axis)) & 255).to_i32() }
+priv const WEIGHTS: [i32; 3] = [2, 4, 3]
+
+/// Splits on the channel that differs most, the middle colour on top.
+priv fn grow(mut nodes: Vec<Node>, colors: [u32], order: view Vec<u8>) -> u64 {
+    if order.len() == 0 { return NO_NODE }
+    let scores = [0i32; 3]
+    for a in 0..3u32 {
+        let low: i32 = 255
+        let high: i32 = 0
+        for i in 0..order.len() {
+            let v = channel(colors[order[i].to_u64()], a)
+            low = std.num.min<i32>(low, v)
+            high = std.num.max<i32>(high, v)
+        }
+        scores[a.to_u64()] = WEIGHTS[a.to_u64()] * (high - low) * (high - low)
+    }
+    let axis: u32 = if scores[1u64] > scores[0u64] { 1 } else { 0 }
+    if scores[2u64] > std.num.max<i32>(scores[0u64], scores[1u64]) { axis = 2 }
+    let sorted: Vec<u8> = []
+    for i in 0..order.len() { sorted.push(order[i]) }
+    sorted.sort_by(|a: u8, b: u8| -> std.Ordering {
+        let x = channel(colors[a.to_u64()], axis)
+        let y = channel(colors[b.to_u64()], axis)
+        if x < y || (x == y && a < b) { std.Ordering.Less } else if x == y && a == b { std.Ordering.Equal } else { std.Ordering.Greater }
+    })
+    let middle = sorted.len() / 2
+    let before: Vec<u8> = []
+    let after: Vec<u8> = []
+    for i in 0..middle { before.push(sorted[i]) }
+    for i in middle + 1..sorted.len() { after.push(sorted[i]) }
+    let at = nodes.len()
+    nodes.push(Node { color: colors[sorted[middle].to_u64()], index: sorted[middle], axis, left: NO_NODE, right: NO_NODE })
+    let left = grow(mut nodes, colors, before)
+    let right = grow(mut nodes, colors, after)
+    nodes[at].left = left
+    nodes[at].right = right
+    at
+}
+
+@derive(Copy)
+priv struct Best { distance: i32, index: u8 }
+
+priv fn search(nodes: [Node], at: u64, color: [i32; 3], best: Best) -> Best {
+    if at == NO_NODE || best.distance == 0 { return best }
+    let node = nodes[at]
+    let r = color[0u64] - channel(node.color, 0)
+    let g = color[1u64] - channel(node.color, 1)
+    let b = color[2u64] - channel(node.color, 2)
+    let distance = 2 * r * r + 4 * g * g + 3 * b * b
+    let found = if distance < best.distance { Best { distance, index: node.index } } else { best }
+    let delta = if node.axis == 0 { r } else if node.axis == 1 { g } else { b }
+    let near = if delta <= 0 { node.left } else { node.right }
+    let far = if delta <= 0 { node.right } else { node.left }
+    found = search(nodes, near, color, found)
+    if WEIGHTS[node.axis.to_u64()] * delta * delta < found.distance { found = search(nodes, far, color, found) }
+    found
+}
+
+/// Reduces a picture to at most 256 colours as ShareX does for "Adaptive": its own best colours,
+/// and the rest mixed from them by Sierra Lite dithering. Alpha under 128 is transparent.
+pub fn quantize(source: view image.Image) -> Indexed {
+    let (colors, has_transparent) = choose_colors(source)
+    let transparent_index = (colors.len() & 255).to_u8()
+    let exact: Map<u32, u8> = Map.new()
+    let order: Vec<u8> = []
+    for i in 0..colors.len() {
+        if !exact.contains(colors[i]) { exact.insert(colors[i], i.to_u8()) }
+        order.push(i.to_u8())
+    }
+    let nodes: Vec<Node> = []
+    let root = grow(mut nodes, colors.view_of(), order)
+    // The answers so far: one more than the colour, and its index.
+    let known: Vec<u32> = Vec.filled(65536u64, 0u32)
+    let answer: Vec<u8> = Vec.filled(65536u64, 0u8)
+
+    let src = source.pixels.view_of()
+    let width = source.w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(width * source.h.to_u64())
+    let current: Vec<i32> = Vec.filled((width + 2) * 3, 0i32)
+    let below: Vec<i32> = Vec.filled((width + 2) * 3, 0i32)
+    let last_color: u32 = 0xffffffff
+    let last_index: u8 = 0
+    for y in 0..source.h.to_u64() {
+        for x in 0..width {
+            let at = (y * width + x) * 4
+            if src[at + 3] < 128 {
+                out.push(transparent_index)
+                continue
+            }
+            let color = (src[at].to_u32() << 16) | (src[at + 1].to_u32() << 8) | src[at + 2].to_u32()
+            // A colour the palette has is never dithered, so flat areas stay flat.
+            if color == last_color {
+                out.push(last_index)
+                continue
+            }
+            if exact.lookup(color) is .Some(i) {
+                last_color = color
+                last_index = i
+                out.push(i)
+                continue
+            }
+            let e = (x + 1) * 3
+            let wanted = [0i32; 3]
+            for c in 0..3u64 { wanted[c] = std.num.clamp<i32>(src[at + c].to_i32() + ((current[e + c] + 2) >> 2), 0, 255) }
+            let packed = (wanted[0u64].to_u32() << 16) | (wanted[1u64].to_u32() << 8) | wanted[2u64].to_u32()
+            let slot = ((packed ^ (packed >> 9)) & 65535).to_u64()
+            if known[slot] != packed + 1 {
+                known[slot] = packed + 1
+                answer[slot] = search(nodes.view_of(), root, wanted, Best { distance: 2147483647, index: 0 }).index
+            }
+            let index = answer[slot]
+            out.push(index)
+            let used = colors[index.to_u64()]
+            for c in 0..3u64 {
+                let error = wanted[c] - channel(used, c.to_u32())
+                current[e + 3 + c] += error * 2
+                below[e - 3 + c] += error
+                below[e + c] += error
+            }
+        }
+        for i in 0..current.len() {
+            current[i] = below[i]
+            below[i] = 0
+        }
+    }
+    Indexed {
+        w: source.w, h: source.h, pixels: move out, colors: move colors,
+        transparent: if has_transparent { .Some(transparent_index) } else { .None },
+    }
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+/// The start of a file of `w` x `h`; every frame brings its own colours.
+pub fn write_header(mut out: Vec<u8>, w: u32, h: u32) {
+    out.push_bytes(b"GIF89a")
+    push_word(mut out, w)
+    push_word(mut out, h)
+    out.push_bytes(b"\x70\x00\x00")
+}
+
+/// Repeats the animation `repeat` more times, 0 for ever. Without it a GIF plays once.
+pub fn write_loop(mut out: Vec<u8>, repeat: u32) {
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    push_word(mut out, repeat)
+    out.push(0u8)
+}
+
+/// The end of a file.
+pub fn write_end(mut out: Vec<u8>) { out.push(0x3bu8) }
+
+/// A frame shown `delay_ms` milliseconds, in whole hundredths of a second.
+pub fn write_frame(mut out: Vec<u8>, frame: view Indexed, delay_ms: u32) {
+    let clear_index: u8 = frame.transparent ?? 0u8
+    let count = frame.colors.len() + (if frame.transparent is .Some(_) { 1u64 } else { 0u64 })
+    let bits: u32 = 1
+    while (1u64 << bits.to_u64()) < count { bits += 1 }
+    out.push_bytes(b"\x21\xf9\x04")
+    out.push(if frame.transparent is .Some(_) { 9u8 } else { 8u8 })
+    push_word(mut out, std.num.min<u32>(delay_ms / 10, 65535))
+    out.push(clear_index)
+    out.push(0u8)
+    out.push(0x2cu8)
+    push_word(mut out, 0)
+    push_word(mut out, 0)
+    push_word(mut out, frame.w)
+    push_word(mut out, frame.h)
+    out.push((128 + bits - 1).to_u8())
+    for i in 0..(1u64 << bits.to_u64()) {
+        let color: u32 = if i < frame.colors.len() { frame.colors[i] } else { 0 }
+        out.push(((color >> 16) & 255).to_u8())
+        out.push(((color >> 8) & 255).to_u8())
+        out.push((color & 255).to_u8())
+    }
+    let code_size = std.num.max<u32>(bits, 2)
+    out.push(code_size.to_u8())
+    let data = compress(frame.pixels.view_of(), code_size)
+    let at: u64 = 0
+    while at < data.len() {
+        let len = std.num.min<u64>(255, data.len() - at)
+        out.push(len.to_u8())
+        out.push_bytes(data.view_of()[at..at + len])
+        at += len
+    }
+    out.push(0u8)
+}
+
+priv struct Bits { out: Vec<u8>, held: u32, count: u32 }
+
+priv fn Bits.push(mut b: Bits, code: u32, size: u32) {
+    b.held = b.held | (code << b.count)
+    b.count += size
+    while b.count >= 8 {
+        b.out.push((b.held & 255).to_u8())
+        b.held = b.held >> 8
+        b.count -= 8
+    }
+}
+
+/// GIF's LZW, up to 12 bits a code.
+priv fn compress(pixels: [u8], code_size: u32) -> Vec<u8> {
+    let clear: u32 = 1 << code_size
+    let end = clear + 1
+    let next = end + 1
+    let size = code_size + 1
+    // A slot holds `turn << 12 | code`; a new turn empties the table without clearing it.
+    let turn: u32 = 1
+    let table: Vec<u32> = Vec.filled(1048576u64, 0u32)
+    let bits = Bits { out: [], held: 0, count: 0 }
+    bits.push(clear, size)
+    if pixels.len() > 0 {
+        let prefix = pixels[0].to_u32()
+        for i in 1..pixels.len() {
+            let pixel = pixels[i].to_u32()
+            let key = ((prefix << 8) | pixel).to_u64()
+            let entry = table[key]
+            if (entry >> 12) == turn {
+                prefix = entry & 4095
+                continue
+            }
+            bits.push(prefix, size)
+            if next < 4096 {
+                table[key] = (turn << 12) | next
+                // The reader makes its entry one code later than this side.
+                next += 1
+                if next > (1u32 << size) && size < 12 { size += 1 }
+            } else {
+                bits.push(clear, size)
+                turn += 1
+                if turn >= 1048576 {
+                    for k in 0..table.len() { table[k] = 0 }
+                    turn = 1
+                }
+                next = end + 1
+                size = code_size + 1
+            }
+            prefix = pixel
+        }
+        bits.push(prefix, size)
+        if next == (1u32 << size) && size < 12 { size += 1 }
+    }
+    bits.push(end, size)
+    if bits.count > 0 { bits.out.push((bits.held & 255).to_u8()) }
+    bits.out
+}

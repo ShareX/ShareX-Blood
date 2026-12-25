@@ -1,0 +1,170 @@
+/// Making and trimming, for the window and the command line alike.
+namespace gif_tools.core
+
+pub const DELAY_MIN: u64 = 10u64
+pub const DELAY_MAX: u64 = 655_350u64
+pub const REPEAT_MAX: u64 = 65_535u64
+/// Largest GIF file that is read.
+priv const FILE_MAX: u64 = 1_073_741_824u64
+
+/// Shared with the thread that waits for the work.
+pub struct Run {
+    pub stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    pub percent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+pub fn Run.stopped(r: Run) -> bool { r.stop.load(std.sync.Ordering.Relaxed) }
+
+priv fn Run.at(r: Run, done: u64, total: u64) { r.percent.store(done * 100u64 / std.num.max<u64>(total, 1u64), std.sync.Ordering.Relaxed) }
+
+/// Why something was not done: a code for programs and a sentence for people.
+@derive(Eq, Show)
+pub struct Fault { pub code: str, pub message: str }
+
+priv fn fault(code: str, message: str) -> Fault { Fault { code: code.clone(), message: message.clone() } }
+
+pub const CANCELLED: str = "cancelled"
+
+priv fn cancelled() -> Fault { fault(CANCELLED, "Cancelled") }
+
+priv fn gif_fault(e: gif.Error) -> Fault {
+    match e {
+        .Invalid => fault("invalid-gif", "Select an animated GIF with at least two frames.")
+        .PlainText => fault("invalid-gif", "This GIF contains a plain-text graphic block that the lossless trimmer cannot copy safely.")
+        .TooLarge => fault("too-large", "The GIF is too large to open.")
+        .Stopped => cancelled()
+    }
+}
+
+pub struct MakeRequest {
+    pub files: Vec<str> = Vec.new(),
+    pub out: str = "",
+    pub delay: u64 = 100u64,
+    /// Repeats after the first time, 0 for ever; `.None` plays once.
+    pub repeat: Option<u32> = .Some(0u32),
+}
+
+pub fn read_picture(path: str) -> Result<image.Image, Fault> needs { std.sys.Fs } {
+    let p = try { imaging.load(path, imaging.Options {})? } catch {
+        imaging.Error.TooLarge { .. } => return .Err(fault("too-large", "The picture is too large: ${file_name(path)}"))
+        _ => return .Err(fault("invalid-image", "Unable to load image: ${file_name(path)}"))
+    }
+    .Ok(move p)
+}
+
+pub fn make(q: MakeRequest, run: Run) -> Result<(), Fault> needs { std.sys.Fs } {
+    if q.files.len() < 2u64 { return .Err(fault("bad-request", "At least two images are required.")) }
+    if q.delay < DELAY_MIN || q.delay > DELAY_MAX { return .Err(fault("bad-request", "The frame delay must be from 10 to 655350 milliseconds.")) }
+    let out: Vec<u8> = Vec.new()
+    let (w, h) = (0u32, 0u32)
+    for i in 0..q.files.len() {
+        run.at(i, q.files.len())
+        if run.stopped() { return .Err(cancelled()) }
+        let p = match move read_picture(q.files[i]) {
+            .Ok(p) => move p
+            .Err(e) => return .Err(e)
+        }
+        if i == 0u64 {
+            if p.w > SIDE_MAX || p.h > SIDE_MAX { return .Err(fault("too-large", "GIF dimensions cannot exceed 65535 pixels.")) }
+            w = p.w
+            h = p.h
+            gif.write_header(mut out, w, h)
+            if q.repeat is .Some(n) { gif.write_loop(mut out, n) }
+        }
+        let shown = try { imaging.resize(p, w, h, .Fit, .Mitchell)? } catch { _ => return .Err(fault("too-large", "The picture is too large: ${file_name(q.files[i])}")) }
+        if run.stopped() { return .Err(cancelled()) }
+        gif.write_frame(mut out, gif.quantize(shown), q.delay.to_u32())
+    }
+    gif.write_end(mut out)
+    finish(q.out, out, run)
+}
+
+/// The last step of both tools.
+priv fn finish(path: str, bytes: Vec<u8>, run: Run) -> Result<(), Fault> needs { std.sys.Fs } {
+    if run.stopped() { return .Err(cancelled()) }
+    run.at(1u64, 1u64)
+    match (try write_file(path, bytes.view_of())) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(fault("io-error", "Could not save $path: ${e.kind}"))
+    }
+}
+
+/// Writes the whole file or nothing, and makes its folder.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) && !(info.kind is .File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    if (try std.path.parent(path)) is .Ok(parent) && parent.len() > 0u64 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn open(path: str, min_frames: u64) -> Result<gif.File, Fault> needs { std.sys.Fs } {
+    if !is_gif_name(path) { return .Err(gif_fault(.Invalid)) }
+    let data = try { std.sys.Fs.read_regular_bounded(path, FILE_MAX)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err(fault("io-error", "There is no file $path"))
+        std.sys.IoError { kind, .. } => return .Err(fault("io-error", "Could not read $path: $kind"))
+    }
+    match move (try gif.read(data.into_vec(), min_frames)) {
+        .Ok(f) => .Ok(move f)
+        .Err(e) => .Err(gif_fault(e))
+    }
+}
+
+pub fn export(f: gif.File, source: str, out: str, t: Trim, run: Run) -> Result<(), Fault> needs { std.sys.Fs } {
+    let c = t.crop
+    if t.start >= t.end || t.end > f.frames.len() { return .Err(fault("bad-request", "The selection is empty.")) }
+    if c.w == 0u32 || c.h == 0u32 || c.x.to_u64() + c.w.to_u64() > f.w.to_u64() || c.y.to_u64() + c.h.to_u64() > f.h.to_u64() {
+        return .Err(fault("bad-request", "The crop area must be inside the picture."))
+    }
+    let (w, h) = t.size()
+    if w.to_u64() * h.to_u64() > imaging.MAX_PIXELS { return .Err(fault("too-large", "The output size is too large: $w x $h pixels.")) }
+    if !is_gif_name(out) { return .Err(fault("bad-request", "Use the .gif extension for the output file.")) }
+    if same_file(source, out) { return .Err(fault("same-file", "Save the trimmed GIF with a different file name or in another folder.")) }
+    if t.reencode || t.changed() {
+        return match move reencoded(f, t, run) {
+            .Ok(bytes) => finish(out, bytes, run)
+            .Err(e) => .Err(e)
+        }
+    }
+    let needs = fault("needs-reencode", "This cut needs earlier frames and cannot be saved losslessly. Select Re-encode trim mode and save again.")
+    if !f.can_copy(t.start, t.end) { return .Err(needs) }
+    let bytes = f.copy_frames(t.start, t.end)
+    let same = try { f.copy_matches(bytes.clone(), t.start, run.stop)? } catch { e => return .Err(gif_fault(e)) }
+    if !same { return .Err(needs) }
+    finish(out, bytes, run)
+}
+
+priv fn reencoded(f: gif.File, t: Trim, run: Run) -> Result<Vec<u8>, Fault> {
+    let c = t.crop
+    let (w, h) = t.size()
+    let out: Vec<u8> = Vec.new()
+    let player = gif.Player.new()
+    gif.write_header(mut out, w, h)
+    if f.repeat is .Some(n) { gif.write_loop(mut out, n) }
+    for i in t.start..t.end {
+        run.at(i - t.start, t.end - t.start)
+        if (try player.show(f, i, run.stop)) is .Err(e) { return .Err(gif_fault(e)) }
+        if run.stopped() { return .Err(cancelled()) }
+        let shown = if t.changed() {
+            try { imaging.resize_area(player.canvas, c.x, c.y, c.w, c.h, w, h, .Mitchell)? } catch { _ => return .Err(fault("too-large", "The output size is too large: $w x $h pixels.")) }
+        } else { imaging.copy(player.canvas) }
+        gif.write_frame(mut out, gif.quantize(shown), f.delay(i).to_u32() * 10u32)
+    }
+    gif.write_end(mut out)
+    .Ok(move out)
+}
+
+/// The size a preview is drawn in: never larger than the picture, and no side over `most`.
+pub fn preview_size(w: u32, h: u32, most: u32) -> (u32, u32) {
+    let largest = std.num.max<u32>(w, h)
+    if largest <= most { return (w, h) }
+    let by = most.to_f64() / largest.to_f64()
+    (std.num.max<f64>(round_even(w.to_f64() * by), 1.0).to_u32(), std.num.max<f64>(round_even(h.to_f64() * by), 1.0).to_u32())
+}
+
+pub fn preview(p: view image.Image, most: u32) -> image.Image {
+    let (w, h) = preview_size(p.w, p.h, most)
+    if w == p.w && h == p.h { return imaging.copy(p) }
+    match move (try imaging.resize(p, w, h, .Stretch, .Mitchell)) {
+        .Ok(small) => move small
+        .Err(_) => imaging.copy(p)
+    }
+}

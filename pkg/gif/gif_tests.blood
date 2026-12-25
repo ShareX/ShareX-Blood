@@ -1,0 +1,199 @@
+namespace gif
+
+priv const FOLDER: str = "fixtures/gif/"
+priv const PICTURES: str = "fixtures/imaging/"
+
+priv fn bytes(name: str) -> Vec<u8> needs { std.sys.Fs } { file_bytes("${FOLDER}${name}") }
+
+priv fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn picture(path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    try { imaging.decode(file_bytes(path).view_of(), imaging.Options {})? } catch { _ => fail Error.Invalid }
+}
+
+priv fn sized(p: view image.Image, w: u32, h: u32) -> image.Image fails { Error } {
+    try { imaging.resize(p, w, h, .Fit, .Mitchell)? } catch { _ => fail Error.Invalid }
+}
+
+priv fn same_bytes(what: str, ours: [u8], reference: str) needs { std.sys.Fs, std.test.Asserts } {
+    let theirs = bytes(reference)
+    let end = std.num.min<u64>(ours.len(), theirs.len())
+    let at: u64 = 0
+    while at < end && ours[at] == theirs[at] { at += 1 }
+    std.test.assert_msg(at == ours.len() && at == theirs.len(), "${what}: ${ours.len()} bytes, expected ${theirs.len()}, first difference at ${at}")
+}
+
+priv fn make(files: [str], delay_ms: u32, repeat: Option<u32>) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<u8> = []
+    let (w, h) = (0u32, 0u32)
+    for i in 0..files.len() {
+        let p = picture(files[i])?
+        if i == 0 {
+            w = p.w
+            h = p.h
+            write_header(mut out, w, h)
+            if repeat is .Some(n) { write_loop(mut out, n) }
+        }
+        write_frame(mut out, quantize(sized(p, w, h)?), delay_ms)
+    }
+    write_end(mut out)
+    out
+}
+
+priv fn encode(f: File, first: u64, end: u64, area: Option<(u32, u32, u32, u32)>, w: u32, h: u32) -> Vec<u8> fails { Error } {
+    let never = std.sync.Atomic.new(false)
+    let player = Player.new()
+    let out: Vec<u8> = []
+    write_header(mut out, w, h)
+    if f.repeat is .Some(n) { write_loop(mut out, n) }
+    for i in first..end {
+        player.show(f, i, never)?
+        let shown = if area is .Some((x, y, cw, ch)) { try { imaging.resize_area(player.canvas, x, y, cw, ch, w, h, .Mitchell)? } catch { _ => fail Error.Invalid } } else { imaging.copy(player.canvas) }
+        write_frame(mut out, quantize(shown), f.delay(i).to_u32() * 10)
+    }
+    write_end(mut out)
+    out
+}
+
+test "pictures become the same GIF as ShareX writes" {
+    provide { std.sys.SystemFs } {
+        same_bytes("looping", make(["${PICTURES}rgb.png", "${PICTURES}rgba.png", "${PICTURES}rgb16.tif"], 250, .Some(3))?.view_of(), "made.gif")
+        same_bytes("once", make(["${PICTURES}rgba.png", "${PICTURES}rgb.png"], 10, .None)?.view_of(), "made-once.gif")
+        same_bytes("many colours", make(["${FOLDER}big.png", "${PICTURES}rgba.png"], 40, .Some(0))?.view_of(), "many.gif")
+    }
+}
+
+test "frames build up as ShareX shows them, in any order" {
+    provide { std.sys.SystemFs } {
+        let f = read(bytes("blocks.gif"), 2)?
+        std.test.assert_eq("frames", "${f.frames.len()}", "8")
+        // The third frame has no delay and counts as 1; the sixth has no settings and counts as 10.
+        std.test.assert_eq("length", "${f.duration()}", "97")
+        std.test.assert_eq("at", "${f.frame_at(0)} ${f.frame_at(9)} ${f.frame_at(10)} ${f.frame_at(30)} ${f.frame_at(500)}", "0 0 1 2 7")
+        let reference = bytes("blocks.rgba")
+        let size: u64 = 12 * 9 * 4
+        let never = std.sync.Atomic.new(false)
+        let player = Player.new()
+        let order: Vec<u64> = [0u64, 1, 2, 3, 4, 5, 6, 7, 3, 2, 7, 4, 4, 0]
+        for n in 0..order.len() {
+            let i = order[n]
+            player.show(f, i, never)?
+            std.test.assert_msg(player.canvas.pixels.view_of().eq(reference.view_of()[i * size..(i + 1) * size]), "frame ${i}, step ${n}")
+        }
+        let stop = std.sync.Atomic.new(true)
+        let stopped = try { player.show(f, 5, stop)?
+            false } catch { Error.Stopped => true, Error.Invalid | Error.PlainText | Error.TooLarge => false }
+        assert stopped
+    }
+}
+
+test "frames are copied and encoded as ShareX does" {
+    provide { std.sys.SystemFs } {
+        let f = read(bytes("blocks.gif"), 2)?
+        let never = std.sync.Atomic.new(false)
+        same_bytes("copied", f.copy_frames(6, 8).view_of(), "copied.gif")
+        same_bytes("encoded", encode(f, 1, 7, .None, 12, 9)?.view_of(), "encoded.gif")
+        same_bytes("cropped", encode(f, 1, 5, .Some((2u32, 1u32, 8u32, 7u32)), 20, 15)?.view_of(), "cropped.gif")
+        let made = read(bytes("made.gif"), 2)?
+        same_bytes("same size", encode(made, 0, 3, .None, made.w, made.h)?.view_of(), "made-same.gif")
+        let can: Vec<bool> = [true, false, false, false, false, true, true, false]
+        for i in 0..can.len() {
+            let ok = f.can_copy(i, 8) && f.copy_matches(f.copy_frames(i, 8), i, never)?
+            std.test.assert_msg(ok == can[i], "copy from ${i}")
+        }
+    }
+}
+
+priv fn outcome(move data: Vec<u8>, min: u64) -> str {
+    try { let _ = read(move data, min)?
+        "ok" } catch { Error.Invalid => "invalid", Error.PlainText => "text", Error.TooLarge => "large", Error.Stopped => "stopped" }
+}
+
+test "broken files are refused" {
+    provide { std.sys.SystemFs } {
+        let good = bytes("blocks.gif")
+        for n in 0..good.len() {
+            let cut: Vec<u8> = []
+            cut.push_bytes(good.view_of()[0..n])
+            std.test.assert_msg(outcome(move cut, 1).eq("invalid"), "cut at ${n}")
+        }
+        std.test.assert_eq("too few", outcome(good.clone(), 9), "invalid")
+        let still = file_bytes("${PICTURES}still.gif")
+        std.test.assert_eq("still", outcome(still.clone(), 2), "invalid")
+        std.test.assert_eq("still", outcome(move still, 1), "ok")
+        let text: Vec<u8> = []
+        text.push_bytes(good.view_of()[0..25])
+        text.push_bytes(b"\x21\x01\x0c\x00\x00\x00\x00\x08\x00\x08\x00\x08\x08\x01\x00\x01a\x00")
+        text.push_bytes(good.view_of()[25..good.len()])
+        std.test.assert_eq("plain text", outcome(move text, 1), "text")
+        let large = good.clone()
+        large[7] = 0xffu8
+        large[9] = 0xffu8
+        std.test.assert_eq("large", outcome(move large, 1), "large")
+    }
+}
+
+test "a GIF without any frame is refused" {
+    provide { std.sys.SystemFs } {
+        let good = bytes("blocks.gif")
+        let f = read(good.clone(), 1)?
+        let empty: Vec<u8> = []
+        empty.push_bytes(good.view_of()[0..f.header_len])
+        empty.push(0x3bu8)
+        std.test.assert_eq("no frame", outcome(move empty, 0), "invalid")
+    }
+}
+
+/// A player that showed one file starts again for a file of another size.
+test "a player moves to a file of another size" {
+    provide { std.sys.SystemFs } {
+        let small = read(bytes("blocks.gif"), 2)?
+        let other = read(bytes("made.gif"), 2)?
+        assert small.w != other.w || small.h != other.h
+        let never = std.sync.Atomic.new(false)
+        let reused = Player.new()
+        reused.show(small, 1, never)?
+        reused.show(other, 2, never)?
+        let fresh = Player.new()
+        fresh.show(other, 2, never)?
+        assert reused.canvas.w == other.w && reused.canvas.h == other.h
+        assert reused.canvas.pixels.view_of().eq(fresh.canvas.pixels.view_of())
+    }
+}
+
+/// Every single changed byte must end in a file or an error, never in a crash.
+test "damaged files never crash" {
+    provide { std.sys.SystemFs } {
+        let good = bytes("blocks.gif")
+        let never = std.sync.Atomic.new(false)
+        let changes: Vec<u8> = [0u8, 1, 0x3b, 0x80, 0xff]
+        let checked = 0u64
+        let errors = 0u64
+        for n in 0..good.len() {
+            for c in 0..changes.len() {
+                checked += 1u64
+                let bad = good.clone()
+                bad[n] = changes[c]
+                let .Ok(f) = move (try read(move bad, 1)) else {
+                    errors += 1u64
+                    continue
+                }
+                if f.w > 4096 || f.h > 4096 { continue }
+                let player = Player.new()
+                for i in 0..f.frames.len() {
+                    let ok = try {
+                        player.show(f, i, never)?
+                        true
+                    } catch {
+                        Error.Invalid | Error.PlainText | Error.TooLarge | Error.Stopped => false
+                    }
+                    if !ok { errors += 1u64 }
+                }
+            }
+        }
+        assert checked == good.len() * changes.len()
+        assert errors > 0u64
+    }
+}

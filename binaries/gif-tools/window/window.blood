@@ -1,0 +1,591 @@
+/// The event loop of the window.
+namespace gif_tools.window
+
+pub const TITLE: str = "ShareX - GIF tools"
+priv const EVENTS: u64 = 64u64
+priv const IDLE_WAIT_MS: u64 = 60_000u64
+priv const PROGRESS_WAIT_MS: u64 = 100u64
+priv const MS: i64 = 1_000_000i64
+/// Players show very short delays as two hundredths of a second.
+priv const SHORTEST: u64 = 2u64
+/// What the maker's list takes; the dialog and the program agree.
+priv fn picture_extensions() -> Vec<str> {
+    ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico"]
+}
+
+/// The way to the second thread.
+priv struct Line {
+    asks: std.sync.Channel<Ask>,
+    answers: std.sync.Channel<Answer>,
+    shared: Shared = Shared {},
+}
+
+priv fn send(line: Line, move ask: Ask) {
+    line.shared.hurry.store(true, std.sync.Ordering.Relaxed)
+    let _ = line.asks.try_send(move ask)
+}
+
+pub fn run_window(r: gif_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.Unix, ui.WindowHost, ui.desktop.Host } {
+    let s = State { trimmer: r.trimmer }
+    load_settings(mut s)
+    let wake: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try std.sys.Unix.pair_nonblocking()
+    let (out_end, in_end) = match move wake {
+        .Ok((a, b)) => (move a, move b)
+        .Err(e) => return gif_tools.cli.failed(r.job, gif_tools.cli.EXIT_FAILED, "open-failed", "The window could not be opened: ${e.kind}")
+    }
+    let out_fd = out_end.borrow().raw_fd()
+    let in_fd = in_end.borrow().raw_fd()
+    let win = ui.Window.open(s.w, s.h, TITLE, blood_sheet.host_theme(s.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    let code = 0u8
+    if win.is_open() {
+        if r.job { gif_tools.cli.opened() }
+        let line = Line { asks: std.sync.Channel.unbounded<Ask>(), answers: std.sync.Channel.unbounded<Answer>() }
+        if r.files.len() > 0u64 {
+            if r.trimmer { open_file(mut s, line, r.files[0u64]) } else { add_files(mut s, line, r.files) }
+        }
+        scope {
+            let worker = fork { worker_loop(line.asks, line.answers, in_fd, line.shared) }
+            event_loop(mut s, mut win, line, out_fd)
+            line.shared.leaving.store(true, std.sync.Ordering.Relaxed)
+            line.shared.run.stop.store(true, std.sync.Ordering.Relaxed)
+            send(line, .Quit)
+            let _ = worker.join_ok()
+        }
+        line.asks.release()
+        line.answers.release()
+        store_settings(s)
+        if win.is_open() { win.close() }
+    } else {
+        code = gif_tools.cli.failed(r.job, gif_tools.cli.EXIT_FAILED, "open-failed", "The window could not be opened")
+    }
+    let _ = try std.sys.Fs.close(move out_end)
+    let _ = try std.sys.Fs.close(move in_end)
+    code
+}
+
+priv fn event_loop(mut s: State, mut win: ui.Window, line: Line, wake_fd: i32) needs { std.sys.Clock, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    let watch = win.watch_fd(wake_fd, EV_ANSWER)
+    let scene = ui.Scene.new<Msg>(s.w, s.h)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
+    for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let quit = false
+    while !quit && win.is_open() {
+        while move line.answers.try_recv() is .Ok(a) { take(mut s, win.host_handle(), move a) }
+        let wait = tick(mut s, line)
+        if s.redraw {
+            s.redraw = false
+            scene.invalidate()
+        }
+        let moving = show(s, mut win, mut scene)
+        let n = win.poll(if moving { std.num.min<u64>(wait, 16u64) } else { wait }, mut evs.slice_mut(0u64, EVENTS))
+        for i in 0..n {
+            let ev = evs[i]
+            let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+            if ev.kind == EV_ANSWER {
+                drain_wake(wake_fd)
+                if watch is .Some(w) { let _ = w.rearm() }
+            } else if ev.kind == ui.engine.EV_QUIT {
+                quit = true
+                break
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                if x > 10.0 && y > 10.0 {
+                    s.w = x
+                    s.h = y
+                    hold_list(mut s, false)
+                    s.redraw = true
+                }
+            } else if ev.kind == ui.engine.EV_FILE_DROP {
+                dropped(mut s, line, ui.take_file_drop(win.host_handle()))
+            } else if ev.kind == ui.engine.EV_MOVE {
+                if s.drag is .None { let _ = route(mut s, mut win, mut scene, line, ev) } else { drag_to(mut s, x, y) }
+            } else if ev.kind == ui.engine.EV_DOWN {
+                commit(mut s)
+                let free = !route(mut s, mut win, mut scene, line, ev) && scene.pressed().is_none()
+                if free && ui.engine.button_from_mods(ev.mods) is .Left { press(mut s, x, y) }
+            } else if ev.kind == ui.engine.EV_UP {
+                release(mut s)
+                let _ = route(mut s, mut win, mut scene, line, ev)
+            } else if typed_char(ev.kind, ev.a, ev.b) is .Some(ch) {
+                if !route(mut s, mut win, mut scene, line, ev) { typed_key(mut s, mut win, line, ch) }
+            } else {
+                // Tab leaves the field.
+                if ev.kind == ui.engine.EV_KEY && ev.a == 9 { commit(mut s) }
+                let _ = route(mut s, mut win, mut scene, line, ev)
+            }
+        }
+    }
+    match move watch {
+        .Some(w) => w.close()
+        .None => {}
+    }
+}
+
+/// Moves both animations on and asks for the frame that should be seen; the time until the next step.
+priv fn tick(mut s: State, line: Line) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now().to_i64()
+    let wait = IDLE_WAIT_MS.to_i64()
+    if !idle(s) {
+        let percent = line.shared.run.percent.load(std.sync.Ordering.Relaxed)
+        if percent != s.percent {
+            s.percent = percent
+            s.redraw = true
+        }
+        wait = PROGRESS_WAIT_MS.to_i64()
+    }
+    if s.playing && s.asked is .None {
+        let .Some(d) = s.doc else { return wait.to_u64() }
+        if now >= s.next_at {
+            if s.t.advance() {
+                s.next_at = std.num.max<i64>(s.next_at + pause_of(d, s.t.at), now)
+            } else { s.playing = false }
+            s.redraw = true
+        }
+        if s.playing { wait = std.num.min<i64>(wait, (s.next_at - now) / MS + 1i64) }
+    }
+    if s.doc is .Some(_) && s.asked is .None && idle(s) && s.frame_at != .Some(s.t.at) {
+        s.asked = .Some(s.t.at)
+        send(line, .Render { index: s.t.at })
+    }
+    if !s.trimmer && s.items.len() >= 2u64 {
+        if now >= s.shown_until {
+            let late = now - s.shown_until > 1_000i64 * MS
+            s.shown = if s.shown + 1u64 < s.items.len() { s.shown + 1u64 } else { 0u64 }
+            s.shown_until = (if late { now } else { s.shown_until }) + s.delay.to_i64() * MS
+            s.redraw = true
+        }
+        wait = std.num.min<i64>(wait, (s.shown_until - now) / MS + 1i64)
+    }
+    std.num.max<i64>(wait, 1i64).to_u64()
+}
+
+priv fn pause_of(d: gif_tools.core.Doc, i: u64) -> i64 { std.num.max<u64>(d.delay(i), SHORTEST).to_i64() * 10i64 * MS }
+
+priv fn texture(handle: u64, old: ui.ImageId, p: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    ui.ImageId { raw: ui.WindowHost.image(handle, old.raw.to_u64(), p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()).to_u32() }
+}
+
+/// Works in an answer of the second thread.
+priv fn take(mut s: State, handle: u64, move a: Answer) needs { ui.WindowHost } {
+    s.redraw = true
+    match move a {
+        .Looked { number, w, h, picture } => {
+            for i in 0..s.items.len() {
+                if s.items[i].number != number { continue }
+                let old = s.spare.pop() ?? ui.ImageId.none()
+                s.items[i].w = w
+                s.items[i].h = h
+                s.items[i].id = texture(handle, old, picture)
+            }
+        }
+        .NotLooked { number, message } => {
+            for i in 0..s.items.len() {
+                if s.items[i].number == number {
+                    drop_item(mut s, i)
+                    break
+                }
+            }
+            say(mut s, message, true)
+        }
+        .Opened { doc } => {
+            s.job = .Idle
+            s.t = gif_tools.core.trim_of(doc)
+            say(mut s, "${doc.count()} frames, ${gif_tools.core.format_time(doc.length().to_f64() / 100.0)}", false)
+            s.doc = .Some(move doc)
+            s.frame_at = .None
+            s.asked = .None
+            for id in s.thumbs { if !id.is_none() { s.spare.push(id) } }
+            s.thumbs = Vec.new()
+            for _ in 0..THUMBS { s.thumbs.push(ui.ImageId.none()) }
+            s.saved_as = ""
+            fill_fields(mut s)
+        }
+        .NotOpened { message } => {
+            s.job = .Idle
+            say(mut s, message, true)
+        }
+        .Rendered { index, picture } => {
+            s.asked = .None
+            s.frame = texture(handle, s.frame, picture)
+            s.frame_at = .Some(index)
+        }
+        .NotRendered { index, message } => {
+            s.asked = .None
+            s.frame_at = .Some(index)
+            s.playing = false
+            say(mut s, message, true)
+        }
+        .Thumb { slot, picture } => {
+            if slot < s.thumbs.len() {
+                let old = s.spare.pop() ?? ui.ImageId.none()
+                s.thumbs[slot] = texture(handle, old, picture)
+            }
+        }
+        .Written { path } => {
+            if s.job is .Exporting {
+                s.t.reset_crop()
+                fill_fields(mut s)
+            }
+            s.job = .Idle
+            s.saved_as = path.clone()
+            say(mut s, "Saved ${gif_tools.core.file_name(path)}", false)
+        }
+        .NotWritten { code, message } => {
+            s.job = .Idle
+            say(mut s, message, code != gif_tools.core.CANCELLED)
+        }
+    }
+}
+
+priv fn show(s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = s.w
+    scene.slab.v.vh = s.h
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_window(s, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) { place_thumbs(s, mut win) }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+/// Moves the timeline pictures to their places, cut to the shape of the place.
+priv fn place_thumbs(s: State, mut win: ui.Window) {
+    if !s.trimmer || s.thumbs.is_empty() { return }
+    let r = track(s)
+    let w = r.w / THUMBS.to_f32()
+    let clip = std.simd.f32x4.from_array([r.x, r.y, r.w, r.h])
+    let shape = w / r.h / 2.0
+    let (u, t): (f32, f32) = if shape < 1.0 { ((1.0 - shape) / 2.0, 0.0) } else { (0.0, (1.0 - 1.0 / shape) / 2.0) }
+    for i in 0..win.core.fb.images.len() {
+        let im = win.core.fb.images[i]
+        for slot in 0..s.thumbs.len() {
+            if s.thumbs[slot].is_none() || s.thumbs[slot].raw != im.image { continue }
+            win.core.fb.images[i] = ui.engine.ImageInst {
+                rect: std.simd.f32x4.from_array([r.x + slot.to_f32() * w, r.y, w, r.h]),
+                clip,
+                uv: std.simd.f32x4.from_array([u, t, 1.0 - u, 1.0 - t]),
+                tint: im.tint,
+                image: im.image,
+                flags: im.flags,
+            }
+        }
+    }
+}
+
+/// Hands one event to the controls; true when one of them took it.
+priv fn route(mut s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>, line: Line, ev: ui.engine.HostEvent) -> bool needs { std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let taken = false
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_window(s, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                taken = true
+                handle(mut s, mut win, line, move msg)
+                s.redraw = true
+                pump = .Draw
+            }
+        }
+    }
+    taken
+}
+
+/// The character of an event for the trimmer's keys: letters arrive as text, the space bar as a key.
+pub fn typed_char(kind: u32, a: i32, b: i32) -> Option<i32> {
+    if kind == ui.engine.EV_TEXT { return .Some(b) }
+    if kind == ui.engine.EV_KEY && a == 32 { return .Some(32) }
+    .None
+}
+
+priv fn typed_key(mut s: State, mut win: ui.Window, line: Line, ch: i32) needs { std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    if !s.trimmer || s.doc is .None { return }
+    if ch == 32 { handle(mut s, mut win, line, .Play) }
+    if ch == 105 || ch == 73 { handle(mut s, mut win, line, .StartHere) }
+    if ch == 111 || ch == 79 { handle(mut s, mut win, line, .EndHere) }
+}
+
+/// Whether a control still works while a file is read or written.
+priv fn always(msg: Msg) -> bool {
+    match msg {
+        .Tab { .. } | .Theme { .. } | .Cancel | .Folder | .Scroll { .. } | .Select { .. } => true
+        _ => false
+    }
+}
+
+priv fn handle(mut s: State, mut win: ui.Window, line: Line, move msg: Msg) needs { std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    s.redraw = true
+    if !idle(s) && !always(msg) { return }
+    if !(msg is .Text { .. }) { commit(mut s) }
+    match move msg {
+        .Tab { trimmer } => {
+            s.trimmer = trimmer
+            s.playing = false
+            s.drag = .None
+            s.draft = .None
+        }
+        .Theme { mode } => {
+            s.theme = mode
+            let _ = win.set_theme(blood_sheet.host_theme(mode))
+        }
+        .Cancel => {
+            if s.job is .Making || s.job is .Exporting { line.shared.run.stop.store(true, std.sync.Ordering.Relaxed) }
+        }
+        .Folder => if (try ui.desktop.reveal_file(s.saved_as)) is .Err(_) { say(mut s, "The folder could not be opened", true) }
+        .Add => add_dialog(mut s, line)
+        .Select { row } => {
+            s.selected = row
+            hold_list(mut s, true)
+        }
+        .Scroll { rows } => {
+            s.first = std.num.max<i64>(s.first.to_i64() + rows, 0i64).to_u64()
+            hold_list(mut s, false)
+        }
+        .Shift { down } => {
+            let to = if down { s.selected + 1u64 } else { s.selected - std.num.min<u64>(s.selected, 1u64) }
+            if to < s.items.len() && to != s.selected {
+                if move (try s.items.remove(s.selected)) is .Ok(item) {
+                    let _ = try s.items.insert(to, move item)
+                    s.selected = to
+                    hold_list(mut s, true)
+                }
+            }
+        }
+        .Remove => if s.selected < s.items.len() { drop_item(mut s, s.selected) }
+        .Delay { up } => step_delay(mut s, up)
+        .Loop => { s.looping = !s.looping }
+        .Create => create(mut s, line)
+        .Open => open_dialog(mut s, line)
+        .Step { by } => {
+            s.playing = false
+            s.t.step(by)
+        }
+        .First => {
+            s.playing = false
+            s.t.to_start()
+        }
+        .Last => {
+            s.playing = false
+            s.t.to_end()
+        }
+        .Play => {
+            let .Some(d) = s.doc else { return }
+            s.playing = !s.playing && s.t.can_play()
+            if s.playing {
+                s.t.play()
+                s.next_at = std.sys.Clock.now().to_i64() + pause_of(d, s.t.at)
+            }
+        }
+        .StartHere => {
+            s.t.start_here()
+            fill_fields(mut s)
+        }
+        .EndHere => {
+            s.t.end_here()
+            fill_fields(mut s)
+        }
+        .WholeLength => {
+            s.playing = false
+            s.t.reset()
+            fill_fields(mut s)
+        }
+        .WholePicture => {
+            s.t.reset_crop()
+            fill_fields(mut s)
+        }
+        .Mode { reencode } => {
+            if reencode { s.t.reencode = true } else { s.t.set_lossless() }
+            if !reencode && s.t.reencode { say(mut s, "A crop or a new size always needs Re-encode. Reset crop first.", true) }
+        }
+        .Export => export(mut s, line)
+        .Text { which, change } => {
+            match which {
+                .Delay => s.delay_f.apply_change(change)
+                .Repeat => s.repeat_f.apply_change(change)
+                .Start => s.start_f.apply_change(change)
+                .End => s.end_f.apply_change(change)
+                .Width => s.width_f.apply_change(change)
+                .Height => s.height_f.apply_change(change)
+            }
+            s.typed = .Some(which)
+        }
+        .Commit => {}
+    }
+}
+
+priv fn drop_item(mut s: State, i: u64) {
+    if move (try s.items.remove(i)) is .Ok(gone) {
+        if !gone.id.is_none() { s.spare.push(gone.id) }
+        s.shown = 0u64
+        hold_list(mut s, true)
+    }
+}
+
+priv fn add_files(mut s: State, line: Line, files: [str]) {
+    for path in files {
+        s.last_number += 1u64
+        s.items.push(Item { number: s.last_number, path: path.clone() })
+        send(line, .Look { number: s.last_number, path: path.clone() })
+    }
+    s.trimmer = false
+    hold_list(mut s, false)
+    s.redraw = true
+}
+
+priv fn open_file(mut s: State, line: Line, path: str) {
+    if !idle(s) { return }
+    s.trimmer = true
+    s.playing = false
+    s.job = .Opening
+    say(mut s, "Opening ${gif_tools.core.file_name(path)}", false)
+    send(line, .Open { path: path.clone() })
+}
+
+priv fn begin(mut s: State, line: Line, job: Job, note: str) {
+    s.playing = false
+    s.job = job
+    s.percent = 0u64
+    line.shared.run.stop.store(false, std.sync.Ordering.Relaxed)
+    line.shared.run.percent.store(0u64, std.sync.Ordering.Relaxed)
+    say(mut s, note, false)
+}
+
+priv fn create(mut s: State, line: Line) needs { ui.desktop.Host } {
+    if s.items.len() < 2u64 {
+        say(mut s, "At least two images are required.", true)
+        return
+    }
+    let .Some(out) = ask_where(mut s, "Create an animated GIF", "Animation.gif", "") else { return }
+    let q = gif_tools.core.MakeRequest { out: move out, delay: s.delay, repeat: if s.looping { .Some(s.repeat.to_u32()) } else { .None } }
+    for item in s.items { q.files.push(item.path.clone()) }
+    begin(mut s, line, .Making, "Creating ${gif_tools.core.file_name(q.out)}")
+    send(line, .Make { request: move q })
+}
+
+priv fn export(mut s: State, line: Line) needs { ui.desktop.Host } {
+    let .Some(d) = s.doc else { return }
+    if !s.t.can_export() {
+        say(mut s, "Cut, crop or resize the GIF first.", true)
+        return
+    }
+    if s.t.needs_reencode(d) {
+        say(mut s, "This cut needs earlier frames. Select Re-encode and export again.", true)
+        return
+    }
+    let source = d.path.clone()
+    let folder = match (try std.path.parent(source)) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    let .Some(out) = ask_where(mut s, "Save the trimmed GIF", gif_tools.core.file_name(gif_tools.core.trimmed_name(source)), folder) else { return }
+    begin(mut s, line, .Exporting, "Saving ${gif_tools.core.file_name(out)}")
+    send(line, .Export { source: move source, out: move out, trim: s.t })
+}
+
+priv fn ask_where(mut s: State, title: str, name: str, folder: str) -> Option<str> needs { ui.desktop.Host } {
+    let ask = ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()), directory: if folder == "" { .None } else { .Some(folder.clone()) }, allowed_extensions: ["gif"] }
+    match (try ui.desktop.save_file(ask)) {
+        .Ok(.Some(path)) => .Some(if gif_tools.core.is_gif_name(path) { path } else { "$path.gif" })
+        .Ok(.None) => .None
+        .Err(_) => {
+            say(mut s, "The save dialog could not be opened", true)
+            .None
+        }
+    }
+}
+
+priv fn add_dialog(mut s: State, line: Line) needs { ui.desktop.Host } {
+    let kinds = picture_extensions()
+    match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add images"), allows_multiple: true, allowed_extensions: move kinds })) {
+        .Ok(.Some(paths)) => add_files(mut s, line, paths)
+        .Ok(.None) => {}
+        .Err(_) => say(mut s, "The file dialog could not be opened. Drop the images on the window instead.", true)
+    }
+}
+
+priv fn open_dialog(mut s: State, line: Line) needs { ui.desktop.Host } {
+    match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open an animated GIF"), allowed_extensions: ["gif"] })) {
+        .Ok(.Some(paths)) => if paths.len() > 0u64 { open_file(mut s, line, paths[0u64]) }
+        .Ok(.None) => {}
+        .Err(_) => say(mut s, "The file dialog could not be opened. Drop the GIF on the window instead.", true)
+    }
+}
+
+priv fn dropped(mut s: State, line: Line, uris: str) {
+    if !idle(s) { return }
+    let files: Vec<str> = Vec.new()
+    for part in uris.lines() {
+        let t = part.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("file://") {
+            let raw: view str = t[7u64..t.len()]
+            files.push(gif_tools.core.uri_path(percent_decode(raw.to_owned()), std.os.windows()))
+        } else { files.push(t.clone()) }
+    }
+    if files.is_empty() { return }
+    if s.trimmer { open_file(mut s, line, files[0u64]) } else { add_files(mut s, line, files) }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    let i = 0u64
+    while i < src.len() {
+        if src[i] == '%' && i + 2u64 < src.len() && hex(src[i + 1u64]) is .Some(a) && hex(src[i + 2u64]) is .Some(b) {
+            out.push((a << 4u8) | b)
+            i += 3u64
+        } else {
+            out.push(src[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    match gif_tools.core.load_saved(gif_tools.core.state_path()) {
+        .Ok(saved) => {
+            s.delay = saved.delay
+            s.looping = saved.looping
+            s.repeat = saved.repeat
+            s.theme = if saved.theme == "Light" { .Light } else { .Dark }
+        }
+        .Err(why) => {
+            s.broken = true
+            say(mut s, "The saved settings could not be read and are left alone: $why", true)
+        }
+    }
+    fill_fields(mut s)
+}
+
+priv fn store_settings(s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if s.broken { return }
+    let path = gif_tools.core.state_path()
+    let saved = gif_tools.core.Saved { delay: s.delay, looping: s.looping, repeat: s.repeat, theme: if s.theme is .Light { "Light" } else { "Dark" } }
+    if gif_tools.core.load_saved(path) is .Ok(old) && old == saved { return }
+    if (try gif_tools.core.store_saved(path, saved)) is .Err(e) { std.sys.Stdio.eprintln("gif-tools: the settings could not be saved: ${e.kind}") }
+}

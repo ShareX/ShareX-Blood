@@ -1,0 +1,489 @@
+/// The command line and the `--job` interface of `gif-tools`.
+namespace gif_tools.cli
+
+priv const HELP: str = "gif-tools: ShareX Blood GIF maker and trimmer\n\nUsage:\n  gif-tools                     Open the window on the GIF maker\n  gif-tools --trimmer           Open the window on the GIF trimmer\n  gif-tools FILE.gif            Open this GIF in the trimmer\n  gif-tools FILE FILE...        Open these pictures in the maker\n  gif-tools make --out FILE [options] FILE FILE...\n  gif-tools trim FILE --out FILE [options]\n  gif-tools info FILE           Print size, frames, length and repeat count\n  gif-tools --job               Read one JSON request on stdin, answer on stdout\n  gif-tools --version           Print 'gif-tools 0.1.0 contract 1'\n\nWith make:\n  --out FILE                    The GIF to write\n  --delay MS                    Time each picture shows (10..655350, default 100)\n  --repeat N                    Repeats after the first time (0..65535, default 0 = for ever)\n  --once                        Play once\n\nWith trim:\n  --out FILE                    The GIF to write, never the source itself\n  --start T, --end T            H:M:S.mmm or seconds, taken to the nearest frame\n  --crop X,Y,W,H                Keep this part of the picture\n  --size WxH                    New size in pixels, in the proportions of the part that is kept\n  --width N, --height N         New size by one side\n  --reencode                    Draw every frame again; needed for some cuts\n\nOptions:\n  -h, --help                    Show this help\n  -V, --version                 Print the version line\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub trimmer: bool = false,
+    pub files: Vec<str> = Vec.new(),
+    pub job: bool = false,
+}
+
+pub struct TrimRequest {
+    pub file: str = "",
+    pub out: str = "",
+    /// Seconds.
+    pub start: Option<f64> = .None,
+    pub end: Option<f64> = .None,
+    pub crop: Option<gif_tools.core.Area> = .None,
+    pub width: Option<u32> = .None,
+    pub height: Option<u32> = .None,
+    pub reencode: bool = false,
+}
+
+pub enum Next {
+    Exit { code: u8 },
+    Window { request: WindowRequest },
+    Make { request: gif_tools.core.MakeRequest, job: bool },
+    Trim { request: TrimRequest, job: bool },
+    Info { file: str, job: bool },
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid text") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" => return .Exit { code: write_out(HELP) }
+            "--help" => return .Exit { code: write_out(HELP) }
+            "-V" => return .Exit { code: version() }
+            "--version" => return .Exit { code: version() }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+priv fn version() -> u8 needs { std.sys.Stdio } { write_out("gif-tools ${gif_tools.VERSION} contract ${gif_tools.CONTRACT}\n") }
+
+/// Pure command line parser for unit tests.
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    match args[0u64] {
+        "make" => parse_make(args)
+        "trim" => parse_trim(args)
+        "info" => {
+            if args.len() != 2u64 || args[1u64].starts_with("-") { return .Err("info takes one file") }
+            .Ok(.Info { file: args[1u64].clone(), job: false })
+        }
+        _ => parse_window(args)
+    }
+}
+
+priv fn parse_window(args: [str]) -> Result<Next, str> {
+    let r = WindowRequest {}
+    let chosen = false
+    for a in args {
+        if a == "--maker" || a == "--trimmer" {
+            if chosen { return .Err("choose --maker or --trimmer once") }
+            chosen = true
+            r.trimmer = a == "--trimmer"
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a' (try --help)")
+        } else {
+            r.files.push(a.clone())
+        }
+    }
+    if !chosen { r.trimmer = r.files.len() == 1u64 && gif_tools.core.is_gif_name(r.files[0u64]) }
+    if r.trimmer && r.files.len() > 1u64 { return .Err("the trimmer opens one file") }
+    .Ok(.Window { request: move r })
+}
+
+priv fn value_at(args: [str], i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+
+priv fn parse_make(args: [str]) -> Result<Next, str> {
+    let r = gif_tools.core.MakeRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let f = args[i]
+        i += 1u64
+        match f {
+            "--out" => {
+                r.out = value_at(args, i)
+                i += 1u64
+            }
+            "--delay" => {
+                let .Some(n) = gif_tools.core.typed(value_at(args, i), gif_tools.core.DELAY_MIN, gif_tools.core.DELAY_MAX) else { return .Err("--delay must be 10 to 655350 milliseconds") }
+                r.delay = n
+                i += 1u64
+            }
+            "--repeat" => {
+                let .Some(n) = gif_tools.core.typed(value_at(args, i), 0u64, gif_tools.core.REPEAT_MAX) else { return .Err("--repeat must be 0 to 65535") }
+                r.repeat = .Some(n.to_u32())
+                i += 1u64
+            }
+            "--once" => r.repeat = .None
+            _ => {
+                if f.starts_with("-") { return .Err("unknown option '$f' for make (try --help)") }
+                r.files.push(f.clone())
+            }
+        }
+    }
+    if r.out.is_empty() { return .Err("make needs --out FILE") }
+    if r.files.len() < 2u64 { return .Err("make needs at least two pictures") }
+    .Ok(.Make { request: move r, job: false })
+}
+
+priv fn side(text: str) -> Option<u32> {
+    let .Some(n) = gif_tools.core.typed(text, 1u64, gif_tools.core.SIDE_MAX.to_u64()) else { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_trim(args: [str]) -> Result<Next, str> {
+    let r = TrimRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let f = args[i]
+        i += 1u64
+        match f {
+            "--out" => {
+                r.out = value_at(args, i)
+                i += 1u64
+            }
+            "--start" => {
+                r.start = gif_tools.core.moment(value_at(args, i))
+                if r.start is .None { return .Err("--start must be H:M:S.mmm or seconds") }
+                i += 1u64
+            }
+            "--end" => {
+                r.end = gif_tools.core.moment(value_at(args, i))
+                if r.end is .None { return .Err("--end must be H:M:S.mmm or seconds") }
+                i += 1u64
+            }
+            "--crop" => {
+                r.crop = parse_crop(value_at(args, i))
+                if r.crop is .None { return .Err("--crop must be X,Y,W,H in pixels with W and H above 0") }
+                i += 1u64
+            }
+            "--size" => {
+                let sides: Vec<str> = Vec.new()
+                for p in std.text.ascii_lower_str(value_at(args, i)).split("x") { sides.push(p.clone()) }
+                if sides.len() == 2u64 {
+                    r.width = side(sides[0u64])
+                    r.height = side(sides[1u64])
+                }
+                if r.width is .None || r.height is .None { return .Err("--size must be WxH in pixels") }
+                i += 1u64
+            }
+            "--width" => {
+                r.width = side(value_at(args, i))
+                if r.width is .None { return .Err("--width must be 1 to 65535") }
+                i += 1u64
+            }
+            "--height" => {
+                r.height = side(value_at(args, i))
+                if r.height is .None { return .Err("--height must be 1 to 65535") }
+                i += 1u64
+            }
+            "--reencode" => r.reencode = true
+            _ => {
+                if f.starts_with("-") { return .Err("unknown option '$f' for trim (try --help)") }
+                if !r.file.is_empty() { return .Err("trim takes one file") }
+                r.file = f.clone()
+            }
+        }
+    }
+    if r.file.is_empty() { return .Err("trim needs a GIF file") }
+    if r.out.is_empty() { return .Err("trim needs --out FILE") }
+    .Ok(.Trim { request: move r, job: false })
+}
+
+priv fn parse_crop(text: str) -> Option<gif_tools.core.Area> {
+    let n: Vec<u32> = Vec.new()
+    for part in text.split(",") {
+        let .Some(v) = gif_tools.core.typed(part, 0u64, gif_tools.core.SIDE_MAX.to_u64()) else { return .None }
+        n.push(v.to_u32())
+    }
+    if n.len() != 4u64 || n[2u64] == 0u32 || n[3u64] == 0u32 { return .None }
+    .Some(gif_tools.core.Area { x: n[0u64], y: n[1u64], w: n[2u64], h: n[3u64] })
+}
+
+/// Puts what was asked for in the same selection as the window uses.
+pub fn selection(r: TrimRequest, d: gif_tools.core.Doc) -> Result<gif_tools.core.Trim, str> {
+    let t = gif_tools.core.trim_of(d)
+    let first = if r.start is .Some(s) { d.boundary(s, false) } else { 0u64 }
+    let end = if r.end is .Some(s) { d.boundary(s, true) } else { d.count() }
+    if first >= end { return .Err("The end must be after the start.") }
+    t.start = first
+    t.end = end
+    if r.crop is .Some(c) {
+        if c.w == 0u32 || c.h == 0u32 || c.x.to_u64() + c.w.to_u64() > d.w.to_u64() || c.y.to_u64() + c.h.to_u64() > d.h.to_u64() {
+            return .Err("The crop area must be inside the picture, which is ${d.w}x${d.h}.")
+        }
+        t.set_crop(c.x.to_i64(), c.y.to_i64(), (c.x + c.w).to_i64(), (c.y + c.h).to_i64())
+    }
+    if r.width is .Some(w) { t.set_width(w) } else if r.height is .Some(h) { t.set_height(h) }
+    if r.width is .Some(_) && r.height is .Some(h) {
+        let (w, got) = t.size()
+        if got != h { return .Err("This size changes the proportions; with this width it is ${w}x$got.") }
+    }
+    if r.reencode { t.reencode = true }
+    .Ok(t)
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CropField {
+    @std.Json(rename: "X")
+    x: u32
+    @std.Json(rename: "Y")
+    y: u32
+    @std.Json(rename: "Width")
+    w: u32
+    @std.Json(rename: "Height")
+    h: u32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Tool")
+    tool: Option<str> = .None
+    @std.Json(rename: "File")
+    file: Option<str> = .None
+    @std.Json(rename: "Files")
+    files: Option<Vec<str>> = .None
+    @std.Json(rename: "Output")
+    out: Option<str> = .None
+    @std.Json(rename: "Delay")
+    delay: Option<u64> = .None
+    @std.Json(rename: "Loop")
+    looping: Option<bool> = .None
+    @std.Json(rename: "Repeat")
+    repeat: Option<u64> = .None
+    @std.Json(rename: "Start")
+    start: Option<f64> = .None
+    @std.Json(rename: "End")
+    end: Option<f64> = .None
+    @std.Json(rename: "Crop")
+    crop: Option<CropField> = .None
+    @std.Json(rename: "Width")
+    width: Option<u32> = .None
+    @std.Json(rename: "Height")
+    height: Option<u32> = .None
+    @std.Json(rename: "Reencode")
+    reencode: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct DoneResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "File")
+    file: str
+    @std.Json(rename: "Width")
+    width: u32
+    @std.Json(rename: "Height")
+    height: u32
+    @std.Json(rename: "Frames")
+    frames: u64
+    @std.Json(rename: "Duration")
+    duration: f64
+    @std.Json(rename: "Repeat")
+    repeat: Option<u32>
+}
+
+@derive(std.Json)
+priv struct OpenResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Action")
+    action: str
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    @std.Json(rename: "Code")
+    code: str
+    @std.Json(rename: "Message")
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailedResp {
+    @std.Json(rename: "Contract")
+    contract: u32
+    @std.Json(rename: "Ok")
+    ok: bool
+    @std.Json(rename: "Error")
+    error: ErrorBody
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(MAX_REQUEST)? } catch {
+        std.sys.IoError { .. } => return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "The request could not be read") }
+    }
+    match move parse_job(raw.view_of()) {
+        .Ok(next) => next
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
+}
+
+priv fn bad(message: str) -> Result<Next, (str, str)> { .Err(("bad-request", message.clone())) }
+
+/// Pure `--job` parser for unit tests.
+pub fn parse_job(raw: [u8]) -> Result<Next, (str, str)> {
+    try {
+        let value = std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        let asked = value.get("Contract")?
+        if !(asked is .Number { .. }) { return bad("Contract must be a number") }
+        if std.json.encode<std.json.Value>(asked.clone()) != "${gif_tools.CONTRACT}" {
+            return .Err(("unsupported-contract", "This program speaks contract ${gif_tools.CONTRACT}"))
+        }
+    } catch {
+        std.json.Bad { .. } => return bad("The request is not a JSON object")
+        std.NotFound { .. } => return bad("The request has no Contract")
+    }
+    let q = try { std.json.decode_bytes<JobRequest>(raw)? } catch {
+        std.json.Bad { .. } => return bad("The request has a missing, unknown or mistyped field")
+    }
+    let of_make = q.delay is .Some(_) || q.looping is .Some(_) || q.repeat is .Some(_)
+    let of_trim = q.start is .Some(_) || q.end is .Some(_) || q.crop is .Some(_) || q.width is .Some(_) || q.height is .Some(_) || q.reencode is .Some(_)
+    let files: Vec<str> = Vec.new()
+    if q.files is .Some(list) {
+        for f in list {
+            if !gif_tools.core.is_full_path(f, std.os.windows()) { return bad("Files must have full paths") }
+            files.push(f.clone())
+        }
+    }
+    let file = q.file.clone() ?? ""
+    let out = q.out.clone() ?? ""
+    if q.file is .Some(f) && !gif_tools.core.is_full_path(f, std.os.windows()) { return bad("File must be a full path") }
+    if q.out is .Some(f) && !gif_tools.core.is_full_path(f, std.os.windows()) { return bad("Output must be a full path") }
+    if q.action != "Open" && q.tool is .Some(_) { return bad("Tool belongs to Open") }
+    match q.action {
+        "Open" => {
+            if of_make || of_trim || file != "" || out != "" { return bad("Open takes only Tool and Files") }
+            let r = WindowRequest { trimmer: files.len() == 1u64 && gif_tools.core.is_gif_name(files[0u64]), job: true }
+            if q.tool is .Some(name) {
+                if name != "Maker" && name != "Trimmer" { return bad("Tool must be Maker or Trimmer") }
+                r.trimmer = name == "Trimmer"
+            }
+            if r.trimmer && files.len() > 1u64 { return bad("The trimmer opens one file") }
+            r.files = move files
+            .Ok(.Window { request: move r })
+        }
+        "Info" => {
+            if of_make || of_trim || out != "" || q.files is .Some(_) { return bad("Info takes only File") }
+            if file == "" { return bad("Info needs File") }
+            .Ok(.Info { file, job: true })
+        }
+        "Make" => {
+            if of_trim || file != "" { return bad("Make takes Files, Output, Delay, Loop and Repeat") }
+            if out == "" { return bad("Make needs Output") }
+            if files.len() < 2u64 { return bad("At least two images are required.") }
+            let r = gif_tools.core.MakeRequest { out, delay: q.delay ?? 100u64 }
+            if r.delay < gif_tools.core.DELAY_MIN || r.delay > gif_tools.core.DELAY_MAX { return bad("The frame delay must be from 10 to 655350 milliseconds.") }
+            let times = q.repeat ?? 0u64
+            if times > gif_tools.core.REPEAT_MAX { return bad("The repeat count must be at most 65535.") }
+            r.repeat = if q.looping ?? true { .Some(times.to_u32()) } else { .None }
+            r.files = move files
+            .Ok(.Make { request: move r, job: true })
+        }
+        "Trim" => {
+            if of_make || q.files is .Some(_) { return bad("Trim takes File, Output, Start, End, Crop, Width, Height and Reencode") }
+            if file == "" || out == "" { return bad("Trim needs File and Output") }
+            let r = TrimRequest { file, out, start: q.start, end: q.end, width: q.width, height: q.height, reencode: q.reencode ?? false }
+            if (r.start ?? 0.0) < 0.0 || (r.end ?? 0.0) < 0.0 { return bad("Start and End must be 0 or more") }
+            if !fits(r.width) || !fits(r.height) { return bad("Width and Height must be 1 to 65535") }
+            if q.crop is .Some(c) { r.crop = .Some(gif_tools.core.Area { x: c.x, y: c.y, w: c.w, h: c.h }) }
+            .Ok(.Trim { request: move r, job: true })
+        }
+        _ => bad("Action must be Make, Trim, Info or Open")
+    }
+}
+
+priv fn fits(side: Option<u32>) -> bool {
+    let .Some(n) = side else { return true }
+    n > 0u32 && n <= gif_tools.core.SIDE_MAX
+}
+
+pub fn make(r: gif_tools.core.MakeRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match move gif_tools.core.make(r, gif_tools.core.Run {}) {
+        .Ok(_) => written("Make", r.out, job)
+        .Err(e) => refused(job, e)
+    }
+}
+
+pub fn trim(r: TrimRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let f = match move gif_tools.core.open(r.file, 2u64) {
+        .Ok(f) => move f
+        .Err(e) => return refused(job, e)
+    }
+    let t = match selection(r, gif_tools.core.doc_of(r.file, f)) {
+        .Ok(t) => t
+        .Err(why) => return failed(job, EXIT_USAGE, "bad-request", why)
+    }
+    match move gif_tools.core.export(f, r.file, r.out, t, gif_tools.core.Run {}) {
+        .Ok(_) => written("Trim", r.out, job)
+        .Err(e) => refused(job, e)
+    }
+}
+
+pub fn info(file: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if job { return written("Info", file, true) }
+    let f = match move gif_tools.core.open(file, 1u64) {
+        .Ok(f) => move f
+        .Err(e) => return refused(job, e)
+    }
+    let times = match f.repeat {
+        .None => "once"
+        .Some(0u32) => "for ever"
+        .Some(n) => "$n more ${if n == 1u32 { "time" } else { "times" }}"
+    }
+    write_out("Size: ${f.w}x${f.h}\nFrames: ${f.frames.len()}\nLength: ${gif_tools.core.format_time(f.duration().to_f64() / 100.0)}\nPlays: $times\n")
+}
+
+/// Tells about a file by reading it, so the answer is what is really there.
+priv fn written(action: str, file: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !job { return write_out("$file\n") }
+    let f = match move gif_tools.core.open(file, 1u64) {
+        .Ok(f) => move f
+        .Err(e) => return refused(job, e)
+    }
+    write_out("${std.json.encode<DoneResp>(DoneResp {
+        contract: gif_tools.CONTRACT, ok: true, action: action.clone(), file: file.clone(), width: f.w, height: f.h,
+        frames: f.frames.len(), duration: f.duration().to_f64() / 100.0, repeat: f.repeat,
+    })}\n")
+}
+
+/// Answers an `Open` job once the window is there.
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenResp>(OpenResp { contract: gif_tools.CONTRACT, ok: true, action: "Open" })}\n")
+}
+
+priv fn refused(job: bool, e: gif_tools.core.Fault) -> u8 needs { std.sys.Stdio } {
+    failed(job, if e.code == "bad-request" { EXIT_USAGE } else { EXIT_FAILED }, e.code, e.message)
+}
+
+pub fn failed(job: bool, code: u8, error_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if !job {
+        std.sys.Stdio.eprintln("gif-tools: $message")
+        return code
+    }
+    let _ = write_out("${std.json.encode<FailedResp>(FailedResp { contract: gif_tools.CONTRACT, ok: false, error: ErrorBody { code: error_code.clone(), message: message.clone() } })}\n")
+    code
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(e) {
+        std.sys.Stdio.eprintln("gif-tools: could not write to stdout: ${e.kind}")
+        return EXIT_FAILED
+    }
+    0u8
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gif-tools: $message")
+    EXIT_USAGE
+}
