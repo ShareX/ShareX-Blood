@@ -1,0 +1,157 @@
+/// The editor's own file chooser. The toolkit has no file dialogs on Linux, so
+/// Open, Save as and Picture list a folder here.
+namespace image_editor.window
+
+pub const MAX_FILE_ENTRIES: u64 = 2000
+pub const FILE_ROWS: u64 = 10
+
+@derive(Copy, Eq)
+pub enum FileUse { Open, SaveAs, Picture }
+
+pub struct FileEntry {
+    pub name: str = "",
+    pub is_dir: bool = false,
+}
+
+priv fn is_picture_name(name: str) -> bool {
+    image_editor.core.can_write(name)
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(meta) => meta.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// Folders first, then pictures; hidden names are left out.
+priv fn list_folder(dir: str) -> Result<Vec<FileEntry>, str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return .Err("That folder cannot be read.")
+    }
+    let folders: Vec<str> = []
+    let files: Vec<str> = []
+    for i in 0..std.num.min<u64>(entries.len(), MAX_FILE_ENTRIES) {
+        let name = entries[i].name
+        if name.starts_with(".") { continue }
+        if is_picture_name(name) {
+            files.push(name.clone())
+        } else if is_dir(std.path.join(dir, name)) {
+            folders.push(name.clone())
+        }
+    }
+    folders.sort_by(|a: str, b: str| std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)))
+    files.sort_by(|a: str, b: str| std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)))
+    let out: Vec<FileEntry> = []
+    for n in folders { out.push(FileEntry { name: n.clone(), is_dir: true }) }
+    for n in files { out.push(FileEntry { name: n.clone(), is_dir: false }) }
+    .Ok(out)
+}
+
+priv fn parent_of(path: str) -> str {
+    match move (try std.path.parent(path)) {
+        .Ok(dir) => if dir.is_empty() { "/" } else { dir.clone() }
+        .Err(_) => "/"
+    }
+}
+
+priv fn start_folder(st: Editor) -> str needs { std.sys.Env } {
+    if st.source.starts_with("/") { return parent_of(st.source) }
+    if st.settings.recent.get_cloned(0) is .Some(last) && last.starts_with("/") { return parent_of(last) }
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+priv fn show_folder(mut st: Editor, dir: str) needs { std.sys.Fs } {
+    match move list_folder(dir) {
+        .Ok(list) => {
+            st.files = move list
+            st.file_dir = dir.clone()
+            st.file_scroll = 0
+        }
+        .Err(message) => say(mut st, message),
+    }
+    st.redraw = true
+}
+
+pub fn open_browser(mut st: Editor, purpose: FileUse) needs { std.sys.Fs, std.sys.Env } {
+    let name = if !(purpose is .SaveAs) { "" } else if st.source.is_empty() { "image.png" } else {
+        let base = image_editor.core.file_name(st.source)
+        let dot = base.rfind(".") ?? base.len()
+        "${base[0..dot]}-edited.png"
+    }
+    st.file_use = purpose
+    st.files = Vec.new()
+    open_fields(mut st, .Files, [move name])
+    let dir = start_folder(st)
+    st.file_dir = dir.clone()
+    show_folder(mut st, dir)
+}
+
+pub fn browse_up(mut st: Editor) needs { std.sys.Fs } {
+    show_folder(mut st, parent_of(st.file_dir))
+}
+
+pub fn browse_scroll(mut st: Editor, down: bool) {
+    let step = 3u64
+    let last = if st.files.len() > FILE_ROWS { st.files.len() - FILE_ROWS } else { 0 }
+    st.file_scroll = if down {
+        std.num.min<u64>(st.file_scroll + step, last)
+    } else if st.file_scroll > step {
+        st.file_scroll - step
+    } else {
+        0
+    }
+    st.redraw = true
+}
+
+/// A click on a row: enter the folder, or choose the file.
+pub fn browse_pick(mut st: Editor, index: u64) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    if index >= st.files.len() { return }
+    let name = st.files[index].name.clone()
+    let folder = st.files[index].is_dir
+    if folder {
+        show_folder(mut st, std.path.join(st.file_dir, name))
+        return
+    }
+    st.fields[0] = name.clone()
+    st.replace_field = false
+    st.redraw = true
+    if !(st.file_use is .SaveAs) { browse_confirm(mut st) }
+}
+
+/// Enter or the main button: the name field is a file name, a path, or `~/path`.
+pub fn browse_confirm(mut st: Editor) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    let text = st.fields.get_cloned(0) ?? ""
+    if text.is_empty() { return }
+    let path = if text.starts_with("/") {
+        text.clone()
+    } else if text.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? "/"
+        std.path.join(home, "${text[2u64..text.len()]}")
+    } else {
+        std.path.join(st.file_dir, text)
+    }
+    if is_dir(path) {
+        st.fields[0] = ""
+        show_folder(mut st, path)
+        return
+    }
+    match st.file_use {
+        .Open => {
+            if open_file(mut st, path) { close_modal(mut st) }
+        }
+        .Picture => {
+            if place_file(mut st, path) { close_modal(mut st) }
+        }
+        .SaveAs => {
+            if !image_editor.core.can_write(path) { path = "${path}.png" }
+            if std.sys.Fs.exists(path) ?? true {
+                ask_replace(mut st, path)
+                return
+            }
+            st.modal = .Closed
+            if write_file(mut st, path) { run_pending(mut st) }
+        }
+    }
+    st.redraw = true
+}

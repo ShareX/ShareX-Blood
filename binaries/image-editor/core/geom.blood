@@ -1,0 +1,385 @@
+/// Where a mark is: bounds, hit testing, handles, move, resize, rotate and image transforms.
+/// All coordinates are image pixels; `rotation` turns a mark about `pivot`.
+namespace image_editor.core
+
+@derive(Copy, Eq)
+pub enum Handle { Body, TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, Rotate, Start, End, Curve, Tail }
+
+@derive(Copy)
+pub struct HandlePoint {
+    pub which: Handle = .Body,
+    pub at: draw.Point = draw.Point {},
+}
+
+@derive(Copy)
+pub enum PointOp {
+    Move { dx: f32, dy: f32 },
+    Scale { sx: f32, sy: f32 },
+    MirrorX { width: f32 },
+    MirrorY { height: f32 },
+    /// Linear map of one rectangle onto another.
+    Remap { from: draw.Rect, to: draw.Rect },
+}
+
+pub fn map_point(p: draw.Point, op: PointOp) -> draw.Point {
+    match op {
+        .Move { dx, dy } => draw.point(p.x + dx, p.y + dy)
+        .Scale { sx, sy } => draw.point(p.x * sx, p.y * sy)
+        .MirrorX { width } => draw.point(width - p.x, p.y)
+        .MirrorY { height } => draw.point(p.x, height - p.y)
+        .Remap { from, to } => {
+            let w = draw.Rect.width(from)
+            let h = draw.Rect.height(from)
+            let fx = if w > 0.0 { (p.x - from.left) / w } else { 0.0 }
+            let fy = if h > 0.0 { (p.y - from.top) / h } else { 0.0 }
+            draw.point(to.left + fx * draw.Rect.width(to), to.top + fy * draw.Rect.height(to))
+        }
+    }
+}
+
+priv fn map_points(points: [draw.Point], op: PointOp) -> Vec<draw.Point> {
+    let out: Vec<draw.Point> = []
+    for p in points {
+        out.push(map_point(p, op))
+    }
+    out
+}
+
+priv fn map_opt(p: Option<draw.Point>, op: PointOp) -> Option<draw.Point> {
+    match p {
+        .Some(q) => .Some(map_point(q, op))
+        .None => .None
+    }
+}
+
+/// Every point of the mark through `op`.
+pub fn map_mark(mut m: draw.Mark, op: PointOp) {
+    m.start = map_point(m.start, op)
+    m.end = map_point(m.end, op)
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Polygon { points } => .Polygon { points: map_points(points.view_of(), op) }
+        .Freehand { points, smooth, arrow_head } => .Freehand { points: map_points(points.view_of(), op), smooth, arrow_head }
+        .Line { curve } => .Line { curve: map_opt(curve, op) }
+        .Arrow { head, curve, rounded } => .Arrow { head, curve: map_opt(curve, op), rounded }
+        .Step { number, numbering, font, tail } => .Step { number, numbering, font, tail: map_opt(tail, op) }
+        .Balloon { text, font, radius, tail } => .Balloon { text, font, radius, tail: map_opt(tail, op) }
+        other => other
+    }
+}
+
+pub fn step_size(font_size: f32) -> f32 {
+    std.f32.max(font_size * 0.7, 12.0) + std.f32.max(font_size * 0.1, 2.0)
+}
+
+priv fn points_rect(points: [draw.Point], fallback: draw.Point) -> draw.Rect {
+    let r = draw.Rect { left: fallback.x, top: fallback.y, right: fallback.x, bottom: fallback.y }
+    for i in 0..points.len() {
+        let p = points[i]
+        if i == 0 {
+            r = draw.Rect { left: p.x, top: p.y, right: p.x, bottom: p.y }
+        } else {
+            r.left = std.f32.min(r.left, p.x)
+            r.top = std.f32.min(r.top, p.y)
+            r.right = std.f32.max(r.right, p.x)
+            r.bottom = std.f32.max(r.bottom, p.y)
+        }
+    }
+    r
+}
+
+/// The box before rotation.
+pub fn mark_rect(m: draw.Mark) -> draw.Rect {
+    match m.kind {
+        .Freehand { points, .. } => points_rect(points.view_of(), m.start)
+        .Polygon { points } => points_rect(points.view_of(), m.start)
+        .Step { font, .. } => {
+            let r = step_size(font.size)
+            draw.Rect { left: m.start.x - r, top: m.start.y - r, right: m.start.x + r, bottom: m.start.y + r }
+        }
+        _ => draw.rect_of(m.start, m.end)
+    }
+}
+
+pub fn pivot(m: draw.Mark) -> draw.Point {
+    if m.kind is .Step { .. } { return m.start }
+    draw.Rect.center(mark_rect(m))
+}
+
+pub fn is_path(m: draw.Mark) -> bool {
+    match m.kind {
+        .Line { .. } | .Arrow { .. } => true
+        _ => false
+    }
+}
+
+priv fn segment_distance(p: draw.Point, a: draw.Point, b: draw.Point) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { std.num.clamp<f32>(((p.x - a.x) * dx + (p.y - a.y) * dy) / len, 0.0, 1.0) } else { 0.0 }
+    let ex = p.x - (a.x + t * dx)
+    let ey = p.y - (a.y + t * dy)
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+priv fn inside(r: draw.Rect, p: draw.Point, grow: f32) -> bool {
+    p.x >= r.left - grow && p.x <= r.right + grow && p.y >= r.top - grow && p.y <= r.bottom + grow
+}
+
+/// Whether `p` picks the mark; `tol` is the pointer's reach in image pixels.
+pub fn hit(m: draw.Mark, p: draw.Point, tol: f32) -> bool {
+    let q = draw.rotate_point(p, pivot(m), 0.0 - m.style.rotation)
+    let reach = tol + m.style.stroke.width * 0.5
+    let r = mark_rect(m)
+    match m.kind {
+        .Line { curve } => path_hit(q, m.start, m.end, curve, reach)
+        .Arrow { curve, .. } => path_hit(q, m.start, m.end, curve, reach + m.style.stroke.width)
+        .Freehand { points, .. } => {
+            if points.len() == 1 { return segment_distance(q, points[0], points[0]) <= reach }
+            for i in 1..points.len() {
+                if segment_distance(q, points[i - 1], points[i]) <= reach { return true }
+            }
+            false
+        }
+        .Rectangle { .. } | .Ellipse => {
+            if !inside(r, q, tol) { return false }
+            if m.style.fill.a > 0 { return true }
+            let c = draw.Rect.center(r)
+            let hw = draw.Rect.width(r) * 0.5
+            let hh = draw.Rect.height(r) * 0.5
+            let band = tol + m.style.stroke.width
+            if m.kind is .Ellipse {
+                if hw <= band || hh <= band { return true }
+                let nx = (q.x - c.x) / hw
+                let ny = (q.y - c.y) / hh
+                std.f32.sqrt(nx * nx + ny * ny) >= 1.0 - band / std.f32.min(hw, hh)
+            } else {
+                q.x <= r.left + band || q.x >= r.right - band || q.y <= r.top + band || q.y >= r.bottom - band
+            }
+        }
+        _ => inside(r, q, tol)
+    }
+}
+
+priv fn path_hit(q: draw.Point, a: draw.Point, b: draw.Point, curve: Option<draw.Point>, reach: f32) -> bool {
+    let .Some(c) = curve else { return segment_distance(q, a, b) <= reach }
+    // The curve passes through `c`: a quadratic whose control point is found from it.
+    let k = draw.point(2.0 * c.x - (a.x + b.x) * 0.5, 2.0 * c.y - (a.y + b.y) * 0.5)
+    let last = a
+    for i in 1..25u64 {
+        let t = i.to_f32() / 24.0
+        let u = 1.0 - t
+        let next = draw.point(u * u * a.x + 2.0 * u * t * k.x + t * t * b.x, u * u * a.y + 2.0 * u * t * k.y + t * t * b.y)
+        if segment_distance(q, last, next) <= reach { return true }
+        last = next
+    }
+    false
+}
+
+/// The topmost mark at `p`.
+pub fn hit_marks(marks: [draw.Mark], p: draw.Point, tol: f32) -> Option<u64> {
+    let i = marks.len()
+    while i > 0 {
+        i -= 1
+        if hit(marks[i], p, tol) { return .Some(i) }
+    }
+    .None
+}
+
+/// Grab points on screen for the selected mark; `stem` is how far the rotate knob stands off.
+pub fn handles(m: draw.Mark, stem: f32) -> Vec<HandlePoint> {
+    let out: Vec<HandlePoint> = []
+    let c = pivot(m)
+    let turn = m.style.rotation
+    if is_path(m) {
+        let curve: Option<draw.Point> = match m.kind {
+            .Line { curve } => curve
+            .Arrow { curve, .. } => curve
+            _ => .None
+        }
+        let mid = curve ?? draw.point((m.start.x + m.end.x) * 0.5, (m.start.y + m.end.y) * 0.5)
+        out.push(HandlePoint { which: .Start, at: draw.rotate_point(m.start, c, turn) })
+        out.push(HandlePoint { which: .End, at: draw.rotate_point(m.end, c, turn) })
+        out.push(HandlePoint { which: .Curve, at: draw.rotate_point(mid, c, turn) })
+        return out
+    }
+    let r = mark_rect(m)
+    let mx = (r.left + r.right) * 0.5
+    let my = (r.top + r.bottom) * 0.5
+    let tail: Option<draw.Point> = match m.kind {
+        .Balloon { tail, .. } => tail
+        .Step { tail, .. } => tail
+        _ => .None
+    }
+    if tail is .Some(t) { out.push(HandlePoint { which: .Tail, at: draw.rotate_point(t, c, turn) }) }
+    if m.kind is .Step { .. } { return out }
+    let spots: [HandlePoint; 8] = [
+        HandlePoint { which: .TopLeft, at: draw.point(r.left, r.top) },
+        HandlePoint { which: .Top, at: draw.point(mx, r.top) },
+        HandlePoint { which: .TopRight, at: draw.point(r.right, r.top) },
+        HandlePoint { which: .Right, at: draw.point(r.right, my) },
+        HandlePoint { which: .BottomRight, at: draw.point(r.right, r.bottom) },
+        HandlePoint { which: .Bottom, at: draw.point(mx, r.bottom) },
+        HandlePoint { which: .BottomLeft, at: draw.point(r.left, r.bottom) },
+        HandlePoint { which: .Left, at: draw.point(r.left, my) },
+    ]
+    for h in spots {
+        out.push(HandlePoint { which: h.which, at: draw.rotate_point(h.at, c, turn) })
+    }
+    out.push(HandlePoint { which: .Rotate, at: draw.rotate_point(draw.point(mx, r.top - stem), c, turn) })
+    out
+}
+
+/// Turns a path mark's rotation into plain points, so its ends can be dragged.
+pub fn bake_path(mut m: draw.Mark) {
+    if !is_path(m) || m.style.rotation == 0.0 { return }
+    let c = pivot(m)
+    let turn = m.style.rotation
+    m.start = draw.rotate_point(m.start, c, turn)
+    m.end = draw.rotate_point(m.end, c, turn)
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Line { curve } => .Line { curve: turn_opt(curve, c, turn) }
+        .Arrow { head, curve, rounded } => .Arrow { head, curve: turn_opt(curve, c, turn), rounded }
+        other => other
+    }
+    let style = m.style
+    style.rotation = 0.0
+    m.style = style
+}
+
+priv fn turn_opt(p: Option<draw.Point>, c: draw.Point, deg: f32) -> Option<draw.Point> {
+    match p {
+        .Some(q) => .Some(draw.rotate_point(q, c, deg))
+        .None => .None
+    }
+}
+
+priv fn set_tail(mut m: draw.Mark, at: draw.Point) {
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Balloon { text, font, radius, .. } => .Balloon { text, font, radius, tail: .Some(at) }
+        .Step { number, numbering, font, .. } => .Step { number, numbering, font, tail: .Some(at) }
+        other => other
+    }
+}
+
+priv fn set_curve(mut m: draw.Mark, at: draw.Point) {
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Line { .. } => .Line { curve: .Some(at) }
+        .Arrow { head, rounded, .. } => .Arrow { head, curve: .Some(at), rounded }
+        other => other
+    }
+}
+
+/// Drags handle `which` of `m` to the image point `p`. `snap` is the Shift key: it keeps
+/// proportions and turns in steps of 15 degrees.
+pub fn drag_handle(mut m: draw.Mark, which: Handle, p: draw.Point, snap: bool) {
+    let c = pivot(m)
+    let turn = m.style.rotation
+    let q = draw.rotate_point(p, c, 0.0 - turn)
+    match which {
+        .Body => {}
+        .Start => { m.start = p }
+        .End => { m.end = p }
+        .Curve => set_curve(mut m, p)
+        .Tail => set_tail(mut m, q)
+        .Rotate => {
+            let deg = std.f32.atan2(p.y - c.y, p.x - c.x) * (180.0 / std.f32.PI) + 90.0
+            if snap { deg = std.f32.floor(deg / 15.0 + 0.5) * 15.0 }
+            let style = m.style
+            style.rotation = deg
+            m.style = style
+        }
+        _ => resize_box(mut m, which, q, snap)
+    }
+}
+
+priv fn resize_box(mut m: draw.Mark, which: Handle, q: draw.Point, keep: bool) {
+    let old = mark_rect(m)
+    let next = old
+    match which {
+        .TopLeft | .Left | .BottomLeft => { next.left = q.x }
+        .TopRight | .Right | .BottomRight => { next.right = q.x }
+        _ => {}
+    }
+    match which {
+        .TopLeft | .Top | .TopRight => { next.top = q.y }
+        .BottomLeft | .Bottom | .BottomRight => { next.bottom = q.y }
+        _ => {}
+    }
+    let corner = which == .TopLeft || which == .TopRight || which == .BottomLeft || which == .BottomRight
+    let ow = draw.Rect.width(old)
+    let oh = draw.Rect.height(old)
+    if keep && corner && ow > 0.0 && oh > 0.0 {
+        let s = std.f32.max(std.f32.abs(draw.Rect.width(next)) / ow, std.f32.abs(draw.Rect.height(next)) / oh)
+        let w = if draw.Rect.width(next) < 0.0 { 0.0 - ow * s } else { ow * s }
+        let h = if draw.Rect.height(next) < 0.0 { 0.0 - oh * s } else { oh * s }
+        if which == .TopLeft || which == .BottomLeft { next.left = next.right - w } else { next.right = next.left + w }
+        if which == .TopLeft || which == .TopRight { next.top = next.bottom - h } else { next.bottom = next.top + h }
+    }
+    let flat = draw.rect_of(draw.point(next.left, next.top), draw.point(next.right, next.bottom))
+    set_box(mut m, old, flat)
+}
+
+/// Makes `to` the mark's unrotated box, keeping the opposite side still on screen.
+pub fn set_box(mut m: draw.Mark, old: draw.Rect, to: draw.Rect) {
+    let c = pivot(m)
+    let turn = m.style.rotation
+    let local = draw.Rect.center(to)
+    let shown = draw.rotate_point(local, c, turn)
+    let dx = shown.x - local.x
+    let dy = shown.y - local.y
+    let dest = draw.Rect { left: to.left + dx, top: to.top + dy, right: to.right + dx, bottom: to.bottom + dy }
+    let tail: Option<draw.Point> = match m.kind {
+        .Balloon { tail, .. } => turn_opt(tail, c, turn)
+        _ => .None
+    }
+    match m.kind {
+        .Freehand { .. } | .Polygon { .. } => map_mark(mut m, .Remap { from: old, to: dest })
+        _ => {
+            m.start = draw.point(dest.left, dest.top)
+            m.end = draw.point(dest.right, dest.bottom)
+        }
+    }
+    if tail is .Some(t) { set_tail(mut m, draw.rotate_point(t, pivot(m), 0.0 - turn)) }
+}
+
+/// The mark after the whole picture turns: `turned` is where its pivot lands.
+pub fn turn_mark(mut m: draw.Mark, turned: draw.Point, degrees: f32) {
+    let c = pivot(m)
+    map_mark(mut m, .Move { dx: turned.x - c.x, dy: turned.y - c.y })
+    let style = m.style
+    style.rotation = style.rotation + degrees
+    m.style = style
+}
+
+/// Sizes (text, pen, corner, shadow) after the picture is scaled by `s`.
+pub fn scale_sizes(mut m: draw.Mark, s: f32) {
+    let style = m.style
+    style.stroke.width = style.stroke.width * s
+    if style.shadow is .Some(found) {
+        let sh = found
+        sh.dx = sh.dx * s
+        sh.dy = sh.dy * s
+        sh.blur_radius = sh.blur_radius * s
+        style.shadow = .Some(sh)
+    }
+    m.style = style
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Rectangle { radius } => .Rectangle { radius: radius * s }
+        .Text { text, font } => .Text { text, font: scaled_font(move font, s) }
+        .Step { number, numbering, font, tail } => .Step { number, numbering, font: scaled_font(move font, s), tail }
+        .Balloon { text, font, radius, tail } => .Balloon { text, font: scaled_font(move font, s), radius: radius * s, tail }
+        other => other
+    }
+}
+
+priv fn scaled_font(move font: draw.Font, s: f32) -> draw.Font {
+    let f = move font
+    f.size = std.num.clamp<f32>(f.size * s, 1.0, 2000.0)
+    f
+}

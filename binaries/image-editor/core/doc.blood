@@ -1,0 +1,450 @@
+/// The picture being edited, its marks and the bounded undo history.
+namespace image_editor.core
+
+pub const MAX_UNDO_STEPS: u64 = 100
+pub const MAX_UNDO_BYTES: u64 = 402_653_184
+pub const MAX_EDIT_MARKS: u64 = 2000
+
+pub struct Doc {
+    pub base: image.Image,
+    pub marks: Vec<draw.Mark> = Vec.new(),
+}
+
+/// One state to go back to. `base` is kept only for changes that touch the pixels.
+priv struct Entry {
+    base: Option<image.Image>,
+    marks: Vec<draw.Mark>,
+    bytes: u64,
+    rev: u64,
+}
+
+pub struct History {
+    priv undo: Vec<Entry> = Vec.new(),
+    priv redo: Vec<Entry> = Vec.new(),
+    priv next: u64 = 1,
+    pub rev: u64 = 0,
+    pub saved: u64 = 0,
+}
+
+pub fn mark_bytes(m: draw.Mark) -> u64 {
+    128 + match m.kind {
+        .Freehand { points, .. } => points.len() * 8
+        .Polygon { points } => points.len() * 8
+        .Picture { picture, .. } => picture.pixels.len()
+        .Eraser { colors, .. } => colors.len() * 4
+        .Text { text, .. } => text.len()
+        .Balloon { text, .. } => text.len()
+        _ => 0
+    }
+}
+
+priv fn marks_bytes(marks: [draw.Mark]) -> u64 {
+    let total = 64u64
+    for i in 0..marks.len() {
+        total += mark_bytes(marks[i])
+    }
+    total
+}
+
+priv fn snapshot(d: Doc, pixels: bool, rev: u64) -> Entry {
+    let marks = d.marks.clone()
+    let bytes = marks_bytes(marks.view_of()) + (if pixels { d.base.pixels.len() } else { 0u64 })
+    let base: Option<image.Image> = if pixels { .Some(imaging.copy(d.base)) } else { .None }
+    Entry { base, marks, bytes, rev }
+}
+
+priv fn trim(mut h: History) {
+    loop {
+        let total = 0u64
+        for i in 0..h.undo.len() {
+            total += h.undo[i].bytes
+        }
+        if h.undo.len() <= 1 || (h.undo.len() <= MAX_UNDO_STEPS && total <= MAX_UNDO_BYTES) { return }
+        let _ = try h.undo.remove(0)
+    }
+}
+
+pub fn new_history() -> History { History {} }
+
+/// Call before changing the document. `pixels` when the picture itself changes.
+pub fn History.record(mut h: History, d: Doc, pixels: bool) {
+    h.undo.push(snapshot(d, pixels, h.rev))
+    h.redo.clear()
+    h.rev = h.next
+    h.next += 1
+    trim(mut h)
+}
+
+/// Takes back the last `record` when nothing changed after it.
+pub fn History.cancel(mut h: History) {
+    let top: Option<Entry> = try h.undo.pop()
+    if top is .Some(e) { h.rev = e.rev }
+}
+
+pub fn History.can_undo(h: History) -> bool { !h.undo.is_empty() }
+pub fn History.can_redo(h: History) -> bool { !h.redo.is_empty() }
+pub fn History.dirty(h: History) -> bool { h.rev != h.saved }
+pub fn History.mark_saved(mut h: History) { h.saved = h.rev }
+/// A document that did not come from a file counts as unsaved.
+pub fn History.mark_unsaved(mut h: History) {
+    h.saved = h.next
+    h.next += 1
+}
+pub fn History.clear(mut h: History) {
+    h.undo.clear()
+    h.redo.clear()
+    h.rev = h.next
+    h.next += 1
+    h.saved = h.rev
+}
+
+priv fn swap_in(mut d: Doc, move e: Entry) -> (bool, Entry) {
+    let has_base = e.base is .Some
+    let pixels: Option<image.Image> = .None
+    if e.base is .Some(b) { pixels = .Some(imaging.copy(b)) }
+    let back = snapshot(d, has_base, 0)
+    if move pixels is .Some(p) { d.base = move p }
+    d.marks = e.marks.clone()
+    (has_base, move back)
+}
+
+/// Returns whether the pixels changed too, or `.None` when there was nothing to undo.
+pub fn History.undo(mut h: History, mut d: Doc) -> Option<bool> {
+    let top: Option<Entry> = try h.undo.pop()
+    let .Some(e) = move top else { return .None }
+    let rev = e.rev
+    let (pixels, back) = swap_in(mut d, move e)
+    back.rev = h.rev
+    h.redo.push(move back)
+    h.rev = rev
+    .Some(pixels)
+}
+
+pub fn History.redo(mut h: History, mut d: Doc) -> Option<bool> {
+    let top: Option<Entry> = try h.redo.pop()
+    let .Some(e) = move top else { return .None }
+    let rev = e.rev
+    let (pixels, back) = swap_in(mut d, move e)
+    back.rev = h.rev
+    h.undo.push(move back)
+    h.rev = rev
+    .Some(pixels)
+}
+
+/// How stacking order changes.
+@derive(Copy, Eq)
+pub enum Order { Front, Back, Forward, Backward }
+
+/// Moves mark `i` and returns where it went.
+pub fn reorder(mut marks: Vec<draw.Mark>, i: u64, how: Order) -> u64 {
+    if i >= marks.len() { return i }
+    let last = marks.len() - 1
+    let to = match how {
+        .Front => last
+        .Back => 0u64
+        .Forward => if i < last { i + 1 } else { last }
+        .Backward => if i > 0 { i - 1 } else { 0u64 }
+    }
+    if to != i {
+        let taken: Option<draw.Mark> = try marks.remove(i)
+        if move taken is .Some(m) { let _ = try marks.insert(to, move m) }
+    }
+    to
+}
+
+/// The number the next step mark gets.
+pub fn next_step(marks: [draw.Mark]) -> i32 {
+    let top = 0i32
+    for i in 0..marks.len() {
+        if marks[i].kind is .Step { number, .. } {
+            top = std.num.max<i32>(top, number)
+        }
+    }
+    top + 1
+}
+
+/// A change to the whole picture.
+@derive(Copy)
+pub enum ImageOp {
+    Crop { x: i32, y: i32, width: i32, height: i32 },
+    Canvas { top: i32, right: i32, bottom: i32, left: i32, fill: u32 },
+    Resize { width: u32, height: u32 },
+    RotateRight,
+    RotateLeft,
+    Rotate180,
+    FlipH,
+    FlipV,
+}
+
+priv fn check_size(w: i64, h: i64) -> Result<(), str> {
+    if w < 1 || h < 1 { return .Err("That leaves no picture.") }
+    if w > 32_768 || h > 32_768 || w.to_u64() * h.to_u64() > imaging.MAX_PIXELS {
+        return .Err("That picture would be too large (64 MP and 32768 px a side at most).")
+    }
+    .Ok(())
+}
+
+priv fn rgba(v: u32) -> [u8; 4] {
+    [((v >> 16u32) & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), (v & 255u32).to_u8(), (v >> 24u32).to_u8()]
+}
+
+priv fn new_base(d: Doc, op: ImageOp) -> Result<image.Image, str> needs { std.tasks.Tasks } {
+    let w = d.base.w.to_i64()
+    let h = d.base.h.to_i64()
+    match op {
+        .Crop { x, y, width, height } => {
+            if x < 0 || y < 0 || x.to_i64() + width.to_i64() > w || y.to_i64() + height.to_i64() > h {
+                return .Err("The crop is outside the picture.")
+            }
+            check_size(width.to_i64(), height.to_i64())?
+        }
+        .Canvas { top, right, bottom, left, .. } => check_size(w + left.to_i64() + right.to_i64(), h + top.to_i64() + bottom.to_i64())?,
+        .Resize { width, height } => check_size(width.to_i64(), height.to_i64())?,
+        _ => {}
+    }
+    let made = match op {
+        .Crop { x, y, width, height } => try imaging.crop(d.base, x, y, width, height)
+        .Canvas { top, right, bottom, left, fill } => try imaging.resize_canvas(d.base, top, right, bottom, left, rgba(fill))
+        .Resize { width, height } => try imaging.resize(d.base, width, height, .Stretch, .Mitchell)
+        .RotateRight => try imaging.rotate90(d.base)
+        .RotateLeft => try imaging.rotate270(d.base)
+        .Rotate180 => try imaging.rotate180(d.base)
+        .FlipH => try imaging.flip(d.base, .Horizontal)
+        .FlipV => try imaging.flip(d.base, .Vertical)
+    }
+    match move made {
+        .Ok(img) => .Ok(move img)
+        .Err(_) => .Err("The picture could not be changed.")
+    }
+}
+
+priv fn mirror_mark(mut m: draw.Mark, op: PointOp, horizontal: bool) {
+    map_mark(mut m, op)
+    let style = m.style
+    style.rotation = 0.0 - style.rotation
+    m.style = style
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Picture { picture, opacity } => {
+            let way: imaging.Flip = if horizontal { .Horizontal } else { .Vertical }
+            match move (try imaging.flip(picture, way)) {
+                .Ok(flipped) => .Picture { picture: move flipped, opacity }
+                .Err(_) => .Picture { picture, opacity }
+            }
+        }
+        .Eraser { colors, vertical } => {
+            if vertical == horizontal {
+                .Eraser { colors, vertical }
+            } else {
+                let back: Vec<draw.Color> = []
+                let i = colors.len()
+                while i > 0 {
+                    i -= 1
+                    back.push(colors[i])
+                }
+                .Eraser { colors: back, vertical }
+            }
+        }
+        other => other
+    }
+}
+
+/// Changes the picture and moves every mark with it, as one undo step.
+pub fn apply_image_op(mut d: Doc, mut h: History, op: ImageOp) -> Result<(), str> needs { std.tasks.Tasks } {
+    let base = new_base(d, op)?
+    h.record(d, true)
+    let w = d.base.w.to_f32()
+    let ht = d.base.h.to_f32()
+    for i in 0..d.marks.len() {
+        let m = d.marks[i].clone()
+        let c = pivot(m)
+        match op {
+            .Crop { x, y, .. } => map_mark(mut m, .Move { dx: 0.0 - x.to_f32(), dy: 0.0 - y.to_f32() })
+            .Canvas { top, left, .. } => map_mark(mut m, .Move { dx: left.to_f32(), dy: top.to_f32() })
+            .Resize { width, height } => {
+                let sx = width.to_f32() / w
+                let sy = height.to_f32() / ht
+                map_mark(mut m, .Scale { sx, sy })
+                scale_sizes(mut m, std.f32.min(sx, sy))
+            }
+            .RotateRight => turn_mark(mut m, draw.point(ht - c.y, c.x), 90.0)
+            .RotateLeft => turn_mark(mut m, draw.point(c.y, w - c.x), -90.0)
+            .Rotate180 => turn_mark(mut m, draw.point(w - c.x, ht - c.y), 180.0)
+            .FlipH => mirror_mark(mut m, .MirrorX { width: w }, true)
+            .FlipV => mirror_mark(mut m, .MirrorY { height: ht }, false)
+        }
+        d.marks[i] = move m
+    }
+    d.base = move base
+    .Ok(())
+}
+
+/// How an image effect moves what was in the picture, so marks can stay on it.
+@derive(Copy)
+priv enum Follow {
+    Stay,
+    /// Scaled about the top left corner, then moved.
+    Place { sx: f32, sy: f32, dx: f32, dy: f32 },
+    Mirror { horizontal: bool, vertical: bool },
+    /// Turned (clockwise) and scaled about the centre.
+    Turn { degrees: f32, scale: f32 },
+    Skew { x: f32, y: f32 },
+}
+
+priv fn shift(dx: i32, dy: i32) -> Follow {
+    if dx == 0 && dy == 0 { return .Stay }
+    .Place { sx: 1.0, sy: 1.0, dx: dx.to_f32(), dy: dy.to_f32() }
+}
+
+/// How many pixels auto crop takes from the left or the top: the same effect
+/// run for that one side and without padding.
+priv fn auto_cropped(before: view image.Image, side: i64, horizontal: bool) -> i32 needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let .Ok(probe) = (try effects.Effect.new("AutoCrop")) else { return 0 }
+    probe.set_enum_value("Sides", side)
+    probe.set_int("Padding", 0)
+    let .Ok(out) = (try effects.apply_effect(probe, before)) else { return 0 }
+    if horizontal { before.w.to_i32() - out.w.to_i32() } else { before.h.to_i32() - out.h.to_i32() }
+}
+
+priv fn follow_of(eff: effects.Effect, before: view image.Image, after: view image.Image) -> Follow needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let t = eff.type_name()
+    let w = before.w.to_i32()
+    let h = before.h.to_i32()
+    if t == "AutoCrop" {
+        // The bits of `AnchorStyles`: top 1, left 4.
+        let sides = eff.get_enum_value("Sides")
+        let left = if (sides & 4) != 0 { auto_cropped(before, 4, true) } else { 0 }
+        let top = if (sides & 1) != 0 { auto_cropped(before, 1, false) } else { 0 }
+        let cropped = auto_cropped(before, sides, true) != 0 || auto_cropped(before, sides, false) != 0
+        let pad = if cropped { std.num.max(eff.get_int("Padding"), 0) } else { 0 }
+        return shift(pad - left, pad - top)
+    }
+    if t == "Canvas" {
+        let m = eff.get_margins("Margin")
+        if eff.get_enum_name("MarginMode") == "PercentageOfCanvas" {
+            m = effects.Margins {
+                left: effects.round_f32(m.left.to_f32() / 100.0 * w.to_f32()),
+                right: effects.round_f32(m.right.to_f32() / 100.0 * w.to_f32()),
+                top: effects.round_f32(m.top.to_f32() / 100.0 * h.to_f32()),
+                bottom: effects.round_f32(m.bottom.to_f32() / 100.0 * h.to_f32()),
+            }
+        }
+        // Margins that leave no picture keep the old one.
+        let wide = w.to_i64() + m.left.to_i64() + m.right.to_i64()
+        let high = h.to_i64() + m.top.to_i64() + m.bottom.to_i64()
+        if after.w.to_i64() != wide || after.h.to_i64() != high { return .Stay }
+        return shift(m.left, m.top)
+    }
+    if t == "Crop" {
+        let m = eff.get_margins("Margin")
+        if m.uniform() == 0 { return .Stay }
+        return shift(0 - m.left, 0 - m.top)
+    }
+    if t == "Flip" {
+        return .Mirror { horizontal: eff.get_bool("Horizontally"), vertical: eff.get_bool("Vertically") }
+    }
+    if t == "ForceProportions" {
+        let pw = std.num.max(eff.get_int("ProportionalWidth"), 1).to_f32()
+        let ph = std.num.max(eff.get_int("ProportionalHeight"), 1).to_f32()
+        let target = pw / ph
+        let wider = target > w.to_f32() / h.to_f32()
+        let method = eff.get_enum_name("Method")
+        if method == "Crop" {
+            if wider { return shift(0, 0 - (h - effects.round_f32(w.to_f32() / target)) / 2) }
+            return shift(0 - (w - effects.round_f32(h.to_f32() * target)) / 2, 0)
+        }
+        if method != "Grow" { return .Stay }
+        let tw = if wider { effects.round_f32(h.to_f32() * target) } else { w }
+        let th = if wider { h } else { effects.round_f32(w.to_f32() / target) }
+        let scale = std.f64.min(std.f64.min(tw.to_f64() / w.to_f64(), th.to_f64() / h.to_f64()), 1.0)
+        let rw = std.num.max((w.to_f64() * scale).to_i32(), 1)
+        let rh = std.num.max((h.to_f64() * scale).to_i32(), 1)
+        return .Place {
+            sx: rw.to_f32() / w.to_f32(), sy: rh.to_f32() / h.to_f32(),
+            dx: ((tw - rw) / 2).to_f32(), dy: ((th - rh) / 2).to_f32(),
+        }
+    }
+    if t == "Resize" || t == "Scale" {
+        if after.w == before.w && after.h == before.h { return .Stay }
+        return .Place { sx: after.w.to_f32() / w.to_f32(), sy: after.h.to_f32() / h.to_f32(), dx: 0.0, dy: 0.0 }
+    }
+    if t == "Rotate" {
+        let degrees = eff.get_float("Angle")
+        if degrees == 0.0 { return .Stay }
+        let scale: f32 = 1.0
+        if !eff.get_bool("Upsize") && !eff.get_bool("Clip") {
+            let rad = degrees.to_f64() * std.f64.PI / 180.0
+            let c = std.f64.abs(std.f64.cos(rad))
+            let s = std.f64.abs(std.f64.sin(rad))
+            let nw = std.f64.max(std.f64.round_ties_even(w.to_f64() * c + h.to_f64() * s), 1.0)
+            let nh = std.f64.max(std.f64.round_ties_even(w.to_f64() * s + h.to_f64() * c), 1.0)
+            scale = std.f64.min(w.to_f64() / nw, h.to_f64() / nh).to_f32()
+        }
+        return .Turn { degrees, scale }
+    }
+    if t == "Skew" {
+        return .Skew { x: eff.get_int("Horizontally").to_f32(), y: eff.get_int("Vertically").to_f32() }
+    }
+    if t == "Shadow" || t == "Glow" {
+        let size = eff.get_int("Size")
+        if t == "Glow" && (size < 0 || eff.get_float("Strength") < 0.1) { return .Stay }
+        if t == "Shadow" && !eff.get_bool("AutoResize") { return .Stay }
+        let (ox, oy) = eff.get_pair("Offset")
+        return shift(std.num.max(size, size - ox), std.num.max(size, size - oy))
+    }
+    if t == "DrawBorder" {
+        // `Type` 0 draws outside the picture.
+        if eff.get_enum_value("Type") != 0 { return .Stay }
+        let size = std.num.max(eff.get_int("Size"), 1)
+        return shift(size, size)
+    }
+    .Stay
+}
+
+/// Moves the marks of a picture along with `eff`, which made `after` from `before`.
+pub fn follow_effect(mut marks: Vec<draw.Mark>, eff: effects.Effect, before: view image.Image, after: view image.Image) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    if marks.is_empty() { return }
+    let how = follow_of(eff, before, after)
+    let w = before.w.to_f32()
+    let h = before.h.to_f32()
+    let nw = after.w.to_f32()
+    let nh = after.h.to_f32()
+    for i in 0..marks.len() {
+        let m = marks[i].clone()
+        match how {
+            .Stay => {}
+            .Place { sx, sy, dx, dy } => {
+                if sx != 1.0 || sy != 1.0 {
+                    map_mark(mut m, .Scale { sx, sy })
+                    scale_sizes(mut m, std.f32.min(sx, sy))
+                }
+                map_mark(mut m, .Move { dx, dy })
+            }
+            .Mirror { horizontal, vertical } => {
+                if horizontal { mirror_mark(mut m, .MirrorX { width: w }, true) }
+                if vertical { mirror_mark(mut m, .MirrorY { height: h }, false) }
+            }
+            .Turn { degrees, scale } => {
+                let c = pivot(m)
+                let rad = degrees * (std.f32.PI / 180.0)
+                let cos = std.f32.cos(rad)
+                let sin = std.f32.sin(rad)
+                let x = (c.x - w * 0.5) * scale
+                let y = (c.y - h * 0.5) * scale
+                let to = draw.point(nw * 0.5 + x * cos - y * sin, nh * 0.5 + x * sin + y * cos)
+                if scale != 1.0 {
+                    map_mark(mut m, .Scale { sx: scale, sy: scale })
+                    scale_sizes(mut m, scale)
+                }
+                turn_mark(mut m, to, degrees)
+            }
+            .Skew { x, y } => {
+                let c = pivot(m)
+                let dx = std.f32.max(0.0 - x, 0.0) + x * c.y / h
+                let dy = std.f32.max(0.0 - y, 0.0) + y * c.x / w
+                map_mark(mut m, .Move { dx, dy })
+            }
+        }
+        marks[i] = move m
+    }
+}

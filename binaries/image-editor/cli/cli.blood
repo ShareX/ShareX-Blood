@@ -1,0 +1,244 @@
+/// Command line, `--job` on stdin and stdout, and the headless apply job.
+namespace image_editor.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+pub const MAX_JOB_BYTES: u64 = 1_048_576
+
+/// What the window is asked to do.
+pub struct Request {
+    pub job: bool = false,
+    pub file: Option<str> = .None,
+    pub clipboard: bool = false,
+    /// Width, height and background of a new picture.
+    pub blank: Option<(u32, u32, u32)> = .None,
+    /// Where Save writes without asking. An existing file there needs `overwrite`.
+    pub output: Option<str> = .None,
+    pub overwrite: bool = false,
+}
+
+pub enum Action {
+    Exit { code: u8 },
+    Window { request: Request },
+}
+
+priv const USAGE: str = "image-editor, the ShareX Blood picture editor\n\n  image-editor                 open the start screen\n  image-editor FILE            open a picture\n  image-editor --file FILE     the same\n  image-editor --clipboard     open the picture on the clipboard\n  image-editor --job           read a JSON job from stdin (contracts/image-editor.md)\n  image-editor --version\n  image-editor --help\n"
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(_) {
+        return EXIT_FAILED
+    }
+    EXIT_OK
+}
+
+/// The one reply a job gets: what happened and where the picture went.
+pub fn reply(action: str, path: str) -> u8 needs { std.sys.Stdio } {
+    write_stdout("{\"contract\":1,\"ok\":true,\"action\":${std.json.encode<str>(action)},\"path\":${std.json.encode<str>(path)}}\n")
+}
+
+pub fn failed(job: bool, code: u8, err_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let _ = write_stdout("{\"contract\":1,\"ok\":false,\"error\":{\"code\":${std.json.encode<str>(err_code)},\"message\":${std.json.encode<str>(message)}}}\n")
+    } else {
+        std.sys.Stdio.eprintln("image-editor: $message")
+    }
+    code
+}
+
+priv fn usage_exit(message: str) -> Action needs { std.sys.Stdio } {
+    .Exit { code: failed(false, EXIT_USAGE, "bad-request", message) }
+}
+
+pub fn run(raw_args: [std.bytes.Bytes]) -> Action needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let args: Vec<str> = []
+    for raw in raw_args {
+        match move (try std.text.from_utf8_slice(raw.view_of())) {
+            .Ok(s) => args.push(s)
+            .Err(_) => return usage_exit("an argument is not valid UTF-8")
+        }
+    }
+    let request = Request {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--version" || a == "-V" {
+            return .Exit { code: write_stdout("image-editor ${image_editor.VERSION} contract ${image_editor.CONTRACT}\n") }
+        }
+        if a == "--help" || a == "-h" { return .Exit { code: write_stdout(USAGE) } }
+        if a == "--job" {
+            if args.len() != 1 { return usage_exit("--job takes no other arguments") }
+            return run_job()
+        }
+        if a == "--clipboard" {
+            request.clipboard = true
+        } else if a == "--file" {
+            if i + 1 >= args.len() { return usage_exit("--file needs a path") }
+            if request.file is .Some { return usage_exit("one picture at a time") }
+            i += 1
+            request.file = .Some(args[i].clone())
+        } else if a.starts_with("-") {
+            return usage_exit("unknown argument $a")
+        } else {
+            if request.file is .Some { return usage_exit("one picture at a time") }
+            request.file = .Some(a.clone())
+        }
+        i += 1
+    }
+    if request.clipboard && request.file is .Some { return usage_exit("use a file or the clipboard, not both") }
+    .Window { request: move request }
+}
+
+priv fn read_job() -> Result<std.json.Value, (str, str)> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = match move (try std.sys.Stdio.read_in(mut buf)) {
+            .Ok(n) => n
+            .Err(_) => return .Err(("io-error", "could not read stdin"))
+        }
+        if n == 0 { break }
+        if buf.len() > MAX_JOB_BYTES { return .Err(("bad-request", "the job is larger than 1 MiB")) }
+    }
+    let root = match move (try std.json.decode_value_bytes(buf.view_of(), std.json.MAX_DEPTH)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(("bad-request", "the job is not valid JSON"))
+    }
+    if !(root is .Object { .. }) { return .Err(("bad-request", "the job must be a JSON object")) }
+    .Ok(move root)
+}
+
+priv fn job_text(root: view std.json.Value, key: str) -> Result<Option<str>, str> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(.Str { value }) => .Ok(.Some(value.clone()))
+        _ => .Err("$key must be text")
+    }
+}
+
+priv fn job_flag(root: view std.json.Value, key: str) -> Result<bool, str> {
+    match root.get_view(key) {
+        .None => .Ok(false)
+        .Some(.Bool { value }) => .Ok(value)
+        _ => .Err("$key must be true or false")
+    }
+}
+
+priv fn job_whole(root: view std.json.Value, key: str) -> Option<u32> {
+    match root.get_view(key) {
+        .Some(.Number { value }) => {
+            let n: Option<i64> = try std.num.parse_i64(value.text)
+            let .Some(v) = n else { return .None }
+            if v >= 0 && v <= 0xFFFFFFFFi64 { .Some(v.to_u64().to_u32()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The `New` object: a size the editor can make and an optional colour.
+priv fn job_blank(spec: view std.json.Value) -> Result<(u32, u32, u32), str> {
+    let .Object { keys, .. } = spec else { return .Err("New must be an object") }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "Width" | "Height" | "Background" => {}
+            _ => return .Err("unknown field New.${keys[i]}")
+        }
+    }
+    let width = job_whole(spec, "Width") ?? 0u32
+    let height = job_whole(spec, "Height") ?? 0u32
+    if width == 0u32 || height == 0u32 || width > 32_768u32 || height > 32_768u32 || width.to_u64() * height.to_u64() > imaging.MAX_PIXELS {
+        return .Err("New needs Width and Height, 1 to 32768 px a side and at most 64 MP")
+    }
+    let colour = job_text(spec, "Background")? ?? "#00000000"
+    let .Some(fill) = image_editor.core.parse_colour(colour) else { return .Err("Background must be #RRGGBB or #AARRGGBB") }
+    .Ok((width, height, fill))
+}
+
+priv fn job_fail(code: u8, err_code: str, message: str) -> Action needs { std.sys.Stdio } {
+    .Exit { code: failed(true, code, err_code, message) }
+}
+
+priv fn known(key: str) -> bool {
+    match key {
+        "Contract" | "Action" | "File" | "Clipboard" | "New" | "Output" | "Overwrite" | "Marks" => true
+        _ => false
+    }
+}
+
+/// Checks every field of a job and how they go together. The answer says
+/// whether it is an `Apply` job.
+pub fn job_request(root: view std.json.Value) -> Result<(Request, bool), str> {
+    if root is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !known(keys[i]) { return .Err("unknown field ${keys[i]}") }
+        }
+    }
+    let action = job_text(root, "Action")? ?? ""
+    let apply = action == "Apply"
+    if !apply && action != "Edit" { return .Err("Action must be Edit or Apply") }
+    let request = Request {
+        job: true,
+        file: job_text(root, "File")?,
+        output: job_text(root, "Output")?,
+        clipboard: job_flag(root, "Clipboard")?,
+        overwrite: job_flag(root, "Overwrite")?,
+    }
+    if root.get_view("New") is .Some(spec) { request.blank = .Some(job_blank(spec)?) }
+    let sources = (if request.file is .Some { 1u64 } else { 0u64 }) +
+        (if request.blank is .Some { 1u64 } else { 0u64 }) +
+        (if request.clipboard { 1u64 } else { 0u64 })
+    if sources > 1 { return .Err("use only one of File, New and Clipboard") }
+    if !apply {
+        if root.get_view("Marks") is .Some(_) { return .Err("Marks are for Apply only") }
+        return .Ok((move request, false))
+    }
+    if request.clipboard { return .Err("Apply reads File or New, not the clipboard") }
+    if sources == 0 { return .Err("Apply needs File or New") }
+    if request.output is .None { return .Err("Apply needs Output") }
+    .Ok((move request, true))
+}
+
+priv fn run_job() -> Action needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let root = match move read_job() {
+        .Ok(v) => v
+        .Err((code, message)) => return job_fail(EXIT_USAGE, code, message)
+    }
+    if job_whole(root, "Contract") != .Some(1u32) {
+        return job_fail(EXIT_USAGE, "unsupported-contract", "Contract must be 1")
+    }
+    let (request, apply) = match move job_request(root) {
+        .Ok(parsed) => parsed
+        .Err(message) => return job_fail(EXIT_USAGE, "bad-request", message)
+    }
+    if !apply { return .Window { request: move request } }
+    .Exit { code: apply_job(request, root) }
+}
+
+/// Draws the marks onto the picture and saves it, with no window.
+priv fn apply_job(request: Request, root: view std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let .Some(output) = request.output else { return failed(true, EXIT_USAGE, "bad-request", "Apply needs Output") }
+    if !image_editor.core.can_write(output) { return failed(true, EXIT_USAGE, "bad-request", "Output must end in png, jpg, bmp, gif, tif, webp or ico") }
+    if !request.overwrite && (std.sys.Fs.exists(output) ?? true) {
+        return failed(true, EXIT_FAILED, "exists", "Output exists; set Overwrite to replace it")
+    }
+    let loaded = if request.file is .Some(path) {
+        image_editor.core.load_picture(path)
+    } else if request.blank is .Some((w, h, fill)) {
+        image_editor.core.new_picture(w, h, fill)
+    } else {
+        return failed(true, EXIT_USAGE, "bad-request", "Apply needs File or New")
+    }
+    let img = match move loaded {
+        .Ok(i) => move i
+        .Err(message) => return failed(true, EXIT_FAILED, "load-failed", message)
+    }
+    if root.get_view("Marks") is .Some(list) {
+        if image_editor.core.apply_job_marks(mut img, list) is .Err(message) {
+            return failed(true, EXIT_FAILED, "bad-mark", message)
+        }
+    }
+    if image_editor.core.save_picture(output, img) is .Err(message) {
+        return failed(true, EXIT_FAILED, "io-error", message)
+    }
+    reply("saved", output)
+}

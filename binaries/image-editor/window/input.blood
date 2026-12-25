@@ -1,0 +1,459 @@
+/// Pointer, wheel and key input.
+namespace image_editor.window
+
+priv const DOUBLE_CLICK_NS: u64 = 400_000_000
+priv const WHEEL_STEP: f32 = 1.2
+
+priv fn distance(a: draw.Point, b: draw.Point) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+pub fn in_viewport(st: Editor, px: f32, py: f32) -> bool {
+    let (x, y, w, h) = viewport(st)
+    px >= x && py >= y && px < x + w && py < y + h
+}
+
+/// The handle of the selected mark under `p`.
+priv fn handle_at(st: Editor, p: draw.Point) -> Option<image_editor.core.Handle> {
+    let .Some(i) = selected_mark(st) else { return .None }
+    for hp in image_editor.core.handles(st.doc.marks[i], 24.0 / st.camera.zoom) {
+        if distance(hp.at, p) <= 8.0 / st.camera.zoom { return .Some(hp.which) }
+    }
+    .None
+}
+
+priv fn start_edit(mut st: Editor, i: u64, which: image_editor.core.Handle, p: draw.Point) {
+    st.selected = .Some(i)
+    st.drag = .Edit { which, from: p, orig: st.doc.marks[i].clone(), moved: false }
+}
+
+/// Creates the mark the current tool draws, starting at `p`.
+priv fn create(mut st: Editor, p: draw.Point) needs { std.tasks.Tasks, draw.TextSys } {
+    if st.doc.marks.len() >= image_editor.core.MAX_EDIT_MARKS {
+        say(mut st, "That is the most marks one picture can hold.")
+        return
+    }
+    let style = st.settings.style(st.tool)
+    let .Some(kind) = image_editor.core.kind_for(st.tool, style) else { return }
+    let m = draw.Mark { kind, start: p, end: p, style: image_editor.core.style_of(style, 0.0) }
+    let kind_now = m.kind.clone()
+    m.kind = match move kind_now {
+        .Freehand { points, smooth, arrow_head } => {
+            let first = points.clone()
+            first.clear()
+            first.push(p)
+            .Freehand { points: move first, smooth, arrow_head }
+        }
+        .Step { numbering, font, tail, .. } => .Step { number: image_editor.core.next_step(st.doc.marks.view_of()), numbering, font, tail }
+        other => other
+    }
+    st.history.record(st.doc, false)
+    st.doc.marks.push(move m)
+    let index = st.doc.marks.len() - 1
+    st.selected = .Some(index)
+    st.drag = .Create { from: p }
+    begin_live(mut st, index)
+}
+
+priv fn drag_new(mut st: Editor, from: draw.Point, p: draw.Point, shift: bool) {
+    let .Some(i) = selected_mark(st) else { return }
+    if st.tool == .Step { return }
+    let m = st.doc.marks[i].clone()
+    let kind = m.kind.clone()
+    m.kind = match move kind {
+        .Freehand { points, smooth, arrow_head } => {
+            let next = points.clone()
+            if next.len() < draw.MAX_POINTS && (next.is_empty() || distance(next[next.len() - 1], p) >= 1.0 / st.camera.zoom) { next.push(p) }
+            .Freehand { points: move next, smooth, arrow_head }
+        }
+        other => other
+    }
+    let end = draw.point(p.x, p.y)
+    if shift && image_editor.core.is_path(m) && !(m.kind is .Freehand { .. }) {
+        if std.f32.abs(p.x - from.x) > std.f32.abs(p.y - from.y) { end.y = from.y } else { end.x = from.x }
+    } else if shift && !(m.kind is .Freehand { .. }) {
+        let side = std.f32.max(std.f32.abs(p.x - from.x), std.f32.abs(p.y - from.y))
+        end = draw.point(from.x + if p.x < from.x { -side } else { side }, from.y + if p.y < from.y { -side } else { side })
+    }
+    m.end = end
+    st.doc.marks[i] = move m
+    st.live_dirty = true
+}
+
+priv fn finish_new(mut st: Editor, from: draw.Point) needs { std.tasks.Tasks, draw.TextSys, std.sys.Fs, std.sys.Env } {
+    let .Some(i) = selected_mark(st) else { return }
+    let m = st.doc.marks[i].clone()
+    let small = distance(m.start, m.end) < 4.0 / st.camera.zoom
+    if st.tool == .Text || st.tool == .Balloon {
+        let style = st.settings.style(st.tool)
+        if small {
+            m.start = from
+            m.end = draw.point(from.x + std.f32.max(160.0, style.size * 6.0), from.y + style.size * 1.33 + 26.0)
+        } else {
+            let r = draw.rect_of(m.start, m.end)
+            m.start = draw.point(r.left, r.top)
+            m.end = draw.point(r.right, r.bottom)
+        }
+        if st.tool == .Balloon && style.tail {
+            let kind = m.kind.clone()
+            let tail = image_editor.core.default_tail(draw.rect_of(m.start, m.end))
+            m.kind = match move kind {
+                .Balloon { text, font, radius, .. } => .Balloon { text, font, radius, tail: .Some(tail) }
+                other => other
+            }
+        }
+        st.doc.marks[i] = move m
+        start_text(mut st, i, 0, true)
+        return
+    }
+    let stray = small && !(st.tool == .Step) && !(m.kind is .Freehand { .. })
+    if stray {
+        let _ = try st.doc.marks.remove(i)
+        st.selected = .None
+        st.history.cancel()
+    } else if st.tool == .SmartEraser {
+        image_editor.core.sample_eraser(st.doc.base, mut m)
+        st.doc.marks[i] = move m
+    }
+    recompose(mut st)
+}
+
+priv fn press(mut st: Editor, p: draw.Point, double: bool) needs { std.tasks.Tasks, draw.TextSys } {
+    if st.editing is .Some(e) {
+        let i = e.index
+        if i < st.doc.marks.len() && image_editor.core.hit(st.doc.marks[i], p, 6.0 / st.camera.zoom) {
+            let m = st.doc.marks[i].clone()
+            if image_editor.core.text_place(mut m) is .Some((layout, origin)) {
+                let local = draw.rotate_point(p, image_editor.core.pivot(m), -m.style.rotation)
+                let at = draw.Layout.index_at(layout, local.x - origin.x, local.y - origin.y)
+                st.editing = .Some(TextEdit { index: i, at, fresh: e.fresh })
+                update_caret(mut st)
+            }
+            return
+        }
+        commit_text(mut st)
+    }
+    if st.tool == .Crop {
+        st.drag = .Crop { from: p }
+        st.crop = .None
+        return
+    }
+    if handle_at(st, p) is .Some(which) {
+        if selected_mark(st) is .Some(i) {
+            start_edit(mut st, i, which, p)
+            return
+        }
+    }
+    let under = image_editor.core.hit_marks(st.doc.marks.view_of(), p, 6.0 / st.camera.zoom)
+    if under is .Some(i) {
+        let text = st.doc.marks[i].kind is .Text { .. } || st.doc.marks[i].kind is .Balloon { .. }
+        if double && text {
+            st.history.record(st.doc, false)
+            start_text(mut st, i, (image_editor.core.mark_text(st.doc.marks[i]) ?? "").len(), false)
+            return
+        }
+        // A drawing tool takes over only the mark it last made; anything else is drawn on top.
+        if st.tool == .Select || st.selected == .Some(i) {
+            start_edit(mut st, i, .Body, p)
+            return
+        }
+    }
+    if st.tool == .Select {
+        st.selected = .None
+        return
+    }
+    create(mut st, p)
+}
+
+pub fn pointer_down(mut st: Editor, px: f32, py: f32, middle: bool, space: bool) needs { std.tasks.Tasks, draw.TextSys } {
+    if !st.has_doc || !in_viewport(st, px, py) { return }
+    if middle || space {
+        st.drag = .Pan { x: px, y: py }
+        return
+    }
+    let p = image_point(st, px, py)
+    let dt = if st.now_ns >= st.last_click_ns { st.now_ns - st.last_click_ns } else { DOUBLE_CLICK_NS }
+    let double = dt < DOUBLE_CLICK_NS && std.f32.abs(px - st.px) + std.f32.abs(py - st.py) <= 6.0
+    st.last_click_ns = st.now_ns
+    st.px = px
+    st.py = py
+    press(mut st, p, double)
+    st.redraw = true
+}
+
+pub fn pointer_move(mut st: Editor, px: f32, py: f32, shift: bool) needs { std.tasks.Tasks, draw.TextSys } {
+    match st.drag {
+        .Idle => return,
+        .Pan { x, y } => {
+            st.camera.x = st.camera.x + px - x
+            st.camera.y = st.camera.y + py - y
+            st.camera.fit = false
+            st.drag = .Pan { x: px, y: py }
+            refit(mut st)
+        }
+        .Create { from } => drag_new(mut st, from, image_point(st, px, py), shift),
+        .Crop { from } => {
+            let p = image_point(st, px, py)
+            let w = st.doc.base.w.to_f32()
+            let h = st.doc.base.h.to_f32()
+            let a = draw.point(std.num.clamp<f32>(from.x, 0.0, w), std.num.clamp<f32>(from.y, 0.0, h))
+            let b = draw.point(std.num.clamp<f32>(p.x, 0.0, w), std.num.clamp<f32>(p.y, 0.0, h))
+            st.crop = .Some(draw.rect_of(a, b))
+        }
+        .Edit { which, from, orig, moved } => {
+            let p = image_point(st, px, py)
+            let at = which
+            let base = orig.clone()
+            let start = from
+            if !moved && distance(p, start) < 2.0 / st.camera.zoom { return }
+            let .Some(i) = selected_mark(st) else { return }
+            if !moved {
+                st.history.record(st.doc, false)
+                begin_live(mut st, i)
+            }
+            let m = base.clone()
+            if at == .Body {
+                image_editor.core.map_mark(mut m, .Move { dx: p.x - start.x, dy: p.y - start.y })
+            } else {
+                image_editor.core.drag_handle(mut m, at, p, shift)
+            }
+            st.doc.marks[i] = move m
+            st.live_dirty = true
+            st.drag = .Edit { which: at, from: start, orig: move base, moved: true }
+        }
+    }
+    st.redraw = true
+}
+
+pub fn pointer_up(mut st: Editor) needs { std.tasks.Tasks, draw.TextSys, std.sys.Fs, std.sys.Env } {
+    let drag = std.mem.replace<Drag>(mut st.drag, .Idle)
+    match drag {
+        .Create { from } => finish_new(mut st, from),
+        .Edit { which, moved, .. } => {
+            if moved {
+                if selected_mark(st) is .Some(i) {
+                    let m = st.doc.marks[i].clone()
+                    image_editor.core.refill_eraser(st.doc.base, mut m)
+                    st.doc.marks[i] = move m
+                }
+                recompose(mut st)
+            }
+        }
+        .Crop { .. } => {
+            if st.crop is .Some(r) {
+                if draw.Rect.width(r) < 2.0 || draw.Rect.height(r) < 2.0 { st.crop = .None }
+            }
+        }
+        _ => {}
+    }
+    st.redraw = true
+}
+
+pub fn wheel(mut st: Editor, dy: f32, shift: bool) {
+    if st.modal == .Files && dy != 0.0 {
+        browse_scroll(mut st, dy < 0.0)
+        return
+    }
+    if st.modal == .Effects && dy != 0.0 {
+        fx_scroll_by(mut st, dy < 0.0)
+        return
+    }
+    if !st.has_doc || st.modal != .Closed || !in_viewport(st, st.px, st.py) || dy == 0.0 { return }
+    let (vx, vy, w, h) = viewport(st)
+    if shift {
+        st.camera.x = st.camera.x + if dy > 0.0 { 60.0 } else { -60.0 }
+        st.camera.fit = false
+        refit(mut st)
+        return
+    }
+    let zoom = if dy > 0.0 { st.camera.zoom * WHEEL_STEP } else { st.camera.zoom / WHEEL_STEP }
+    st.camera = image_editor.core.zoom_at(st.camera, zoom, st.px - vx, st.py - vy, w, h, st.composite.w.to_f32(), st.composite.h.to_f32())
+    st.redraw = true
+}
+
+priv fn paste_text(mut st: Editor) needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    let .Some(e) = st.editing else { return }
+    if ui.engine.host_clipboard_read(st.host) is .Some(text) {
+        if text.len() > draw.MAX_TEXT_BYTES {
+            say(mut st, "That text is longer than 16 KiB.")
+            return
+        }
+        type_text(mut st, e.at, e.at, text.replace("\r", ""))
+    }
+}
+
+/// Ctrl+V: a clipboard picture becomes a mark on the open picture, or the picture itself.
+priv fn paste(mut st: Editor) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    if !st.has_doc {
+        let _ = open_clipboard(mut st)
+        return
+    }
+    let bytes = match move read_clipboard_picture() {
+        .Ok(b) => b
+        .Err(message) => {
+            say(mut st, message)
+            return
+        }
+    }
+    let picture = match move image_editor.core.decode_picture(bytes.view_of()) {
+        .Ok(p) => move p
+        .Err(message) => {
+            say(mut st, message)
+            return
+        }
+    }
+    if st.doc.marks.len() >= image_editor.core.MAX_EDIT_MARKS { return }
+    let w = picture.w.to_f32()
+    let h = picture.h.to_f32()
+    st.history.record(st.doc, false)
+    st.doc.marks.push(draw.Mark { kind: .Picture { picture: move picture, opacity: 1.0 }, start: draw.point(0.0, 0.0), end: draw.point(w, h), style: draw.Style {} })
+    st.selected = .Some(st.doc.marks.len() - 1)
+    st.tool = .Select
+    recompose(mut st)
+}
+
+/// Keys while text is edited.
+priv fn text_key(mut st: Editor, key: i32, ctrl: bool) needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    let .Some(e) = st.editing else { return }
+    let index = e.index
+    let at = e.at
+    let fresh = e.fresh
+    if index >= st.doc.marks.len() { return }
+    let text = image_editor.core.mark_text(st.doc.marks[index]) ?? ""
+    let next = at
+    if key == 27 || (ctrl && key == 13) {
+        commit_text(mut st)
+        return
+    } else if key == 13 {
+        type_text(mut st, at, at, "\n")
+        return
+    } else if key == 127 {
+        type_text(mut st, image_editor.core.prev_index(text, at), at, "")
+        return
+    } else if key == 0xF728 {
+        type_text(mut st, at, image_editor.core.next_index(text, at), "")
+        return
+    } else if key == 0xF702 {
+        next = image_editor.core.prev_index(text, at)
+    } else if key == 0xF703 {
+        next = image_editor.core.next_index(text, at)
+    } else if key == 0xF729 || key == 0xF72B || key == 0xF700 || key == 0xF701 {
+        let m = st.doc.marks[index].clone()
+        if image_editor.core.text_place(mut m) is .Some((layout, _)) {
+            let c = draw.Layout.caret(layout, at)
+            let middle = c.top + c.height * 0.5
+            let x = if key == 0xF729 { -1.0e6 } else if key == 0xF72B { 1.0e6 } else { c.x }
+            let y = if key == 0xF700 { middle - c.height } else if key == 0xF701 { middle + c.height } else { middle }
+            next = draw.Layout.index_at(layout, x, y)
+        }
+    } else if ctrl && key == 118 {
+        paste_text(mut st)
+        return
+    } else {
+        return
+    }
+    st.editing = .Some(TextEdit { index, at: next, fresh })
+    update_caret(mut st)
+}
+
+pub fn typed(mut st: Editor, code: i32) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    if st.modal != .Closed {
+        if st.modal != .Unsaved && st.modal != .Replace { field_key(mut st, code) }
+        return
+    }
+    if st.editing is .Some(e) {
+        let piece = image_editor.core.char_text(code)
+        if !piece.is_empty() { type_text(mut st, e.at, e.at, piece) }
+        return
+    }
+    if image_editor.core.tool_for_char(code) is .Some(tool) {
+        if st.has_doc { pick_tool(mut st, tool) }
+    }
+}
+
+pub fn key(mut st: Editor, code: i32, ctrl: bool, shift: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    if st.modal != .Closed {
+        if code == 27 {
+            apply_msg(mut st, .Cancel)
+        } else if code == 13 {
+            apply_msg(mut st, .Confirm)
+        } else if code == 9 && !st.fields.is_empty() {
+            st.focus = (st.focus + 1) % st.fields.len()
+            st.replace_field = true
+        } else if code == 127 {
+            field_key(mut st, code)
+        }
+        st.redraw = true
+        return
+    }
+    if st.editing is .Some {
+        text_key(mut st, code, ctrl)
+        st.redraw = true
+        return
+    }
+    let step = if shift { 10.0 } else { 1.0 }
+    if code == 27 {
+        if st.crop is .Some {
+            st.crop = .None
+        } else if st.selected is .Some {
+            st.selected = .None
+        } else {
+            st.tool = .Select
+        }
+    } else if code == 13 {
+        if st.crop is .Some { apply_crop(mut st) } else if selected_mark(st) is .Some(i) {
+            if st.doc.marks[i].kind is .Text { .. } || st.doc.marks[i].kind is .Balloon { .. } {
+                st.history.record(st.doc, false)
+                start_text(mut st, i, (image_editor.core.mark_text(st.doc.marks[i]) ?? "").len(), false)
+            }
+        }
+    } else if code == 0xF728 || code == 127 {
+        if shift { apply_msg(mut st, .Clear) } else { delete_selected(mut st) }
+    } else if code == 0xF729 {
+        apply_msg(mut st, .Order { how: .Front })
+    } else if code == 0xF72B {
+        apply_msg(mut st, .Order { how: .Back })
+    } else if code == 0xF72C {
+        apply_msg(mut st, .Order { how: .Forward })
+    } else if code == 0xF72D {
+        apply_msg(mut st, .Order { how: .Backward })
+    } else if code == 0xF700 {
+        nudge_selected(mut st, 0.0, -step)
+    } else if code == 0xF701 {
+        nudge_selected(mut st, 0.0, step)
+    } else if code == 0xF702 {
+        nudge_selected(mut st, -step, 0.0)
+    } else if code == 0xF703 {
+        nudge_selected(mut st, step, 0.0)
+    } else if ctrl {
+        let lower = if code >= 65 && code <= 90 { code + 32 } else { code }
+        if lower == 122 {
+            apply_msg(mut st, if shift { .Redo } else { .Undo })
+        } else if lower == 121 {
+            apply_msg(mut st, .Redo)
+        } else if lower == 100 {
+            apply_msg(mut st, .Duplicate)
+        } else if lower == 99 {
+            apply_msg(mut st, .Copy)
+        } else if lower == 118 {
+            paste(mut st)
+        } else if lower == 115 {
+            apply_msg(mut st, if shift { .SaveAs } else { .Save })
+        } else if lower == 110 {
+            apply_msg(mut st, .New)
+        } else if lower == 111 {
+            apply_msg(mut st, .Open)
+        } else if lower == 112 {
+            apply_msg(mut st, .Pin)
+        } else if code == 48 {
+            apply_msg(mut st, .ZoomFit)
+        } else if code == 43 || code == 61 {
+            apply_msg(mut st, .ZoomIn)
+        } else if code == 45 {
+            apply_msg(mut st, .ZoomOut)
+        }
+    }
+    st.redraw = true
+}

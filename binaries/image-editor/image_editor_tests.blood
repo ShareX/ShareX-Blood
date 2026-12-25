@@ -1,0 +1,180 @@
+/// Geometry, undo, image commands, settings and headless jobs.
+namespace image_editor
+
+priv fn check_near(a: f32, b: f32) {
+    assert std.f32.abs(a - b) < 0.01
+}
+
+priv fn check_rect_mark(x: f32, y: f32, w: f32, h: f32) -> draw.Mark {
+    draw.Mark { kind: .Rectangle { radius: 0.0 }, start: draw.point(x, y), end: draw.point(x + w, y + h), style: draw.Style {} }
+}
+
+priv fn check_doc(w: u32, h: u32) -> core.Doc fails { imaging.Error } {
+    core.Doc { base: imaging.blank(w, h)? }
+}
+
+test "an outline is hit on its border and a fill anywhere" {
+    let m = check_rect_mark(10.0, 10.0, 100.0, 80.0)
+    assert core.hit(m, draw.point(10.0, 40.0), 4.0)
+    assert !core.hit(m, draw.point(60.0, 50.0), 4.0)
+    m.style.fill = draw.argb(0xFF0000FF)
+    assert core.hit(m, draw.point(60.0, 50.0), 4.0)
+    assert !core.hit(m, draw.point(200.0, 50.0), 4.0)
+}
+
+test "dragging a corner keeps the opposite corner" {
+    let m = check_rect_mark(10.0, 10.0, 100.0, 80.0)
+    core.drag_handle(mut m, .BottomRight, draw.point(60.0, 40.0), false)
+    let r = core.mark_rect(m)
+    check_near(r.left, 10.0)
+    check_near(r.top, 10.0)
+    check_near(r.right, 60.0)
+    check_near(r.bottom, 40.0)
+}
+
+test "undo and redo restore marks and unsaved state" {
+    let d = check_doc(20, 20)?
+    let h = core.new_history()
+    assert !h.dirty()
+    h.record(d, false)
+    d.marks.push(check_rect_mark(1.0, 1.0, 5.0, 5.0))
+    assert h.dirty()
+    assert h.undo(mut d) is .Some(false)
+    assert d.marks.is_empty()
+    assert !h.dirty()
+    assert h.redo(mut d) is .Some(false)
+    assert d.marks.len() == 1
+}
+
+test "undo history is bounded" {
+    let d = check_doc(4, 4)?
+    let h = core.new_history()
+    for _ in 0..150 {
+        h.record(d, false)
+        d.marks.push(check_rect_mark(0.0, 0.0, 2.0, 2.0))
+    }
+    let steps = 0u64
+    while h.undo(mut d) is .Some(_) {
+        steps += 1
+    }
+    assert steps == core.MAX_UNDO_STEPS
+}
+
+test "crop, rotate, flip and canvas size move the marks" {
+    provide { std.tasks.PoolTasks } {
+        let d = check_doc(100, 60)?
+        let h = core.new_history()
+        d.marks.push(check_rect_mark(10.0, 10.0, 20.0, 10.0))
+        assert core.apply_image_op(mut d, mut h, .Crop { x: 5, y: 5, width: 50, height: 40 }) is .Ok
+        assert d.base.w == 50 && d.base.h == 40
+        check_near(core.mark_rect(d.marks[0]).left, 5.0)
+        assert core.apply_image_op(mut d, mut h, .RotateRight) is .Ok
+        assert d.base.w == 40 && d.base.h == 50
+        assert core.apply_image_op(mut d, mut h, .Canvas { top: 2, right: 3, bottom: 4, left: 1, fill: 0 }) is .Ok
+        assert d.base.w == 44 && d.base.h == 56
+        assert core.apply_image_op(mut d, mut h, .Resize { width: 88, height: 112 }) is .Ok
+        assert core.apply_image_op(mut d, mut h, .FlipH) is .Ok
+        assert core.apply_image_op(mut d, mut h, .Crop { x: 0, y: 0, width: 0, height: 4 }) is .Err
+        assert h.undo(mut d) is .Some(true)
+        assert d.base.w == 88
+    }
+}
+
+test "order commands and step numbers" {
+    let marks: Vec<draw.Mark> = [check_rect_mark(0.0, 0.0, 1.0, 1.0), check_rect_mark(5.0, 0.0, 1.0, 1.0), check_rect_mark(9.0, 0.0, 1.0, 1.0)]
+    assert core.reorder(mut marks, 0, .Front) == 2
+    check_near(marks[2].start.x, 0.0)
+    assert core.reorder(mut marks, 2, .Back) == 0
+    assert core.next_step(marks.view_of()) == 1
+}
+
+test "the camera never enlarges on fit and zooms about the pointer" {
+    let fit = core.fit_camera(800.0, 600.0, 100.0, 100.0)
+    check_near(fit.zoom, 1.0)
+    let big = core.fit_camera(832.0, 632.0, 3200.0, 1200.0)
+    check_near(big.zoom, 0.25)
+    let z = core.zoom_at(big, 1.0, 400.0, 300.0, 832.0, 632.0, 3200.0, 1200.0)
+    let before = (400.0 - big.x) / big.zoom
+    let after = (400.0 - z.x) / z.zoom
+    check_near(before, after)
+}
+
+test "colours and settings survive the file" {
+    assert core.parse_colour("#FF8000") == .Some(0xFFFF8000u32)
+    assert core.parse_colour("80102030") == .Some(0x80102030u32)
+    assert core.parse_colour("#12") is .None
+    let s = core.default_settings()
+    s.dark = false
+    let style = s.style(.Arrow)
+    style.width = 9.0
+    s.set_style(.Arrow, style)
+    s.remember_file("/a/b.png")
+    let text = core.encode_settings(s)
+    let .Some(back) = core.parse_settings(std.bytes.of_str(text)) else {
+        assert false
+        return
+    }
+    assert !back.dark
+    check_near(back.style(.Arrow).width, 9.0)
+    assert back.recent.len() == 1
+    assert core.parse_settings(std.bytes.of_str("[1]")) is .None
+}
+
+test "typing edits by characters, not bytes" {
+    let text = "a${core.char_text(322)}b"
+    assert text.len() == 4
+    assert core.prev_index(text, 3) == 1
+    assert core.next_index(text, 1) == 3
+    assert core.splice_text(text, 1, 3, "") == "ab"
+    assert core.char_text(7) == ""
+}
+
+test "a headless job draws marks and refuses bad ones" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, draw.TextSys } {
+        let img = imaging.blank(120, 80)?
+        let json = "[{\"Type\":\"Rectangle\",\"X\":10,\"Y\":10,\"Width\":50,\"Height\":40,\"Fill\":\"#00FF00\",\"Color\":\"#FF0000\"},{\"Type\":\"Step\",\"X\":80,\"Y\":40},{\"Type\":\"Blur\",\"Start\":[0,0],\"End\":[30,30]},{\"Type\":\"Text\",\"X\":5,\"Y\":50,\"Width\":100,\"Height\":30,\"Text\":\"hi\"}]"
+        let .Ok(marks_value) = try std.json.decode_value_bytes(std.bytes.of_str(json), std.json.MAX_DEPTH) else {
+            assert false
+            return
+        }
+        let done = core.apply_job_marks(mut img, marks_value)
+        assert done == .Ok(4u64)
+        let at = (30u64 * 120u64 + 40u64) * 4u64
+        assert img.pixels[at + 1u64] > 200u8 && img.pixels[at] < 60u8
+        let .Ok(bad) = try std.json.decode_value_bytes(std.bytes.of_str("[{\"Type\":\"Nope\"}]"), std.json.MAX_DEPTH) else {
+            assert false
+            return
+        }
+        assert core.apply_job_marks(mut img, bad) is .Err
+    }
+}
+
+priv fn asked(text: str) -> Result<bool, str> {
+    let .Ok(root) = (try std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), std.json.MAX_DEPTH)) else { return .Err("not JSON") }
+    match move cli.job_request(root) {
+        .Ok(parsed) => .Ok(parsed.1)
+        .Err(message) => .Err(message)
+    }
+}
+
+test "a job with wrong types or fields that do not go together is refused" {
+    assert asked("{\"Contract\":1,\"Action\":\"Apply\",\"New\":{\"Width\":10,\"Height\":10},\"Output\":\"a.png\"}") is .Ok(true)
+    assert asked("{\"Contract\":1,\"Action\":\"Edit\",\"Clipboard\":true}") is .Ok(false)
+    for bad in [
+        "{\"Action\":\"Edit\",\"Clipboard\":\"yes\"}",
+        "{\"Action\":\"Edit\",\"Overwrite\":1}",
+        "{\"Action\":\"Edit\",\"File\":5}",
+        "{\"Action\":\"Edit\",\"Output\":[]}",
+        "{\"Action\":7}",
+        "{\"Action\":\"Edit\",\"New\":{}}",
+        "{\"Action\":\"Edit\",\"New\":{\"Width\":40000,\"Height\":1}}",
+        "{\"Action\":\"Edit\",\"New\":{\"Width\":1,\"Height\":1,\"Background\":\"red\"}}",
+        "{\"Action\":\"Edit\",\"New\":{\"Width\":1,\"Height\":1,\"Colour\":\"#000000\"}}",
+        "{\"Action\":\"Edit\",\"File\":\"a.png\",\"Clipboard\":true}",
+        "{\"Action\":\"Edit\",\"Marks\":[]}",
+        "{\"Action\":\"Apply\",\"File\":\"a.png\"}",
+        "{\"Action\":\"Apply\",\"Output\":\"a.png\"}",
+    ] {
+        assert asked(bad) is .Err
+    }
+}

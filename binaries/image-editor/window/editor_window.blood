@@ -1,0 +1,335 @@
+/// The window and its loop. It sleeps until there is input, so an idle editor uses no
+/// processor time.
+namespace image_editor.window
+
+priv const IDLE_WAIT_MS: u64 = 60_000
+priv const MAX_TEXTURE_SIDE: u32 = 8192
+
+priv fn checker_pixels(w: u32, h: u32, dark: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let even = (y / 8u32 + x / 8u32) % 2u32 == 0u32
+            let c: u8 = if dark { if even { 66u8 } else { 44u8 } } else { if even { 250u8 } else { 214u8 } }
+            out.push(c)
+            out.push(c)
+            out.push(c)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+priv fn upload(host: u64, old: ui.ImageId, img: view image.Image) -> ui.ImageId needs { std.tasks.Tasks, ui.WindowHost } {
+    if img.w == 0u32 || img.h == 0u32 { return old }
+    let previous = if old.is_none() { 0u64 } else { old.raw.to_u64() }
+    if img.w <= MAX_TEXTURE_SIDE && img.h <= MAX_TEXTURE_SIDE {
+        return ui.ImageId { raw: ui.WindowHost.image(host, previous, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()).to_u32() }
+    }
+    let longest = std.num.max<u32>(img.w, img.h).to_u64()
+    let tw = std.num.max<u64>(1, img.w.to_u64() * MAX_TEXTURE_SIDE.to_u64() / longest).to_u32()
+    let th = std.num.max<u64>(1, img.h.to_u64() * MAX_TEXTURE_SIDE.to_u64() / longest).to_u32()
+    match move (try imaging.resize(img, tw, th, .Fit, .Smooth)) {
+        .Ok(small) => ui.ImageId { raw: ui.WindowHost.image(host, previous, small.pixels.view_of(), small.w.to_u64(), small.h.to_u64()).to_u32() }
+        .Err(_) => old
+    }
+}
+
+priv fn sync_textures(mut st: Editor, mut checker_dark: bool) needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    refresh_live(mut st)
+    if !st.has_doc { return }
+    let (_, _, w, h) = viewport(st)
+    let want_w = std.num.max<u32>(32u32, (w * 0.5).to_i64().to_u64().to_u32())
+    let want_h = std.num.max<u32>(32u32, (h * 0.5).to_i64().to_u64().to_u32())
+    if st.checker.is_none() || st.checker_w != want_w || st.checker_h != want_h || checker_dark != st.settings.dark {
+        let pixels = checker_pixels(want_w, want_h, st.settings.dark)
+        let previous = if st.checker.is_none() { 0u64 } else { st.checker.raw.to_u64() }
+        st.checker = ui.ImageId { raw: ui.WindowHost.image(st.host, previous, pixels.view_of(), want_w.to_u64(), want_h.to_u64()).to_u32() }
+        st.checker_w = want_w
+        st.checker_h = want_h
+        checker_dark = st.settings.dark
+        st.redraw = true
+    }
+    if st.tex_dirty {
+        st.tex = upload(st.host, st.tex, st.composite)
+        st.tex_dirty = false
+        st.redraw = true
+    }
+}
+
+/// Places the picture by rewriting its quad, so pan and zoom upload nothing.
+priv fn place_picture(st: Editor, mut win: ui.Window) {
+    if !st.has_doc || st.tex.is_none() { return }
+    let (vx, vy, vw, vh) = viewport(st)
+    let x = vx + st.camera.x
+    let y = vy + st.camera.y
+    let w = st.composite.w.to_f32() * st.camera.zoom
+    let h = st.composite.h.to_f32() * st.camera.zoom
+    // The checkerboard sits under the picture only.
+    let left = std.f32.max(x, vx)
+    let top = std.f32.max(y, vy)
+    let right = std.f32.min(x + w, vx + vw)
+    let bottom = std.f32.min(y + h, vy + vh)
+    let cw = std.f32.max(0.0, right - left)
+    let ch = std.f32.max(0.0, bottom - top)
+    let clip = std.simd.f32x4.from_array([vx, vy, vw, vh])
+    for i in 0..win.core.fb.images.len() {
+        let im = win.core.fb.images[i]
+        if im.image == st.tex.raw {
+            win.core.fb.images[i] = ui.engine.ImageInst { rect: std.simd.f32x4.from_array([x, y, w, h]), clip, uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]), tint: im.tint, image: im.image, flags: im.flags }
+        } else if im.image == st.checker.raw {
+            let uv = std.simd.f32x4.from_array([0.0, 0.0, cw / std.f32.max(1.0, vw), ch / std.f32.max(1.0, vh)])
+            win.core.fb.images[i] = ui.engine.ImageInst { rect: std.simd.f32x4.from_array([left, top, cw, ch]), clip, uv, tint: im.tint, image: im.image, flags: im.flags }
+        }
+    }
+}
+
+priv fn present(st: Editor, mut win: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = st.vw
+    scene.slab.v.vh = st.vh
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            draw_editor(st, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) { place_picture(st, mut win) }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+priv fn for_modal(msg: Msg) -> bool {
+    match msg {
+        .Confirm | .Discard | .Cancel | .KeepRatio | .Theme { .. } | .Field { .. } | .PickColour { .. } | .FileEntry { .. } | .FileUp | .FileScroll { .. } | .FxGroup { .. } | .FxPick { .. } | .FxScroll { .. } | .FxOpenApp | .BgStep { .. } | .BgColor { .. } | .BgGradient => true
+        _ => false
+    }
+}
+
+priv fn route(mut st: Editor, mut win: ui.Window, mut scene: ui.Scene<Msg>, ev: ui.engine.HostEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                draw_editor(st, mut scene.draft)
+                let (next_rd, next_pump) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_pump
+            }
+            .On { msg } => {
+                if st.modal == .Closed || for_modal(msg) { apply_msg(mut st, msg) }
+                pump = .Draw
+            }
+        }
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// The first file of a `text/uri-list`.
+pub fn dropped_path(uris: str) -> Option<str> {
+    for line in uris.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if !t.starts_with("file://") { return .Some(t.clone()) }
+        let raw: view str = t[7u64..t.len()]
+        let src = std.bytes.of_str(raw)
+        let out: Vec<u8> = []
+        let i = 0u64
+        while i < src.len() {
+            if src[i] == '%' && i + 2u64 < src.len() {
+                if hex_digit(src[i + 1u64]) is .Some(a) && hex_digit(src[i + 2u64]) is .Some(b) {
+                    out.push((a << 4u8) | b)
+                    i += 3u64
+                    continue
+                }
+            }
+            out.push(src[i])
+            i += 1u64
+        }
+        let done: Option<str> = try std.text.from_utf8(out)
+        return done
+    }
+    .None
+}
+
+/// Loads what the command line or the job asked for. Returns the failure, if any.
+priv fn load_request(mut st: Editor, request: image_editor.cli.Request) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    if request.file is .Some(path) {
+        if !open_file(mut st, path) { return .Some(st.toast.clone()) }
+    } else if request.clipboard {
+        if !open_clipboard(mut st) { return .Some(st.toast.clone()) }
+    } else if request.blank is .Some((w, h, fill)) {
+        match move image_editor.core.new_picture(w, h, fill) {
+            .Ok(img) => show_picture(mut st, move img, ""),
+            .Err(message) => return .Some(message),
+        }
+    }
+    .None
+}
+
+pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let (settings, writable) = image_editor.core.load_settings()
+    let dark = settings.dark
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image editor", blood_sheet.host_theme(if dark { .Dark } else { .Light }), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() {
+        return image_editor.cli.failed(request.job, image_editor.cli.EXIT_FAILED, "open-failed", "cannot open a window")
+    }
+    let st = new_editor(move settings)
+    st.writable = writable
+    st.job = request.job
+    st.output = request.output.clone()
+    st.overwrite = request.overwrite
+    st.host = win.host_handle()
+    st.has_pin = sibling_path("pin-to-screen") is .Some
+    st.has_effects = sibling_path("image-effects") is .Some
+    st.now_ns = std.sys.Clock.now()
+
+    if load_request(mut st, request) is .Some(message) {
+        if request.job {
+            win.close()
+            return image_editor.cli.failed(true, image_editor.cli.EXIT_FAILED, "load-failed", message)
+        }
+    }
+
+    let scene = ui.Scene.new<Msg>(st.vw, st.vh)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 {
+        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+    let checker_dark = dark
+    let space = false
+    // Set IMAGE_EDITOR_TIMINGS to print how long frames and input take.
+    let timings = std.sys.Env.var("IMAGE_EDITOR_TIMINGS") is .Some(_)
+
+    while !st.quit && win.is_open() {
+        st.now_ns = std.sys.Clock.now()
+        if !st.toast.is_empty() && st.now_ns >= st.toast_until_ns {
+            st.toast = ""
+            st.redraw = true
+        }
+        let t0 = std.sys.Clock.now()
+        let changed = st.redraw || st.tex_dirty || st.live_dirty
+        let upload_now = st.tex_dirty || st.live_dirty
+        sync_textures(mut st, mut checker_dark)
+        if st.redraw {
+            scene.invalidate()
+            st.redraw = false
+        }
+        let moving = present(st, mut win, mut scene)
+        if timings && changed {
+            std.sys.Stdio.eprintln("frame us=${(std.sys.Clock.now() - t0) / 1000} upload=$upload_now")
+        }
+        let wait = if moving { 16u64 } else if !st.toast.is_empty() && st.toast_until_ns > st.now_ns {
+            std.num.min<u64>(IDLE_WAIT_MS, (st.toast_until_ns - st.now_ns) / 1_000_000 + 1)
+        } else { IDLE_WAIT_MS }
+        let n = win.poll(wait, mut evs.slice_mut(0u64, 64u64))
+        let t1 = std.sys.Clock.now()
+
+        for i in 0..n {
+            let ev = evs[i]
+            st.now_ns = std.sys.Clock.now()
+            let ctrl = (ev.mods & 1u32) != 0u32
+            let shift = (ev.mods & 2u32) != 0u32
+            if ev.kind == ui.engine.EV_QUIT {
+                if st.modal != .Unsaved { guard(mut st, .Quit) }
+                continue
+            }
+            if ev.kind == ui.engine.EV_RESIZE {
+                let w = ev.a.to_f32() / 16.0
+                let h = ev.b.to_f32() / 16.0
+                if w > 10.0 && h > 10.0 {
+                    st.vw = w
+                    st.vh = h
+                    refit(mut st)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_FILE_DROP {
+                if dropped_path(ui.take_file_drop(st.host)) is .Some(path) {
+                    st.drop_path = path.clone()
+                    guard(mut st, .Drop)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_MOVE {
+                let px = ev.a.to_f32() / 16.0
+                let py = ev.b.to_f32() / 16.0
+                if st.drag is .Idle {
+                    st.px = px
+                    st.py = py
+                    route(mut st, mut win, mut scene, ev)
+                } else {
+                    pointer_move(mut st, px, py, shift)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_DOWN {
+                let button = ui.engine.button_from_mods(ev.mods)
+                route(mut st, mut win, mut scene, ev)
+                if !scene.pressed().is_none() || st.modal != .Closed { continue }
+                if !(button is .Right) {
+                    pointer_down(mut st, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, button is .Middle, space)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_UP {
+                if st.drag is .Idle {
+                    route(mut st, mut win, mut scene, ev)
+                } else {
+                    pointer_move(mut st, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, shift)
+                    pointer_up(mut st)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_SCROLL {
+                wheel(mut st, ev.b.to_f32() / 16.0, shift)
+                continue
+            }
+            if ev.kind == ui.engine.EV_KEY {
+                // The hosts report the space bar as a key, not as text.
+                if ev.a == 32 && !ctrl && st.editing is .None && st.modal == .Closed {
+                    space = !space
+                    say(mut st, if space { "Hand: drag to move the view. Space again ends it." } else { "Hand off" })
+                } else if ev.a == 32 && !ctrl {
+                    typed(mut st, ev.a)
+                } else {
+                    key(mut st, ev.a, ctrl, shift)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_TEXT {
+                typed(mut st, ev.b)
+                continue
+            }
+        }
+        if timings && n > 0 { std.sys.Stdio.eprintln("events us=${(std.sys.Clock.now() - t1) / 1000} n=$n") }
+    }
+    image_editor.core.save_settings(st.settings, st.writable)
+    if win.is_open() { win.close() }
+    if request.job {
+        if !st.saved_path.is_empty() {
+            let _ = image_editor.cli.reply("saved", st.saved_path)
+        } else if st.copied {
+            let _ = image_editor.cli.reply("copied", "")
+        } else {
+            let _ = image_editor.cli.reply("cancelled", "")
+        }
+    }
+    image_editor.cli.EXIT_OK
+}

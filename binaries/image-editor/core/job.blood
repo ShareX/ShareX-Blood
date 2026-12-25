@@ -1,0 +1,196 @@
+/// Marks given as JSON, for the headless job. See `contracts/image-editor.md`.
+namespace image_editor.core
+
+pub const MAX_JOB_MARKS: u64 = 2000
+pub const MAX_JOB_POINTS: u64 = 100_000
+pub const MAX_JOB_PICTURES: u64 = 16
+
+priv fn number_of(v: view std.json.Value) -> Result<f32, str> {
+    match v {
+        .Number { value } => match (try std.num.parse_f64(value.text)) {
+            .Ok(n) => if n >= -1000000.0 && n <= 1000000.0 { .Ok(n.to_f32()) } else { .Err("number out of range") }
+            .Err(_) => .Err("bad number")
+        }
+        _ => .Err("expected a number")
+    }
+}
+
+priv fn point_of(v: view std.json.Value) -> Result<draw.Point, str> {
+    if v is .List { items } && items.len() == 2 {
+        return .Ok(draw.point(number_of(items[0])?, number_of(items[1])?))
+    }
+    .Err("a point is [x, y]")
+}
+
+priv fn get_number(v: view std.json.Value, key: str, fallback: f32, lo: f32, hi: f32) -> Result<f32, str> {
+    let .Some(found) = v.get_view(key) else { return .Ok(fallback) }
+    let n = number_of(found)?
+    if n < lo || n > hi { return .Err("$key is out of range") }
+    .Ok(n)
+}
+
+priv fn get_flag(v: view std.json.Value, key: str, fallback: bool) -> Result<bool, str> {
+    match v.get_view(key) {
+        .None => .Ok(fallback)
+        .Some(.Bool { value }) => .Ok(value)
+        _ => .Err("$key must be true or false")
+    }
+}
+
+priv fn get_colour(v: view std.json.Value, key: str, fallback: u32) -> Result<u32, str> {
+    match v.get_view(key) {
+        .None => .Ok(fallback)
+        .Some(.Str { value }) => match parse_colour(value) {
+            .Some(c) => .Ok(c)
+            .None => .Err("$key must be #RRGGBB or #AARRGGBB")
+        }
+        _ => .Err("$key must be a colour text")
+    }
+}
+
+priv fn get_text(v: view std.json.Value, key: str) -> Result<str, str> {
+    match v.get_view(key) {
+        .None => .Ok("")
+        .Some(.Str { value }) => if value.len() <= draw.MAX_TEXT_BYTES { .Ok(value.clone()) } else { .Err("$key is too long") }
+        _ => .Err("$key must be text")
+    }
+}
+
+priv fn tool_named(name: str) -> Option<Tool> {
+    match name {
+        "SmartEraser" => .Some(.SmartEraser)
+        "Select" | "Crop" => .None
+        _ => {
+            for t in all_tools() {
+                if t.name() == name { return .Some(t) }
+            }
+            .None
+        }
+    }
+}
+
+priv fn mark_field(key: str) -> bool {
+    match key {
+        "Type" | "X" | "Y" | "Width" | "Height" | "Start" | "End" | "Color" | "Fill" | "TextColor" |
+        "Thickness" | "Shadow" | "Bold" | "Italic" | "Underline" | "Ellipse" | "Radius" | "FontSize" |
+        "Strength" | "Blur" | "Rotation" | "Head" | "Text" | "Number" | "Points" | "Tail" | "Curve" |
+        "File" | "Opacity" => true
+        _ => false
+    }
+}
+
+priv fn one_mark(v: view std.json.Value) -> Result<draw.Mark, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Object { keys, .. } = v else { return .Err("a mark must be an object") }
+    for i in 0..keys.len() {
+        if !mark_field(keys[i]) { return .Err("unknown mark field ${keys[i]}") }
+    }
+    let name = get_text(v, "Type")?
+    let .Some(tool) = tool_named(name) else { return .Err("unknown mark type '$name'") }
+    let s = default_style(tool)
+    s.color = get_colour(v, "Color", s.color)?
+    s.fill = get_colour(v, "Fill", s.fill)?
+    s.text_color = get_colour(v, "TextColor", s.text_color)?
+    s.width = get_number(v, "Thickness", s.width, 0.0, 100.0)?
+    s.shadow = get_flag(v, "Shadow", s.shadow)?
+    s.radius = get_number(v, "Radius", s.radius, 0.0, 200.0)?
+    s.size = get_number(v, "FontSize", s.size, 1.0, 500.0)?
+    s.bold = get_flag(v, "Bold", s.bold)?
+    s.italic = get_flag(v, "Italic", s.italic)?
+    s.underline = get_flag(v, "Underline", s.underline)?
+    s.strength = get_number(v, "Strength", s.strength, 0.0, 200.0)?
+    s.soft = get_number(v, "Blur", s.soft, 0.0, 200.0)?
+    s.ellipse = get_flag(v, "Ellipse", s.ellipse)?
+    let start = draw.point(get_number(v, "X", 0.0, -1000000.0, 1000000.0)?, get_number(v, "Y", 0.0, -1000000.0, 1000000.0)?)
+    let end = draw.point(start.x + get_number(v, "Width", 0.0, 0.0, 1000000.0)?, start.y + get_number(v, "Height", 0.0, 0.0, 1000000.0)?)
+    if v.get_view("Start") is .Some(p) { start = point_of(p)? }
+    if v.get_view("End") is .Some(p) { end = point_of(p)? }
+    let head = get_text(v, "Head")?
+    if v.get_view("Head") is .Some(_) {
+        let found = false
+        for n in 0..5u32 {
+            if head_name(n) == head {
+                s.head = n
+                found = true
+            }
+        }
+        if !found { return .Err("unknown arrow head '$head'") }
+    }
+    let rotation = get_number(v, "Rotation", 0.0, -3600.0, 3600.0)?
+    let text = get_text(v, "Text")?
+    let step = get_number(v, "Number", 1.0, 0.0, 100000.0)?.to_i64().to_i32()
+    let points: Vec<draw.Point> = []
+    if v.get_view("Points") is .Some(found) {
+        let .List { items } = found else { return .Err("Points must be a list") }
+        if items.len() > MAX_JOB_POINTS { return .Err("too many points") }
+        for i in 0..items.len() {
+            points.push(point_of(items[i])?)
+        }
+    }
+    let tail: Option<draw.Point> = .None
+    if v.get_view("Tail") is .Some(p) { tail = .Some(point_of(p)?) }
+    let curve: Option<draw.Point> = .None
+    if v.get_view("Curve") is .Some(p) { curve = .Some(point_of(p)?) }
+
+    let kind: draw.Kind = if tool == .Picture {
+        let path = get_text(v, "File")?
+        let opacity = get_number(v, "Opacity", 1.0, 0.0, 1.0)?
+        let picture = load_picture(path)?
+        if end.x <= start.x || end.y <= start.y {
+            end = draw.point(start.x + picture.w.to_f32(), start.y + picture.h.to_f32())
+        }
+        .Picture { picture: move picture, opacity }
+    } else {
+        let .Some(k) = kind_for(tool, s) else { return .Err("unknown mark type '$name'") }
+        match move k {
+            .Freehand { smooth, arrow_head, .. } => {
+                if points.is_empty() { return .Err("Freehand needs Points") }
+                start = points[0]
+                end = points[points.len() - 1]
+                .Freehand { points: points.clone(), smooth, arrow_head }
+            }
+            .Line { .. } => .Line { curve }
+            .Arrow { head, rounded, .. } => .Arrow { head, curve, rounded }
+            .Text { font, .. } => .Text { text, font }
+            .Balloon { font, radius, .. } => .Balloon { text, font, radius, tail }
+            .Step { numbering, font, .. } => .Step { number: step, numbering, font, tail }
+            other => other
+        }
+    }
+    .Ok(draw.Mark { kind: move kind, start, end, style: style_of(s, rotation) })
+}
+
+/// Draws the job's `Marks` array onto `img`. A smart eraser samples the plain picture.
+pub fn apply_job_marks(mut img: image.Image, list: view std.json.Value) -> Result<u64, str> needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    if !(list is .List { .. }) { return .Err("Marks must be a list") }
+    let .List { items } = list else { return .Err("Marks must be a list") }
+    if items.len() > MAX_JOB_MARKS { return .Err("too many marks") }
+    let marks: Vec<draw.Mark> = []
+    let pictures = 0u64
+    for i in 0..items.len() {
+        let m = one_mark(items[i])?
+        if m.kind is .Picture { .. } {
+            pictures += 1
+            if pictures > MAX_JOB_PICTURES { return .Err("too many pictures") }
+        }
+        if m.kind is .Eraser { .. } && items[i].get_view("Type") is .Some(.Str { value }) {
+            if value == "SmartEraser" {
+                // The plain picture, as in the window and in Canary.
+                sample_eraser(img, mut m)
+            }
+        }
+        marks.push(move m)
+    }
+    let out = render(img, marks.view_of())?
+    img = move out
+    .Ok(marks.len())
+}
+
+pub fn render(base: view image.Image, marks: [draw.Mark]) -> Result<image.Image, str> needs { std.tasks.Tasks, draw.TextSys } {
+    try {
+        .Ok(draw.render(base, marks)?)
+    } catch {
+        draw.Error.NoFont => .Err("No usable font was found."),
+        draw.Error.TooMuch => .Err("A mark is too large to draw."),
+        draw.Error.BadImage => .Err("The picture cannot be drawn on."),
+    }
+}
