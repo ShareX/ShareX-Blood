@@ -1,0 +1,694 @@
+/// CLI and `--job` contract 1 parser and headless runners for all seven `image-tools`.
+namespace image_tools.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_BAD_ARGS: u8 = 2u8
+pub const MAX_JOB_BYTES: u64 = 65536u64
+
+pub enum Action {
+    Exit { code: u8 },
+    OpenWindow { start_tool: image_tools.core.ToolKind },
+    RunResizer { files: Vec<str>, opts: image_tools.core.ResizerOptions, job: bool },
+    RunConverter { files: Vec<str>, opts: image_tools.core.ConverterOptions, job: bool },
+    RunCombiner { files: Vec<str>, opts: image_tools.core.CombinerOptions, job: bool },
+    RunSplitter { files: Vec<str>, opts: image_tools.core.SplitterOptions, job: bool },
+    RunThumbnailer { files: Vec<str>, opts: image_tools.core.ThumbnailerOptions, job: bool },
+    RunWatermark { files: Vec<str>, opts: image_tools.core.WatermarkOptions, job: bool },
+    RunIcon { file: str, opts: image_tools.core.IconOptions, job: bool },
+}
+
+pub fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+pub fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+pub fn json_str_list(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn failed(job: bool, code: u8, err_code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        write_out("{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${json_escape(err_code)},\"Message\":${json_escape(message)}}}\n")
+    } else {
+        write_err("image-tools: $message")
+    }
+    code
+}
+
+pub fn report_batch(tool: image_tools.core.ToolKind, res: image_tools.core.BatchResult, job: bool) -> u8 needs { std.sys.Stdio } {
+    let ok_n = res.outputs.len()
+    let fail_n = res.errors.len()
+    if job {
+        let ok_flag = if ok_n > 0u64 || fail_n == 0u64 { "true" } else { "false" }
+        write_out("{\"Contract\":1,\"Ok\":$ok_flag,\"Tool\":${json_escape(tool.wire())},\"Succeeded\":$ok_n,\"Failed\":$fail_n,\"Outputs\":${json_str_list(res.outputs.view_of())},\"Errors\":${json_str_list(res.errors.view_of())}}\n")
+        return if fail_n > 0u64 && ok_n == 0u64 { EXIT_FAILED } else { EXIT_OK }
+    }
+    for p in res.outputs {
+        write_out("$p\n")
+    }
+    for e in res.errors {
+        write_err("image-tools ${tool.wire()}: $e")
+    }
+    if fail_n > 0u64 { EXIT_FAILED } else { EXIT_OK }
+}
+
+pub fn usage() -> str {
+    let s = "Usage: image-tools [--tool resizer|converter|combiner|splitter|thumbnailer|watermark|icon]\n"
+    s.push("       image-tools resizer FILES... [--width N] [--height N] [--mode fill|fit|stretch] [--format png|jpg] [--quality N] [--bg #RRGGBB] [--output-dir DIR] [--template STR] [--overwrite]\n")
+    s.push("       image-tools converter FILES... [--format png|jpg|webp|gif|bmp] [--quality N] [--webp-lossless] [--webp-effort N] [--png-level N] [--png-filter all|none|sub|up|avg|paeth] [--png-depth auto|32|24] [--bmp-depth auto|32|24] [--jpeg-subsampling 420|422|444] [--gif-quality default|8bit|4bit|grayscale|adaptive] [--bg #RRGGBB] [--output-dir DIR] [--template STR] [--overwrite]\n")
+    s.push("       image-tools combiner FILES... --output PATH [--orientation vertical|horizontal] [--align start|center|end] [--space N] [--wrap N] [--no-auto-fill]\n")
+    s.push("       image-tools splitter FILES... [--rows N] [--cols N] [--output-dir DIR]\n")
+    s.push("       image-tools thumbnailer FILES... [--width N] [--height N] [--quality N] [--output-dir DIR] [--template STR] [--overwrite]\n")
+    s.push("       image-tools watermark FILES... [--type text|image] [--text STR] [--image PATH] [--position tl|tc|tr|ml|c|mr|bl|bc|br] [--margin N] [--opacity N] [--text-size N] [--color #RRGGBB] [--scale N] [--rotate DEG] [--format png|jpg] [--quality N] [--bg #RRGGBB] [--output-dir DIR] [--template STR] [--overwrite]\n")
+    s.push("       image-tools icon FILE --output PATH [--sizes 16,32,48,64,128,256] [--depth 32|8]\n")
+    s.push("       image-tools --job\n")
+    s.push("       image-tools --version | --help\n")
+    s
+}
+
+pub fn run(raw_args: [std.bytes.Bytes]) -> Action needs { std.sys.Stdio } {
+    let args: Vec<str> = []
+    for b in raw_args {
+        args.push(b.to_str() ?? "")
+    }
+    if args.is_empty() {
+        return .OpenWindow { start_tool: .Resizer }
+    }
+    if args.len() == 1u64 && args[0u64] == "--job" {
+        return parse_job_stdin()
+    }
+    parse_cli_args(args.view_of())
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    if n > 1000000u64 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_i32(s: str) -> Option<i32> {
+    let n = try { std.num.parse_i64(s)? } catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    if n < -1000000i64 || n > 1000000i64 { return .None }
+    .Some(n.to_i32())
+}
+
+priv fn parse_f32(s: str) -> Option<f32> {
+    let n = try { std.num.parse_f64(s)? } catch {
+        std.Malformed => return .None,
+    }
+    if !std.f64.is_finite(n) { return .None }
+    .Some(n.to_f32())
+}
+
+pub fn parse_cli_args(args: [str]) -> Action needs { std.sys.Stdio } {
+    if args.is_empty() { return .OpenWindow { start_tool: .Resizer } }
+    let first = args[0u64]
+    if first == "--version" || first == "-V" {
+        write_out("image-tools ${image_tools.VERSION} contract ${image_tools.CONTRACT}\n")
+        return .Exit { code: EXIT_OK }
+    }
+    if first == "--help" || first == "-h" {
+        write_out(usage())
+        return .Exit { code: EXIT_OK }
+    }
+    if first == "--tool" {
+        if args.len() < 2u64 {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "missing value for --tool") }
+        }
+        if image_tools.core.parse_tool(args[1u64]) is .Some(t) {
+            return .OpenWindow { start_tool: t }
+        }
+        return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown tool: ${args[1u64]}") }
+    }
+    if first == "--job" {
+        return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "--job must be the only argument") }
+    }
+    let .Some(tool) = image_tools.core.parse_tool(first) else {
+        return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown subcommand: $first") }
+    }
+    let rest: [str] = args[1u64..args.len()]
+    match tool {
+        .Resizer => parse_resizer_cli(rest),
+        .Converter => parse_converter_cli(rest),
+        .Combiner => parse_combiner_cli(rest),
+        .Splitter => parse_splitter_cli(rest),
+        .Thumbnailer => parse_thumbnailer_cli(rest),
+        .Watermark => parse_watermark_cli(rest),
+        .Icon => parse_icon_cli(rest),
+    }
+}
+
+priv fn parse_resizer_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.ResizerOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--width" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --width") } }
+            opts.width = v
+        } else if a == "--height" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --height") } }
+            opts.height = v
+        } else if a == "--mode" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(m) = image_tools.core.parse_resize_mode(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --mode") } }
+            opts.mode = m
+        } else if a == "--format" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(f) = image_tools.core.parse_two_format(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --format (png|jpg)") } }
+            opts.format = f
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --quality") } }
+            opts.jpeg_quality = v
+        } else if a == "--bg" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(c) = image_tools.core.parse_hex_rgb(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --bg hex") } }
+            opts.bg_color = c
+        } else if a == "--output-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_dir = args[i].clone()
+        } else if a == "--template" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.template = args[i].clone()
+        } else if a == "--overwrite" {
+            opts.overwrite_source = true
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "resizer requires at least one input file") } }
+    .RunResizer { files: move files, opts, job: false }
+}
+
+priv fn parse_converter_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.ConverterOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--format" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(f) = image_tools.core.parse_conv_format(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --format") } }
+            opts.format = f
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --quality") } }
+            opts.quality = v
+        } else if a == "--webp-lossless" {
+            opts.webp_lossless = true
+        } else if a == "--webp-effort" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --webp-effort") } }
+            opts.webp_effort = v
+        } else if a == "--png-level" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --png-level") } }
+            opts.png_level = v
+        } else if a == "--png-filter" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(f) = image_tools.core.parse_png_filter(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --png-filter") } }
+            opts.png_filter = f
+        } else if a == "--png-depth" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(d) = image_tools.core.parse_png_depth(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --png-depth") } }
+            opts.png_bit_depth = d
+        } else if a == "--bmp-depth" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(d) = image_tools.core.parse_bmp_depth(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --bmp-depth") } }
+            opts.bmp_bit_depth = d
+        } else if a == "--jpeg-subsampling" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(s) = image_tools.core.parse_jpeg_subsampling(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --jpeg-subsampling") } }
+            opts.jpeg_subsampling = s
+        } else if a == "--gif-quality" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(g) = image_tools.core.parse_gif_quality(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --gif-quality") } }
+            opts.gif_quality = g
+        } else if a == "--bg" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(c) = image_tools.core.parse_hex_rgb(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --bg hex") } }
+            opts.bg_color = c
+        } else if a == "--output-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_dir = args[i].clone()
+        } else if a == "--template" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.template = args[i].clone()
+        } else if a == "--overwrite" {
+            opts.overwrite_source = true
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "converter requires at least one input file") } }
+    .RunConverter { files: move files, opts, job: false }
+}
+
+priv fn parse_combiner_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.CombinerOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--output" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_path = args[i].clone()
+        } else if a == "--orientation" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(o) = image_tools.core.parse_orientation(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --orientation") } }
+            opts.orientation = o
+        } else if a == "--align" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(al) = image_tools.core.parse_alignment(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --align") } }
+            opts.alignment = al
+        } else if a == "--space" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --space") } }
+            opts.space = image_tools.core.clamp_u32(v, 0u32, image_tools.core.MAX_SPACE)
+        } else if a == "--wrap" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --wrap") } }
+            opts.wrap_after = image_tools.core.clamp_u32(v, 0u32, image_tools.core.MAX_SPACE)
+        } else if a == "--no-auto-fill" {
+            opts.auto_fill_background = false
+        } else if a == "--overwrite" {
+            opts.overwrite_source = true
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.len() < 2u64 { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "combiner requires at least two input files") } }
+    if opts.output_path.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "combiner requires --output PATH") } }
+    .RunCombiner { files: move files, opts, job: false }
+}
+
+priv fn parse_splitter_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.SplitterOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--rows" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --rows") } }
+            opts.rows = v
+        } else if a == "--cols" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --cols") } }
+            opts.cols = v
+        } else if a == "--output-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_dir = args[i].clone()
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "splitter requires at least one input file") } }
+    if !image_tools.core.can_split_grid(opts.rows, opts.cols) {
+        return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "splitter requires rows > 1 or cols > 1") }
+    }
+    .RunSplitter { files: move files, opts, job: false }
+}
+
+priv fn parse_thumbnailer_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.ThumbnailerOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--width" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --width") } }
+            opts.width = v
+        } else if a == "--height" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --height") } }
+            opts.height = v
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --quality") } }
+            opts.jpeg_quality = v
+        } else if a == "--output-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_dir = args[i].clone()
+        } else if a == "--template" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.template = args[i].clone()
+        } else if a == "--overwrite" {
+            opts.overwrite_source = true
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "thumbnailer requires at least one input file") } }
+    .RunThumbnailer { files: move files, opts, job: false }
+}
+
+priv fn parse_watermark_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.WatermarkOptions {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--type" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(t) = image_tools.core.parse_wm_type(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --type") } }
+            opts.wm_type = t
+        } else if a == "--text" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.text = args[i].clone()
+        } else if a == "--image" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.wm_image_path = args[i].clone()
+        } else if a == "--position" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(p) = image_tools.core.parse_wm_position(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --position") } }
+            opts.position = p
+        } else if a == "--margin" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_i32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --margin") } }
+            if v < -10000i32 || v > 10000i32 { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "--margin must be between -10000 and 10000") } }
+            opts.margin = v
+        } else if a == "--opacity" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_i32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --opacity") } }
+            opts.opacity = v
+        } else if a == "--text-size" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_f32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --text-size") } }
+            opts.text_size = v
+        } else if a == "--color" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(c) = image_tools.core.parse_hex_rgb(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --color hex") } }
+            opts.text_color = c
+        } else if a == "--scale" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_i32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --scale") } }
+            opts.image_scale = v
+        } else if a == "--rotate" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_f32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --rotate") } }
+            opts.rotation = v
+        } else if a == "--format" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(f) = image_tools.core.parse_two_format(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --format") } }
+            opts.format = f
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(v) = parse_u32(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --quality") } }
+            opts.jpeg_quality = v
+        } else if a == "--bg" && i + 1u64 < args.len() {
+            i += 1u64
+            let .Some(c) = image_tools.core.parse_hex_rgb(args[i]) else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --bg hex") } }
+            opts.bg_color = c
+        } else if a == "--output-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_dir = args[i].clone()
+        } else if a == "--template" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.template = args[i].clone()
+        } else if a == "--overwrite" {
+            opts.overwrite_source = true
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            files.push(a.clone())
+        }
+        i += 1u64
+    }
+    if files.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "watermark requires at least one input file") } }
+    .RunWatermark { files: move files, opts, job: false }
+}
+
+priv fn parse_icon_cli(args: [str]) -> Action needs { std.sys.Stdio } {
+    let opts = image_tools.core.IconOptions { sizes: image_tools.core.default_icon_sizes() }
+    let file = ""
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--output" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.output_path = args[i].clone()
+        } else if a == "--sizes" && i + 1u64 < args.len() {
+            i += 1u64
+            match image_tools.core.parse_icon_sizes(args[i]) {
+                .Ok(szs) => { opts.sizes = move szs },
+                .Err(e) => return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", e) },
+            }
+        } else if a == "--depth" && i + 1u64 < args.len() {
+            i += 1u64
+            if args[i] == "32" { opts.bit_depth = .TrueColor32 }
+            else if args[i] == "8" { opts.bit_depth = .Palette8 }
+            else { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "invalid --depth (32|8)") } }
+        } else if a.starts_with("-") {
+            return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "unknown or incomplete flag: $a") }
+        } else {
+            file = a.clone()
+        }
+        i += 1u64
+    }
+    if file.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "icon requires one input file") } }
+    if opts.output_path.is_empty() { return .Exit { code: failed(false, EXIT_BAD_ARGS, "bad-request", "icon requires --output PATH") } }
+    .RunIcon { file, opts, job: false }
+}
+
+priv fn parse_job_stdin() -> Action needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "failed reading job stdin") }
+        }
+        if got == 0u64 { break }
+        if buf.len() > MAX_JOB_BYTES {
+            return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "job exceeds 64 KiB limit") }
+        }
+    }
+    parse_job_text(buf.to_str() ?? "")
+}
+
+pub fn parse_job_text(text: str) -> Action needs { std.sys.Stdio } {
+    let trimmed = text.trim()
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(trimmed).view_of(), std.json.MAX_DEPTH)? } catch {
+        std.json.Bad { .. } => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "invalid JSON job") },
+    }
+    let contract = j_u64(root, "Contract") ?? 0u64
+    if contract != image_tools.CONTRACT.to_u64() {
+        return .Exit { code: failed(true, EXIT_BAD_ARGS, "unsupported-contract", "unsupported contract version") }
+    }
+    let tool_s = j_str(root, "Tool") ?? ""
+    let .Some(tool) = image_tools.core.parse_tool(tool_s) else {
+        return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "unknown Tool: $tool_s") }
+    }
+    let files = j_str_list(root, "Files")
+    if files.is_empty() {
+        if j_str(root, "File") is .Some(f) && !f.is_empty() {
+            files.push(f)
+        }
+    }
+    match tool {
+        .Resizer => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "resizer requires Files") } }
+            let opts = image_tools.core.ResizerOptions {}
+            if j_u64(root, "Width") is .Some(v) { opts.width = v.to_u32() }
+            if j_u64(root, "Height") is .Some(v) { opts.height = v.to_u32() }
+            if j_str(root, "Mode") is .Some(ms) { if image_tools.core.parse_resize_mode(ms) is .Some(m) { opts.mode = m } }
+            if j_str(root, "Format") is .Some(fs) { if image_tools.core.parse_two_format(fs) is .Some(f) { opts.format = f } }
+            if j_u64(root, "Quality") is .Some(v) { opts.jpeg_quality = v.to_u32() }
+            if j_str(root, "BackgroundColor") is .Some(bs) { if image_tools.core.parse_hex_rgb(bs) is .Some(c) { opts.bg_color = c } }
+            if j_str(root, "OutputDir") is .Some(d) { opts.output_dir = d }
+            if j_str(root, "Template") is .Some(t) { opts.template = t }
+            if j_bool(root, "OverwriteSource") is .Some(b) { opts.overwrite_source = b }
+            .RunResizer { files: move files, opts, job: true }
+        }
+        .Converter => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "converter requires Files") } }
+            let opts = image_tools.core.ConverterOptions {}
+            if j_str(root, "Format") is .Some(fs) { if image_tools.core.parse_conv_format(fs) is .Some(f) { opts.format = f } }
+            if j_u64(root, "Quality") is .Some(v) { opts.quality = v.to_u32() }
+            if j_bool(root, "WebpLossless") is .Some(b) { opts.webp_lossless = b }
+            if j_u64(root, "WebpEffort") is .Some(v) { opts.webp_effort = image_tools.core.clamp_u32(v.to_u32(), 0u32, 100u32) }
+            if j_u64(root, "PngLevel") is .Some(v) { opts.png_level = image_tools.core.clamp_u32(v.to_u32(), 0u32, 9u32) }
+            if j_str(root, "PngFilter") is .Some(ps) { if image_tools.core.parse_png_filter(ps) is .Some(pf) { opts.png_filter = pf } }
+            if j_str(root, "PngBitDepth") is .Some(pd) { if image_tools.core.parse_png_depth(pd) is .Some(d) { opts.png_bit_depth = d } }
+            if j_str(root, "BmpBitDepth") is .Some(bd) { if image_tools.core.parse_bmp_depth(bd) is .Some(d) { opts.bmp_bit_depth = d } }
+            if j_str(root, "JpegSubsampling") is .Some(js) { if image_tools.core.parse_jpeg_subsampling(js) is .Some(s) { opts.jpeg_subsampling = s } }
+            if j_str(root, "GifQuality") is .Some(gs) { if image_tools.core.parse_gif_quality(gs) is .Some(q) { opts.gif_quality = q } }
+            if j_str(root, "BackgroundColor") is .Some(bs) { if image_tools.core.parse_hex_rgb(bs) is .Some(c) { opts.bg_color = c } }
+            if j_str(root, "OutputDir") is .Some(d) { opts.output_dir = d }
+            if j_str(root, "Template") is .Some(t) { opts.template = t }
+            if j_bool(root, "OverwriteSource") is .Some(b) { opts.overwrite_source = b }
+            .RunConverter { files: move files, opts, job: true }
+        }
+        .Combiner => {
+            if files.len() < 2u64 { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "combiner requires at least two Files") } }
+            let opts = image_tools.core.CombinerOptions {}
+            if j_str(root, "Orientation") is .Some(os) { if image_tools.core.parse_orientation(os) is .Some(o) { opts.orientation = o } }
+            if j_str(root, "Alignment") is .Some(als) { if image_tools.core.parse_alignment(als) is .Some(al) { opts.alignment = al } }
+            if j_u64(root, "Space") is .Some(v) { opts.space = image_tools.core.clamp_u32(v.to_u32(), 0u32, image_tools.core.MAX_SPACE) }
+            if j_u64(root, "WrapAfter") is .Some(v) { opts.wrap_after = image_tools.core.clamp_u32(v.to_u32(), 0u32, image_tools.core.MAX_SPACE) }
+            if j_bool(root, "AutoFillBackground") is .Some(b) { opts.auto_fill_background = b }
+            if j_bool(root, "OverwriteSource") is .Some(b) { opts.overwrite_source = b }
+            opts.output_path = j_str(root, "Output") ?? ""
+            if opts.output_path.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "combiner requires Output") } }
+            .RunCombiner { files: move files, opts, job: true }
+        }
+        .Splitter => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "splitter requires Files") } }
+            let opts = image_tools.core.SplitterOptions {}
+            if j_u64(root, "Rows") is .Some(v) { opts.rows = v.to_u32() }
+            if j_u64(root, "Cols") is .Some(v) { opts.cols = v.to_u32() }
+            if j_str(root, "OutputDir") is .Some(d) { opts.output_dir = d }
+            if !image_tools.core.can_split_grid(opts.rows, opts.cols) {
+                return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "splitter requires Rows > 1 or Cols > 1") }
+            }
+            .RunSplitter { files: move files, opts, job: true }
+        }
+        .Thumbnailer => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "thumbnailer requires Files") } }
+            let opts = image_tools.core.ThumbnailerOptions {}
+            if j_u64(root, "Width") is .Some(v) { opts.width = v.to_u32() }
+            if j_u64(root, "Height") is .Some(v) { opts.height = v.to_u32() }
+            if j_u64(root, "Quality") is .Some(v) { opts.jpeg_quality = v.to_u32() }
+            if j_str(root, "OutputDir") is .Some(d) { opts.output_dir = d }
+            if j_str(root, "Template") is .Some(t) { opts.template = t }
+            if j_bool(root, "OverwriteSource") is .Some(b) { opts.overwrite_source = b }
+            .RunThumbnailer { files: move files, opts, job: true }
+        }
+        .Watermark => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "watermark requires Files") } }
+            let opts = image_tools.core.WatermarkOptions {}
+            if j_str(root, "Type") is .Some(ts) { if image_tools.core.parse_wm_type(ts) is .Some(t) { opts.wm_type = t } }
+            if j_str(root, "Text") is .Some(t) { opts.text = t }
+            if j_str(root, "WatermarkImage") is .Some(p) { opts.wm_image_path = p }
+            if j_str(root, "Position") is .Some(ps) { if image_tools.core.parse_wm_position(ps) is .Some(p) { opts.position = p } }
+            if j_i64(root, "Margin") is .Some(v) {
+                if v < -10000i64 || v > 10000i64 { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Margin must be between -10000 and 10000") } }
+                opts.margin = v.to_i32()
+            }
+            if j_i64(root, "Opacity") is .Some(v) { opts.opacity = image_tools.core.clamp_i32(v.to_i32(), 0i32, 100i32) }
+            if j_str(root, "Color") is .Some(cs) { if image_tools.core.parse_hex_rgb(cs) is .Some(c) { opts.text_color = c } }
+            if j_f64(root, "TextSize") is .Some(v) {
+                if !std.f64.is_finite(v) || v < 1.0 || v > 1000.0 { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "TextSize must be between 1 and 1000") } }
+                opts.text_size = v.to_f32()
+            }
+            if j_i64(root, "Scale") is .Some(v) { opts.image_scale = image_tools.core.clamp_i32(v.to_i32(), 1i32, 100i32) }
+            if j_f64(root, "Rotation") is .Some(v) {
+                if !std.f64.is_finite(v) { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Rotation must be finite") } }
+                opts.rotation = v.to_f32()
+            }
+            if j_str(root, "Format") is .Some(fs) { if image_tools.core.parse_two_format(fs) is .Some(f) { opts.format = f } }
+            if j_u64(root, "Quality") is .Some(v) { opts.jpeg_quality = v.to_u32() }
+            if j_str(root, "BackgroundColor") is .Some(bs) { if image_tools.core.parse_hex_rgb(bs) is .Some(c) { opts.bg_color = c } }
+            if j_str(root, "OutputDir") is .Some(d) { opts.output_dir = d }
+            if j_str(root, "Template") is .Some(t) { opts.template = t }
+            if j_bool(root, "OverwriteSource") is .Some(b) { opts.overwrite_source = b }
+            .RunWatermark { files: move files, opts, job: true }
+        }
+        .Icon => {
+            if files.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "icon requires File") } }
+            let opts = image_tools.core.IconOptions { sizes: image_tools.core.default_icon_sizes() }
+            opts.output_path = j_str(root, "Output") ?? ""
+            if opts.output_path.is_empty() { return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "icon requires Output") } }
+            if j_u64(root, "Depth") is .Some(d) {
+                opts.bit_depth = if d == 8u64 { .Palette8 } else { .TrueColor32 }
+            }
+            if root.get_view("Sizes") is .Some(sv) && !(sv is .Null) {
+                let .List { items } = sv else {
+                    return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Sizes must be an array of supported icon sizes") }
+                }
+                let parsed_sizes: Vec<u32> = []
+                for i in 0..items.len() {
+                    match items.get(i) {
+                        .Number { value } => {
+                            let parsed: Option<u64> = (try std.num.parse_u64(value.text)).ok()
+                            let .Some(n) = parsed else {
+                                return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "invalid icon size in Sizes") }
+                            }
+                            if n > 256u64 || !image_tools.core.is_supported_icon_size(n.to_u32()) {
+                                return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "unsupported icon size: $n") }
+                            }
+                            parsed_sizes.push(n.to_u32())
+                        }
+                        _ => return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Sizes entries must be integers") },
+                    }
+                }
+                if parsed_sizes.is_empty() {
+                    return .Exit { code: failed(true, EXIT_BAD_ARGS, "bad-request", "Sizes must not be empty") }
+                }
+                opts.sizes = move parsed_sizes
+            }
+            .RunIcon { file: files[0u64].clone(), opts, job: true }
+        }
+    }
+}
+
+priv fn j_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(.Number { value }) => (try std.num.parse_f64(value.text)).ok(), _ => .None }
+}
+
+priv fn j_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+priv fn j_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) { .Some(.Bool { value }) => .Some(value), _ => .None }
+}
+
+priv fn j_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) { .Some(.Number { value }) => (try std.num.parse_u64(value.text)).ok(), _ => .None }
+}
+
+priv fn j_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) { .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(), _ => .None }
+}
+
+priv fn j_str_list(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    out
+}

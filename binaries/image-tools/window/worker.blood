@@ -1,0 +1,207 @@
+/// Background batch worker for all seven `image-tools`.
+/// Checks `cancel_ch` between items so cancelling stops cleanly without freezing the UI.
+namespace image_tools.window
+
+pub const EV_BATCH_EVENT: u32 = 0x4401u32
+
+pub enum BatchJob {
+    Resizer { files: Vec<str>, opts: image_tools.core.ResizerOptions },
+    Converter { files: Vec<str>, opts: image_tools.core.ConverterOptions },
+    Combiner { files: Vec<str>, opts: image_tools.core.CombinerOptions },
+    Splitter { files: Vec<str>, opts: image_tools.core.SplitterOptions },
+    Thumbnailer { files: Vec<str>, opts: image_tools.core.ThumbnailerOptions },
+    Watermark { files: Vec<str>, opts: image_tools.core.WatermarkOptions },
+    Icon { file: str, opts: image_tools.core.IconOptions },
+    Quit,
+}
+
+pub enum BatchEvent {
+    Progress { tool: image_tools.core.ToolKind, done: u64, total: u64, current: str },
+    Finished { tool: image_tools.core.ToolKind, result: image_tools.core.BatchResult },
+}
+
+priv fn notify(done_ch: std.sync.Channel<BatchEvent>, wake_fd: i32, move ev: BatchEvent) needs { std.os.Libc } {
+    if move done_ch.try_send(move ev) is .Ok(()) && wake_fd >= 0i32 {
+        let byte: [u8; 1] = [1u8]
+        let _ = try std.os.Libc.write(wake_fd, byte)
+    }
+}
+
+priv fn is_cancelled(cancel_ch: std.sync.Channel<bool>) -> bool {
+    let hit = false
+    loop {
+        match cancel_ch.try_recv() {
+            .Ok(flag) => { if flag { hit = true } },
+            .Err(_) => break,
+        }
+    }
+    hit
+}
+
+priv fn drain_cancel(cancel_ch: std.sync.Channel<bool>) {
+    loop {
+        match cancel_ch.try_recv() {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn worker_loop(
+    req_ch: std.sync.Channel<BatchJob>,
+    cancel_ch: std.sync.Channel<bool>,
+    done_ch: std.sync.Channel<BatchEvent>,
+    wake_fd: i32,
+) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys, std.os.Libc } {
+    loop {
+        let job = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed => break,
+        }
+        drain_cancel(cancel_ch)
+        match move job {
+            .Quit => break,
+            .Resizer { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let total = files.len()
+                for i in 0..total {
+                    if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                    let f = files[i]
+                    notify(done_ch, wake_fd, .Progress { tool: .Resizer, done: i, total, current: image_tools.core.file_name(f) })
+                    match image_tools.core.run_resizer_file(f, opts) {
+                        .Ok(out) => res.outputs.push(out),
+                        .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Resizer, result: move res })
+            }
+            .Converter { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let total = files.len()
+                for i in 0..total {
+                    if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                    let f = files[i]
+                    notify(done_ch, wake_fd, .Progress { tool: .Converter, done: i, total, current: image_tools.core.file_name(f) })
+                    match image_tools.core.run_converter_file(f, opts) {
+                        .Ok(out) => res.outputs.push(out),
+                        .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Converter, result: move res })
+            }
+            .Combiner { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let blocked = false
+                for f in files {
+                    if image_tools.core.check_overwrite(f, opts.output_path, opts.overwrite_source) is .Err(e) {
+                        res.errors.push("${image_tools.core.file_name(f)}: $e")
+                        blocked = true
+                    }
+                }
+                if !blocked {
+                    let imgs: Vec<image.Image> = []
+                    let total = files.len()
+                    for i in 0..total {
+                        if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                        let f = files[i]
+                        notify(done_ch, wake_fd, .Progress { tool: .Combiner, done: i, total, current: image_tools.core.file_name(f) })
+                        match move image_tools.core.load_image_file(f, true) {
+                            .Ok(img) => imgs.push(move img),
+                            .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                        }
+                    }
+                    if !res.cancelled {
+                        notify(done_ch, wake_fd, .Progress { tool: .Combiner, done: total, total, current: "Combining..." })
+                        match move image_tools.core.combine_images(imgs.view_of(), opts) {
+                            .Ok(out) => {
+                                let fmt = imaging.format_for(opts.output_path, 90u32)
+                                match image_tools.core.save_image_file(opts.output_path, out, fmt) {
+                                    .Ok(()) => res.outputs.push(opts.output_path),
+                                    .Err(e) => res.errors.push(e),
+                                }
+                            }
+                            .Err(e) => res.errors.push(e),
+                        }
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Combiner, result: move res })
+            }
+            .Splitter { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let total = files.len()
+                for i in 0..total {
+                    if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                    let f = files[i]
+                    notify(done_ch, wake_fd, .Progress { tool: .Splitter, done: i, total, current: image_tools.core.file_name(f) })
+                    match move image_tools.core.run_splitter_file(f, opts) {
+                        .Ok(outs) => {
+                            for p in outs { res.outputs.push(p.clone()) }
+                        }
+                        .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Splitter, result: move res })
+            }
+            .Thumbnailer { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let total = files.len()
+                for i in 0..total {
+                    if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                    let f = files[i]
+                    notify(done_ch, wake_fd, .Progress { tool: .Thumbnailer, done: i, total, current: image_tools.core.file_name(f) })
+                    match image_tools.core.run_thumbnailer_file(f, opts) {
+                        .Ok(out) => res.outputs.push(out),
+                        .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Thumbnailer, result: move res })
+            }
+            .Watermark { files, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                let wm_img: Option<image.Image> = if opts.wm_type is .Image && !opts.wm_image_path.trim().is_empty() {
+                    match move image_tools.core.load_image_file(opts.wm_image_path, true) {
+                        .Ok(img) => .Some(move img),
+                        .Err(e) => {
+                            res.errors.push("Watermark image: $e")
+                            notify(done_ch, wake_fd, .Finished { tool: .Watermark, result: move res })
+                            continue
+                        }
+                    }
+                } else {
+                    .None
+                }
+                let total = files.len()
+                for i in 0..total {
+                    if is_cancelled(cancel_ch) { res.cancelled = true; break }
+                    let f = files[i]
+                    notify(done_ch, wake_fd, .Progress { tool: .Watermark, done: i, total, current: image_tools.core.file_name(f) })
+                    let wm_view: Option<view image.Image> = if wm_img is .Some(w) { .Some(w) } else { .None }
+                    match image_tools.core.run_watermark_file(f, wm_view, opts) {
+                        .Ok(out) => res.outputs.push(out),
+                        .Err(e) => res.errors.push("${image_tools.core.file_name(f)}: $e"),
+                    }
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Watermark, result: move res })
+            }
+            .Icon { file, opts } => {
+                let res = image_tools.core.empty_batch_result()
+                notify(done_ch, wake_fd, .Progress { tool: .Icon, done: 0u64, total: 1u64, current: image_tools.core.file_name(file) })
+                match image_tools.core.run_icon_file(file, opts) {
+                    .Ok(out) => res.outputs.push(out),
+                    .Err(e) => res.errors.push("${image_tools.core.file_name(file)}: $e"),
+                }
+                notify(done_ch, wake_fd, .Finished { tool: .Icon, result: move res })
+            }
+        }
+    }
+}
+
+pub fn drain_wake_fd(read_fd: i32) needs { std.os.Libc } {
+    if read_fd < 0i32 { return }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        match (try std.os.Libc.read(read_fd, mut buf)) {
+            .Ok(n) => if n <= 0i64 { break },
+            .Err(_) => break,
+        }
+    }
+}
