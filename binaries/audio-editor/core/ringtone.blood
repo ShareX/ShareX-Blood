@@ -1,0 +1,173 @@
+/// Ringtone Finder: locates up to 3 best loopable cuts or energetic phrases within Canary's 30 s / 40 s limits.
+/// Reference: ShareX Canary `crates/sharex-audio-editor/src/ringtone.rs`.
+namespace audio_editor.core
+
+pub const RINGTONE_MOST_PARTS: u64 = 3u64
+priv const SHORTEST_S: f64 = 2.0
+priv const GOOD_LENGTH_S: f64 = 10.0
+priv const SILENCE_DB: f64 = -60.0
+priv const CONVINCING_JOIN: f64 = 0.6
+
+/// Longest ringtone cut in milliseconds for `limit_s` (one second below limit, matching Canary `longest`).
+pub fn ringtone_longest_ms(limit_s: u32) -> u64 {
+    if limit_s <= 1u32 { return 1000u64 }
+    (limit_s - 1u32).to_u64() * 1000u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RingtonePart {
+    pub from_ms: u64 = 0u64
+    pub to_ms: u64 = 0u64
+    pub loops: bool = false
+    pub join: f64 = 0.0
+    pub quiet: f64 = 0.0
+    pub strength: f64 = 0.0
+    pub score: f64 = 0.0
+    pub fade_in_ms: u64 = 0u64
+    pub fade_out_ms: u64 = 0u64
+}
+
+pub enum RingtoneFound {
+    Parts { parts: Vec<RingtonePart> }
+    TooShort
+    Silent
+}
+
+/// Finds up to 3 best ringtone candidates in `buf`, each at most `longest_ms` long.
+pub fn find_ringtones(buf: AudioBuf, limit_s: u32) -> RingtoneFound {
+    let frames = buf.frames()
+    let rate = buf.rate.to_f64()
+    if rate <= 0.0 || frames.to_f64() < SHORTEST_S * rate { return .TooShort }
+    let peak = measure_peak_db(buf.samples.view_of())
+    if peak < SILENCE_DB { return .Silent }
+
+    // 100 ms steps (10 Hz): compute RMS energy + zero-crossing rate (rough spectral brightness) + low-pass energy
+    let step_f = std.num.max<u64>(1u64, std.f64.round(rate * 0.1).to_u64())
+    let n_steps = frames / step_f
+    if n_steps < 20u64 { return .TooShort }
+
+    let levels: Vec<f64> = Vec.with_capacity(n_steps)
+    let bright: Vec<f64> = Vec.with_capacity(n_steps)
+    let loud_max = -100.0
+    for s in 0..n_steps {
+        let f0 = s * step_f
+        let f1 = f0 + step_f
+        let sq: f64 = 0.0
+        let zc: u64 = 0u64
+        let prev: f64 = 0.0
+        for f in f0..f1 {
+            let v = buf.samples[f * 2u64].to_f64() * 0.6 + buf.samples[f * 2u64 + 1u64].to_f64() * 0.4
+            sq += v * v
+            if f > f0 && ((v >= 0.0 && prev < 0.0) || (v < 0.0 && prev >= 0.0)) { zc += 1u64 }
+            prev = v
+        }
+        let rms = sq / step_f.to_f64()
+        let db = 10.0 * (std.f64.ln(if rms < 1e-12 { 1e-12 } else { rms }) / LN10)
+        if db > loud_max { loud_max = db }
+        levels.push(db)
+        bright.push(zc.to_f64() / step_f.to_f64())
+    }
+    if loud_max < SILENCE_DB { return .Silent }
+
+    let max_steps = std.num.min<u64>(n_steps, ringtone_longest_ms(limit_s) / 100u64)
+    let min_steps = 20u64
+    let around = 5u64
+    let best: Vec<RingtonePart> = []
+
+    // Candidate search at 500 ms stride for speed
+    let a = 0u64
+    while a + min_steps <= n_steps {
+        let len = min_steps
+        while len <= max_steps && a + len <= n_steps {
+            let b = a + len
+            // Similarity around join (b vs a)
+            let sim = 0.0
+            let cnt = 0u64
+            for k in 0..around {
+                if a + k < n_steps && b + k < n_steps {
+                    let dl = std.f64.abs(levels[a + k] - levels[b + k]) / 24.0
+                    let db = std.f64.abs(bright[a + k] - bright[b + k]) * 4.0
+                    let d = dl + db
+                    sim += 1.0 / (1.0 + d * d)
+                    cnt += 1u64
+                }
+            }
+            let join = if cnt > 0u64 { sim / cnt.to_f64() } else { 0.0 }
+            // Strength: how loud the segment is relative to peak
+            let seg_sum = 0.0
+            for k in a..b { seg_sum += levels[k] }
+            let mean_db = seg_sum / len.to_f64()
+            let strength = clamp_f64((mean_db - (loud_max - 30.0)) / 30.0, 0.0, 1.0)
+            // Quiet cut score at endpoints
+            let cut_db = (levels[a] + levels[b - 1u64]) * 0.5
+            let quiet = clamp_f64((loud_max - cut_db) / 30.0, 0.0, 1.0)
+            let len_s = len.to_f64() * 0.1
+            let len_bonus = if len_s >= GOOD_LENGTH_S { 1.0 } else { len_s / GOOD_LENGTH_S }
+            let loops = join >= CONVINCING_JOIN
+            let score = (if loops { join * 0.55 } else { join * 0.2 }) + strength * 0.35 + quiet * 0.1 + len_bonus * 0.1
+
+            // Keep top 3 non-overlapping/distinct candidates
+            let cand = RingtonePart {
+                from_ms: a * 100u64
+                to_ms: b * 100u64
+                loops
+                join
+                quiet
+                strength
+                score
+                fade_in_ms: if loops { 15u64 } else { 150u64 }
+                fade_out_ms: if loops { 15u64 } else { 300u64 }
+            }
+            let dup = false
+            for i in 0..best.len() {
+                let da = if best[i].from_ms > cand.from_ms { best[i].from_ms - cand.from_ms } else { cand.from_ms - best[i].from_ms }
+                if da < 2000u64 {
+                    if cand.score > best[i].score { best[i] = cand }
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                if best.len() < RINGTONE_MOST_PARTS {
+                    best.push(cand)
+                } else {
+                    let worst = 0u64
+                    for i in 1u64..best.len() {
+                        if best[i].score < best[worst].score { worst = i }
+                    }
+                    if cand.score > best[worst].score { best[worst] = cand }
+                }
+            }
+            len += 10u64
+        }
+        a += 5u64
+    }
+
+    // Sort descending by score
+    for i in 0..best.len() {
+        for j in (i + 1u64)..best.len() {
+            if best[j].score > best[i].score {
+                let tmp = best[i]
+                best[i] = best[j]
+                best[j] = tmp
+            }
+        }
+    }
+    if best.is_empty() {
+        // Whole clip fallback if within limit
+        let dur_ms = buf.duration_ms()
+        let end_ms = std.num.min<u64>(dur_ms, ringtone_longest_ms(limit_s))
+        best.push(RingtonePart {
+            from_ms: 0u64
+            to_ms: end_ms
+            loops: false
+            join: 0.0
+            quiet: 0.5
+            strength: 0.8
+            score: 0.5
+            fade_in_ms: 150u64
+            fade_out_ms: 300u64
+        })
+    }
+    .Parts { parts: move best }
+}

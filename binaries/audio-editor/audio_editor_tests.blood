@@ -1,0 +1,254 @@
+/// Unit tests for `audio-editor`: project model, `.sxae` roundtrip, BS.1770 LUFS, all 15 effects, WAV export, ringtone finder & CLI/job.
+namespace audio_editor
+
+priv fn make_tone(rate: u32, hz: f64, db: f64, seconds: u32) -> audio_editor.core.AudioBuf {
+    let frames = rate.to_u64() * seconds.to_u64()
+    let amp = audio_editor.core.gain_from_db(db)
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let tau = 6.2831853071795865
+    for i in 0..frames {
+        let s = (std.f64.sin(i.to_f64() * hz / rate.to_f64() * tau) * amp).to_f32()
+        samples.push(s)
+        samples.push(s)
+    }
+    audio_editor.core.AudioBuf { rate, samples: move samples }
+}
+
+test "project edits and sxae JSON roundtrip with damage rejection" {
+    let p = audio_editor.core.Project { rate: 48_000u32 }
+    let sid = p.add_source("/tmp/a.wav", 6000u64, 2u8)
+    let _ = p.add_track("Voice")
+    let _ = p.insert_clip(0u64, sid, 0u64, 6000u64)
+    assert p.duration_ms() == 6000u64
+    assert p.split_at(2000u64) == 1u64
+    assert p.tracks[0u64].clips.len() == 2u64
+    p.delete_range(1000u64, 3000u64, true)
+    assert p.duration_ms() == 4000u64
+    p.insert_silence(1000u64, 500u64)
+    assert p.duration_ms() == 4500u64
+    let _ = p.add_marker(1500u64, "Chorus")
+    assert p.is_valid()
+
+    let json = audio_editor.core.encode_project_json(p)
+    let .Ok(back) = audio_editor.core.decode_project_json(json) else { assert false; return }
+    assert back.rate == 48_000u32
+    assert back.tracks.len() == 1u64
+    assert back.markers.len() == 1u64
+    assert back.duration_ms() == 4500u64
+
+    // Reject damaged rate and volume
+    assert audio_editor.core.decode_project_json(json.replace("\"rate\":48000", "\"rate\":7")) is .Err(_)
+    assert audio_editor.core.decode_project_json(json.replace("\"volume\":0", "\"volume\":999")) is .Err(_)
+}
+
+test "BS.1770 LUFS matches Canary reference tone (-23 dB 997 Hz -> -23 LUFS)" {
+    let tone = make_tone(48_000u32, 997.0, -23.0, 2u32)
+    let lufs = audio_editor.core.measure_lufs(tone.samples.view_of(), tone.rate)
+    assert std.f64.abs(lufs + 23.0) < 0.25
+
+    let silent = make_tone(48_000u32, 997.0, -100.0, 1u32)
+    assert audio_editor.core.measure_lufs(silent.samples.view_of(), silent.rate) <= -69.9
+}
+
+test "all 15 effects and 30 presets validate and process audio" {
+    let kinds = audio_editor.core.all_effect_kinds()
+    assert kinds.len() == 15u64
+    let preset_total = 0u64
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        let eff = audio_editor.core.new_effect(i + 1u64, k)
+        assert eff.is_valid()
+        let tone = make_tone(48_000u32, 440.0, -12.0, 1u32)
+        audio_editor.core.apply_effect(mut tone.samples, tone.rate, eff)
+        assert tone.samples.len() == 96_000u64
+        preset_total += k.presets().len()
+    }
+    assert preset_total == 30u64
+
+    // Normalize brings -12 dB tone to -1 dB peak
+    let t = make_tone(48_000u32, 440.0, -12.0, 1u32)
+    let norm = audio_editor.core.new_effect(1u64, .Normalize)
+    audio_editor.core.apply_effect(mut t.samples, t.rate, norm)
+    assert std.f64.abs(audio_editor.core.measure_peak_db(t.samples.view_of()) + 1.0) < 0.1
+}
+
+test "export format bitrates, rates, depths and native WAV encoding" {
+    let s1 = audio_editor.core.ExportSettings { format: .Mp3, quality: .Balanced, mono: false }
+    assert s1.bit_rate() == 192_000u64
+    let s2 = audio_editor.core.ExportSettings { format: .Mp3, quality: .Balanced, mono: true }
+    assert s2.bit_rate() == 115_200u64
+    let s3 = audio_editor.core.ExportSettings { format: .Opus, quality: .High, mono: false }
+    assert s3.bit_rate() == 192_000u64
+    assert s3.effective_rate(96_000u32) == 48_000u32
+    let s4 = audio_editor.core.ExportSettings { format: .Flac, depth: .Float32 }
+    assert s4.effective_depth() is .Bits24
+
+    let tone = make_tone(48_000u32, 440.0, -6.0, 1u32)
+    let w16 = audio_editor.core.encode_wav(tone, .Bits16, false)
+    assert w16.len() == 44u64 + 48_000u64 * 4u64
+    assert w16[0u64] == 'R' && w16[1u64] == 'I' && w16[8u64] == 'W' && w16[9u64] == 'A'
+    let w24 = audio_editor.core.encode_wav(tone, .Bits24, true)
+    assert w24.len() == 44u64 + 48_000u64 * 3u64
+    let w32 = audio_editor.core.encode_wav(tone, .Float32, false)
+    assert w32.len() == 44u64 + 48_000u64 * 8u64
+}
+
+test "ringtone finder handles short, silent and repeating audio" {
+    assert audio_editor.core.ringtone_longest_ms(30u32) == 29_000u64
+    assert audio_editor.core.ringtone_longest_ms(40u32) == 39_000u64
+
+    let short_buf = make_tone(48_000u32, 440.0, -6.0, 1u32)
+    assert audio_editor.core.find_ringtones(short_buf, 30u32) is .TooShort
+
+    let silent_buf = make_tone(48_000u32, 440.0, -100.0, 5u32)
+    assert audio_editor.core.find_ringtones(silent_buf, 30u32) is .Silent
+
+    let song = make_tone(48_000u32, 440.0, -6.0, 6u32)
+    let .Parts { parts } = audio_editor.core.find_ringtones(song, 30u32) else { assert false; return }
+    assert !parts.is_empty() && parts.len() <= 3u64
+    assert parts[0u64].to_ms > parts[0u64].from_ms
+    assert parts[0u64].to_ms - parts[0u64].from_ms <= 29_000u64
+}
+
+test "CLI and job JSON parsers enforce contract" {
+    let a1: Vec<str> = ["export", "/tmp/in.wav", "--out", "/tmp/out.m4r", "--effect", "loudness:podcast", "--mono"]
+    let .Ok(.Export { request, .. }) = audio_editor.cli.parse_cli_args(a1.view_of()) else { assert false; return }
+    assert request.settings.format is .M4r && request.settings.mono && request.effects.len() == 1u64
+
+    let j1 = "{\"Contract\":1,\"Action\":\"Ringtone\",\"Input\":\"/tmp/a.mp3\",\"LimitSeconds\":40}"
+    let .Ok(.Ringtone { request: rr, .. }) = audio_editor.cli.parse_job_json(j1) else { assert false; return }
+    assert rr.limit_s == 40u32
+
+    assert audio_editor.cli.parse_job_json("{\"Contract\":99,\"Action\":\"Info\",\"File\":\"/tmp/a.mp3\"}") is .Err(_)
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Info\",\"File\":\"/tmp/a.mp3\",\"Extra\":1}") is .Err(_)
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Info\",\"File\":\"relative.mp3\"}") is .Err(_)
+}
+
+/// Counts how often the left side goes up through zero: the pitch of a plain tone.
+priv fn ups(samples: [f32]) -> u64 {
+    let n = 0u64
+    for i in 1u64..(samples.len() / 2u64) { if samples[i * 2u64 - 2u64] < 0.0f32 && samples[i * 2u64] >= 0.0f32 { n += 1u64 } }
+    n
+}
+
+priv fn tone_project() -> (audio_editor.core.Project, Vec<audio_editor.core.SourceAudio>) {
+    let p = audio_editor.core.Project { rate: 48_000u32 }
+    let sid = p.add_source("/tmp/a.wav", 4000u64, 2u8)
+    let _ = p.add_track("Tone")
+    let _ = p.insert_clip(0u64, sid, 0u64, 4000u64)
+    (move p, [audio_editor.core.SourceAudio { id: sid, buf: make_tone(48_000u32, 440.0, -12.0, 4u32) }])
+}
+
+test "speed changes the length and not the pitch, and pitch not the length" {
+    let (p, src) = tone_project()
+    p.set_speed(0u64, 0u64, 2.0)
+    assert p.duration_ms() == 2000u64
+    let fast = audio_editor.core.render_project(p, src.view_of(), .None, .None)
+    assert fast.frames() == 96_000u64
+    let n = ups(fast.samples.view_of())
+    assert n > 865u64 && n < 895u64
+    assert audio_editor.core.measure_peak_db(fast.samples.view_of()) < -10.0
+
+    // On tape it is an octave higher.
+    p.tracks[0u64].clips[0u64].tape = true
+    let tape = audio_editor.core.render_project(p, src.view_of(), .None, .None)
+    let t = ups(tape.samples.view_of())
+    assert t > 1750u64 && t < 1770u64
+
+    let (q, qs) = tone_project()
+    q.tracks[0u64].clips[0u64].pitch = 12.0
+    assert q.duration_ms() == 4000u64
+    let high = audio_editor.core.render_project(q, qs.view_of(), .None, .None)
+    let h = ups(high.samples.view_of())
+    assert h > 3480u64 && h < 3560u64
+}
+
+test "clips are trimmed, moved, copied, joined and closed up" {
+    let (p, _) = tone_project()
+    assert p.trim_start(0u64, 0u64, 1000u64)
+    assert p.tracks[0u64].clips[0u64].offset_ms == 1000u64 && p.tracks[0u64].clips[0u64].length_ms == 3000u64
+    // Not further back than the file goes.
+    assert p.trim_start(0u64, 0u64, 0u64)
+    assert p.tracks[0u64].clips[0u64].offset_ms == 0u64
+    assert !p.trim_end(0u64, 0u64, 9000u64)
+    assert p.split_at(1000u64) == 1u64
+    assert p.joins_next(0u64, 0u64) && p.join_next(0u64, 0u64)
+    assert p.tracks[0u64].clips.len() == 1u64 && p.duration_ms() == 4000u64
+    let .Some(1) = p.duplicate_clip(0u64, 0u64) else { assert false; return }
+    assert p.duration_ms() == 8000u64 && p.is_valid()
+    // There is no room at 1 s, so it goes to the nearest place.
+    let .Some(at) = p.move_clip(0u64, 1u64, 0u64, 1000i64) else { assert false; return }
+    assert at == 1u64 && p.tracks[0u64].clips[1u64].start_ms == 4000u64
+    p.delete_clip(0u64, 0u64, true)
+    assert p.duration_ms() == 4000u64
+    let .Some(1) = p.duplicate_track(0u64) else { assert false; return }
+    p.tracks[1u64].name = "Copy"
+    assert p.move_track(1u64, false) == 0u64 && p.tracks[0u64].name == "Copy"
+    p.set_speed(0u64, 0u64, 0.5)
+    assert p.duration_ms() == 8000u64 && p.is_valid()
+}
+
+test "markers go with the sound under them" {
+    let (p, _) = tone_project()
+    let _ = p.add_marker(500u64, "a")
+    let _ = p.add_marker(1500u64, "b")
+    let _ = p.add_marker(3000u64, "c")
+    p.delete_range(1000u64, 2000u64, true)
+    assert p.markers.len() == 2u64 && p.markers[1u64].time_ms == 2000u64
+}
+
+test "regression: float32 bits carry/NaN, NaN guards, mistyped job fields, zero-width waveform, symlink overwrite" {
+    // f32_to_bits_u32 handles NaN -> 0, exact 1.0/-1.0, and mantissa carry near power of 2.
+    let nan_f = (0.0f64 / 0.0f64).to_f32()
+    assert audio_editor.core.f32_to_bits_u32(nan_f) == 0u32
+    assert audio_editor.core.f32_to_bits_u32(0.0f32) == 0u32
+    assert audio_editor.core.f32_to_bits_u32(1.0f32) == 0x3F80_0000u32
+    assert audio_editor.core.f32_to_bits_u32(-1.0f32) == 0xBF80_0000u32
+    assert audio_editor.core.f32_to_bits_u32((1.0f64 - 1e-8f64).to_f32()) == 0x3F80_0000u32
+
+    // NaN rejected by CLI and model validators; huge timestamps rejected without u64 overflow.
+    assert audio_editor.cli.parse_cli_args(["export", "/tmp/a.wav", "--out", "/tmp/b.wav", "--volume", "NaN"]) is .Err(_)
+    assert audio_editor.cli.parse_cli_args(["export", "/tmp/a.wav", "--out", "/tmp/b.wav", "--speed", "NaN"]) is .Err(_)
+    let bad_clip = audio_editor.core.Clip { id: 1u64, source: 1u64, start_ms: 100u64, length_ms: 1000u64, volume: 0.0 / 0.0 }
+    assert !bad_clip.is_valid()
+    let huge_clip = audio_editor.core.Clip { id: 1u64, source: 1u64, start_ms: std.u64.MAX, length_ms: 1000u64 }
+    assert !huge_clip.is_valid()
+
+    // --job rejects mistyped optional fields instead of silently ignoring them.
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Export\",\"Input\":\"/tmp/a.wav\",\"Output\":\"/tmp/b.wav\",\"Format\":123}") is .Err(_)
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Export\",\"Input\":\"/tmp/a.wav\",\"Output\":\"/tmp/b.wav\",\"Mono\":\"yes\"}") is .Err(_)
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Ringtone\",\"Input\":\"/tmp/a.wav\",\"LimitSeconds\":\"30\"}") is .Err(_)
+    assert audio_editor.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Open\",\"File\":42}") is .Err(_)
+
+    // Zero-width waveform with markers does not underflow wu - 1.
+    let buf = make_tone(48_000u32, 440.0, -12.0, 1u32)
+    let marks: Vec<f64> = [0.5]
+    let px = audio_editor.core.render_waveform_rgba(buf, 0u32, 40u32, .None, .None, 0.5, marks.view_of(), 0.0, 1.0, true, 0u8)
+    assert px.is_empty()
+
+    // Symlink to an open source file is refused by export_audio_file.
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = try { std.r#test.TempDir.with_prefix("sxb-ae-sym-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let src_path = std.path.join(td.path(), "src.wav")
+        let link_path = std.path.join(td.path(), "link.wav")
+        let tone = make_tone(48_000u32, 440.0, -12.0, 1u32)
+        let wav = audio_editor.core.encode_wav(tone, .Bits16, false)
+        let wrote = try { std.sys.Fs.write(src_path, wav)?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let ln_cmd = std.sys.command("/bin/ln")
+        ln_cmd.args = ["-s", src_path.clone(), link_path.clone()]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(ln_cmd)
+        let p = audio_editor.core.Project { rate: 48_000u32 }
+        let sid = p.add_source(src_path, 1000u64, 2u8)
+        let _ = p.add_track("T")
+        let _ = p.insert_clip(0u64, sid, 0u64, 1000u64)
+        let srcs: Vec<audio_editor.core.SourceAudio> = [audio_editor.core.SourceAudio { id: sid, buf: move tone }]
+        let res = audio_editor.core.export_audio_file("ffmpeg", p, srcs.view_of(), audio_editor.core.ExportSettings { format: .Wav }, link_path)
+        let _ = try td.close()
+        match res {
+            .Err(msg) => assert msg.contains("overwrite")
+            .Ok(_) => assert false
+        }
+    }
+}

@@ -1,0 +1,576 @@
+/// Command line and `--job` JSON interface for `audio-editor`.
+namespace audio_editor.cli
+
+priv const HELP: str = "audio-editor: ShareX Blood Multi-Track Waveform Audio Editor\n\nUsage:\n  audio-editor [FILE]                               Open Audio Editor window (audio or .sxae project)\n  audio-editor info FILE                            Print duration, sample rate, peak dBFS and BS.1770 LUFS\n  audio-editor export INPUT --out FILE [options]    Apply edits/effects and export audio\n  audio-editor ringtone INPUT [--limit 30|40] [--out FILE]  Find best ringtone parts (and optionally save .m4r)\n  audio-editor --job                                Read one JSON request on stdin, write JSON on stdout\n  audio-editor --version                            Print 'audio-editor 0.1.0 contract 1'\n\nExport options:\n  --format mp3|m4a|m4r|wav|flac|ogg|opus\n  --quality small|balanced|high\n  --depth 16|24|float\n  --rate 44100|48000|88200|96000\n  --mono, --from MS, --to MS, --volume DB, --fade-in MS, --fade-out MS, --speed X, --pitch SEMITONES, --tape, --reverse\n  --effect KIND[:PRESET]   (repeatable; any of the 15 Canary audio effects)\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub file: str = ""
+    pub job: bool = false
+}
+
+pub struct ExportRequest {
+    pub input: str = ""
+    pub output: str = ""
+    pub settings: audio_editor.core.ExportSettings = audio_editor.core.ExportSettings {}
+    pub volume_db: f64 = 0.0
+    pub fade_in_ms: u64 = 0u64
+    pub fade_out_ms: u64 = 0u64
+    pub speed: f64 = 1.0
+    pub pitch: f64 = 0.0
+    pub tape: bool = false
+    pub reverse: bool = false
+    pub effects: Vec<audio_editor.core.Effect> = []
+}
+
+pub struct RingtoneRequest {
+    pub input: str = ""
+    pub limit_s: u32 = 30u32
+    pub output: str = ""
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { request: WindowRequest }
+    Info { file: str, job: bool }
+    Export { request: ExportRequest, job: bool }
+    Ringtone { request: RingtoneRequest, job: bool }
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid UTF-8") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("audio-editor ${audio_editor.VERSION} contract ${audio_editor.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    match args[0u64] {
+        "info" => {
+            if args.len() != 2u64 || args[1u64].starts_with("-") { return .Err("info requires one audio FILE") }
+            .Ok(.Info { file: args[1u64].clone(), job: false })
+        }
+        "export" => parse_export(args)
+        "ringtone" => parse_ringtone(args)
+        _ => {
+            if args.len() == 1u64 && !args[0u64].starts_with("-") {
+                .Ok(.Window { request: WindowRequest { file: args[0u64].clone() } })
+            } else {
+                .Err("unknown argument '${args[0u64]}' (try --help)")
+            }
+        }
+    }
+}
+
+priv fn parse_u64_flag(s: str, name: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .Err("invalid integer for $name") }
+}
+
+priv fn parse_f64_flag(s: str, name: str) -> Result<f64, str> {
+    try { .Ok(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .Err("invalid number for $name") }
+}
+
+priv fn parse_export(args: [str]) -> Result<Next, str> {
+    let r = ExportRequest {}
+    let explicit_fmt = false
+    let next_eid = 1u64
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mono" { r.settings.mono = true; i += 1u64 }
+        else if a == "--reverse" { r.reverse = true; i += 1u64 }
+        else if a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("--out requires a file path") }
+            r.output = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--format" {
+            if i + 1u64 >= args.len() { return .Err("--format requires a format name") }
+            let .Some(f) = audio_editor.core.export_format_from_name(args[i + 1u64]) else { return .Err("unknown format '${args[i + 1u64]}'") }
+            r.settings.format = f
+            explicit_fmt = true
+            i += 2u64
+        } else if a == "--quality" {
+            if i + 1u64 >= args.len() { return .Err("--quality requires small|balanced|high") }
+            let .Some(q) = audio_editor.core.export_quality_from_name(args[i + 1u64]) else { return .Err("unknown quality '${args[i + 1u64]}'") }
+            r.settings.quality = q
+            i += 2u64
+        } else if a == "--depth" {
+            if i + 1u64 >= args.len() { return .Err("--depth requires 16|24|float") }
+            let .Some(d) = audio_editor.core.export_depth_from_name(args[i + 1u64]) else { return .Err("unknown depth '${args[i + 1u64]}'") }
+            r.settings.depth = d
+            i += 2u64
+        } else if a == "--rate" {
+            if i + 1u64 >= args.len() { return .Err("--rate requires sample rate in Hz") }
+            let v = match parse_u64_flag(args[i + 1u64], "--rate") { .Ok(x) => x.to_u32(), .Err(e) => return .Err(e) }
+            if !audio_editor.core.valid_sample_rate(v) { return .Err("rate must be 44100, 48000, 88200 or 96000") }
+            r.settings.rate = .Some(v)
+            i += 2u64
+        } else if a == "--from" {
+            if i + 1u64 >= args.len() { return .Err("--from requires ms") }
+            let v = match parse_u64_flag(args[i + 1u64], "--from") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            r.settings.from_ms = .Some(v)
+            i += 2u64
+        } else if a == "--to" {
+            if i + 1u64 >= args.len() { return .Err("--to requires ms") }
+            let v = match parse_u64_flag(args[i + 1u64], "--to") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            r.settings.to_ms = .Some(v)
+            i += 2u64
+        } else if a == "--volume" {
+            if i + 1u64 >= args.len() { return .Err("--volume requires dB") }
+            let v = match parse_f64_flag(args[i + 1u64], "--volume") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            if !(v >= audio_editor.core.VOL_MIN_DB && v <= audio_editor.core.VOL_MAX_DB) { return .Err("--volume must be in -60..24 dB") }
+            r.volume_db = v
+            i += 2u64
+        } else if a == "--fade-in" {
+            if i + 1u64 >= args.len() { return .Err("--fade-in requires ms") }
+            r.fade_in_ms = match parse_u64_flag(args[i + 1u64], "--fade-in") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--fade-out" {
+            if i + 1u64 >= args.len() { return .Err("--fade-out requires ms") }
+            r.fade_out_ms = match parse_u64_flag(args[i + 1u64], "--fade-out") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            i += 2u64
+        } else if a == "--speed" {
+            if i + 1u64 >= args.len() { return .Err("--speed requires factor") }
+            let v = match parse_f64_flag(args[i + 1u64], "--speed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            if !(v >= audio_editor.core.SPEED_MIN && v <= audio_editor.core.SPEED_MAX) { return .Err("--speed must be in 0.25..4.0") }
+            r.speed = v
+            i += 2u64
+        } else if a == "--pitch" {
+            if i + 1u64 >= args.len() { return .Err("--pitch requires semitones") }
+            let v = match parse_f64_flag(args[i + 1u64], "--pitch") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            if !(v >= audio_editor.core.PITCH_MIN && v <= audio_editor.core.PITCH_MAX) { return .Err("--pitch must be in -12..12") }
+            r.pitch = v
+            i += 2u64
+        } else if a == "--tape" {
+            r.tape = true
+            i += 1u64
+        } else if a == "--effect" {
+            if i + 1u64 >= args.len() { return .Err("--effect requires KIND[:PRESET]") }
+            let eff = match move audio_editor.core.parse_effect_spec(next_eid, args[i + 1u64]) {
+                .Ok(e) => move e
+                .Err(msg) => return .Err(msg)
+            }
+            next_eid += 1u64
+            r.effects.push(move eff)
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.input.is_empty() {
+            r.input = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.input.is_empty() { return .Err("export requires INPUT file") }
+    if r.output.is_empty() { return .Err("export requires --out FILE") }
+    if !explicit_fmt { r.settings.format = audio_editor.core.export_format_from_path(r.output) }
+    .Ok(.Export { request: move r, job: false })
+}
+
+priv fn parse_ringtone(args: [str]) -> Result<Next, str> {
+    let r = RingtoneRequest {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" {
+            if i + 1u64 >= args.len() { return .Err("--limit requires 30 or 40") }
+            let v = match parse_u64_flag(args[i + 1u64], "--limit") { .Ok(x) => x.to_u32(), .Err(e) => return .Err(e) }
+            if v != 30u32 && v != 40u32 { return .Err("--limit must be 30 or 40") }
+            r.limit_s = v
+            i += 2u64
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("--out requires a file path") }
+            r.output = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option '$a'")
+        } else if r.input.is_empty() {
+            r.input = a.clone()
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$a'")
+        }
+    }
+    if r.input.is_empty() { return .Err("ringtone requires INPUT file") }
+    .Ok(.Ringtone { request: move r, job: false })
+}
+
+// --- Job JSON ---
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: write_job_error("io-error", "could not read stdin: ${kind}", EXIT_FAILED) }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST { return .Exit { code: write_job_error("bad-request", "request exceeds 64 KiB", EXIT_USAGE) } }
+    }
+    if !std.bytes.is_valid_utf8(buf.view_of()) {
+        return .Exit { code: write_job_error("bad-request", "request is not valid UTF-8", EXIT_USAGE) }
+    }
+    match move parse_job_json(std.text.from_utf8_lossy(buf.view_of())) {
+        .Ok(next) => next
+        .Err((code_str, msg)) => .Exit { code: write_job_error(code_str, msg, EXIT_USAGE) }
+    }
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+}
+
+/// A number of the request that may be left out, but must be a number in its range when it is there.
+priv fn number_field(root: std.json.Cursor, key: str, lo: f64, hi: f64) -> Result<Option<f64>, str> {
+    let .Ok(f) = (try root.field(key)) else { return .Ok(.None) }
+    match (try f.as_f64()) {
+        .Ok(v) => if v >= lo && v <= hi { .Ok(.Some(v)) } else { .Err("$key is out of range") }
+        .Err(_) => .Err("$key must be a number")
+    }
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let contract = match (try { root.field("Contract")?.as_u64()? }) {
+        .Ok(v) => v
+        .Err(_) => return .Err(("bad-request", "missing integer Contract"))
+    }
+    if contract != audio_editor.CONTRACT {
+        return .Err(("unsupported-contract", "unsupported contract $contract"))
+    }
+    let action = match (try { root.field("Action")?.as_str()? }) {
+        .Ok(v) => v
+        .Err(_) => return .Err(("bad-request", "missing string Action"))
+    }
+    let allowed: Vec<str> = match action {
+        "Info" => ["Contract", "Action", "File"]
+        "Export" => ["Contract", "Action", "Input", "Output", "Format", "Quality", "Depth", "SampleRate", "Mono", "FromMs", "ToMs", "VolumeDb", "FadeInMs", "FadeOutMs", "Speed", "Pitch", "Tape", "Reverse", "Effects"]
+        "Ringtone" => ["Contract", "Action", "Input", "LimitSeconds", "Output"]
+        "Open" => ["Contract", "Action", "File"]
+        _ => return .Err(("bad-request", "unknown Action '$action'"))
+    }
+    let kc = root
+    loop {
+        let fstep = try { kc.next_field()? } catch { std.json.Bad { .. } => return .Err(("bad-request", "request must be a JSON object")) }
+        let .Some(f) = fstep else { break }
+        let kname = std.text.from_utf8_lossy(f.key_raw)
+        if !allowed.contains(kname) { return .Err(("bad-request", "unknown field '$kname'")) }
+    }
+    match action {
+        "Info" => {
+            let file = match (try { root.field("File")?.as_str()? }) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Info requires File")) }
+            if !is_abs_path(file) { return .Err(("bad-request", "File must be an absolute path")) }
+            .Ok(.Info { file, job: true })
+        }
+        "Export" => {
+            let inp = match (try { root.field("Input")?.as_str()? }) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Export requires Input")) }
+            let out = match (try { root.field("Output")?.as_str()? }) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Export requires Output")) }
+            if !is_abs_path(inp) || !is_abs_path(out) { return .Err(("bad-request", "Input and Output must be absolute paths")) }
+            let r = ExportRequest { input: inp, output: out.clone() }
+            r.settings.format = audio_editor.core.export_format_from_path(out)
+            if (try root.field("Format")) is .Ok(fv) {
+                let fs = match (try fv.as_str()) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Format must be a string")) }
+                let .Some(f) = audio_editor.core.export_format_from_name(fs) else { return .Err(("bad-request", "unknown Format '$fs'")) }
+                r.settings.format = f
+            }
+            if (try root.field("Quality")) is .Ok(qv) {
+                let qs = match (try qv.as_str()) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Quality must be a string")) }
+                let .Some(q) = audio_editor.core.export_quality_from_name(qs) else { return .Err(("bad-request", "unknown Quality '$qs'")) }
+                r.settings.quality = q
+            }
+            if (try root.field("Depth")) is .Ok(dv) {
+                let ds = match (try dv.as_str()) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Depth must be a string")) }
+                let .Some(d) = audio_editor.core.export_depth_from_name(ds) else { return .Err(("bad-request", "unknown Depth '$ds'")) }
+                r.settings.depth = d
+            }
+            if (try root.field("SampleRate")) is .Ok(sv) {
+                let sr = match (try sv.as_u64()) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "SampleRate must be an integer")) }
+                if sr > 96_000u64 || !audio_editor.core.valid_sample_rate(sr.to_u32()) { return .Err(("bad-request", "invalid SampleRate")) }
+                r.settings.rate = .Some(sr.to_u32())
+            }
+            if (try root.field("Mono")) is .Ok(mv) {
+                let v = match (try mv.as_bool()) { .Ok(b) => b, .Err(_) => return .Err(("bad-request", "Mono must be a boolean")) }
+                r.settings.mono = v
+            }
+            if (try root.field("FromMs")) is .Ok(fv) {
+                let v = match (try fv.as_u64()) { .Ok(n) => n, .Err(_) => return .Err(("bad-request", "FromMs must be an integer")) }
+                if v > audio_editor.core.MAX_TIME_MS { return .Err(("bad-request", "FromMs is out of range")) }
+                r.settings.from_ms = .Some(v)
+            }
+            if (try root.field("ToMs")) is .Ok(tv) {
+                let v = match (try tv.as_u64()) { .Ok(n) => n, .Err(_) => return .Err(("bad-request", "ToMs must be an integer")) }
+                if v > audio_editor.core.MAX_TIME_MS { return .Err(("bad-request", "ToMs is out of range")) }
+                r.settings.to_ms = .Some(v)
+            }
+            match number_field(root, "VolumeDb", audio_editor.core.VOL_MIN_DB, audio_editor.core.VOL_MAX_DB) { .Ok(.Some(v)) => r.volume_db = v, .Ok(.None) => {}, .Err(e) => return .Err(("bad-request", e.clone())) }
+            match number_field(root, "FadeInMs", 0.0, 86400000.0) { .Ok(.Some(v)) => r.fade_in_ms = v.to_u64(), .Ok(.None) => {}, .Err(e) => return .Err(("bad-request", e.clone())) }
+            match number_field(root, "FadeOutMs", 0.0, 86400000.0) { .Ok(.Some(v)) => r.fade_out_ms = v.to_u64(), .Ok(.None) => {}, .Err(e) => return .Err(("bad-request", e.clone())) }
+            match number_field(root, "Speed", audio_editor.core.SPEED_MIN, audio_editor.core.SPEED_MAX) { .Ok(.Some(v)) => r.speed = v, .Ok(.None) => {}, .Err(e) => return .Err(("bad-request", e.clone())) }
+            match number_field(root, "Pitch", audio_editor.core.PITCH_MIN, audio_editor.core.PITCH_MAX) { .Ok(.Some(v)) => r.pitch = v, .Ok(.None) => {}, .Err(e) => return .Err(("bad-request", e.clone())) }
+            if (try root.field("Tape")) is .Ok(tv) {
+                let v = match (try tv.as_bool()) { .Ok(b) => b, .Err(_) => return .Err(("bad-request", "Tape must be a boolean")) }
+                r.tape = v
+            }
+            if (try root.field("Reverse")) is .Ok(rv) {
+                let v = match (try rv.as_bool()) { .Ok(b) => b, .Err(_) => return .Err(("bad-request", "Reverse must be a boolean")) }
+                r.reverse = v
+            }
+            if (try root.field("Effects")) is .Ok(ec0) {
+                let ec = ec0
+                let nid = 1u64
+                loop {
+                    let estep = try { ec.next_elem()? } catch { std.json.Bad { .. } => return .Err(("bad-request", "Effects must be array of strings")) }
+                    let .Some(it) = estep else { break }
+                    let s = match (try it.as_str()) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "effect entry must be string")) }
+                    let eff = match move audio_editor.core.parse_effect_spec(nid, s) {
+                        .Ok(e) => move e
+                        .Err(why) => return .Err(("bad-request", why))
+                    }
+                    nid += 1u64
+                    r.effects.push(move eff)
+                }
+            }
+            .Ok(.Export { request: move r, job: true })
+        }
+        "Ringtone" => {
+            let inp = match (try { root.field("Input")?.as_str()? }) { .Ok(v) => v, .Err(_) => return .Err(("bad-request", "Ringtone requires Input")) }
+            if !is_abs_path(inp) { return .Err(("bad-request", "Input must be absolute")) }
+            let limit = 30u32
+            if (try root.field("LimitSeconds")) is .Ok(lv) {
+                let v = match (try lv.as_u64()) { .Ok(n) => n, .Err(_) => return .Err(("bad-request", "LimitSeconds must be 30 or 40")) }
+                if v != 30u64 && v != 40u64 { return .Err(("bad-request", "LimitSeconds must be 30 or 40")) }
+                limit = v.to_u32()
+            }
+            let out = ""
+            if (try root.field("Output")) is .Ok(ov) {
+                let v = match (try ov.as_str()) { .Ok(s) => s, .Err(_) => return .Err(("bad-request", "Output must be a string")) }
+                if !v.is_empty() && !is_abs_path(v) { return .Err(("bad-request", "Output must be absolute")) }
+                out = v
+            }
+            .Ok(.Ringtone { request: RingtoneRequest { input: inp, limit_s: limit, output: out }, job: true })
+        }
+        _ => {
+            let file = ""
+            if (try root.field("File")) is .Ok(fv) {
+                file = match (try fv.as_str()) { .Ok(s) => s, .Err(_) => return .Err(("bad-request", "File must be a string")) }
+            }
+            if !file.is_empty() && !is_abs_path(file) { return .Err(("bad-request", "File must be absolute")) }
+            .Ok(.Window { request: WindowRequest { file, job: true } })
+        }
+    }
+}
+
+// --- Execution handlers ---
+
+priv fn load_input_project(ff: str, path: str) -> Result<(audio_editor.core.Project, Vec<audio_editor.core.SourceAudio>), str> needs { std.sys.Fs, std.sys.Process } {
+    if path.ends_with(".sxae") {
+        let p = match move audio_editor.core.load_project_file(path) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let srcs: Vec<audio_editor.core.SourceAudio> = []
+        for s in p.sources {
+            let buf = match move audio_editor.core.decode_audio_file(ff, s.path, p.rate) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            srcs.push(audio_editor.core.SourceAudio { id: s.id, buf: move buf })
+        }
+        return .Ok((move p, move srcs))
+    }
+    let buf = match move audio_editor.core.decode_audio_file(ff, path, 48_000u32) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let dur = buf.duration_ms()
+    let p = audio_editor.core.Project { rate: 48_000u32 }
+    let sid = p.add_source(path, dur, 2u8)
+    let _ = p.add_track(p.sources[0u64].name())
+    let _ = p.insert_clip(0u64, sid, 0u64, if dur > 0u64 { dur } else { 1u64 })
+    let srcs: Vec<audio_editor.core.SourceAudio> = [audio_editor.core.SourceAudio { id: sid, buf: move buf }]
+    .Ok((move p, move srcs))
+}
+
+priv fn round1(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = std.f64.abs(x)
+    let t = std.f64.round(ax * 10.0).to_u64()
+    let w = t / 10u64
+    let d = t % 10u64
+    "${if neg { "-" } else { "" }}$w.$d"
+}
+
+priv fn ffmpeg_err_code(e: str) -> str {
+    if e.contains("NotFound") { "ffmpeg-missing" } else { "ffmpeg-failed" }
+}
+
+pub fn exec_info(file: str, job: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let buf = match move audio_editor.core.decode_audio_file(ff, file, 48_000u32) {
+        .Ok(b) => move b
+        .Err(e) => return if job { write_job_error(ffmpeg_err_code(e), e, EXIT_FAILED) } else { fail_line(e) }
+    }
+    let dur_ms = buf.duration_ms()
+    let peak = audio_editor.core.measure_peak_db(buf.samples.view_of())
+    let lufs = audio_editor.core.measure_lufs(buf.samples.view_of(), buf.rate)
+    if job {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Info\",\"DurationMs\":")
+        b.push_u64(dur_ms)
+        b.push_str(",\"SampleRate\":")
+        b.push_u64(buf.rate.to_u64())
+        b.push_str(",\"Channels\":2,\"PeakDb\":")
+        b.push_str(round1(peak))
+        b.push_str(",\"LoudnessLufs\":")
+        b.push_str(round1(lufs))
+        b.push_str("}\n")
+        return write_out(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+    write_out("Duration: ${dur_ms} ms, Sample rate: ${buf.rate} Hz, Channels: 2, Peak: ${round1(peak)} dBFS, Loudness: ${round1(lufs)} LUFS\n")
+}
+
+pub fn exec_export(req: ExportRequest, job: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let (p, srcs) = match move load_input_project(ff, req.input) {
+        .Ok(pair) => move pair
+        .Err(e) => return if job { write_job_error(ffmpeg_err_code(e), e, EXIT_FAILED) } else { fail_line(e) }
+    }
+    if !p.tracks.is_empty() && !p.tracks[0u64].clips.is_empty() {
+        // A project keeps the settings of its own clip where the request says nothing.
+        if req.volume_db != 0.0 { p.tracks[0u64].clips[0u64].volume = req.volume_db }
+        if req.speed != 1.0 { p.set_speed(0u64, 0u64, req.speed) }
+        if req.pitch != 0.0 { p.tracks[0u64].clips[0u64].pitch = req.pitch }
+        if req.tape { p.tracks[0u64].clips[0u64].tape = true }
+        if req.fade_in_ms > 0u64 { p.tracks[0u64].clips[0u64].fade_in_ms = req.fade_in_ms }
+        if req.fade_out_ms > 0u64 { p.tracks[0u64].clips[0u64].fade_out_ms = req.fade_out_ms }
+        if req.reverse { p.tracks[0u64].clips[0u64].reversed = !p.tracks[0u64].clips[0u64].reversed }
+        p.tracks[0u64].clips[0u64].settle_fades()
+    }
+    for e in req.effects { p.effects.push(e.clone()) }
+    match audio_editor.core.export_audio_file(ff, p, srcs.view_of(), req.settings, req.output) {
+        .Ok(sz) => {
+            if job {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Export\",\"Output\":")
+                std.json.push_str(mut b, req.output)
+                b.push_str(",\"Bytes\":")
+                b.push_u64(sz)
+                b.push_str(",\"Format\":")
+                std.json.push_str(mut b, req.settings.format.extension())
+                b.push_str("}\n")
+                return write_out(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+            }
+            write_out("${req.output}\n")
+        }
+        .Err(e) => {
+            let code = if e.contains("overwrite") { "source-overwrite" } else { ffmpeg_err_code(e) }
+            if job { write_job_error(code, e, EXIT_FAILED) } else { fail_line(e) }
+        }
+    }
+}
+
+pub fn exec_ringtone(req: RingtoneRequest, job: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let (p, srcs) = match move load_input_project(ff, req.input) {
+        .Ok(pair) => move pair
+        .Err(e) => return if job { write_job_error(ffmpeg_err_code(e), e, EXIT_FAILED) } else { fail_line(e) }
+    }
+    let rendered = audio_editor.core.render_project(p, srcs.view_of(), .None, .None)
+    let found = audio_editor.core.find_ringtones(rendered, req.limit_s)
+    match move found {
+        .TooShort => if job { write_job_error("too-short", "Audio is too short for a ringtone (minimum 2 s).", EXIT_FAILED) } else { fail_line("Audio is too short for a ringtone (minimum 2 s).") }
+        .Silent => if job { write_job_error("silent", "Audio is silent.", EXIT_FAILED) } else { fail_line("Audio is silent.") }
+        .Parts { parts } => {
+            let saved_out = ""
+            if !req.output.is_empty() && !parts.is_empty() {
+                let best = parts[0u64]
+                let es = audio_editor.core.ExportSettings {
+                    format: .M4r
+                    quality: .Balanced
+                    from_ms: .Some(best.from_ms)
+                    to_ms: .Some(best.to_ms)
+                }
+                match audio_editor.core.export_audio_file(ff, p, srcs.view_of(), es, req.output) {
+                    .Ok(_) => saved_out = req.output.clone()
+                    .Err(e) => return if job { write_job_error(ffmpeg_err_code(e), e, EXIT_FAILED) } else { fail_line(e) }
+                }
+            }
+            if job {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Ringtone\",\"Parts\":[")
+                for i in 0..parts.len() {
+                    if i > 0u64 { b.push_byte(',') }
+                    let pt = parts[i]
+                    b.push_str("{\"FromMs\":")
+                    b.push_u64(pt.from_ms)
+                    b.push_str(",\"ToMs\":")
+                    b.push_u64(pt.to_ms)
+                    b.push_str(",\"Loops\":")
+                    b.push_str(if pt.loops { "true" } else { "false" })
+                    b.push_str(",\"Score\":")
+                    b.push_str(round1(pt.score * 100.0))
+                    b.push_byte('}')
+                }
+                b.push_str("]")
+                if !saved_out.is_empty() {
+                    b.push_str(",\"Output\":")
+                    std.json.push_str(mut b, saved_out)
+                }
+                b.push_str("}\n")
+                return write_out(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+            }
+            let out = ""
+            for i in 0..parts.len() {
+                let pt = parts[i]
+                let lp = if pt.loops { "loops cleanly" } else { "phrase" }
+                out.push("Part ${i + 1u64}: ${pt.from_ms}..${pt.to_ms} ms ($lp, score ${round1(pt.score * 100.0)})\n")
+            }
+            if !saved_out.is_empty() { out.push("Saved: $saved_out\n") }
+            write_out(out)
+        }
+    }
+}
+
+priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; 0u8 } catch { std.sys.IoError { .. } => EXIT_FAILED }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("audio-editor: $why")
+    EXIT_USAGE
+}
+
+priv fn fail_line(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("audio-editor: $why")
+    EXIT_FAILED
+}
+
+pub fn write_job_error(code_str: str, msg: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"Contract\":1,\"Ok\":false,\"Error\":")
+    std.json.push_str(mut b, code_str)
+    b.push_str(",\"Message\":")
+    std.json.push_str(mut b, msg)
+    b.push_str("}\n")
+    let _ = write_out(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+    exit_code
+}

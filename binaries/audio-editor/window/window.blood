@@ -1,0 +1,1046 @@
+/// Window runner, waveform upload, undo/redo, playback/recording subprocesses and dialogs for `audio-editor`.
+namespace audio_editor.window
+
+pub const TITLE: str = "ShareX - Audio editor"
+priv const DEFAULT_W: f32 = 1080.0
+priv const DEFAULT_H: f32 = 720.0
+priv const MIN_W: f32 = 740.0
+priv const MIN_H: f32 = 540.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Main
+}
+
+@derive(Copy, Eq, Show)
+pub enum Inspector {
+    Clip
+    Effects
+    Ringtone
+    Export
+}
+
+/// What the effects tab works on.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Clip
+    Track
+    Project
+}
+
+@derive(Copy)
+pub enum Msg {
+    Theme { mode: blood_sheet.ThemeMode }
+    InspectorTab { tab: Inspector }
+    OpenAudio
+    OpenProject
+    SaveProject
+    TogglePlay
+    ToggleRecord
+    SplitAtPlayhead
+    KeepSelection
+    DeleteSelection { ripple: bool }
+    InsertSilence
+    AddMarker
+    Undo
+    Redo
+    WaveDown { x: f32 }
+    WaveMove { x: f32 }
+    WaveUp
+    SeekMs { ms: u64 }
+    NudgePlayhead { delta_ms: i64 }
+    MarkSelStart
+    MarkSelEnd
+    ClearSelection
+    AddTrack
+    SelectTrack { idx: u64 }
+    ToggleTrackMute { idx: u64 }
+    ToggleTrackSolo { idx: u64 }
+    RemoveTrack { idx: u64 }
+    AdjustClipVolume { delta_db: f64 }
+    AdjustTrackPan { delta: f64 }
+    AdjustFadeIn { delta_ms: i64 }
+    AdjustFadeOut { delta_ms: i64 }
+    AdjustSpeed { delta: f64 }
+    AdjustPitch { delta: f64 }
+    ToggleTape
+    ToggleClipMute
+    StepClip { next: bool }
+    MoveClip { delta_ms: i64 }
+    MoveClipToPlayhead
+    MoveClipTrack { down: bool }
+    TrimClipStart
+    TrimClipEnd
+    DuplicateClip
+    DeleteClip { close: bool }
+    JoinClip
+    MoveTrack { down: bool }
+    DuplicateTrack
+    NextTrackColor { idx: u64 }
+    AdjustTrackVolume { idx: u64, delta_db: f64 }
+    RemoveMarkerHere
+    Zoom { closer: bool }
+    ZoomFit
+    ZoomSelection
+    Scroll { right: bool }
+    Resized { w: f32 }
+    SetTarget { target: Target }
+    OpenEffect { idx: u64 }
+    MoveEffect { idx: u64 }
+    AdjustParam { param: u64, up: bool }
+    ToggleReverse
+    AdjustMasterVolume { delta_db: f64 }
+    AddEffect { kind: audio_editor.core.EffectKind }
+    ToggleEffect { idx: u64 }
+    CycleEffectPreset { idx: u64 }
+    RemoveEffect { idx: u64 }
+    SetRingtoneLimit { limit_s: u32 }
+    FindRingtone
+    UseRingtonePart { idx: u64 }
+    ShortenRingtone
+    SaveRingtone
+    SetExportFormat { format: audio_editor.core.ExportFormat }
+    SetExportQuality { quality: audio_editor.core.ExportQuality }
+    SetExportDepth { depth: audio_editor.core.ExportDepth }
+    ToggleMono
+    ToggleExportSelection
+    StartExport
+}
+
+pub struct State {
+    pub theme: blood_sheet.ThemeMode = .Dark
+    pub inspector: Inspector = .Clip
+    pub ffmpeg_path: str = "ffmpeg"
+    pub project: audio_editor.core.Project = audio_editor.core.Project {}
+    pub sources: Vec<audio_editor.core.SourceAudio> = []
+    pub rendered: audio_editor.core.AudioBuf = audio_editor.core.AudioBuf {}
+    pub wave_img: u32 = 0u32
+    pub wave_dirty: bool = true
+    pub selected_track: u64 = 0u64
+    pub selected_clip: u64 = 0u64
+    pub target: Target = .Project
+    pub open_effect: u64 = 0u64
+    /// The part of the timeline in view. A length of 0 is all of it.
+    pub view_from_ms: u64 = 0u64
+    pub view_len_ms: u64 = 0u64
+    pub wave_w: u32 = 700u32
+    pub playhead_ms: u64 = 0u64
+    pub sel_start_ms: Option<u64> = .None
+    pub sel_end_ms: Option<u64> = .None
+    pub peak_db: f64 = -140.0
+    pub lufs: f64 = -70.0
+    pub undo_stack: Vec<str> = []
+    pub redo_stack: Vec<str> = []
+    pub export: audio_editor.core.ExportSettings = audio_editor.core.ExportSettings {}
+    pub export_selection: bool = false
+    pub ringtone_limit: u32 = 30u32
+    pub ringtone_parts: Vec<audio_editor.core.RingtonePart> = []
+    pub ringtone_note: str = ""
+    pub playing: bool = false
+    pub recording: bool = false
+    pub busy: bool = false
+    pub status: str = "Ready."
+    pub error: bool = false
+    pub settings_damaged: bool = false
+    pub drag_wave: bool = false
+    pub preset_cursor: u64 = 0u64
+}
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: DEFAULT_W, h: DEFAULT_H }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+            visible: true
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 4096u64
+    })
+    sh.on_change(|info| .Resized { w: info.w })
+}
+
+pub fn open_window(req: audio_editor.cli.WindowRequest) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    let (saved, warn) = audio_editor.core.load_settings()
+    let s = State {
+        theme: if saved.dark { .Dark } else { .Light }
+        ffmpeg_path: ffmpeg.find_ffmpeg()
+        export: audio_editor.core.ExportSettings { format: saved.format, quality: saved.quality, depth: saved.depth, mono: saved.mono }
+        ringtone_limit: saved.ringtone_limit
+        settings_damaged: !warn.is_empty()
+        status: if !warn.is_empty() { warn.clone() } else { "Ready." }
+        error: !warn.is_empty()
+    }
+    if !req.file.is_empty() {
+        load_into_state(mut s, req.file)
+        s.undo_stack.clear()
+    }
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let play_child: Option<std.sys.IoChild> = .None
+    let rec_child: Option<std.sys.IoChild> = .None
+    let rec_file = ""
+    let opened = false
+    let clean = true
+    defer {
+        if !clean { r.abort_turn() }
+        close_opt_child(move play_child)
+        close_opt_child(move rec_child)
+    }
+
+    while !r.should_exit() {
+        clean = false
+        match move std.mem.replace(mut play_child, .None) {
+            .Some(ch) => {
+                if (try ch.try_wait()) is .Ok(.Some(_)) {
+                    match (try ch.wait()) { .Ok(_) | .Err(_) => {} }
+                    s.playing = false
+                    s.status = "Playback finished."
+                    s.error = false
+                    r.invalidate(.Main)
+                } else {
+                    close_opt_child(std.mem.replace(mut play_child, .Some(move ch)))
+                }
+            }
+            .None => {}
+        }
+
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                if req.job {
+                    return audio_editor.cli.write_job_error("open-failed", "could not open audio-editor window", audio_editor.cli.EXIT_FAILED)
+                }
+                std.sys.Stdio.eprintln("audio-editor: could not open window")
+                return audio_editor.cli.EXIT_FAILED
+            }
+            if req.job {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Open\"}\n").view_of())
+            }
+            opened = true
+        }
+        if r.window(.Main) is .Some(info) { fit_wave(mut s, info.w) }
+        if s.wave_dirty {
+            let h = r.window_handle(.Main)
+            if h != 0u64 {
+                refresh_waveform(h, mut s)
+                r.invalidate(.Main)
+            }
+        }
+        r.set_idle_wait_ms(if s.playing || s.recording { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        persist_prefs(s)
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, msg, mut play_child, mut rec_child, mut rec_file)
+                    if s.wave_dirty {
+                        let h = r.window_handle(.Main)
+                        if h != 0u64 { refresh_waveform(h, mut s) }
+                    }
+                    r.invalidate(.Main)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    persist_prefs(s)
+    0u8
+}
+
+priv fn close_opt_child(move o: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move o {
+        .Some(ch) => ch.abort()
+        .None => {}
+    }
+}
+
+/// Makes the picture of the sound as wide as its panel in a window this wide.
+priv fn fit_wave(mut s: State, w: f32) {
+    let room = std.f64.floor(w.to_f64() - 340.0 - 52.0)
+    let fit = if room < 200.0 { 200u32 } else if room > 3000.0 { 3000u32 } else { room.to_u32() }
+    if fit != s.wave_w {
+        s.wave_w = fit
+        s.wave_dirty = true
+    }
+}
+
+priv fn push_undo(mut s: State) {
+    s.undo_stack.push(audio_editor.core.encode_project_json(s.project))
+    s.redo_stack.clear()
+}
+
+priv fn recompute_mix(mut s: State) {
+    s.rendered = audio_editor.core.render_project(s.project, s.sources.view_of(), .None, .None)
+    s.peak_db = audio_editor.core.measure_peak_db(s.rendered.samples.view_of())
+    s.lufs = audio_editor.core.measure_lufs(s.rendered.samples.view_of(), s.rendered.rate)
+    let dur = s.project.duration_ms()
+    if s.playhead_ms > dur { s.playhead_ms = dur }
+    settle_view(mut s)
+    s.wave_dirty = true
+}
+
+/// Keeps the chosen track, clip and the part in view on what there is.
+priv fn settle_view(mut s: State) {
+    let tracks = s.project.tracks.len()
+    if s.selected_track >= tracks { s.selected_track = if tracks > 0u64 { tracks - 1u64 } else { 0u64 } }
+    let clips = if tracks > 0u64 { s.project.tracks[s.selected_track].clips.len() } else { 0u64 }
+    if s.selected_clip >= clips { s.selected_clip = if clips > 0u64 { clips - 1u64 } else { 0u64 } }
+    let dur = s.project.duration_ms()
+    if s.view_len_ms >= dur { s.view_len_ms = 0u64 }
+    if s.view_len_ms == 0u64 { s.view_from_ms = 0u64 }
+    else if s.view_from_ms + s.view_len_ms > dur { s.view_from_ms = dur - s.view_len_ms }
+}
+
+pub fn view_span(s: State) -> u64 { if s.view_len_ms == 0u64 { s.project.duration_ms() } else { s.view_len_ms } }
+
+/// Where a time is in the picture: 0 at its left side and 1 at its right one.
+priv fn in_view(s: State, ms: u64) -> f64 {
+    let span = view_span(s)
+    if span == 0u64 { return 0.0 }
+    (ms.to_f64() - s.view_from_ms.to_f64()) / span.to_f64()
+}
+
+priv fn zoom_to(mut s: State, center_ms: u64, len_ms: u64) {
+    let dur = s.project.duration_ms()
+    let len = std.num.max<u64>(50u64, len_ms)
+    s.view_len_ms = if len >= dur { 0u64 } else { len }
+    s.view_from_ms = if center_ms > len / 2u64 { center_ms - len / 2u64 } else { 0u64 }
+    settle_view(mut s)
+    s.wave_dirty = true
+}
+
+priv fn refresh_waveform(handle: u64, mut s: State) needs { ui.WindowHost } {
+    s.wave_dirty = false
+    let sel_a: Option<f64> = match s.sel_start_ms { .Some(v) => .Some(in_view(s, v)), .None => .None }
+    let sel_b: Option<f64> = match s.sel_end_ms { .Some(v) => .Some(in_view(s, v)), .None => .None }
+    // Not outside of what is in view at all.
+    if sel_a is .Some(a) && sel_b is .Some(b) && ((a < 0.0 && b < 0.0) || (a > 1.0 && b > 1.0)) { sel_a = .None }
+    let ph = in_view(s, s.playhead_ms)
+    let mk: Vec<f64> = []
+    for m in s.project.markers { mk.push(in_view(s, m.time_ms)) }
+    let cidx = if s.selected_track < s.project.tracks.len() { s.project.tracks[s.selected_track].color } else { 0u8 }
+    let dur = s.project.duration_ms()
+    // The mix goes on after the last clip while an echo dies away.
+    let heard = std.num.max<u64>(1u64, std.num.max<u64>(dur, s.rendered.duration_ms())).to_f64()
+    let from = s.view_from_ms.to_f64() / heard
+    let to = (s.view_from_ms + view_span(s)).to_f64() / heard
+    let px = audio_editor.core.render_waveform_rgba(s.rendered, s.wave_w, WAVE_H, sel_a, sel_b, ph, mk.view_of(), from, to, s.theme is .Dark, cidx)
+    s.wave_img = ui.WindowHost.image(handle, s.wave_img.to_u64(), px.view_of(), s.wave_w.to_u64(), WAVE_H.to_u64()).to_u32()
+}
+
+/// The effects the effects tab shows: those of the clip, the track or everything.
+pub fn shown_effects(s: State) -> Vec<audio_editor.core.Effect> {
+    let empty: Vec<audio_editor.core.Effect> = []
+    match s.target {
+        .Project => s.project.effects.clone()
+        .Track => if s.selected_track < s.project.tracks.len() { s.project.tracks[s.selected_track].effects.clone() } else { empty }
+        .Clip => if s.project.has_clip(s.selected_track, s.selected_clip) { s.project.tracks[s.selected_track].clips[s.selected_clip].effects.clone() } else { empty }
+    }
+}
+
+priv fn put_effects(mut s: State, move list: Vec<audio_editor.core.Effect>) {
+    match s.target {
+        .Project => s.project.effects = move list
+        .Track => if s.selected_track < s.project.tracks.len() { s.project.tracks[s.selected_track].effects = move list }
+        .Clip => if s.project.has_clip(s.selected_track, s.selected_clip) { s.project.tracks[s.selected_track].clips[s.selected_clip].effects = move list }
+    }
+    recompute_mix(mut s)
+}
+
+priv fn load_into_state(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if path.ends_with(".sxae") {
+        match move audio_editor.core.load_project_file(path) {
+            .Ok(p) => {
+                let srcs: Vec<audio_editor.core.SourceAudio> = []
+                for src in p.sources {
+                    match move audio_editor.core.decode_audio_file(s.ffmpeg_path, src.path, p.rate) {
+                        .Ok(buf) => srcs.push(audio_editor.core.SourceAudio { id: src.id, buf: move buf })
+                        .Err(e) => { s.status = "Loaded project; could not decode ${src.path}: $e"; s.error = true }
+                    }
+                }
+                s.project = move p
+                s.sources = move srcs
+                s.selected_track = 0u64
+                s.playhead_ms = 0u64
+                s.sel_start_ms = .None
+                s.sel_end_ms = .None
+                recompute_mix(mut s)
+                s.status = "Opened project $path."
+                s.error = false
+            }
+            .Err(e) => { s.status = e; s.error = true }
+        }
+        return
+    }
+    match move audio_editor.core.decode_audio_file(s.ffmpeg_path, path, s.project.rate) {
+        .Ok(buf) => {
+            push_undo(mut s)
+            let dur = buf.duration_ms()
+            let sid = s.project.add_source(path.clone(), dur, 2u8)
+            let existing = for sa in s.sources { if sa.id == sid { break true } } else { false }
+            if !existing { s.sources.push(audio_editor.core.SourceAudio { id: sid, buf: move buf }) }
+            let ti = s.project.tracks.len()
+            let name = s.project.sources[s.project.sources.len() - 1u64].name()
+            let _ = s.project.add_track(name)
+            let _ = s.project.insert_clip(ti, sid, 0u64, if dur > 0u64 { dur } else { 1u64 })
+            s.selected_track = ti
+            recompute_mix(mut s)
+            s.status = "Loaded $path (${dur} ms)."
+            s.error = false
+        }
+        .Err(e) => { s.status = e; s.error = true }
+    }
+}
+
+priv fn persist_prefs(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.settings_damaged { return }
+    let _ = audio_editor.core.save_settings(audio_editor.core.SavedSettings {
+        dark: s.theme is .Dark
+        format: s.export.format
+        quality: s.export.quality
+        depth: s.export.depth
+        mono: s.export.mono
+        ringtone_limit: s.ringtone_limit
+    })
+}
+
+priv fn wave_x_to_ms(s: State, x: f32) -> u64 {
+    let w = s.wave_w.to_f64()
+    let at = x.to_f64()
+    let clamped = if at < 0.0 { 0.0 } else if at > w { w } else { at }
+    s.view_from_ms + std.f64.round(clamped / w * view_span(s).to_f64()).to_u64()
+}
+
+/// Moves the chosen clip as near to a time as it has room, on this track or another.
+priv fn move_chosen(mut s: State, to: u64, start_ms: i64) {
+    push_undo(mut s)
+    if s.project.move_clip(s.selected_track, s.selected_clip, to, start_ms) is .Some(at) {
+        s.selected_track = to
+        s.selected_clip = at
+    }
+    recompute_mix(mut s)
+}
+
+priv fn handle_msg(
+    mut s: State,
+    m: Msg,
+    mut play_child: Option<std.sys.IoChild>,
+    mut rec_child: Option<std.sys.IoChild>,
+    mut rec_file: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    match m {
+        .Theme { mode } => {
+            s.theme = mode
+            s.wave_dirty = true
+            persist_prefs(s)
+        }
+        .InspectorTab { tab } => s.inspector = tab
+        .WaveDown { x } => {
+            if !s.project.is_empty() {
+                let ms = wave_x_to_ms(s, x)
+                s.playhead_ms = ms
+                s.sel_start_ms = .Some(ms)
+                s.sel_end_ms = .None
+                s.drag_wave = true
+                s.wave_dirty = true
+            }
+        }
+        .WaveMove { x } => {
+            if s.drag_wave && !s.project.is_empty() {
+                let ms = wave_x_to_ms(s, x)
+                s.sel_end_ms = .Some(ms)
+                s.playhead_ms = ms
+                s.wave_dirty = true
+            }
+        }
+        .WaveUp => {
+            if s.drag_wave {
+                s.drag_wave = false
+                if s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) {
+                    if a == b { s.sel_start_ms = .None; s.sel_end_ms = .None }
+                    else if a > b { s.sel_start_ms = .Some(b); s.sel_end_ms = .Some(a) }
+                } else {
+                    s.sel_start_ms = .None
+                }
+                s.wave_dirty = true
+            }
+        }
+        .OpenAudio => {
+            let exts: Vec<str> = ["mp3", "wav", "flac", "m4a", "m4r", "ogg", "opus"]
+            match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open audio"), allowed_extensions: move exts })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { load_into_state(mut s, paths[0u64]) }
+                .Ok(.None) => {}
+                .Err(_) => { s.status = "Could not open file dialog."; s.error = true }
+            }
+        }
+        .OpenProject => {
+            let exts: Vec<str> = ["sxae"]
+            match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open .sxae project"), allowed_extensions: move exts })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { load_into_state(mut s, paths[0u64]) }
+                .Ok(.None) => {}
+                .Err(_) => { s.status = "Could not open file dialog."; s.error = true }
+            }
+        }
+        .SaveProject => {
+            let ask = ui.desktop.SaveFileOptions {
+                title: .Some("Save .sxae project")
+                default_name: .Some("project.sxae")
+                allowed_extensions: ["sxae"]
+            }
+            match (try ui.desktop.save_file(ask)) {
+                .Ok(.Some(path)) => match audio_editor.core.save_project_file(s.project, path) {
+                    .Ok(()) => { s.status = "Saved project to $path."; s.error = false }
+                    .Err(e) => { s.status = e; s.error = true }
+                }
+                .Ok(.None) => {}
+                .Err(_) => { s.status = "Could not open save dialog."; s.error = true }
+            }
+        }
+        .TogglePlay => {
+            if std.mem.replace(mut play_child, .None) is .Some(ch) {
+                ch.abort()
+                s.playing = false
+                s.status = "Playback stopped."
+                s.error = false
+                return
+            }
+            if s.rendered.frames() == 0u64 { return }
+            let dir = audio_editor.core.settings_dir()
+            match (try std.sys.Fs.make_dir_all(dir)) { .Ok(_) | .Err(_) => {} }
+            let tmp = std.path.join(dir, "preview.wav")
+            let wav = audio_editor.core.encode_wav(s.rendered, .Bits16, false)
+            match (try std.sys.Fs.write(tmp, wav)) {
+                .Ok(()) => {
+                    let cmd = std.sys.command("ffplay")
+                    cmd.args = ["-nodisp", "-autoexit", "-loglevel", "quiet", ffmpeg.safe_path_arg(tmp)]
+                    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+                    match move (try std.sys.spawn_io(cmd, opts)) {
+                        .Ok(ch) => {
+                            close_opt_child(std.mem.replace(mut play_child, .Some(move ch)))
+                            s.playing = true
+                            s.status = "Playing preview..."
+                            s.error = false
+                        }
+                        .Err(_) => { s.status = "Could not start ffplay for audio playback."; s.error = true }
+                    }
+                }
+                .Err(_) => { s.status = "Could not write preview WAV."; s.error = true }
+            }
+        }
+        .ToggleRecord => {
+            if std.mem.replace(mut rec_child, .None) is .Some(ch) {
+                match (try ch.write_all(b"q")) { .Ok(_) | .Err(_) => {} }
+                ch.close_stdin()
+                match (try ch.wait_within(3_000_000_000u64)) { .Ok(_) | .Err(_) => {} }
+                ch.abort()
+                s.recording = false
+                if !rec_file.is_empty() { load_into_state(mut s, rec_file) }
+                return
+            }
+            let dir = audio_editor.core.settings_dir()
+            match (try std.sys.Fs.make_dir_all(dir)) { .Ok(_) | .Err(_) => {} }
+            let out_f = std.path.join(dir, "recording.wav")
+            let cmd = std.sys.command(s.ffmpeg_path)
+            cmd.args = ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "pulse", "-i", "default", "-ac", "2", "-ar", "48000", ffmpeg.safe_path_arg(out_f)]
+            let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+            match move (try std.sys.spawn_io(cmd, opts)) {
+                .Ok(ch) => {
+                    close_opt_child(std.mem.replace(mut rec_child, .Some(move ch)))
+                    rec_file = out_f
+                    s.recording = true
+                    s.status = "Recording from default microphone... Click Stop rec when done."
+                    s.error = false
+                }
+                .Err(_) => { s.status = "Could not start microphone recording via FFmpeg."; s.error = true }
+            }
+        }
+        .SplitAtPlayhead => {
+            push_undo(mut s)
+            let n = s.project.split_at(s.playhead_ms)
+            recompute_mix(mut s)
+            s.status = if n > 0u64 { "Split $n clip(s) at ${fmt_ms(s.playhead_ms)}." } else { "No clip spans the playhead." }
+            s.error = false
+        }
+        .KeepSelection => {
+            if s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) {
+                push_undo(mut s)
+                s.project.keep_range(a, b)
+                s.sel_start_ms = .None; s.sel_end_ms = .None; s.playhead_ms = 0u64
+                recompute_mix(mut s)
+                s.status = "Trimmed project to selection."
+                s.error = false
+            }
+        }
+        .DeleteSelection { ripple } => {
+            if s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) {
+                push_undo(mut s)
+                s.project.delete_range(a, b, ripple)
+                s.sel_start_ms = .None; s.sel_end_ms = .None; s.playhead_ms = a
+                recompute_mix(mut s)
+                s.status = "Deleted selected range."
+                s.error = false
+            }
+        }
+        .InsertSilence => {
+            push_undo(mut s)
+            s.project.insert_silence(s.playhead_ms, 1000u64)
+            recompute_mix(mut s)
+            s.status = "Inserted 1.0 s silence at ${fmt_ms(s.playhead_ms)}."
+            s.error = false
+        }
+        .AddMarker => {
+            push_undo(mut s)
+            let n = s.project.markers.len() + 1u64
+            let _ = s.project.add_marker(s.playhead_ms, "M$n")
+            s.wave_dirty = true
+            s.status = "Added marker M$n at ${fmt_ms(s.playhead_ms)}."
+            s.error = false
+        }
+        .Undo => {
+            if (try s.undo_stack.pop()) is .Ok(prev) {
+                s.redo_stack.push(audio_editor.core.encode_project_json(s.project))
+                if audio_editor.core.decode_project_json(prev) is .Ok(p) {
+                    s.project = move p
+                    recompute_mix(mut s)
+                    s.status = "Undone."
+                    s.error = false
+                }
+            }
+        }
+        .Redo => {
+            if (try s.redo_stack.pop()) is .Ok(nxt) {
+                s.undo_stack.push(audio_editor.core.encode_project_json(s.project))
+                if audio_editor.core.decode_project_json(nxt) is .Ok(p) {
+                    s.project = move p
+                    recompute_mix(mut s)
+                    s.status = "Redone."
+                    s.error = false
+                }
+            }
+        }
+        .SeekMs { ms } => {
+            let dur = s.project.duration_ms()
+            s.playhead_ms = if ms > dur { dur } else { ms }
+            s.wave_dirty = true
+        }
+        .NudgePlayhead { delta_ms } => {
+            let cur = s.playhead_ms.to_i64() + delta_ms
+            let dur = s.project.duration_ms().to_i64()
+            s.playhead_ms = (if cur < 0i64 { 0i64 } else if cur > dur { dur } else { cur }).to_u64()
+            s.wave_dirty = true
+        }
+        .MarkSelStart => { s.sel_start_ms = .Some(s.playhead_ms); s.wave_dirty = true }
+        .MarkSelEnd => {
+            if s.sel_start_ms is .Some(a) {
+                if s.playhead_ms >= a { s.sel_end_ms = .Some(s.playhead_ms) }
+                else { s.sel_end_ms = .Some(a); s.sel_start_ms = .Some(s.playhead_ms) }
+            } else {
+                s.sel_start_ms = .Some(0u64)
+                s.sel_end_ms = .Some(s.playhead_ms)
+            }
+            s.wave_dirty = true
+        }
+        .ClearSelection => { s.sel_start_ms = .None; s.sel_end_ms = .None; s.wave_dirty = true }
+        .AddTrack => {
+            push_undo(mut s)
+            let n = s.project.tracks.len() + 1u64
+            let _ = s.project.add_track("Track $n")
+            s.selected_track = s.project.tracks.len() - 1u64
+            s.status = "Added Track $n."
+            s.error = false
+        }
+        .SelectTrack { idx } => { if idx < s.project.tracks.len() { s.selected_track = idx; s.selected_clip = 0u64; s.wave_dirty = true } }
+        .ToggleTrackMute { idx } => {
+            if idx < s.project.tracks.len() {
+                push_undo(mut s)
+                s.project.tracks[idx].muted = !s.project.tracks[idx].muted
+                recompute_mix(mut s)
+            }
+        }
+        .ToggleTrackSolo { idx } => {
+            if idx < s.project.tracks.len() {
+                push_undo(mut s)
+                s.project.tracks[idx].solo = !s.project.tracks[idx].solo
+                recompute_mix(mut s)
+            }
+        }
+        .RemoveTrack { idx } => {
+            if idx < s.project.tracks.len() && s.project.tracks.len() > 1u64 {
+                push_undo(mut s)
+                match (try s.project.tracks.remove(idx)) { .Ok(_) | .Err(_) => {} }
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustClipVolume { delta_db } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let v = s.project.tracks[s.selected_track].clips[s.selected_clip].volume + delta_db
+                s.project.tracks[s.selected_track].clips[s.selected_clip].volume = if v < -60.0 { -60.0 } else if v > 24.0 { 24.0 } else { v }
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustTrackPan { delta } => {
+            if s.selected_track < s.project.tracks.len() {
+                push_undo(mut s)
+                let v = s.project.tracks[s.selected_track].pan + delta
+                s.project.tracks[s.selected_track].pan = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustFadeIn { delta_ms } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let nv = s.project.tracks[s.selected_track].clips[s.selected_clip].fade_in_ms.to_i64() + delta_ms
+                s.project.tracks[s.selected_track].clips[s.selected_clip].fade_in_ms = (if nv < 0i64 { 0i64 } else { nv }).to_u64()
+                s.project.tracks[s.selected_track].clips[s.selected_clip].settle_fades()
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustFadeOut { delta_ms } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let nv = s.project.tracks[s.selected_track].clips[s.selected_clip].fade_out_ms.to_i64() + delta_ms
+                s.project.tracks[s.selected_track].clips[s.selected_clip].fade_out_ms = (if nv < 0i64 { 0i64 } else { nv }).to_u64()
+                s.project.tracks[s.selected_track].clips[s.selected_clip].settle_fades()
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustSpeed { delta } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let nv = s.project.tracks[s.selected_track].clips[s.selected_clip].speed + delta
+                s.project.set_speed(s.selected_track, s.selected_clip, nv)
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustPitch { delta } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let v = s.project.tracks[s.selected_track].clips[s.selected_clip].pitch + delta
+                s.project.tracks[s.selected_track].clips[s.selected_clip].pitch = if v < audio_editor.core.PITCH_MIN { audio_editor.core.PITCH_MIN } else if v > audio_editor.core.PITCH_MAX { audio_editor.core.PITCH_MAX } else { v }
+                recompute_mix(mut s)
+            }
+        }
+        .ToggleTape => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                s.project.tracks[s.selected_track].clips[s.selected_clip].tape = !s.project.tracks[s.selected_track].clips[s.selected_clip].tape
+                recompute_mix(mut s)
+            }
+        }
+        .ToggleClipMute => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                s.project.tracks[s.selected_track].clips[s.selected_clip].muted = !s.project.tracks[s.selected_track].clips[s.selected_clip].muted
+                recompute_mix(mut s)
+            }
+        }
+        .StepClip { next } => {
+            if s.selected_track < s.project.tracks.len() {
+                let count = s.project.tracks[s.selected_track].clips.len()
+                if next && s.selected_clip + 1u64 < count { s.selected_clip += 1u64 }
+                else if !next && s.selected_clip > 0u64 { s.selected_clip -= 1u64 }
+            }
+        }
+        .MoveClip { delta_ms } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                move_chosen(mut s, s.selected_track, s.project.tracks[s.selected_track].clips[s.selected_clip].start_ms.to_i64() + delta_ms)
+            }
+        }
+        .MoveClipToPlayhead => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) { move_chosen(mut s, s.selected_track, s.playhead_ms.to_i64()) }
+        }
+        .MoveClipTrack { down } => {
+            let to = if down { s.selected_track + 1u64 } else if s.selected_track > 0u64 { s.selected_track - 1u64 } else { return }
+            if to < s.project.tracks.len() && s.project.has_clip(s.selected_track, s.selected_clip) {
+                move_chosen(mut s, to, s.project.tracks[s.selected_track].clips[s.selected_clip].start_ms.to_i64())
+            }
+        }
+        .TrimClipStart | .TrimClipEnd => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let at = s.playhead_ms
+                let done = if m is .TrimClipStart { s.project.trim_start(s.selected_track, s.selected_clip, at) } else { s.project.trim_end(s.selected_track, s.selected_clip, at) }
+                recompute_mix(mut s)
+                s.status = if done { "Trimmed the clip." } else { "The clip cannot be trimmed to there." }
+                s.error = false
+            }
+        }
+        .DuplicateClip => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                if s.project.duplicate_clip(s.selected_track, s.selected_clip) is .Some(at) { s.selected_clip = at }
+                recompute_mix(mut s)
+                s.status = "Duplicated the clip."
+                s.error = false
+            }
+        }
+        .DeleteClip { close } => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                s.project.delete_clip(s.selected_track, s.selected_clip, close)
+                recompute_mix(mut s)
+                s.status = "Deleted the clip."
+                s.error = false
+            }
+        }
+        .JoinClip => {
+            if s.project.joins_next(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                let _ = s.project.join_next(s.selected_track, s.selected_clip)
+                recompute_mix(mut s)
+                s.status = "Joined two clips."
+                s.error = false
+            }
+        }
+        .MoveTrack { down } => {
+            if s.selected_track < s.project.tracks.len() {
+                push_undo(mut s)
+                s.selected_track = s.project.move_track(s.selected_track, down)
+                s.wave_dirty = true
+            }
+        }
+        .DuplicateTrack => {
+            if s.selected_track < s.project.tracks.len() {
+                push_undo(mut s)
+                if s.project.duplicate_track(s.selected_track) is .Some(at) { s.selected_track = at }
+                recompute_mix(mut s)
+                s.status = "Duplicated the track."
+                s.error = false
+            }
+        }
+        .NextTrackColor { idx } => {
+            if idx < s.project.tracks.len() {
+                push_undo(mut s)
+                s.project.tracks[idx].color = (s.project.tracks[idx].color + 1u8) % audio_editor.core.TRACK_COLORS_COUNT
+                s.wave_dirty = true
+            }
+        }
+        .AdjustTrackVolume { idx, delta_db } => {
+            if idx < s.project.tracks.len() {
+                push_undo(mut s)
+                let v = s.project.tracks[idx].volume + delta_db
+                s.project.tracks[idx].volume = if v < -60.0 { -60.0 } else if v > 24.0 { 24.0 } else { v }
+                recompute_mix(mut s)
+            }
+        }
+        .RemoveMarkerHere => {
+            let found = 0u64
+            for mk in s.project.markers { if mk.time_ms == s.playhead_ms { found = mk.id } }
+            if found != 0u64 {
+                push_undo(mut s)
+                s.project.remove_marker(found)
+                s.wave_dirty = true
+                s.status = "Removed the marker."
+                s.error = false
+            }
+        }
+        .Zoom { closer } => {
+            let span = view_span(s)
+            zoom_to(mut s, s.playhead_ms, if closer { span / 2u64 } else { span * 2u64 })
+        }
+        .ZoomFit => { s.view_len_ms = 0u64; s.view_from_ms = 0u64; s.wave_dirty = true }
+        .ZoomSelection => {
+            if s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) && b > a { zoom_to(mut s, (a + b) / 2u64, b - a) }
+        }
+        .Scroll { right } => {
+            let by = view_span(s) / 2u64
+            if right { s.view_from_ms += by } else { s.view_from_ms = if s.view_from_ms > by { s.view_from_ms - by } else { 0u64 } }
+            settle_view(mut s)
+            s.wave_dirty = true
+        }
+        .Resized { w } => fit_wave(mut s, w)
+        .SetTarget { target } => { s.target = target; s.open_effect = 0u64 }
+        .OpenEffect { idx } => s.open_effect = idx
+        .MoveEffect { idx } => {
+            let list = shown_effects(s)
+            if idx > 0u64 && idx < list.len() {
+                push_undo(mut s)
+                let a = list[idx].clone()
+                list[idx] = list[idx - 1u64].clone()
+                list[idx - 1u64] = move a
+                put_effects(mut s, move list)
+                s.open_effect = idx - 1u64
+            }
+        }
+        .AdjustParam { param, up } => {
+            let list = shown_effects(s)
+            if s.open_effect < list.len() {
+                let ps = list[s.open_effect].kind.params()
+                if param < ps.len() {
+                    push_undo(mut s)
+                    let step = (ps[param].max - ps[param].min) / 40.0
+                    let v = list[s.open_effect].values[param] + (if up { step } else { -step })
+                    list[s.open_effect].values[param] = if v < ps[param].min { ps[param].min } else if v > ps[param].max { ps[param].max } else { v }
+                    put_effects(mut s, move list)
+                }
+            }
+        }
+        .ToggleReverse => {
+            if s.project.has_clip(s.selected_track, s.selected_clip) {
+                push_undo(mut s)
+                s.project.tracks[s.selected_track].clips[s.selected_clip].reversed = !s.project.tracks[s.selected_track].clips[s.selected_clip].reversed
+                recompute_mix(mut s)
+            }
+        }
+        .AdjustMasterVolume { delta_db } => {
+            push_undo(mut s)
+            let v = s.project.volume + delta_db
+            s.project.volume = if v < -60.0 { -60.0 } else if v > 24.0 { 24.0 } else { v }
+            recompute_mix(mut s)
+        }
+        .AddEffect { kind } => {
+            push_undo(mut s)
+            let id = s.project.next_id()
+            let list = shown_effects(s)
+            list.push(audio_editor.core.new_effect(id, kind))
+            s.open_effect = list.len() - 1u64
+            put_effects(mut s, move list)
+            s.status = "Added ${kind.label()}."
+            s.error = false
+        }
+        .ToggleEffect { idx } => {
+            let list = shown_effects(s)
+            if idx < list.len() {
+                push_undo(mut s)
+                list[idx].on = !list[idx].on
+                put_effects(mut s, move list)
+            }
+        }
+        .CycleEffectPreset { idx } => {
+            let list = shown_effects(s)
+            if idx < list.len() {
+                let presets = list[idx].kind.presets()
+                if !presets.is_empty() {
+                    push_undo(mut s)
+                    let pi = s.preset_cursor % presets.len()
+                    s.preset_cursor += 1u64
+                    list[idx].values = presets[pi].values.clone()
+                    s.status = "Applied preset '${presets[pi].label}' to ${list[idx].kind.label()}."
+                    s.error = false
+                    s.open_effect = idx
+                    put_effects(mut s, move list)
+                }
+            }
+        }
+        .RemoveEffect { idx } => {
+            let list = shown_effects(s)
+            if idx < list.len() {
+                push_undo(mut s)
+                match (try list.remove(idx)) { .Ok(_) | .Err(_) => {} }
+                s.open_effect = 0u64
+                put_effects(mut s, move list)
+            }
+        }
+        .SetRingtoneLimit { limit_s } => {
+            s.ringtone_limit = limit_s
+            s.ringtone_parts.clear()
+            s.ringtone_note = ""
+            persist_prefs(s)
+        }
+        .FindRingtone => {
+            match move audio_editor.core.find_ringtones(s.rendered, s.ringtone_limit) {
+                .TooShort => { s.ringtone_parts.clear(); s.ringtone_note = "Audio is shorter than 2 seconds." }
+                .Silent => { s.ringtone_parts.clear(); s.ringtone_note = "Audio is silent." }
+                .Parts { parts } => {
+                    s.ringtone_note = "Found ${parts.len()} candidate(s)."
+                    if !parts.is_empty() {
+                        s.sel_start_ms = .Some(parts[0u64].from_ms)
+                        s.sel_end_ms = .Some(parts[0u64].to_ms)
+                        s.playhead_ms = parts[0u64].from_ms
+                        s.wave_dirty = true
+                    }
+                    s.ringtone_parts = move parts
+                }
+            }
+        }
+        .UseRingtonePart { idx } => {
+            if idx < s.ringtone_parts.len() {
+                let pt = s.ringtone_parts[idx]
+                s.sel_start_ms = .Some(pt.from_ms)
+                s.sel_end_ms = .Some(pt.to_ms)
+                s.playhead_ms = pt.from_ms
+                s.wave_dirty = true
+            }
+        }
+        .ShortenRingtone => {
+            if s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) {
+                let lim = audio_editor.core.ringtone_longest_ms(s.ringtone_limit)
+                if b > a && b - a > lim {
+                    s.sel_end_ms = .Some(a + lim)
+                    s.wave_dirty = true
+                }
+            }
+        }
+        .SaveRingtone => {
+            s.export.format = .M4r
+            s.export_selection = s.sel_start_ms is .Some(_)
+            s.inspector = .Export
+            handle_msg(mut s, .StartExport, mut play_child, mut rec_child, mut rec_file)
+        }
+        .SetExportFormat { format } => { s.export.format = format; persist_prefs(s) }
+        .SetExportQuality { quality } => { s.export.quality = quality; persist_prefs(s) }
+        .SetExportDepth { depth } => { s.export.depth = depth; persist_prefs(s) }
+        .ToggleMono => { s.export.mono = !s.export.mono; persist_prefs(s) }
+        .ToggleExportSelection => { s.export_selection = !s.export_selection }
+        .StartExport => {
+            let ext = s.export.format.extension()
+            let ask = ui.desktop.SaveFileOptions {
+                title: .Some("Export audio")
+                default_name: .Some("audio.$ext")
+                allowed_extensions: [ext.clone()]
+            }
+            match (try ui.desktop.save_file(ask)) {
+                .Ok(.Some(out_path)) => {
+                    let es = s.export.clone()
+                    if s.export_selection && s.sel_start_ms is .Some(a) && s.sel_end_ms is .Some(b) {
+                        es.from_ms = .Some(a)
+                        es.to_ms = .Some(b)
+                    }
+                    match audio_editor.core.export_audio_file(s.ffmpeg_path, s.project, s.sources.view_of(), es, out_path.clone()) {
+                        .Ok(sz) => { s.status = "Exported $out_path ($sz bytes)."; s.error = false }
+                        .Err(e) => { s.status = e; s.error = true }
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => { s.status = "Could not open save dialog."; s.error = true }
+            }
+        }
+    }
+}

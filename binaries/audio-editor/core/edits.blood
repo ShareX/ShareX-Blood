@@ -1,0 +1,219 @@
+/// Clip and track edits that follow Canary's `edit.rs`: speed, pitch, move, trim, duplicate, delete, join and track order.
+namespace audio_editor.core
+
+/// The shortest clip an edit leaves behind.
+pub const SHORTEST_MS: u64 = 10u64
+
+priv fn clamp_ms(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+
+pub fn Project.has_clip(p: Project, ti: u64, ci: u64) -> bool {
+    ti < p.tracks.len() && ci < p.tracks[ti].clips.len()
+}
+
+pub fn Project.source_ms(p: Project, id: u64) -> u64 {
+    for s in p.sources { if s.id == id { return s.duration_ms } }
+    0u64
+}
+
+/// How much of the source file a clip plays, in milliseconds.
+pub fn Clip.span_ms(c: Clip) -> u64 { std.f64.round(c.length_ms.to_f64() * c.speed).to_u64() }
+
+/// Moves the clips after `from` right until none starts before the one at its left ends.
+priv fn make_room(mut clips: Vec<Clip>, from: u64) {
+    if from == 0u64 || from >= clips.len() { return }
+    let end = clips[from - 1u64].end_ms()
+    if clips[from].start_ms >= end { return }
+    let by = end - clips[from].start_ms
+    for i in from..clips.len() { clips[i].start_ms += by }
+}
+
+/// Plays a clip faster or slower. It gets shorter or longer, and what comes after it makes the room it needs.
+pub fn Project.set_speed(mut p: Project, ti: u64, ci: u64, speed: f64) {
+    if !p.has_clip(ti, ci) { return }
+    let sp = clamp_f64(speed, SPEED_MIN, SPEED_MAX)
+    let c = p.tracks[ti].clips[ci].clone()
+    let scale = c.speed / sp
+    let length = std.f64.round(c.length_ms.to_f64() * scale).to_u64()
+    c.speed = sp
+    c.length_ms = std.num.max<u64>(length, std.num.min<u64>(SHORTEST_MS, c.length_ms))
+    c.fade_in_ms = std.f64.round(c.fade_in_ms.to_f64() * scale).to_u64()
+    c.fade_out_ms = std.f64.round(c.fade_out_ms.to_f64() * scale).to_u64()
+    c.settle_fades()
+    p.tracks[ti].clips[ci] = move c
+    make_room(mut p.tracks[ti].clips, ci + 1u64)
+}
+
+/// Drags the start of a clip to `time_ms`, within the file it plays and the clip before it.
+pub fn Project.trim_start(mut p: Project, ti: u64, ci: u64, time_ms: u64) -> bool {
+    if !p.has_clip(ti, ci) { return false }
+    let c = p.tracks[ti].clips[ci].clone()
+    let after = p.source_ms(c.source).to_i64() - c.offset_ms.to_i64() - c.span_ms().to_i64()
+    let before = if c.reversed { if after > 0i64 { after } else { 0i64 } } else { c.offset_ms.to_i64() }
+    let room = std.f64.floor(before.to_f64() / c.speed).to_i64()
+    let prev = if ci > 0u64 { p.tracks[ti].clips[ci - 1u64].end_ms().to_i64() } else { 0i64 }
+    let least = std.num.max<i64>(c.start_ms.to_i64() - room, prev)
+    let last = c.end_ms().to_i64() - std.num.min<u64>(SHORTEST_MS, c.length_ms).to_i64()
+    let start = clamp_ms(time_ms.to_i64(), least, last)
+    let by = start - c.start_ms.to_i64()
+    if by == 0i64 { return false }
+    if !c.reversed {
+        let off = c.offset_ms.to_i64() + std.f64.round(by.to_f64() * c.speed).to_i64()
+        c.offset_ms = (if off < 0i64 { 0i64 } else { off }).to_u64()
+    }
+    c.length_ms = (c.length_ms.to_i64() - by).to_u64()
+    c.start_ms = start.to_u64()
+    c.settle_fades()
+    p.tracks[ti].clips[ci] = move c
+    true
+}
+
+/// Drags the end of a clip to `time_ms`, within the file it plays and the clip after it.
+pub fn Project.trim_end(mut p: Project, ti: u64, ci: u64, time_ms: u64) -> bool {
+    if !p.has_clip(ti, ci) { return false }
+    let c = p.tracks[ti].clips[ci].clone()
+    let after = p.source_ms(c.source).to_i64() - c.offset_ms.to_i64() - c.span_ms().to_i64()
+    let left = if c.reversed { c.offset_ms.to_i64() } else if after > 0i64 { after } else { 0i64 }
+    let most = c.end_ms().to_i64() + std.f64.floor(left.to_f64() / c.speed).to_i64()
+    if ci + 1u64 < p.tracks[ti].clips.len() { most = std.num.min<i64>(most, p.tracks[ti].clips[ci + 1u64].start_ms.to_i64()) }
+    let least = c.start_ms.to_i64() + std.num.min<u64>(SHORTEST_MS, c.length_ms).to_i64()
+    let end = clamp_ms(time_ms.to_i64(), least, most)
+    let by = end - c.end_ms().to_i64()
+    if by == 0i64 { return false }
+    if c.reversed {
+        let off = c.offset_ms.to_i64() - std.f64.round(by.to_f64() * c.speed).to_i64()
+        c.offset_ms = (if off < 0i64 { 0i64 } else { off }).to_u64()
+    }
+    c.length_ms = (c.length_ms.to_i64() + by).to_u64()
+    c.settle_fades()
+    p.tracks[ti].clips[ci] = move c
+    true
+}
+
+priv fn fits(clips: [Clip], start: i64, length: i64) -> bool {
+    if start < 0i64 { return false }
+    for c in clips {
+        if start < c.end_ms().to_i64() && start + length > c.start_ms.to_i64() { return false }
+    }
+    true
+}
+
+/// Moves a clip as near to `start_ms` as there is room for it, on track `to`. Gives its new place on that track.
+pub fn Project.move_clip(mut p: Project, ti: u64, ci: u64, to: u64, start_ms: i64) -> Option<u64> {
+    if !p.has_clip(ti, ci) || to >= p.tracks.len() { return .None }
+    let c = p.tracks[ti].clips[ci].clone()
+    match (try p.tracks[ti].clips.remove(ci)) { .Ok(_) | .Err(_) => {} }
+    let len = c.length_ms.to_i64()
+    let want = if start_ms < 0i64 { 0i64 } else { start_ms }
+    let best = p.tracks[to].end_ms().to_i64()
+    let best_d = abs_i64(best - want)
+    let tries: Vec<i64> = [want, 0i64]
+    for o in p.tracks[to].clips {
+        tries.push(o.start_ms.to_i64() - len)
+        tries.push(o.end_ms().to_i64())
+    }
+    for t in tries {
+        let d = abs_i64(t - want)
+        if d < best_d && fits(p.tracks[to].clips.view_of(), t, len) { best = t; best_d = d }
+    }
+    if fits(p.tracks[to].clips.view_of(), want, len) { best = want }
+    c.start_ms = best.to_u64()
+    .Some(place(mut p.tracks[to].clips, move c))
+}
+
+/// Puts a clip among the others in order of time. Gives its place.
+priv fn place(mut clips: Vec<Clip>, move c: Clip) -> u64 {
+    let out: Vec<Clip> = Vec.with_capacity(clips.len() + 1u64)
+    let at = clips.len()
+    for i in 0..clips.len() {
+        if at == clips.len() && clips[i].start_ms > c.start_ms {
+            at = i
+            out.push(c.clone())
+        }
+        out.push(clips[i].clone())
+    }
+    if at == clips.len() { out.push(move c) }
+    clips = move out
+    at
+}
+
+/// Puts a copy of a clip right after it. Gives the place of the copy.
+pub fn Project.duplicate_clip(mut p: Project, ti: u64, ci: u64) -> Option<u64> {
+    if !p.has_clip(ti, ci) { return .None }
+    let c = p.tracks[ti].clips[ci].clone()
+    c.id = p.next_id()
+    c.start_ms = c.end_ms()
+    for i in 0..c.effects.len() { c.effects[i].id = p.next_id() }
+    let out: Vec<Clip> = Vec.with_capacity(p.tracks[ti].clips.len() + 1u64)
+    for i in 0..p.tracks[ti].clips.len() {
+        out.push(p.tracks[ti].clips[i].clone())
+        if i == ci { out.push(c.clone()) }
+    }
+    p.tracks[ti].clips = move out
+    make_room(mut p.tracks[ti].clips, ci + 2u64)
+    .Some(ci + 1u64)
+}
+
+/// Removes one clip. `close` moves what comes after it to where it began.
+pub fn Project.delete_clip(mut p: Project, ti: u64, ci: u64, close: bool) {
+    if !p.has_clip(ti, ci) { return }
+    let len = p.tracks[ti].clips[ci].length_ms
+    match (try p.tracks[ti].clips.remove(ci)) { .Ok(_) | .Err(_) => {} }
+    if close { for i in ci..p.tracks[ti].clips.len() { p.tracks[ti].clips[i].start_ms -= len } }
+}
+
+/// Makes one clip again of a clip and the one that goes on where it stops.
+pub fn Project.joins_next(p: Project, ti: u64, ci: u64) -> bool {
+    if !p.has_clip(ti, ci + 1u64) { return false }
+    let a = p.tracks[ti].clips[ci]
+    let b = p.tracks[ti].clips[ci + 1u64]
+    if a.source != b.source || a.end_ms() != b.start_ms || a.reversed != b.reversed || a.muted != b.muted || a.tape != b.tape { return false }
+    if a.speed != b.speed || a.pitch != b.pitch || a.volume != b.volume || !a.effects.is_empty() || !b.effects.is_empty() { return false }
+    let gap = if a.reversed { a.offset_ms.to_i64() - b.offset_ms.to_i64() - b.span_ms().to_i64() } else { b.offset_ms.to_i64() - a.offset_ms.to_i64() - a.span_ms().to_i64() }
+    abs_i64(gap) <= 1i64
+}
+
+pub fn Project.join_next(mut p: Project, ti: u64, ci: u64) -> bool {
+    if !p.joins_next(ti, ci) { return false }
+    let b = p.tracks[ti].clips[ci + 1u64].clone()
+    let a = p.tracks[ti].clips[ci].clone()
+    a.length_ms += b.length_ms
+    a.fade_out_ms = b.fade_out_ms
+    if a.reversed { a.offset_ms = b.offset_ms }
+    a.settle_fades()
+    p.tracks[ti].clips[ci] = move a
+    match (try p.tracks[ti].clips.remove(ci + 1u64)) { .Ok(_) | .Err(_) => {} }
+    true
+}
+
+/// Swaps a track with the one above or below it. Gives its new place.
+pub fn Project.move_track(mut p: Project, ti: u64, down: bool) -> u64 {
+    if ti >= p.tracks.len() || (down && ti + 1u64 >= p.tracks.len()) || (!down && ti == 0u64) { return ti }
+    let to = if down { ti + 1u64 } else { ti - 1u64 }
+    let a = p.tracks[ti].clone()
+    p.tracks[ti] = p.tracks[to].clone()
+    p.tracks[to] = move a
+    to
+}
+
+/// Puts a copy of a track under it, with numbers of its own. Gives its place.
+pub fn Project.duplicate_track(mut p: Project, ti: u64) -> Option<u64> {
+    if ti >= p.tracks.len() { return .None }
+    let t = p.tracks[ti].clone()
+    t.id = p.next_id()
+    for i in 0..t.effects.len() { t.effects[i].id = p.next_id() }
+    for i in 0..t.clips.len() {
+        t.clips[i].id = p.next_id()
+        for k in 0..t.clips[i].effects.len() { t.clips[i].effects[k].id = p.next_id() }
+    }
+    let out: Vec<Track> = Vec.with_capacity(p.tracks.len() + 1u64)
+    for i in 0..p.tracks.len() {
+        out.push(p.tracks[i].clone())
+        if i == ti { out.push(t.clone()) }
+    }
+    p.tracks = move out
+    .Some(ti + 1u64)
+}

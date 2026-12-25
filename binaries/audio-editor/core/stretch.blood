@@ -1,0 +1,154 @@
+/// Speed and pitch of a clip: a windowed-sinc resampler and an overlap-add time stretch, on interleaved stereo.
+namespace audio_editor.core
+
+priv const REACH: u64 = 16u64
+priv const FINE: u64 = 256u64
+priv const PI: f64 = 3.141592653589793
+
+/// One side of a Hann-windowed sinc, `REACH` zero crossings long, `FINE` values between two of them.
+priv fn sinc_table() -> Vec<f64> {
+    let n = REACH * FINE
+    let out: Vec<f64> = Vec.with_capacity(n + 2u64)
+    for i in 0..(n + 2u64) {
+        let x = i.to_f64() / FINE.to_f64()
+        if i == 0u64 { out.push(1.0) }
+        else if i >= n { out.push(0.0) }
+        else { out.push(std.f64.sin(PI * x) / (PI * x) * (0.5 + 0.5 * std.f64.cos(PI * x / REACH.to_f64()))) }
+    }
+    out
+}
+
+/// Plays `src` at `step` source frames for each of `frames` output frames, from `first`. Outside of it there is silence.
+pub fn resample_stereo(src: [f32], first: f64, step: f64, frames: u64) -> Vec<f32> {
+    let table = sinc_table()
+    let count = (src.len() / 2u64).to_i64()
+    let cutoff = if step > 1.0 { 1.0 / step } else { 1.0 }
+    let reach = REACH.to_f64() / cutoff
+    let out: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for f in 0..frames {
+        let at = first + f.to_f64() * step
+        let lo = std.f64.ceil(at - reach).to_i64()
+        let hi = std.f64.floor(at + reach).to_i64()
+        if lo < 0i64 { lo = 0i64 }
+        if hi >= count { hi = count - 1i64 }
+        let l = 0.0
+        let r = 0.0
+        let i = lo
+        while i <= hi {
+            let d = std.f64.abs(i.to_f64() - at) * cutoff * FINE.to_f64()
+            let k = std.f64.floor(d).to_u64()
+            if k < REACH * FINE {
+                let t = d - k.to_f64()
+                let w = table[k] + (table[k + 1u64] - table[k]) * t
+                l += src[i.to_u64() * 2u64].to_f64() * w
+                r += src[i.to_u64() * 2u64 + 1u64].to_f64() * w
+            }
+            i += 1i64
+        }
+        out.push((l * cutoff).to_f32())
+        out.push((r * cutoff).to_f32())
+    }
+    out
+}
+
+/// How alike the sound at `a` and at `b` is, from -1 to 1. Every `skip`th frame is compared.
+priv fn likeness(src: [f32], a: u64, b: u64, len: u64, skip: u64) -> f64 {
+    let dot = 0.0
+    let ea = 1e-9
+    let eb = 1e-9
+    let i = 0u64
+    while i < len {
+        let x = src[(a + i) * 2u64].to_f64() + src[(a + i) * 2u64 + 1u64].to_f64()
+        let y = src[(b + i) * 2u64].to_f64() + src[(b + i) * 2u64 + 1u64].to_f64()
+        dot += x * y
+        ea += x * x
+        eb += y * y
+        i += skip
+    }
+    dot / std.f64.sqrt(ea * eb)
+}
+
+/// Plays `src` `tempo` times as fast at the pitch it has, for `frames` output frames. Pieces of 60 ms are laid over each
+/// other by half, each moved by up to 12 ms to where it goes on from the one before it the best.
+pub fn stretch_stereo(src: [f32], tempo: f64, frames: u64, rate: u32) -> Vec<f32> {
+    let count = src.len() / 2u64
+    let out: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for _ in 0..(frames * 2u64) { out.push(0.0f32) }
+    let hop = std.num.max<u64>(16u64, rate.to_u64() * 30u64 / 1000u64)
+    let win = hop * 2u64
+    let seek = std.num.max<u64>(8u64, rate.to_u64() * 12u64 / 1000u64)
+    if count < win + 2u64 || std.f64.abs(tempo - 1.0) < 1e-9 { return resample_stereo(src, 0.0, tempo, frames) }
+    let last = count - win
+    let fade: Vec<f64> = Vec.with_capacity(hop)
+    for i in 0..hop { fade.push(0.5 - 0.5 * std.f64.cos(PI * (i.to_f64() + 0.5) / hop.to_f64())) }
+    let n = 0u64
+    let from = 0u64
+    while n * hop < frames {
+        if n > 0u64 {
+            let want = std.f64.round((n * hop).to_f64() * tempo).to_u64()
+            // What would follow if the piece before went on.
+            let next = std.num.min<u64>(from + hop, last)
+            let lo = std.num.min<u64>(if want > seek { want - seek } else { 0u64 }, last)
+            let hi = std.num.min<u64>(want + seek, last)
+            let best = std.num.min<u64>(want, last)
+            let best_v = -2.0
+            let c = lo
+            while c <= hi {
+                let v = likeness(src, next, c, hop, 6u64)
+                if v > best_v { best_v = v; best = c }
+                c += 4u64
+            }
+            let near = best
+            let c2 = std.num.max<u64>(lo, if near > 3u64 { near - 3u64 } else { 0u64 })
+            best_v = -2.0
+            while c2 <= std.num.min<u64>(hi, near + 3u64) {
+                let v = likeness(src, next, c2, hop, 2u64)
+                if v > best_v { best_v = v; best = c2 }
+                c2 += 1u64
+            }
+            from = best
+        }
+        let to = n * hop
+        for i in 0..win {
+            if to + i >= frames { break }
+            let g = if i < hop { if n == 0u64 { 1.0 } else { fade[i] } } else { 1.0 - fade[i - hop] }
+            let d = (to + i) * 2u64
+            let s = (from + i) * 2u64
+            out[d] = out[d] + (src[s].to_f64() * g).to_f32()
+            out[d + 1u64] = out[d + 1u64] + (src[s + 1u64].to_f64() * g).to_f32()
+        }
+        n += 1u64
+    }
+    out
+}
+
+/// The sound of a clip before its fades: `frames` at the rate of the project, faster, higher and backwards as it says.
+pub fn clip_sound(src: AudioBuf, clip: Clip, rate: u32, frames: u64) -> Vec<f32> {
+    let ratio = src.rate.to_f64() / rate.to_f64()
+    let raised = std.f64.exp(clip.pitch / 12.0 * std.f64.ln(2.0))
+    let first = std.f64.round(clip.offset_ms.to_f64() * src.rate.to_f64() / 1000.0).to_u64()
+    let span = std.f64.ceil(frames.to_f64() * clip.speed * ratio).to_u64()
+    let total = src.frames()
+    let part: Vec<f32> = Vec.with_capacity(span * 2u64)
+    for i in 0..span {
+        let at = first + (if clip.reversed { span - 1u64 - i } else { i })
+        if at < total {
+            part.push(src.samples[at * 2u64])
+            part.push(src.samples[at * 2u64 + 1u64])
+        } else {
+            part.push(0.0f32)
+            part.push(0.0f32)
+        }
+    }
+    let plain = std.f64.abs(raised - 1.0) < 1e-9
+    let slow = std.f64.abs(clip.speed - 1.0) < 1e-9
+    if plain && slow && src.rate == rate { return part }
+    // How much faster the samples run, which is what raises the pitch. The stretch takes care of the rest.
+    let run = raised * (if clip.tape { clip.speed } else { 1.0 }) * ratio
+    let tempo = clip.speed * ratio / run
+    if std.f64.abs(tempo - 1.0) < 1e-9 { return resample_stereo(part.view_of(), 0.0, run, frames) }
+    let between = std.f64.ceil(frames.to_f64() * run).to_u64() + 1u64
+    let even = stretch_stereo(part.view_of(), tempo, between, src.rate)
+    if std.f64.abs(run - 1.0) < 1e-9 { return even }
+    resample_stereo(even.view_of(), 0.0, run, frames)
+}

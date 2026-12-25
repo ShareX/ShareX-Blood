@@ -1,0 +1,1033 @@
+/// Pure-Blood audio DSP engine: ITU-R BS.1770 LUFS meter, all 15 Canary effects, non-destructive mixer,
+/// waveform RGBA renderer, native WAV 16/24/32f writer and FFmpeg exporter.
+namespace audio_editor.core
+
+priv const TAU: f64 = 6.2831853071795865
+priv const FRAC_1_SQRT_2: f64 = 0.7071067811865475
+priv const SILENCE_LUFS: f64 = -70.0
+priv const DECLICK_S: f64 = 0.0025
+
+priv fn pow10(x: f64) -> f64 { std.f64.exp(x * LN10) }
+priv fn log10(x: f64) -> f64 { std.f64.ln(x) / LN10 }
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+/// Interleaved stereo `f32` audio buffer (`samples.len() == frames * 2`).
+pub struct AudioBuf {
+    pub rate: u32 = 48_000u32
+    pub samples: Vec<f32> = []
+}
+
+pub fn AudioBuf.frames(b: AudioBuf) -> u64 { b.samples.len() / 2u64 }
+
+pub fn AudioBuf.duration_ms(b: AudioBuf) -> u64 {
+    if b.rate == 0u32 { return 0u64 }
+    b.frames() * 1000u64 / b.rate.to_u64()
+}
+
+pub fn decode_audio_file(ffmpeg_bin: str, path: str, target_rate: u32) -> Result<AudioBuf, str> needs { std.sys.Process } {
+    let pcm = match move ffmpeg.decode_audio_pcm(ffmpeg_bin, path, target_rate, 2u32) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<f32> = Vec.with_capacity(pcm.len())
+    for s in pcm {
+        out.push((s.to_f64() / 32768.0).to_f32())
+    }
+    .Ok(AudioBuf { rate: target_rate, samples: move out })
+}
+
+// --- Second-order biquad filter (Bristow-Johnson cookbook, exact Canary formulas) ---
+
+@derive(Copy)
+priv struct Biquad {
+    pub b0: f64 = 1.0
+    pub b1: f64 = 0.0
+    pub b2: f64 = 0.0
+    pub a1: f64 = 0.0
+    pub a2: f64 = 0.0
+    pub z0_l: f64 = 0.0
+    pub z1_l: f64 = 0.0
+    pub z0_r: f64 = 0.0
+    pub z1_r: f64 = 0.0
+}
+
+priv fn biquad_norm(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Biquad {
+    Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+priv fn biquad_at(hz: f64, q: f64, rate: f64) -> (f64, f64) {
+    let ratio = hz / rate
+    let w = TAU * (if ratio > 0.49 { 0.49 } else { ratio })
+    (std.f64.cos(w), std.f64.sin(w) / (2.0 * q))
+}
+
+priv fn biquad_low_cut(hz: f64, q: f64, rate: f64) -> Biquad {
+    let (c, alpha) = biquad_at(hz, q, rate)
+    biquad_norm((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+priv fn biquad_high_cut(hz: f64, q: f64, rate: f64) -> Biquad {
+    let (c, alpha) = biquad_at(hz, q, rate)
+    biquad_norm((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+priv fn biquad_notch(hz: f64, q: f64, rate: f64) -> Biquad {
+    let (c, alpha) = biquad_at(hz, q, rate)
+    biquad_norm(1.0, -2.0 * c, 1.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+priv fn biquad_bell(hz: f64, q: f64, db: f64, rate: f64) -> Biquad {
+    let (c, alpha) = biquad_at(hz, q, rate)
+    let a = pow10(db / 40.0)
+    biquad_norm(1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a)
+}
+
+priv fn biquad_shelf(hz: f64, db: f64, above: bool, rate: f64) -> Biquad {
+    let (c0, alpha) = biquad_at(hz, FRAC_1_SQRT_2, rate)
+    let a = pow10(db / 40.0)
+    let c = if above { -c0 } else { c0 }
+    let up = a + 1.0
+    let down = a - 1.0
+    let root = 2.0 * std.f64.sqrt(a) * alpha
+    let turn = if above { -1.0 } else { 1.0 }
+    biquad_norm(
+        a * (up - down * c + root),
+        turn * 2.0 * a * (down - up * c),
+        a * (up - down * c - root),
+        up + down * c + root,
+        turn * -2.0 * (down + up * c),
+        up + down * c - root,
+    )
+}
+
+priv fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
+    let y = b.b0 * x + b.z0_l
+    b.z0_l = b.b1 * x - b.a1 * y + b.z1_l
+    b.z1_l = b.b2 * x - b.a2 * y
+    if std.f64.abs(b.z0_l) < 1e-20 { b.z0_l = 0.0 }
+    y
+}
+
+priv fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
+    let y = b.b0 * x + b.z0_r
+    b.z0_r = b.b1 * x - b.a1 * y + b.z1_r
+    b.z1_r = b.b2 * x - b.a2 * y
+    if std.f64.abs(b.z0_r) < 1e-20 { b.z0_r = 0.0 }
+    y
+}
+
+priv fn Biquad.process_stereo(mut b: Biquad, mut samples: [f32]) {
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let li = i * 2u64
+        let ri = li + 1u64
+        samples[li] = b.step_l(samples[li].to_f64()).to_f32()
+        samples[ri] = b.step_r(samples[ri].to_f64()).to_f32()
+    }
+}
+
+// --- Measurement: Peak dBFS and ITU-R BS.1770 LUFS ---
+
+pub fn measure_peak_linear(samples: [f32]) -> f64 {
+    let best = 0.0
+    for s in samples {
+        let v = std.f64.abs(s.to_f64())
+        if v > best { best = v }
+    }
+    best
+}
+
+pub fn measure_peak_db(samples: [f32]) -> f64 {
+    let p = measure_peak_linear(samples)
+    if p <= 1e-7 { -140.0 } else { 20.0 * log10(p) }
+}
+
+priv fn tan_f64(x: f64) -> f64 { std.f64.sin(x) / std.f64.cos(x) }
+
+priv fn k_weighting_head(rate: f64) -> Biquad {
+    let hz = 1_681.974_450_955_533
+    let db = 3.999_843_853_973_347
+    let q = 0.707_175_236_955_419_6
+    let k = tan_f64(std.f64.PI * hz / rate)
+    let vh = pow10(db / 20.0)
+    let a0 = 1.0 + k / q + k * k
+    let vb = std.f64.exp(std.f64.ln(vh) * 0.499_666_774_154_541_6)
+    Biquad {
+        b0: (vh + vb * k / q + k * k) / a0
+        b1: 2.0 * (k * k - vh) / a0
+        b2: (vh - vb * k / q + k * k) / a0
+        a1: 2.0 * (k * k - 1.0) / a0
+        a2: (1.0 - k / q + k * k) / a0
+    }
+}
+
+priv fn k_weighting_low(rate: f64) -> Biquad {
+    let hz = 38.135_470_876_024_44
+    let q = 0.500_327_037_323_877_3
+    let k = tan_f64(std.f64.PI * hz / rate)
+    let a0 = 1.0 + k / q + k * k
+    Biquad {
+        b0: 1.0
+        b1: -2.0
+        b2: 1.0
+        a1: 2.0 * (k * k - 1.0) / a0
+        a2: (1.0 - k / q + k * k) / a0
+    }
+}
+
+priv fn lufs_from_power(power: f64) -> f64 {
+    let p = if power < 1e-12 { 1e-12 } else { power }
+    -0.691 + 10.0 * log10(p)
+}
+
+priv fn mean_above(stretches: [f64], gate: f64) -> f64 {
+    let acc = 0.0
+    let cnt = 0u64
+    for p in stretches {
+        if lufs_from_power(p) > gate {
+            acc += p
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { 0.0 } else { acc / cnt.to_f64() }
+}
+
+/// Exact ITU-R BS.1770 integrated loudness (LUFS) matching ShareX Canary `loudness.rs`.
+pub fn measure_lufs(samples: [f32], rate: u32) -> f64 {
+    let frames = samples.len() / 2u64
+    if frames == 0u64 || rate == 0u32 { return SILENCE_LUFS }
+    let rf = rate.to_f64()
+    let head = k_weighting_head(rf)
+    let low = k_weighting_low(rf)
+    let tenth = std.num.max<u64>(1u64, rate.to_u64() / 10u64)
+    let tenths: Vec<f64> = []
+    let filled = 0u64
+    let sum = 0.0
+    for i in 0..frames {
+        let yl = low.step_l(head.step_l(samples[i * 2u64].to_f64()))
+        let yr = low.step_r(head.step_r(samples[i * 2u64 + 1u64].to_f64()))
+        sum += yl * yl + yr * yr
+        filled += 1u64
+        if filled == tenth {
+            tenths.push(sum / tenth.to_f64())
+            sum = 0.0
+            filled = 0u64
+        }
+    }
+    if tenths.len() < 4u64 && filled > 0u64 {
+        tenths.push(sum / filled.to_f64())
+    }
+    if tenths.is_empty() { return SILENCE_LUFS }
+    let stretches: Vec<f64> = []
+    if tenths.len() < 4u64 {
+        let total = 0.0
+        for t in tenths { total += t }
+        stretches.push(total / tenths.len().to_f64())
+    } else {
+        for i in 0..(tenths.len() - 3u64) {
+            stretches.push((tenths[i] + tenths[i + 1u64] + tenths[i + 2u64] + tenths[i + 3u64]) / 4.0)
+        }
+    }
+    let rough = mean_above(stretches.view_of(), SILENCE_LUFS)
+    if rough == 0.0 { return SILENCE_LUFS }
+    let rel = lufs_from_power(rough) - 10.0
+    let rel_gate = if rel > SILENCE_LUFS { rel } else { SILENCE_LUFS }
+    let gated = mean_above(stretches.view_of(), rel_gate)
+    if gated == 0.0 { SILENCE_LUFS } else { lufs_from_power(gated) }
+}
+
+// --- All 15 Canary Audio Effects ---
+
+priv fn env_keep(ms: f64, rate: f64) -> f64 {
+    let m = if ms < 0.01 { 0.01 } else { ms }
+    std.f64.exp(-1.0 / (m / 1000.0 * rate))
+}
+
+priv fn to_db(level: f64) -> f64 {
+    let v = if level < 1e-7 { 1e-7 } else { level }
+    20.0 * log10(v)
+}
+
+priv fn apply_equalizer(mut samples: [f32], rate: f64, vals: [f64]) {
+    let bands: Vec<f64> = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16_000.0]
+    let n = std.num.min<u64>(vals.len(), bands.len())
+    for i in 0..n {
+        let db = vals[i]
+        if std.f64.abs(db) < 0.001 || bands[i] > rate * 0.46 { continue }
+        let bq = if i == 0u64 {
+            biquad_shelf(bands[0u64] * 1.4, db, false, rate)
+        } else if i == 9u64 {
+            biquad_shelf(bands[9u64] * 0.7, db, true, rate)
+        } else {
+            biquad_bell(bands[i], 1.2, db, rate)
+        }
+        bq.process_stereo(mut samples)
+    }
+}
+
+priv fn apply_filter(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 2u64 { return }
+    let low = vals[0u64]
+    let high = vals[1u64]
+    if low > 20.5 {
+        let b1 = biquad_low_cut(low, FRAC_1_SQRT_2, rate)
+        let b2 = biquad_low_cut(low, FRAC_1_SQRT_2, rate)
+        b1.process_stereo(mut samples)
+        b2.process_stereo(mut samples)
+    }
+    if high < 19_900.0 && high < rate * 0.46 {
+        let b1 = biquad_high_cut(high, FRAC_1_SQRT_2, rate)
+        let b2 = biquad_high_cut(high, FRAC_1_SQRT_2, rate)
+        b1.process_stereo(mut samples)
+        b2.process_stereo(mut samples)
+    }
+}
+
+priv fn apply_hum_removal(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 2u64 { return }
+    let base = vals[0u64]
+    let count = clamp_f64(vals[1u64], 1.0, 12.0).to_u64()
+    for h in 1u64..=count {
+        let hz = base * h.to_f64()
+        if hz >= rate * 0.46 { break }
+        let bq = biquad_notch(hz, 25.0, rate)
+        bq.process_stereo(mut samples)
+    }
+}
+
+priv fn apply_compressor(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 5u64 { return }
+    let thresh = vals[0u64]
+    let slope = 1.0 - 1.0 / (if vals[1u64] < 1.0 { 1.0 } else { vals[1u64] })
+    let atk = env_keep(vals[2u64], rate)
+    let rel = env_keep(vals[3u64], rate)
+    let makeup = gain_from_db(vals[4u64])
+    let knee = 6.0
+    let red = 0.0
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let pk = if std.f64.abs(l) > std.f64.abs(r) { std.f64.abs(l) } else { std.f64.abs(r) }
+        let over = to_db(pk) - thresh
+        let above = if over <= -knee / 2.0 { 0.0 }
+            else if over >= knee / 2.0 { over }
+            else { let t = over + knee / 2.0; t * t / (2.0 * knee) }
+        let wanted = above * slope
+        let k = if wanted > red { atk } else { rel }
+        red = wanted + (red - wanted) * k
+        let g = gain_from_db(-red) * makeup
+        samples[i * 2u64] = (l * g).to_f32()
+        samples[i * 2u64 + 1u64] = (r * g).to_f32()
+    }
+}
+
+priv fn apply_normalize(mut samples: [f32], vals: [f64]) {
+    if vals.is_empty() { return }
+    let peak = measure_peak_linear(samples)
+    if peak <= 1e-7 { return }
+    let target = gain_from_db(vals[0u64])
+    let g = target / peak
+    for i in 0..samples.len() {
+        samples[i] = (samples[i].to_f64() * g).to_f32()
+    }
+}
+
+priv fn apply_loudness(mut samples: [f32], rate: u32, vals: [f64]) {
+    if vals.is_empty() { return }
+    let cur = measure_lufs(samples, rate)
+    if cur <= SILENCE_LUFS + 0.5 { return }
+    let diff = clamp_f64(vals[0u64] - cur, -36.0, 36.0)
+    let g = pow10(diff / 20.0)
+    for i in 0..samples.len() {
+        samples[i] = (samples[i].to_f64() * g).to_f32()
+    }
+}
+
+priv fn apply_limiter(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 2u64 { return }
+    let ceil = gain_from_db(vals[0u64])
+    if ceil <= 1e-6 { return }
+    let rel = env_keep(vals[1u64], rate)
+    let gain = 1.0
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let pk = if std.f64.abs(l) > std.f64.abs(r) { std.f64.abs(l) } else { std.f64.abs(r) }
+        let want = if pk > ceil { ceil / pk } else { 1.0 }
+        if want < gain { gain = want } else { gain = want + (gain - want) * rel }
+        samples[i * 2u64] = (l * gain).to_f32()
+        samples[i * 2u64 + 1u64] = (r * gain).to_f32()
+    }
+}
+
+priv fn apply_noise_gate(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 4u64 { return }
+    let thresh = gain_from_db(vals[0u64])
+    let red_db = vals[1u64]
+    let atk = env_keep(vals[2u64], rate)
+    let rel = env_keep(vals[3u64], rate)
+    let fall = env_keep(10.0, rate)
+    let hold_max = std.f64.round(rate * 0.05).to_u64()
+    let open = 0.0
+    let hold = 0u64
+    let level = 0.0
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let pk = if std.f64.abs(l) > std.f64.abs(r) { std.f64.abs(l) } else { std.f64.abs(r) }
+        let decayed = level * fall
+        level = if pk > decayed { pk } else { decayed }
+        if level >= thresh { hold = hold_max } else if hold > 0u64 { hold -= 1u64 }
+        let wanted = if hold > 0u64 { 1.0 } else { 0.0 }
+        let k = if hold > 0u64 { atk } else { rel }
+        open = wanted + (open - wanted) * k
+        let g = pow10(-red_db * (1.0 - open) / 20.0)
+        samples[i * 2u64] = (l * g).to_f32()
+        samples[i * 2u64 + 1u64] = (r * g).to_f32()
+    }
+}
+
+priv fn apply_noise_reduction(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 2u64 { return }
+    let amount_db = vals[0u64]
+    let sens = vals[1u64] / 100.0
+    let frames = samples.len() / 2u64
+    if frames == 0u64 { return }
+    // Estimate quiet noise floor from 20 ms RMS blocks (10th percentile)
+    let blk = std.num.max<u64>(1u64, std.f64.round(rate * 0.02).to_u64())
+    let rms_vals: Vec<f64> = []
+    let pos = 0u64
+    while pos < frames {
+        let end = std.num.min<u64>(frames, pos + blk)
+        let acc = 0.0
+        for i in pos..end {
+            let l = samples[i * 2u64].to_f64()
+            let r = samples[i * 2u64 + 1u64].to_f64()
+            acc += (l * l + r * r) * 0.5
+        }
+        rms_vals.push(std.f64.sqrt(acc / (end - pos).to_f64()))
+        pos = end
+    }
+    if rms_vals.is_empty() { return }
+    // 15th percentile floor from sorted 20 ms RMS blocks
+    rms_vals.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let pct_idx = (rms_vals.len() * 15u64) / 100u64
+    let floor = rms_vals[std.num.min<u64>(pct_idx, rms_vals.len() - 1u64)]
+    let thresh = floor * (1.2 + sens * 4.0) + 1e-5
+    let atten = pow10(-amount_db / 20.0)
+    let env = 0.0
+    let smooth = env_keep(15.0, rate)
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let mag = (std.f64.abs(l) + std.f64.abs(r)) * 0.5
+        env = mag + (env - mag) * smooth
+        let g = if env >= thresh * 2.0 { 1.0 }
+            else if env <= thresh { atten }
+            else {
+                let t = (env - thresh) / thresh
+                atten + (1.0 - atten) * t
+            }
+        samples[i * 2u64] = (l * g).to_f32()
+        samples[i * 2u64 + 1u64] = (r * g).to_f32()
+    }
+}
+
+priv fn apply_echo(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 3u64 { return }
+    let delay_s = std.num.max<u64>(1u64, std.f64.round(vals[0u64] / 1000.0 * rate).to_u64())
+    let fb = clamp_f64(vals[1u64] / 100.0, 0.0, 0.92)
+    let mix = clamp_f64(vals[2u64] / 100.0, 0.0, 1.0)
+    let buf_l: Vec<f64> = Vec.with_capacity(delay_s)
+    let buf_r: Vec<f64> = Vec.with_capacity(delay_s)
+    for _ in 0..delay_s { buf_l.push(0.0); buf_r.push(0.0) }
+    let idx = 0u64
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let wl = buf_l[idx]
+        let wr = buf_r[idx]
+        buf_l[idx] = l + wl * fb
+        buf_r[idx] = r + wr * fb
+        idx = (idx + 1u64) % delay_s
+        samples[i * 2u64] = (l * (1.0 - mix) + wl * mix).to_f32()
+        samples[i * 2u64 + 1u64] = (r * (1.0 - mix) + wr * mix).to_f32()
+    }
+}
+
+priv fn apply_reverb(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 3u64 { return }
+    let size = 0.25 + 0.75 * clamp_f64(vals[0u64] / 100.0, 0.0, 1.0)
+    let decay = clamp_f64(vals[1u64], 0.2, 10.0)
+    let mix = clamp_f64(vals[2u64] / 100.0, 0.0, 1.0)
+    let times: Vec<f64> = [0.0437, 0.0503, 0.0571, 0.0689]
+    let d0 = std.num.max<u64>(8u64, std.f64.round(times[0u64] * size * rate).to_u64())
+    let d1 = std.num.max<u64>(8u64, std.f64.round(times[1u64] * size * rate).to_u64())
+    let d2 = std.num.max<u64>(8u64, std.f64.round(times[2u64] * size * rate).to_u64())
+    let d3 = std.num.max<u64>(8u64, std.f64.round(times[3u64] * size * rate).to_u64())
+    let fb0 = pow10(-3.0 * (times[0u64] * size) / decay)
+    let fb1 = pow10(-3.0 * (times[1u64] * size) / decay)
+    let fb2 = pow10(-3.0 * (times[2u64] * size) / decay)
+    let fb3 = pow10(-3.0 * (times[3u64] * size) / decay)
+    let b0: Vec<f64> = Vec.with_capacity(d0)
+    let b1: Vec<f64> = Vec.with_capacity(d1)
+    let b2: Vec<f64> = Vec.with_capacity(d2)
+    let b3: Vec<f64> = Vec.with_capacity(d3)
+    for _ in 0..d0 { b0.push(0.0) }
+    for _ in 0..d1 { b1.push(0.0) }
+    for _ in 0..d2 { b2.push(0.0) }
+    for _ in 0..d3 { b3.push(0.0) }
+    let i0 = 0u64; let i1 = 0u64; let i2 = 0u64; let i3 = 0u64
+    let lp0 = 0.0; let lp1 = 0.0; let lp2 = 0.0; let lp3 = 0.0
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let mid = (l + r) * 0.5
+        let side = (l - r) * 0.35
+        lp0 += (b0[i0] - lp0) * 0.65
+        lp1 += (b1[i1] - lp1) * 0.65
+        lp2 += (b2[i2] - lp2) * 0.65
+        lp3 += (b3[i3] - lp3) * 0.65
+        let avg = (lp0 + lp1 + lp2 + lp3) * 0.5
+        b0[i0] = (mid + side) * 0.4 + (lp0 - avg) * fb0
+        b1[i1] = (mid - side) * 0.4 + (lp1 - avg) * fb1
+        b2[i2] = (mid + side) * 0.4 + (lp2 - avg) * fb2
+        b3[i3] = (mid - side) * 0.4 + (lp3 - avg) * fb3
+        i0 = (i0 + 1u64) % d0; i1 = (i1 + 1u64) % d1
+        i2 = (i2 + 1u64) % d2; i3 = (i3 + 1u64) % d3
+        let wl = lp0 - lp2
+        let wr = lp1 - lp3
+        samples[i * 2u64] = (l * (1.0 - mix) + wl * mix).to_f32()
+        samples[i * 2u64 + 1u64] = (r * (1.0 - mix) + wr * mix).to_f32()
+    }
+}
+
+priv fn apply_chorus(mut samples: [f32], rate: f64, vals: [f64]) {
+    if vals.len() < 3u64 { return }
+    let lfo_hz = clamp_f64(vals[0u64], 0.1, 5.0)
+    let depth_s = 0.008 * clamp_f64(vals[1u64] / 100.0, 0.0, 1.0)
+    let mix = clamp_f64(vals[2u64] / 100.0, 0.0, 1.0)
+    let max_d = std.num.max<u64>(16u64, std.f64.ceil(0.03 * rate).to_u64())
+    let buf_l: Vec<f64> = Vec.with_capacity(max_d)
+    let buf_r: Vec<f64> = Vec.with_capacity(max_d)
+    for _ in 0..max_d { buf_l.push(0.0); buf_r.push(0.0) }
+    let idx = 0u64
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        buf_l[idx] = l
+        buf_r[idx] = r
+        let phase = TAU * lfo_hz * i.to_f64() / rate
+        let dl = std.f64.round((0.012 + depth_s * std.f64.sin(phase)) * rate).to_u64() % max_d
+        let dr = std.f64.round((0.012 + depth_s * std.f64.cos(phase)) * rate).to_u64() % max_d
+        let wl = buf_l[(idx + max_d - dl) % max_d]
+        let wr = buf_r[(idx + max_d - dr) % max_d]
+        idx = (idx + 1u64) % max_d
+        samples[i * 2u64] = (l * (1.0 - mix) + wl * mix).to_f32()
+        samples[i * 2u64 + 1u64] = (r * (1.0 - mix) + wr * mix).to_f32()
+    }
+}
+
+priv fn soft_clip(x: f64) -> f64 {
+    let e2 = std.f64.exp(2.0 * clamp_f64(x, -10.0, 10.0))
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
+priv fn apply_distortion(mut samples: [f32], vals: [f64]) {
+    if vals.len() < 2u64 { return }
+    let drive = pow10(vals[0u64] / 20.0)
+    let mix = clamp_f64(vals[1u64] / 100.0, 0.0, 1.0)
+    for i in 0..samples.len() {
+        let x = samples[i].to_f64()
+        let wet = soft_clip(x * drive)
+        samples[i] = (x * (1.0 - mix) + wet * mix).to_f32()
+    }
+}
+
+priv fn apply_stereo_width(mut samples: [f32], vals: [f64]) {
+    if vals.is_empty() { return }
+    let w = clamp_f64(vals[0u64] / 100.0, 0.0, 2.0)
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let mid = (l + r) * 0.5
+        let side = (l - r) * 0.5 * w
+        samples[i * 2u64] = (mid + side).to_f32()
+        samples[i * 2u64 + 1u64] = (mid - side).to_f32()
+    }
+}
+
+priv fn apply_vocal_remover(mut samples: [f32], vals: [f64]) {
+    if vals.is_empty() { return }
+    let amt = clamp_f64(vals[0u64] / 100.0, 0.0, 1.0)
+    let frames = samples.len() / 2u64
+    for i in 0..frames {
+        let l = samples[i * 2u64].to_f64()
+        let r = samples[i * 2u64 + 1u64].to_f64()
+        let wet_l = l - r
+        let wet_r = r - l
+        samples[i * 2u64] = (l * (1.0 - amt) + wet_l * amt).to_f32()
+        samples[i * 2u64 + 1u64] = (r * (1.0 - amt) + wet_r * amt).to_f32()
+    }
+}
+
+pub fn apply_effect(mut samples: [f32], rate: u32, eff: Effect) {
+    if !eff.on || samples.is_empty() { return }
+    let rf = rate.to_f64()
+    match eff.kind {
+        .Equalizer => apply_equalizer(mut samples, rf, eff.values.view_of())
+        .Filter => apply_filter(mut samples, rf, eff.values.view_of())
+        .HumRemoval => apply_hum_removal(mut samples, rf, eff.values.view_of())
+        .Compressor => apply_compressor(mut samples, rf, eff.values.view_of())
+        .Normalize => apply_normalize(mut samples, eff.values.view_of())
+        .Loudness => apply_loudness(mut samples, rate, eff.values.view_of())
+        .Limiter => apply_limiter(mut samples, rf, eff.values.view_of())
+        .NoiseGate => apply_noise_gate(mut samples, rf, eff.values.view_of())
+        .NoiseReduction => apply_noise_reduction(mut samples, rf, eff.values.view_of())
+        .Echo => apply_echo(mut samples, rf, eff.values.view_of())
+        .Reverb => apply_reverb(mut samples, rf, eff.values.view_of())
+        .Chorus => apply_chorus(mut samples, rf, eff.values.view_of())
+        .Distortion => apply_distortion(mut samples, eff.values.view_of())
+        .StereoWidth => apply_stereo_width(mut samples, eff.values.view_of())
+        .VocalRemover => apply_vocal_remover(mut samples, eff.values.view_of())
+    }
+}
+
+pub fn apply_effect_chain(mut samples: [f32], rate: u32, effects: [Effect]) {
+    for e in effects {
+        apply_effect(mut samples, rate, e)
+    }
+}
+
+// --- Non-destructive multi-track renderer ---
+
+pub struct SourceAudio {
+    pub id: u64 = 0u64
+    pub buf: AudioBuf = AudioBuf {}
+}
+
+priv fn find_source_buf(sources: [SourceAudio], id: u64) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Renders a project (or `[from_ms, to_ms)` subrange) into interleaved stereo `AudioBuf`.
+pub fn render_project(p: Project, sources: [SourceAudio], from_ms: Option<u64>, to_ms: Option<u64>) -> AudioBuf {
+    let total_ms = p.heard_duration_ms()
+    let start_ms = match from_ms { .Some(v) => v, .None => 0u64 }
+    let end_ms = match to_ms { .Some(v) => if v > total_ms { total_ms } else { v }, .None => total_ms }
+    if end_ms <= start_ms || p.rate == 0u32 || (end_ms - start_ms) > MAX_TIME_MS {
+        return AudioBuf { rate: p.rate, samples: [] }
+    }
+    let rate = p.rate
+    let rf = rate.to_f64()
+    let out_frames = (end_ms - start_ms) * rate.to_u64() / 1000u64
+    let master: Vec<f32> = Vec.with_capacity(out_frames * 2u64)
+    for _ in 0..(out_frames * 2u64) { master.push(0.0f32) }
+    let declick_f = std.num.max<u64>(1u64, std.f64.round(DECLICK_S * rf).to_u64())
+
+    for ti in 0..p.tracks.len() {
+        let tr = p.tracks[ti]
+        if !p.is_track_heard(tr) { continue }
+        let track_buf: Vec<f32> = Vec.with_capacity(out_frames * 2u64)
+        for _ in 0..(out_frames * 2u64) { track_buf.push(0.0f32) }
+
+        for ci in 0..tr.clips.len() {
+            let clip = tr.clips[ci]
+            if clip.muted { continue }
+            let .Some(sidx) = find_source_buf(sources, clip.source) else { continue }
+            let src_frames = sources[sidx].buf.frames()
+            if src_frames == 0u64 { continue }
+            let clip_end = clip.end_ms()
+            if clip_end <= start_ms || clip.start_ms >= end_ms { continue }
+            let c_frames = clip.length_ms * rate.to_u64() / 1000u64
+            if c_frames == 0u64 { continue }
+            let clip_buf: Vec<f32> = Vec.with_capacity(c_frames * 2u64)
+            let sound = clip_sound(sources[sidx].buf, clip, rate, c_frames)
+            let fi_f = clip.fade_in_ms * rate.to_u64() / 1000u64
+            let fo_f = clip.fade_out_ms * rate.to_u64() / 1000u64
+            let c_gain = gain_from_db(clip.volume)
+
+            for f in 0..c_frames {
+                let sl = sound[f * 2u64].to_f64()
+                let sr = sound[f * 2u64 + 1u64].to_f64()
+                let env = c_gain
+                if fi_f > 0u64 && f < fi_f { env *= f.to_f64() / fi_f.to_f64() }
+                else if f < declick_f { env *= f.to_f64() / declick_f.to_f64() }
+                let from_end = c_frames - 1u64 - f
+                if fo_f > 0u64 && from_end < fo_f { env *= from_end.to_f64() / fo_f.to_f64() }
+                else if from_end < declick_f { env *= from_end.to_f64() / declick_f.to_f64() }
+                clip_buf.push((sl * env).to_f32())
+                clip_buf.push((sr * env).to_f32())
+            }
+            if !clip.effects.is_empty() {
+                apply_effect_chain(mut clip_buf, rate, clip.effects.view_of())
+            }
+            let clip_start_f = (clip.start_ms.to_i64() - start_ms.to_i64()) * rate.to_i64() / 1000i64
+            for f in 0..c_frames {
+                let dst_f = clip_start_f + f.to_i64()
+                if dst_f >= 0i64 && dst_f.to_u64() < out_frames {
+                    let df = dst_f.to_u64()
+                    track_buf[df * 2u64] = track_buf[df * 2u64] + clip_buf[f * 2u64]
+                    track_buf[df * 2u64 + 1u64] = track_buf[df * 2u64 + 1u64] + clip_buf[f * 2u64 + 1u64]
+                }
+            }
+        }
+
+        if !tr.effects.is_empty() {
+            apply_effect_chain(mut track_buf, rate, tr.effects.view_of())
+        }
+        let tg = gain_from_db(tr.volume)
+        let gl = tg * (if tr.pan > 0.0 { 1.0 - tr.pan } else { 1.0 })
+        let gr = tg * (if tr.pan < 0.0 { 1.0 + tr.pan } else { 1.0 })
+        for f in 0..out_frames {
+            master[f * 2u64] = master[f * 2u64] + (track_buf[f * 2u64].to_f64() * gl).to_f32()
+            master[f * 2u64 + 1u64] = master[f * 2u64 + 1u64] + (track_buf[f * 2u64 + 1u64].to_f64() * gr).to_f32()
+        }
+    }
+
+    if !p.effects.is_empty() {
+        apply_effect_chain(mut master, rate, p.effects.view_of())
+    }
+    let mg = gain_from_db(p.volume)
+    if std.f64.abs(mg - 1.0) > 1e-6 {
+        for i in 0..master.len() {
+            master[i] = (master[i].to_f64() * mg).to_f32()
+        }
+    }
+    AudioBuf { rate, samples: move master }
+}
+
+// --- Native WAV encoder (16-bit PCM, 24-bit PCM, 32-bit IEEE float) + FFmpeg export ---
+
+/// IEEE-754 float32 bit encoding with NaN/Inf -> 0 and exact mantissa carry handling.
+pub fn f32_to_bits_u32(v: f32) -> u32 {
+    let xf = v.to_f64()
+    if !std.f64.is_finite(xf) || xf == 0.0 { return 0u32 }
+    let sign = if xf < 0.0 { 0x8000_0000u32 } else { 0u32 }
+    let x = std.f64.abs(xf)
+    if x < 1.1754943508222875e-38 { return sign }
+    let exp = 127i64
+    while x >= 2.0 && exp < 254i64 { x /= 2.0; exp += 1i64 }
+    while x < 1.0 && exp > 1i64 { x *= 2.0; exp -= 1i64 }
+    if x >= 2.0 { return sign | 0x7F7F_FFFFu32 }
+    let mant = std.f64.round((x - 1.0) * 8_388_608.0).to_u32()
+    if mant >= 0x0080_0000u32 {
+        mant = 0u32
+        exp += 1i64
+        if exp >= 255i64 { return sign | 0x7F7F_FFFFu32 }
+    }
+    sign | (exp.to_u32() << 23u8) | (mant & 0x007F_FFFFu32)
+}
+
+priv fn push_wav_sample(mut b: std.bytes.Bytes, depth: ExportDepth, raw_s: f64) {
+    let s = if std.f64.is_finite(raw_s) { raw_s } else { 0.0 }
+    match depth {
+        .Bits16 => {
+            let c = clamp_f64(s, -1.0, 1.0)
+            let v = std.f64.round(c * 32767.0).to_i64()
+            let u = (v & 0xFFFFi64).to_u16()
+            b.push_u16_le(u)
+        }
+        .Bits24 => {
+            let c = clamp_f64(s, -1.0, 1.0)
+            let v = std.f64.round(c * 8_388_607.0).to_i64()
+            b.push_byte((v & 0xFFi64).to_u8())
+            b.push_byte(((v >> 8i64) & 0xFFi64).to_u8())
+            b.push_byte(((v >> 16i64) & 0xFFi64).to_u8())
+        }
+        .Float32 => {
+            b.push_u32_le(f32_to_bits_u32(s.to_f32()))
+        }
+    }
+}
+
+/// Encodes stereo or mono `f32` samples as a complete WAV file (16-bit, 24-bit, or 32-bit IEEE float).
+pub fn encode_wav(buf: AudioBuf, depth: ExportDepth, mono: bool) -> Vec<u8> {
+    let frames = buf.frames()
+    let ch = if mono { 1u16 } else { 2u16 }
+    let bps: u16 = match depth { .Bits16 => 2u16, .Bits24 => 3u16, .Float32 => 4u16 }
+    let audio_fmt: u16 = if depth is .Float32 { 3u16 } else { 1u16 }
+    let data_bytes = frames * ch.to_u64() * bps.to_u64()
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36u64 + data_bytes).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(audio_fmt)
+    b.push_u16_le(ch)
+    b.push_u32_le(buf.rate)
+    b.push_u32_le(buf.rate * ch.to_u32() * bps.to_u32())
+    b.push_u16_le(ch * bps)
+    b.push_u16_le(bps * 8u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+
+    for i in 0..frames {
+        let l = buf.samples[i * 2u64].to_f64()
+        let r = buf.samples[i * 2u64 + 1u64].to_f64()
+        if mono {
+            push_wav_sample(mut b, depth, (l + r) * 0.5)
+        } else {
+            push_wav_sample(mut b, depth, l)
+            push_wav_sample(mut b, depth, r)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn canonical_path(p: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(p)) is .Ok(r) { return r }
+    if (try std.path.parent(p)) is .Ok(dir) {
+        if (try std.sys.Fs.resolve(dir)) is .Ok(rdir) {
+            if (try std.path.file_name(p)) is .Ok(name) {
+                return std.path.join(rdir, name)
+            }
+        }
+    }
+    std.path.normalize(p)
+}
+
+/// Writes rendered audio to `out_path` in any of the 7 Canary formats (atomic rename; refuses source overwrite).
+pub fn export_audio_file(ffmpeg_bin: str, p: Project, sources: [SourceAudio], settings: ExportSettings, out_path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    if p.is_empty() { return .Err("The project is empty.") }
+    let out_canon = canonical_path(out_path)
+    for s in p.sources {
+        if s.path == out_path || canonical_path(s.path) == out_canon {
+            return .Err("Refused to overwrite an open source file.")
+        }
+    }
+    let rendered = render_project(p, sources, settings.from_ms, settings.to_ms)
+    if rendered.frames() == 0u64 { return .Err("Nothing to export in the selected range.") }
+    let rate = settings.effective_rate(p.rate)
+    let depth = settings.effective_depth()
+    let tmp_out = "${out_path}.sxb-tmp.${settings.format.extension()}"
+
+    if settings.format is .Wav && rate == rendered.rate {
+        let wav = encode_wav(rendered, depth, settings.mono)
+        let sz = wav.len()
+        try { std.sys.Fs.write(tmp_out, wav)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("Could not write WAV: ${kind}")
+        }
+        try { std.sys.Fs.rename(tmp_out, out_path)? } catch {
+            std.sys.IoError { kind, .. } => {
+                match (try std.sys.Fs.remove(tmp_out)) { .Ok(_) | .Err(_) => {} }
+                return .Err("Could not move WAV into place: ${kind}")
+            }
+        }
+        return .Ok(sz)
+    }
+
+    // Write intermediate float32 WAV and transcode via FFmpeg to requested format/rate/bitrate
+    let tmp_wav = "${out_path}.sxb-pcm.wav"
+    let wav = encode_wav(rendered, .Float32, settings.mono)
+    try { std.sys.Fs.write(tmp_wav, wav)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not write temporary WAV: ${kind}")
+    }
+    let args: Vec<str> = [
+        "-protocol_whitelist", "file,pipe",
+        "-y",
+        "-i", ffmpeg.safe_path_arg(tmp_wav),
+        "-ar", std.text.show(rate),
+        "-ac", if settings.mono { "1" } else { "2" },
+    ]
+    let br = settings.bit_rate()
+    match settings.format {
+        .Mp3 => {
+            args.push("-c:a"); args.push("libmp3lame")
+            args.push("-b:a"); args.push("${br / 1000u64}k")
+        }
+        .M4a | .M4r => {
+            args.push("-f"); args.push("ipod")
+            args.push("-c:a"); args.push("aac")
+            args.push("-b:a"); args.push("${br / 1000u64}k")
+            args.push("-movflags"); args.push("+faststart")
+        }
+        .Ogg => {
+            args.push("-c:a"); args.push("libvorbis")
+            args.push("-b:a"); args.push("${br / 1000u64}k")
+        }
+        .Opus => {
+            args.push("-c:a"); args.push("libopus")
+            args.push("-b:a"); args.push("${br / 1000u64}k")
+        }
+        .Flac => {
+            args.push("-c:a"); args.push("flac")
+            args.push("-sample_fmt"); args.push(if depth is .Bits16 { "s16" } else { "s32" })
+        }
+        .Wav => {
+            args.push("-c:a")
+            args.push(match depth { .Bits16 => "pcm_s16le", .Bits24 => "pcm_s24le", .Float32 => "pcm_f32le" })
+        }
+    }
+    args.push(ffmpeg.safe_path_arg(tmp_out))
+    let cmd = std.sys.command(ffmpeg_bin)
+    cmd.args = move args
+    let run_res: Result<(), str> = try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.Nonzero { output } => .Err("FFmpeg export failed: ${output.stderr}")
+        std.sys.IoError { kind, .. } => .Err("Could not launch FFmpeg: ${kind}")
+    }
+    match (try std.sys.Fs.remove(tmp_wav)) { .Ok(_) | .Err(_) => {} }
+    match move run_res {
+        .Ok(()) => {}
+        .Err(e) => {
+            match (try std.sys.Fs.remove(tmp_out)) { .Ok(_) | .Err(_) => {} }
+            return .Err(e)
+        }
+    }
+    try { std.sys.Fs.rename(tmp_out, out_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            match (try std.sys.Fs.remove(tmp_out)) { .Ok(_) | .Err(_) => {} }
+            return .Err("Could not move exported file: ${kind}")
+        }
+    }
+    let sz = try { std.sys.Fs.stat(out_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    .Ok(sz)
+}
+
+// --- Waveform RGBA renderer (peaks, RMS body, clipping red, selection, markers, playhead) ---
+
+priv fn set_px(mut px: [u8], w: u64, h: u64, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) {
+    if x >= w || y >= h { return }
+    let idx = (y * w + x) * 4u64
+    if a == 255u8 {
+        px[idx] = r; px[idx + 1u64] = g; px[idx + 2u64] = b; px[idx + 3u64] = 255u8
+    } else {
+        let sa = a.to_u64()
+        let inv = 255u64 - sa
+        px[idx] = ((r.to_u64() * sa + px[idx].to_u64() * inv + 127u64) / 255u64).to_u8()
+        px[idx + 1u64] = ((g.to_u64() * sa + px[idx + 1u64].to_u64() * inv + 127u64) / 255u64).to_u8()
+        px[idx + 2u64] = ((b.to_u64() * sa + px[idx + 2u64].to_u64() * inv + 127u64) / 255u64).to_u8()
+        px[idx + 3u64] = 255u8
+    }
+}
+
+pub fn render_waveform_rgba(
+    buf: AudioBuf,
+    w: u32,
+    h: u32,
+    sel_start: Option<f64>,
+    sel_end: Option<f64>,
+    playhead: f64,
+    markers: [f64],
+    view_from: f64,
+    view_to: f64,
+    dark: bool,
+    color_idx: u8,
+) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 { return [] }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    let bg_r = if dark { 20u8 } else { 246u8 }
+    let bg_g = if dark { 20u8 } else { 243u8 }
+    let bg_b = if dark { 22u8 } else { 238u8 }
+    for _ in 0..(wu * hu) { px.push(bg_r); px.push(bg_g); px.push(bg_b); px.push(255u8) }
+
+    let (bar_r, bar_g, bar_b, wav_r, wav_g, wav_b) = track_palette(color_idx)
+    let mid_y = hu / 2u64
+    // Center hairline + subtle quarter lines
+    let grid_r = if dark { 42u8 } else { 215u8 }
+    let grid_g = if dark { 42u8 } else { 210u8 }
+    let grid_b = if dark { 46u8 } else { 204u8 }
+    for x in 0..wu {
+        set_px(mut px, wu, hu, x, mid_y, grid_r, grid_g, grid_b, 255u8)
+        set_px(mut px, wu, hu, x, hu / 4u64, grid_r, grid_g, grid_b, 90u8)
+        set_px(mut px, wu, hu, x, (hu * 3u64) / 4u64, grid_r, grid_g, grid_b, 90u8)
+    }
+
+    // Selection band
+    if sel_start is .Some(a) && sel_end is .Some(b) {
+        let lo = clamp_f64(if a < b { a } else { b }, 0.0, 1.0)
+        let hi = clamp_f64(if a > b { a } else { b }, 0.0, 1.0)
+        let x0 = std.f64.floor(lo * wu.to_f64()).to_u64()
+        let x1 = std.f64.ceil(hi * wu.to_f64()).to_u64()
+        for x in x0..std.num.min<u64>(wu, x1) {
+            for y in 0..hu {
+                set_px(mut px, wu, hu, x, y, 229u8, 72u8, 77u8, 42u8)
+            }
+        }
+    }
+
+    // Only the part of the sound that is in view is drawn.
+    let total = buf.frames()
+    let first = std.f64.round(clamp_f64(view_from, 0.0, 1.0) * total.to_f64()).to_u64()
+    let end = std.f64.round(clamp_f64(view_to, 0.0, 1.0) * total.to_f64()).to_u64()
+    let frames = if end > first { end - first } else { 0u64 }
+    if frames > 0u64 && wu > 0u64 && hu > 4u64 {
+        let half = (hu / 2u64 - 2u64).to_f64()
+        let mid_f = mid_y.to_f64()
+        for x in 0..wu {
+            let f0 = std.num.min<u64>(end - 1u64, first + x * frames / wu)
+            let f1 = std.num.max<u64>(f0 + 1u64, first + (x + 1u64) * frames / wu)
+            let f1c = std.num.min<u64>(end, f1)
+            let stride = std.num.max<u64>(1u64, (f1c - f0) / 64u64)
+            let mn = 0.0
+            let mx = 0.0
+            let sq = 0.0
+            let cnt = 0u64
+            let f = f0
+            while f < f1c {
+                let v = (buf.samples[f * 2u64].to_f64() + buf.samples[f * 2u64 + 1u64].to_f64()) * 0.5
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+                sq += v * v
+                cnt += 1u64
+                f += stride
+            }
+            let rms = if cnt > 0u64 { std.f64.sqrt(sq / cnt.to_f64()) } else { 0.0 }
+            let y_top = std.f64.round(mid_f - clamp_f64(mx, -1.0, 1.0) * half).to_u64()
+            let y_bot = std.f64.round(mid_f - clamp_f64(mn, -1.0, 1.0) * half).to_u64()
+            let y0 = std.num.min<u64>(y_top, y_bot)
+            let y1 = std.num.max<u64>(y_top, y_bot)
+            for y in y0..=std.num.min<u64>(hu - 1u64, y1) {
+                set_px(mut px, wu, hu, x, y, bar_r, bar_g, bar_b, 220u8)
+            }
+            let r_top = std.f64.round(mid_f - clamp_f64(rms, 0.0, 1.0) * half).to_u64()
+            let r_bot = std.f64.round(mid_f + clamp_f64(rms, 0.0, 1.0) * half).to_u64()
+            for y in r_top..=std.num.min<u64>(hu - 1u64, r_bot) {
+                set_px(mut px, wu, hu, x, y, wav_r, wav_g, wav_b, 255u8)
+            }
+            if mx > 1.0 {
+                for y in 0u64..3u64 { set_px(mut px, wu, hu, x, y, 229u8, 72u8, 77u8, 255u8) }
+            }
+            if mn < -1.0 {
+                for y in (hu - 3u64)..hu { set_px(mut px, wu, hu, x, y, 229u8, 72u8, 77u8, 255u8) }
+            }
+        }
+    }
+
+    // Markers (gold vertical lines)
+    if wu > 0u64 {
+        let span_f = if wu > 1u64 { (wu - 1u64).to_f64() } else { 0.0 }
+        for mf in markers {
+            if !(mf >= 0.0 && mf <= 1.0) { continue }
+            let mx = std.f64.round(clamp_f64(mf, 0.0, 1.0) * span_f).to_u64()
+            for y in 0..hu { set_px(mut px, wu, hu, mx, y, 226u8, 192u8, 68u8, 230u8) }
+        }
+    }
+
+    // Playhead (crimson vertical line)
+    if wu > 1u64 && playhead >= 0.0 && playhead <= 1.0 {
+        let px_x = std.f64.round(clamp_f64(playhead, 0.0, 1.0) * (wu - 1u64).to_f64()).to_u64()
+        for y in 0..hu {
+            set_px(mut px, wu, hu, px_x, y, 229u8, 72u8, 77u8, 255u8)
+            if px_x + 1u64 < wu { set_px(mut px, wu, hu, px_x + 1u64, y, 229u8, 72u8, 77u8, 180u8) }
+        }
+    }
+    px
+}
