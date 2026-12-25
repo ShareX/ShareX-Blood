@@ -93,7 +93,7 @@ bind by hand in the desktop's settings.
 | `OpenMainWindow`, `DisableHotkeys`, `OpenScreenshotsFolder`, `ExitShareX` | handled in-process by `sharex` |
 | `PixelEditor` (retired in Canary/GPUI), `ShortenURL` (outside img.fish + S3 scope), unknown future jobs | kept in `HotkeysConfig.json`, never bound |
 
-After-Capture pipeline switches (`AfterCaptureOpenEditor`, `AfterCaptureUpload` in `state.json`) automatically chain `image-editor <file>` and/or `uploader --start <file>` (uploads at once and copies the link) when a capture finishes. A file path that starts with a dash is never passed on. The **Tools & Pipeline** tab launches any of the 31 interactive standalone binaries with one click.
+After-Capture pipeline switches (`AfterCaptureOpenEditor`, `AfterCaptureUpload` in `state.json`) automatically chain `image-editor <file>` and/or a headless background `uploader --job` (`UploadFile`) when a capture finishes, copying the returned URL straight to the clipboard without opening the Uploader window. A file path that starts with a dash is never passed on. The **Tools & Pipeline** tab launches any of the 31 interactive standalone binaries with one click.
 
 Tools are looked for next to `sharex` itself, then in the tools folder set in the window, and are
 started directly, never through a shell. A capture request is

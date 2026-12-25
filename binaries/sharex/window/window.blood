@@ -39,6 +39,8 @@ pub struct Runtime {
     pub options_problem: str = ""
     /// The capture that runs now; more capture keys are ignored until it ends.
     pub capture: Vec<std.sys.IoChild> = []
+    /// Background `uploader --job` runs started by After-Capture Upload.
+    pub uploads: Vec<std.sys.IoChild> = []
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
     /// Windows only: the window has to give its keys back and, when wanted, register them again.
@@ -217,10 +219,11 @@ priv fn unbind_all(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
 
 priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
     unbind_all(mut rt)
-    let Runtime { state, folder, channel, listener, hypr, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, capture, children, keys_dirty: _, keys_wanted: _, key_number: _, visible, quit } = rt
+    let Runtime { state, folder, channel, listener, hypr, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, capture, uploads, children, keys_dirty: _, keys_wanted: _, key_number: _, visible, quit } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
+    detach_all(move uploads)
     detach_all(move children)
 }
 
@@ -298,8 +301,8 @@ priv fn run_job(mut rt: Runtime, job: str) needs { std.sys.Fs, std.sys.Env, std.
     }
 }
 
-/// Collects ended programs and reports a finished capture.
-priv fn poll(mut rt: Runtime) needs { std.sys.Fs, std.sys.Process } {
+/// Collects ended programs, finished captures, and background uploads.
+priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let old: Vec<std.sys.IoChild> = std.mem.replace(mut rt.children, [])
     for child in move old {
         if !ended(mut child) { rt.children.push(move child) } else { sharex.host.let_go(move child) }
@@ -309,6 +312,14 @@ priv fn poll(mut rt: Runtime) needs { std.sys.Fs, std.sys.Process } {
             collect_capture(mut rt, rt.capture.pop()?)
         } catch {
             std.NotFound { .. } => rt.state.status = "No capture is running.",
+        }
+    }
+    let pending: Vec<std.sys.IoChild> = std.mem.replace(mut rt.uploads, [])
+    for child in move pending {
+        if ended(mut child) {
+            finish_upload(mut rt, move child, win_handle)
+        } else {
+            rt.uploads.push(move child)
         }
     }
 }
@@ -330,10 +341,49 @@ priv fn launch_tool_with(mut rt: Runtime, label: str, program: str, args: Vec<st
     }
 }
 
+priv fn start_background_upload(mut rt: Runtime, file: str, shown: str) needs { std.sys.Fs, std.sys.Process } {
+    let folder: str = rt.state.tools_folder.value.clone()
+    let program: str = match sharex.host.find_tool("uploader", folder) {
+        .Some(p) => p.clone(),
+        .None => {
+            tell(mut rt, "Upload failed", "uploader was not found")
+            return
+        },
+    }
+    match move sharex.host.start_upload(program, file) {
+        .Ok(child) => {
+            rt.uploads.push(move child)
+            rt.state.status = if shown.len() > 0u64 { "Uploading $shown..." } else { "Uploading screenshot..." }
+        },
+        .Err(message) => tell(mut rt, "Upload failed", message),
+    }
+}
+
+priv fn finish_upload(mut rt: Runtime, move child: std.sys.IoChild, win_handle: u64) needs { std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    match sharex.host.read_upload_answer(move child) {
+        .Uploaded { url, destination } => {
+            let place: str = if destination == "AmazonS3" {
+                "Amazon S3"
+            } else if destination == "ImgFish" {
+                "img.fish"
+            } else if destination.len() > 0u64 {
+                destination.clone()
+            } else {
+                "Uploader"
+            }
+            if sharex.host.copy_text(win_handle, url) {
+                tell(mut rt, "Uploaded to $place (link copied)", url)
+            } else {
+                tell(mut rt, "Uploaded to $place (copy failed)", url)
+            }
+        },
+        .Failed { message } => tell(mut rt, "Upload failed", message),
+    }
+}
+
 priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process } {
         if ended(mut child) {
-            let result: sharex.core.CaptureResult = sharex.host.read_answer(mut child)
-            sharex.host.let_go(move child)
+            let result: sharex.core.CaptureResult = sharex.host.read_answer(move child)
             match result {
                 .Saved { file, copied } => {
                     let shown: str = instance.path_file_name(file) ?? ""
@@ -345,10 +395,10 @@ priv fn collect_capture(mut rt: Runtime, move child: std.sys.IoChild) needs { st
                     // A path that starts with a dash would be read as an option by the next tool.
                     if file.len() > 0u64 && !file.starts_with("-") {
                         if rt.state.after_capture_editor {
-                            launch_tool_by_name(mut rt, "Image Editor", "image-editor", file.clone())
+                            launch_tool_by_name(mut rt, "Image Editor", "image-editor", file)
                         }
                         if rt.state.after_capture_upload {
-                            launch_tool_with(mut rt, "Uploader", "uploader", ["--start", file.clone()])
+                            start_background_upload(mut rt, file, shown)
                         }
                     }
                 },
@@ -431,7 +481,7 @@ priv fn stop_recording(mut rt: Runtime) needs { std.sys.Clock, std.os.Libc } {
 }
 
 /// `false` when nothing happened, so nothing has to be drawn again.
-priv fn handle(mut rt: Runtime, move msg: Msg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost } {
     match msg {
         .Request => return serve(mut rt),
         .KeyPressed { id } => run_hotkey(mut rt, id),
@@ -445,7 +495,7 @@ priv fn handle(mut rt: Runtime, move msg: Msg) -> bool needs { std.sys.Fs, std.s
                 if seen.closed { close_events(std.mem.replace(mut rt.events, .None)) }
             }
         },
-        .Poll => poll(mut rt),
+        .Poll => poll(mut rt, win_handle),
         .Closed => {
             rt.visible = false
             stop_recording(mut rt)
@@ -515,7 +565,7 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         .None => sh.every("requests", std.time.Duration { ns: REQUEST_NS }, .Request),
     }
     if rt.events is .Some(fd) { sh.fd(fd.borrow().raw_fd(), .Desktop) }
-    if rt.capture.len() > 0u64 || rt.children.len() > 0u64 {
+    if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.children.len() > 0u64 {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
     }
 }
@@ -586,7 +636,8 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    let changed = handle(mut rt, move msg)
+                    let win_handle = r.window_handle(ui.app.MAIN)
+                    let changed = handle(mut rt, move msg, win_handle)
                     pump = r.end_on_any(slot, move sink)
                     if changed { r.invalidate_all() }
                 }
