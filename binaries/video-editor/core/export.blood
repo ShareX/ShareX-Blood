@@ -1,0 +1,260 @@
+/// Makes videos, sound and pictures of a project with FFmpeg, in a process of its own.
+namespace video_editor.core
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Format { Mp4, Hevc, WebM, Gif }
+
+pub fn Format.extension(f: Format) -> str { match f { .Mp4 | .Hevc => "mp4", .WebM => "webm", .Gif => "gif" } }
+pub fn Format.title(f: Format) -> str { match f { .Mp4 => "H.264", .Hevc => "H.265", .WebM => "WebM", .Gif => "GIF" } }
+pub fn Format.name(f: Format) -> str { match f { .Mp4 => "mp4", .Hevc => "hevc", .WebM => "webm", .Gif => "gif" } }
+pub fn Format.has_hardware(f: Format) -> bool { f is .Mp4 || f is .Hevc }
+pub fn format_named(s: str) -> Option<Format> { match s { "mp4" => .Some(.Mp4), "hevc" => .Some(.Hevc), "webm" => .Some(.WebM), "gif" => .Some(.Gif), _ => .None } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Quality { Small, Balanced, High }
+
+pub fn Quality.name(q: Quality) -> str { match q { .Small => "small", .Balanced => "balanced", .High => "high" } }
+pub fn quality_named(s: str) -> Option<Quality> { match s { "small" => .Some(.Small), "balanced" => .Some(.Balanced), "high" => .Some(.High), _ => .None } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExportSettings {
+    pub format: Format = .Mp4
+    pub quality: Quality = .Balanced
+    /// 0 is the canvas's own.
+    pub height: u32 = 0u32
+    pub rate: u32 = 0u32
+    pub hardware: bool = false
+}
+
+pub fn ExportSettings.size(e: ExportSettings, c: Canvas) -> (u32, u32) {
+    if e.height == 0u32 || e.height >= c.height { return (c.width, c.height) }
+    (fit_side(std.f64.round(c.width.to_f64() * e.height.to_f64() / c.height.to_f64()).to_u32()), fit_side(e.height))
+}
+
+/// A GIF counts in hundredths of a second, and players slow down anything over 50.
+pub fn ExportSettings.frame_rate(e: ExportSettings, c: Canvas) -> Rate {
+    let own = c.fps()
+    let r = if e.rate > 0u32 && e.rate.to_f64() < own.fps() { Rate { num: e.rate.to_i64() } } else { own }
+    if e.format is .Gif && r.fps() > 50.0 { Rate { num: 50i64 } } else { r }
+}
+
+priv fn pick(q: Quality, small: u32, balanced: u32, high: u32) -> str { "${match q { .Small => small, .Balanced => balanced, .High => high }}" }
+
+/// The encoder's name and how good it encodes.
+priv fn encoder_args(name: str, q: Quality) -> Vec<str> {
+    match name {
+        "libx264" => ["-c:v", "libx264", "-preset", "medium", "-crf", pick(q, 28u32, 22u32, 17u32)]
+        "libx265" => ["-c:v", "libx265", "-preset", "fast", "-crf", pick(q, 31u32, 25u32, 20u32), "-x265-params", "log-level=none", "-tag:v", "hvc1"]
+        "libvpx-vp9" => ["-c:v", "libvpx-vp9", "-crf", pick(q, 40u32, 32u32, 24u32), "-b:v", "0", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-threads", "16"]
+        "h264_nvenc" | "hevc_nvenc" => ["-c:v", name.clone(), "-preset", "p5", "-rc", "vbr", "-cq", pick(q, 32u32, 25u32, 19u32), "-b:v", "0"]
+        "h264_amf" | "hevc_amf" => ["-c:v", name.clone(), "-rc", "cqp", "-qp_i", pick(q, 30u32, 24u32, 18u32), "-qp_p", pick(q, 30u32, 24u32, 18u32)]
+        "h264_qsv" | "hevc_qsv" => ["-c:v", name.clone(), "-preset", "slow", "-global_quality", pick(q, 31u32, 25u32, 19u32)]
+        _ => ["-c:v", name.clone(), "-q:v", pick(q, 45u32, 60u32, 75u32)]
+    }
+}
+
+/// The first encoder that works here: that of a graphics card when asked, else the software one.
+priv fn encoder_for(ff: str, e: ExportSettings) -> str needs { std.sys.Process } {
+    if e.hardware {
+        let cards: Vec<str> = if std.os.macos() {
+            match e.format { .Mp4 => ["h264_videotoolbox"], .Hevc => ["hevc_videotoolbox"], _ => [] }
+        } else {
+            match e.format { .Mp4 => ["h264_nvenc", "h264_amf", "h264_qsv"], .Hevc => ["hevc_nvenc", "hevc_amf", "hevc_qsv"], _ => [] }
+        }
+        for name in cards {
+            let cmd = std.sys.command(ff)
+            cmd.args = ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=s=320x240:r=30:d=0.1"]
+            for a in encoder_args(name, e.quality) { cmd.args.push(a.clone()) }
+            for a in ["-pix_fmt", "yuv420p", "-f", "null", "-"] { cmd.args.push("$a") }
+            cmd.timeout_ns = 10_000_000_000u64
+            let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if out is .Some(_) { return name.clone() }
+        }
+    }
+    match e.format { .Mp4 => "libx264", .Hevc => "libx265", _ => "libvpx-vp9" }
+}
+
+/// Everything before the output of an FFmpeg command for `g`. A long graph goes to a file: a command line has an end.
+pub fn graph_args(g: Graph, dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["-hide_banner", "-nostdin", "-v", "error"]
+    for a in g.inputs { out.push(a.clone()) }
+    if g.filter.len() > 30_000u64 {
+        let path = std.path.join(dir, "graph.txt")
+        try { std.sys.write_text(path, g.filter)? } catch { std.sys.IoError { .. } => return .Err("A temporary file cannot be written.") }
+        out.push("-/filter_complex")
+        out.push(path)
+    } else {
+        out.push("-filter_complex")
+        out.push(g.filter.clone())
+    }
+    .Ok(out)
+}
+
+/// A new folder that only this user can read, for the pictures of a graph.
+pub fn work_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !is_absolute(base) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        base = if is_absolute(home) { std.path.join(home, ".cache") } else { std.sys.Env.var("LOCALAPPDATA") ?? "/tmp" }
+    }
+    let parent = std.path.join(base, "sharex-blood")
+    let dir = std.path.join(parent, "video-editor-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch { std.sys.IoError { kind, .. } => return .Err("A temporary folder cannot be made: $kind") }
+    .Ok(dir)
+}
+
+pub fn remove_dir(dir: str) needs { std.sys.Fs } { match (try std.sys.Fs.remove_tree(dir)) { .Ok(_) | .Err(_) => {} } }
+
+/// The whole path of a file, without links.
+pub fn real(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() } }
+
+/// Why the project can't be written to `output`.
+pub fn refusal(p: Project, output: str) -> Option<str> needs { std.sys.Fs } {
+    if p.duration() <= 0i64 { return .Some("The project is empty.") }
+    let out = real(output)
+    for m in p.media {
+        let used = false
+        for t in p.tracks { for c in t.clips { if c.content.media is .Some(x) && x.media == m.id { used = true } } }
+        if real(m.path) == out { return .Some("The project uses this file. Choose another name.") }
+        if used && !(try { std.sys.Fs.exists(m.path)? } catch { std.sys.IoError { .. } => false }) { return .Some("A file of the project is missing: ${m.path}") }
+    }
+    if p.canvas.backdrop.image is .Some(b) && real(b.path) == out { return .Some("The project uses this file. Choose another name.") }
+    .None
+}
+
+pub enum Ending { Done { bytes: u64 }, Stopped, Failed { message: str } }
+
+priv fn is_progress(line: str) -> bool {
+    for k in ["frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=", "speed=", "progress="] { if line.starts_with(k) { return true } }
+    false
+}
+
+/// Hears Ctrl+C and requests to end. Open it before other threads start: they would get the signal instead.
+priv fn hear() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } { match move (try std.sys.Signals.open([.Int, .Term])) { .Ok(s) => .Some(move s), .Err(_) => .None } }
+
+priv fn deaf(move signals: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } { if move signals is .Some(s) { match (try s.close()) { .Ok(_) | .Err(_) => {} } } }
+
+/// Runs FFmpeg to the end. `say` writes a line of JSON for every percent. A signal stops it.
+priv fn run(ff: str, args: [str], seconds: f64, say: bool, signals: Option<std.sys.SignalWatcher>) -> Ending needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let cmd = std.sys.command(ff)
+    for a in args { cmd.args.push(a.clone()) }
+    let child = match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true })) {
+        .Ok(c) => move c
+        .Err(e) => return .Failed { message: if e.kind is .NotFound { "FFmpeg is not installed." } else { "FFmpeg could not be started: ${e.kind}" } }
+    }
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let wrong = ""
+    let shown = 1000u64
+    let stopped = false
+    let ended: Option<std.sys.Exit> = .None
+    loop {
+        chunk.clear()
+        let n = match (try child.read_stderr_within(mut chunk, 100_000_000u64)) { .Ok(n) => n, .Err(_) => 0u64 }
+        for i in 0..chunk.len() {
+            let b = chunk.view_of()[i]
+            if b != '\n' && b != '\r' {
+                if line.len() < 4096u64 { line.push_byte(b) }
+                continue
+            }
+            let text = std.text.from_utf8_lossy(line.view_of()).trim()
+            line.clear()
+            if text.starts_with("out_time_us=") {
+                let at: Option<u64> = try std.num.parse_u64("${text[12u64..text.len()]}")
+                let part = std.f64.clamp((at ?? 0u64).to_f64() / 1_000_000.0 / std.f64.max(seconds, 0.001) * 100.0, 0.0, 99.0).to_u64()
+                if say && part != shown {
+                    shown = part
+                    match (try std.sys.Stdio.write_out(std.bytes.of_str("{\"Contract\":1,\"Progress\":$part}\n").view_of())) { .Ok(_) | .Err(_) => {} }
+                }
+            } else if !text.is_empty() && !is_progress(text) { wrong = text }
+        }
+        if signals is .Some(s) && (try std.sys.Signals.try_recv(s)) is .Ok(.Some(_)) { stopped = true; break }
+        if n > 0u64 { continue }
+        if (try child.try_wait()) is .Ok(.Some(x)) { ended = .Some(x); break }
+    }
+    child.abort()
+    if stopped { return .Stopped }
+    if ended is .Some(.Code { code: 0u8 }) { .Done { bytes: 0u64 } } else { .Failed { message: if wrong.is_empty() { "FFmpeg ended without a word." } else { wrong } } }
+}
+
+/// Writes the project to `output`. The file appears when it is whole, and one that was there stays when this fails.
+pub fn export(ff: str, p: Project, e: ExportSettings, output: str, say: bool) -> Ending needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    if refusal(p, output) is .Some(why) { return .Failed { message: why } }
+    let signals = hear()
+    defer deaf(move signals)
+    let dir = match work_dir() { .Ok(d) => d, .Err(why) => return .Failed { message: why } }
+    defer remove_dir(dir)
+    let (width, height) = e.size(p.canvas)
+    let rate = e.frame_rate(p.canvas)
+    let gif = e.format is .Gif
+    let v = View { from: 0i64, to: p.duration(), width, height, rate, sound: !gif, raw: gif }
+    let g = match move graph(p, v, dir) { .Ok(g) => move g, .Err(why) => return .Failed { message: why } }
+    if gif { g.filter = "${g.filter};[vout]split[ga][gb];[ga]palettegen=stats_mode=single[gp];[gb][gp]paletteuse=new=1:dither=sierra2_4a:diff_mode=rectangle[gout]" }
+    let args = match move graph_args(g, dir) { .Ok(a) => move a, .Err(why) => return .Failed { message: why } }
+    for a in ["-map", if gif { "[gout]" } else { "[vout]" }] { args.push("$a") }
+    if !gif {
+        for a in encoder_args(encoder_for(ff, e), e.quality) { args.push(a.clone()) }
+        for a in ["-pix_fmt", "yuv420p", "-g", "${std.f64.round(rate.fps() * 2.0).to_u64()}"] { args.push("$a") }
+        if g.sound {
+            for a in ["-map", "[aout]", "-c:a", if e.format is .WebM { "libopus" } else { "aac" }, "-b:a", if e.format is .WebM { "160k" } else { "192k" }] { args.push("$a") }
+        }
+        if !(e.format is .WebM) { for a in ["-movflags", "+faststart"] { args.push("$a") } }
+    } else { for a in ["-loop", "0"] { args.push("$a") } }
+    let temp = std.path.join(std.path.parent(output) ?? "", ".${std.path.file_name(output) ?? "video"}.${std.sys.Process.pid()}.tmp")
+    let muxer = match e.format { .Mp4 | .Hevc => "mp4", .WebM => "webm", .Gif => "gif" }
+    for a in ["-map_metadata", "-1", "-t", num(secs(p.duration()), 6u32), "-f", muxer, "-progress", "pipe:2", "-y", temp.clone()] { args.push("$a") }
+    let end = run(ff, args.view_of(), secs(p.duration()), say, signals)
+    if !(end is .Done { .. }) {
+        match (try std.sys.Fs.remove(temp)) { .Ok(_) | .Err(_) => {} }
+        return move end
+    }
+    try {
+        let bytes = std.sys.Fs.stat(temp)?.len
+        std.sys.Fs.rename(temp, output)?
+        .Done { bytes }
+    } catch { std.sys.IoError { kind, .. } => {
+        match (try std.sys.Fs.remove(temp)) { .Ok(_) | .Err(_) => {} }
+        .Failed { message: "The video cannot be saved: $kind" }
+    } }
+}
+
+/// One picture of the project at `time`, as a PNG file.
+pub fn save_frame(ff: str, p: Project, time: i64, output: str) -> Ending needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    if refusal(p, output) is .Some(why) { return .Failed { message: why } }
+    let signals = hear()
+    defer deaf(move signals)
+    let dir = match work_dir() { .Ok(d) => d, .Err(why) => return .Failed { message: why } }
+    defer remove_dir(dir)
+    let args = match move frame_args(p, time, p.canvas.width, p.canvas.height, dir) { .Ok(a) => move a, .Err(why) => return .Failed { message: why } }
+    let temp = std.path.join(std.path.parent(output) ?? "", ".${std.path.file_name(output) ?? "frame"}.${std.sys.Process.pid()}.tmp")
+    for a in ["-c:v", "png", "-f", "image2", "-update", "1", "-y", temp.clone()] { args.push("$a") }
+    let end = run(ff, args.view_of(), 1.0, false, signals)
+    if !(end is .Done { .. }) {
+        match (try std.sys.Fs.remove(temp)) { .Ok(_) | .Err(_) => {} }
+        return move end
+    }
+    try {
+        let bytes = std.sys.Fs.stat(temp)?.len
+        std.sys.Fs.rename(temp, output)?
+        .Done { bytes }
+    } catch { std.sys.IoError { kind, .. } => {
+        match (try std.sys.Fs.remove(temp)) { .Ok(_) | .Err(_) => {} }
+        .Failed { message: "The picture cannot be saved: $kind" }
+    } }
+}
+
+/// The arguments that make one picture; the output follows them.
+pub fn frame_args(p: Project, time: i64, width: u32, height: u32, dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let rate = p.canvas.fps()
+    let last = max_t(p.duration() - rate.frame(), 0i64)
+    let from = clamp_t(rate.snap(time), 0i64, last)
+    let g = match move graph(p, View { from, to: from + rate.frame(), width, height, rate, sound: false, raw: true }, dir) { .Ok(g) => move g, .Err(why) => return .Err(why) }
+    let args = match move graph_args(g, dir) { .Ok(a) => move a, .Err(why) => return .Err(why) }
+    for a in ["-map", "[vout]", "-frames:v", "1"] { args.push("$a") }
+    .Ok(args)
+}

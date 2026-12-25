@@ -1,0 +1,711 @@
+/// The window's loop: messages in, pictures and sound out.
+namespace video_editor.window
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+priv const MIN_W: f32 = 900.0
+priv const MIN_H: f32 = 620.0
+/// Sound that has to be there before it starts to play, in bytes: a second and a half.
+priv const SOUND_AHEAD: u64 = 288_000u64
+priv const SECOND: i64 = 1_000_000_000i64
+priv const THUMBS: u64 = 16u64
+
+priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, s.title(), ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1180.0, h: 760.0 }
+            min: .Some(ui.app.Size { w: MIN_W, h: MIN_H })
+            visible: true
+        }
+        theme: blood_sheet.host_theme(s.theme)
+        capacity: 8192u64
+    })
+    sh.on_change(|info| .Resized { w: info.w.to_f64(), h: info.h.to_f64() })
+    sh.on_close(.CloseAsked)
+}
+
+pub fn open_window(q: video_editor.cli.WindowRequest) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let (saved, warning) = video_editor.core.load_settings()
+    let s = State {
+        mode: q.mode
+        theme: if saved.dark { .Dark } else { .Light }
+        tab: if q.mode is .Trimmer { .Export } else { .Media }
+        ff: ffmpeg.find_ffmpeg()
+        project: video_editor.core.new_project()
+        volume: saved.volume
+        snapping: saved.snapping
+        export: saved.export
+        damaged: !warning.is_empty()
+        pointer_dir: pointer.folder()
+    }
+    if !warning.is_empty() { s.wrong(warning) }
+    match video_editor.core.work_dir() {
+        .Ok(d) => { s.dir = d }
+        .Err(why) => return video_editor.cli.failed(q.job, video_editor.cli.EXIT_FAILED, "io-error", why)
+    }
+    defer video_editor.core.remove_dir(s.dir)
+    if !q.file.is_empty() { s.load(q.file) }
+
+    let stills = std.sync.Channel.unbounded<StillAsk>()
+    let still = std.sync.Channel.unbounded<Still>()
+    let plays = std.sync.Channel.unbounded<PlayAsk>()
+    let moving = std.sync.Channel.new<Moving>(3u64)
+    let thumbs = std.sync.Channel.unbounded<ThumbAsk>()
+    let small = std.sync.Channel.unbounded<SmallPicture>()
+    let sounds = std.sync.Channel.unbounded<LevelAsk>()
+    let loud = std.sync.Channel.unbounded<Levels>()
+    let want = std.sync.Atomic.new(0u64)
+    let over = std.sync.Atomic.new(false)
+    let ff = s.ff.clone()
+    let code = 0u8
+    // Each worker writes the files that FFmpeg reads into a folder of its own.
+    let still_dir = std.path.join(s.dir, "still")
+    let play_dir = std.path.join(s.dir, "play")
+    try {
+        std.sys.Fs.create_dir_mode(still_dir, 448u32)?
+        std.sys.Fs.create_dir_mode(play_dir, 448u32)?
+    } catch { std.sys.IoError { .. } => s.wrong("A temporary folder cannot be made, so pictures may be missing.") }
+    scope {
+        let one = fork { still_loop(ff, still_dir, stills, still) }
+        let two = fork { play_loop(ff, play_dir, plays, moving, want) }
+        let three = fork { thumb_loop(ff, thumbs, small, over) }
+        let four = fork { level_loop(ff, sounds, loud, over) }
+        code = run_loop(mut s, q.job, stills, still, plays, moving, thumbs, small, sounds, loud, want)
+        over.store(true, std.sync.Ordering.Relaxed)
+        want.store(0u64, std.sync.Ordering.Relaxed)
+        // Nothing waits for a reader any more.
+        moving.close()
+        stills.close()
+        plays.close()
+        thumbs.close()
+        sounds.close()
+        let _ = one.join_ok()
+        let _ = two.join_ok()
+        let _ = three.join_ok()
+        let _ = four.join_ok()
+    }
+    stills.release()
+    still.release()
+    plays.release()
+    moving.release()
+    thumbs.release()
+    small.release()
+    sounds.release()
+    loud.release()
+    s.persist()
+    code
+}
+
+priv fn State.persist(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.damaged { return }
+    video_editor.core.save_settings(video_editor.core.SavedSettings { dark: s.theme is .Dark, volume: s.volume, snapping: s.snapping, export: s.export })
+}
+
+priv fn run_loop(
+    mut s: State,
+    job: bool,
+    stills: std.sync.Channel<StillAsk>,
+    still: std.sync.Channel<Still>,
+    plays: std.sync.Channel<PlayAsk>,
+    moving: std.sync.Channel<Moving>,
+    thumbs: std.sync.Channel<ThumbAsk>,
+    small: std.sync.Channel<SmallPicture>,
+    sounds: std.sync.Channel<LevelAsk>,
+    loud: std.sync.Channel<Levels>,
+    want: std.sync.Atomic<u64>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let kids = Kids {}
+    defer kids.end()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() && !s.closing {
+        clean = false
+        r.sh.clear()
+        declare_windows(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(.Main) {
+                clean = true
+                return video_editor.cli.failed(job, video_editor.cli.EXIT_FAILED, "open-failed", "The window could not be opened.")
+            }
+            if job { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Open\"}\n").view_of()) }
+            if r.window(.Main) is .Some(info) { s.resized(info.w.to_f64(), info.h.to_f64()) }
+            opened = true
+        }
+        let handle = r.window_handle(.Main)
+        if handle != 0u64 {
+            let news = s.play_tick(mut kids, handle, plays, moving, want)
+            news = s.still_tick(handle, stills, still) || news
+            news = s.thumb_tick(handle, thumbs, small, sounds, loud) || news
+            news = s.job_tick(mut kids) || news
+            if news { s.settle(); r.invalidate(.Main) }
+        }
+        r.set_idle_wait_ms(if s.running { 6u64 } else if s.making != 0u64 { 12u64 } else if !(s.drag is .None) || s.percent is .Some(_) || s.playing { 40u64 } else { 120u64 })
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.take_shell_dirty() { r.wake_now() }
+                    if r.take_shell_then_step() {
+                        let step = r.begin_step()
+                        if !(step is .Done) { pump = move step; continue }
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_window(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    s.handle(move msg)
+                    s.settle()
+                    r.invalidate(.Main)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_windows(s, mut r.sh)
+                    pump = r.finish_shell_change(slot, info)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+priv fn show_bytes(handle: u64, old: u32, bytes: std.bytes.Bytes, w: u32, h: u32) -> u32 needs { ui.WindowHost } {
+    ui.WindowHost.image(handle, old.to_u64(), bytes.view_of(), w.to_u64(), h.to_u64()).to_u32()
+}
+
+priv fn State.resized(mut s: State, w: f64, h: f64) {
+    if w < 1.0 || h < 1.0 { return }
+    let before = s.preview_size(1.0)
+    s.win_w = w
+    s.win_h = h
+    s.keep_view()
+    if s.preview_size(1.0) != before { s.rev += 1u64 }
+}
+
+/// Asks for the picture at the playhead, and shows the one that came.
+priv fn State.still_tick(mut s: State, handle: u64, asks: std.sync.Channel<StillAsk>, done: std.sync.Channel<Still>) -> bool needs { ui.WindowHost } {
+    let news = false
+    while move done.try_recv() is .Ok(p) {
+        s.making = 0u64
+        if p.rev == 0u64 { s.wrong(p.error); news = true; continue }
+        s.drawn = p.rev
+        if s.running { continue }
+        news = true
+        if !p.error.is_empty() { s.wrong(p.error); continue }
+        s.img = show_bytes(handle, s.img, p.bytes, p.w, p.h)
+    }
+    if s.running || s.making != 0u64 || s.drawn == s.rev { return news }
+    if s.project.is_empty() { s.drawn = s.rev; return news }
+    let (w, h) = s.preview_size(1.0)
+    s.making = s.rev
+    let _ = asks.try_send(StillAsk { rev: s.rev, project: s.project.clone(), time: s.playhead, w, h })
+    news
+}
+
+priv fn State.thumb_tick(mut s: State, handle: u64, asks: std.sync.Channel<ThumbAsk>, done: std.sync.Channel<SmallPicture>, sounds: std.sync.Channel<LevelAsk>, loud: std.sync.Channel<Levels>) -> bool needs { ui.WindowHost } {
+    let news = false
+    while move done.try_recv() is .Ok(p) {
+        s.thumbs.push(Thumb { media: p.media, at: p.at, img: show_bytes(handle, 0u32, p.bytes, p.w, THUMB_H) })
+        news = true
+    }
+    while move loud.try_recv() is .Ok(p) { s.levels.push(move p); news = true }
+    if s.mode is .Player { return news }
+    for m in s.project.media {
+        if (for a in s.asked { if a == m.id { break true } } else { false }) { continue }
+        s.asked.push(m.id)
+        if m.has_audio || m.kind is .Audio { let _ = sounds.try_send(LevelAsk { media: m.id, path: m.path.clone() }) }
+        if m.kind is .Audio { continue }
+        let _ = asks.try_send(ThumbAsk { media: m.id, path: m.path.clone(), count: if m.kind is .Video { THUMBS } else { 1u64 }, duration: if m.kind is .Video { m.duration } else { 0i64 }, w: thumb_w(m) })
+    }
+    news
+}
+
+/// How wide the small pictures of a file are, for `THUMB_H`.
+pub fn thumb_w(m: video_editor.core.Media) -> u32 {
+    std.f64.clamp(std.f64.round(m.width.to_f64() / std.f64.max(m.height.to_f64(), 1.0) * THUMB_H.to_f64()), 16.0, 160.0).to_u32()
+}
+
+/// Starts, times and ends playback.
+priv fn State.play_tick(mut s: State, mut kids: Kids, handle: u64, asks: std.sync.Channel<PlayAsk>, moving: std.sync.Channel<Moving>, want: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    let news = false
+    if s.running && (s.play_again || !s.playing) {
+        s.run += 1u64
+        want.store(s.run, std.sync.Ordering.Relaxed)
+        kids.hush()
+        remove_file(s.play.file)
+        s.running = false
+        s.rev += 1u64
+        news = true
+    }
+    s.play_again = false
+    let now = std.sys.Clock.now().to_i64()
+    if !s.running {
+        // Frames of a run that ended.
+        while move moving.try_recv() is .Ok(old) { let _ = move old }
+        if !s.playing || !(s.drag is .None) { return news }
+        if s.project.is_empty() { s.playing = false; return true }
+        if s.playhead >= s.last() { s.playhead = 0i64 }
+        let smaller = s.play.smaller
+        let (w, h) = s.preview_size(match smaller { 0u32 => 1.0, 1u32 => 0.6, _ => 0.4 })
+        s.run += 1u64
+        s.play = Play { from: s.playhead, width: w, height: h, rate: s.project.canvas.fps(), started: now, smaller, file: std.path.join(s.dir, "play-${s.run}.wav") }
+        s.play.sound = !s.quiet && kids.start_mix(s.ff, s.project, s.playhead, s.dir, s.play.file)
+        want.store(s.run, std.sync.Ordering.Relaxed)
+        let _ = asks.try_send(PlayAsk { run: s.run, project: s.project.clone(), from: s.playhead, w, h })
+        s.running = true
+        return true
+    }
+    if s.play.sound { s.sound_tick(mut kids, now) }
+    let due = if s.play.base == 0i64 { 0i64 } else { ((now - s.play.base).to_f64() / 1.0e9 * s.play.rate.fps()).to_i64() }
+    let fresh = false
+    while !s.play.ended && s.play.frames <= due {
+        let .Ok(f) = moving.try_recv() else { break }
+        if f.run != s.run { continue }
+        if f.bytes.is_empty() {
+            s.play.ended = true
+            if !f.error.is_empty() { s.wrong(f.error) }
+            break
+        }
+        let Moving { bytes, .. } = move f
+        s.play_bytes = move bytes
+        s.play.frames += 1i64
+        fresh = true
+    }
+    if fresh {
+        s.img = show_bytes(handle, s.img, s.play_bytes, s.play.width, s.play.height)
+        s.playhead = video_editor.core.min_t(s.play.from + s.play.rate.time_of(s.play.frames - 1i64), s.last())
+        s.follow()
+        news = true
+        if s.play.base == 0i64 && !s.play.sound { s.play.base = now }
+    }
+    if s.play.ended && s.play.frames <= due {
+        s.playing = false
+        s.play.smaller = 0u32
+        return true
+    }
+    if !s.play.ended && s.play.frames > 0i64 && (due - s.play.frames).to_f64() > s.play.rate.fps() * 0.6 && s.play.smaller < 2u32 {
+        s.play.smaller += 1u32
+        s.play_again = true
+    }
+    news
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } { if !path.is_empty() { match (try std.sys.Fs.remove(path)) { .Ok(_) | .Err(_) => {} } } }
+
+/// The sound is the clock: the picture follows what the player says it has played.
+priv fn State.sound_tick(mut s: State, mut kids: Kids, now: i64) needs { std.sys.Fs, std.sys.Process } {
+    if !s.play.mixed {
+        // The picture has to be there too, or the sound would be ahead from the start.
+        if s.play.frames == 0i64 { return }
+        let ready = match (try std.sys.Fs.stat(s.play.file)) { .Ok(x) => x.len, .Err(_) => 0u64 }
+        let made = kids.mix_over()
+        if ready >= SOUND_AHEAD || (made && ready > 44u64) {
+            s.play.mixed = kids.start_player(s.ff, s.play.file, s.volume)
+            s.play.started = now
+            if s.play.mixed { return }
+        } else if !made && now - s.play.started < 6i64 * SECOND { return }
+        s.play.sound = false
+        s.play.base = now - ((s.play.frames - 1i64).to_f64() / s.play.rate.fps() * 1.0e9).to_i64()
+        s.wrong("The sound can't be played. ffplay, a part of FFmpeg, is needed for it.")
+        return
+    }
+    if kids.listen() is .Some(t) {
+        let base = now - (t * 1.0e9).to_i64()
+        let off = base - s.play.base
+        s.play.base = if s.play.base == 0i64 || off > 60_000_000i64 || off < -60_000_000i64 { base } else { s.play.base + off / 8i64 }
+    }
+    if kids.player_over() {
+        // It ended, or never began: time goes on without it.
+        s.play.sound = false
+        if s.play.base == 0i64 { s.play.base = now; s.wrong("The sound can't be played on this computer.") }
+    } else if s.play.base == 0i64 && now - s.play.started > 4i64 * SECOND {
+        s.play.sound = false
+        s.play.base = now
+        s.wrong("The sound can't be played on this computer.")
+    }
+}
+
+/// Starts an asked export, and reads what it says.
+priv fn State.job_tick(mut s: State, mut kids: Kids) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !s.job_ask.is_empty() {
+        let q = std.mem.replace(mut s.job_ask, "")
+        let why = kids.start_job(q)
+        s.job_bytes.clear()
+        if why.is_empty() { s.percent = .Some(0u64) } else { s.wrong(why) }
+        return true
+    }
+    if s.percent is .None { return false }
+    if s.cancel { s.cancel = false; kids.end_job(); s.say("Cancelling."); return true }
+    let was = s.job_bytes.len()
+    let over = kids.job_news(mut s.job_bytes)
+    if s.job_bytes.len() == was && !over { return false }
+    let last = ""
+    let text = std.text.from_utf8_lossy(s.job_bytes.view_of())
+    for l in text.split("\n") {
+        let line = l.trim()
+        let mark = "{\"Contract\":1,\"Progress\":"
+        if line.starts_with(mark) && line.ends_with("}") {
+            let n: Option<u64> = try std.num.parse_u64("${line[mark.len()..line.len() - 1u64]}")
+            if n is .Some(x) { s.percent = .Some(x) }
+        } else if !line.is_empty() { last = "$line" }
+    }
+    if !over { return true }
+    kids.finish_job()
+    s.percent = .None
+    s.warned = false
+    remove_file(s.job_file)
+    if (try std.json.decode<video_editor.cli.SavedResp>(last)) is .Ok(a) && a.ok {
+        s.saved_as = a.output.clone()
+        s.say("Saved ${std.path.file_name(a.output) ?? a.output}, ${size_text(a.bytes)}.")
+    } else if (try std.json.decode<video_editor.cli.FailedResp>(last)) is .Ok(a) {
+        if a.error.code == "cancelled" { s.say("Cancelled. Nothing was saved.") } else { s.wrong(a.error.message) }
+    } else { s.wrong("The export ended early.") }
+    true
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_000_000u64 { return "${video_editor.core.num(bytes.to_f64() / 1000.0, 0u32)} KB" }
+    "${video_editor.core.num(bytes.to_f64() / 1_000_000.0, 1u32)} MB"
+}
+
+/// Opens a file in place of the project.
+priv fn State.load(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let p = match move video_editor.cli.open_input(s.ff, path) { .Ok(p) => move p, .Err(why) => { s.wrong("${std.path.file_name(path) ?? path}: $why"); return } }
+    p.find_tracks(s.pointer_dir)
+    s.begin(move p)
+    s.tracks = s.project.tracks_of()
+    s.path = if video_editor.core.extension_of(path) == "sxve" { video_editor.core.real(path) } else { "" }
+    s.say("Opened ${std.path.file_name(path) ?? path}.")
+}
+
+priv fn State.begin(mut s: State, move p: video_editor.core.Project) {
+    s.project = move p
+    s.path = ""
+    s.dirty = false
+    s.sel = []
+    s.undo = []
+    s.redo = []
+    s.playhead = 0i64
+    s.pps = 0.0
+    s.left = 0.0
+    s.top = 0u64
+    s.playing = false
+    s.saved_as = ""
+    s.thumbs = []
+    s.asked = []
+    s.levels = []
+    s.tracks = video_editor.core.Tracks {}
+    s.img = 0u32
+    s.slot = .None
+    s.touched()
+}
+
+priv fn choose(title: str, exts: [str]) -> Result<Vec<str>, str> needs { ui.desktop.Host } {
+    let list: Vec<str> = []
+    for e in exts { list.push(e.clone()) }
+    match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move list })) {
+        .Ok(.Some(paths)) => .Ok(move paths)
+        .Ok(.None) => .Ok([])
+        .Err(_) => .Err("The file dialog could not be opened.")
+    }
+}
+
+priv fn choose_place(title: str, name: str, ext: str) -> Result<str, str> needs { ui.desktop.Host } {
+    match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some("$name.$ext"), allowed_extensions: [ext.clone()] })) {
+        .Ok(.Some(path)) => .Ok(if video_editor.core.extension_of(path) == ext { path } else { "$path.$ext" })
+        .Ok(.None) => .Ok("")
+        .Err(_) => .Err("The file dialog could not be opened.")
+    }
+}
+
+priv fn only_projects() -> Vec<str> { ["sxve"] }
+
+priv fn media_types(project: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if project { out.push("sxve") }
+    for e in video_editor.core.video_extensions() { out.push("$e") }
+    for e in video_editor.core.audio_extensions() { out.push("$e") }
+    for e in video_editor.core.picture_extensions() { out.push("$e") }
+    out
+}
+
+/// The name a new file gets: the project's, else that of the first file in it.
+priv fn State.base_name(s: State) -> str {
+    let from = if !s.path.is_empty() { s.path.clone() } else if !s.project.media.is_empty() { s.project.media[0u64].path.clone() } else { "" }
+    let name = (std.path.file_name(from) ?? "Video").clone()
+    let ext = video_editor.core.extension_of(name)
+    if ext.is_empty() || name.len() <= ext.len() + 1u64 { name } else { "${name[0u64..name.len() - ext.len() - 1u64]}" }
+}
+
+/// Puts files into the project. The first ones go on the timeline as well.
+priv fn State.take(mut s: State, paths: [str]) needs { std.sys.Fs, std.sys.Process } {
+    if paths.is_empty() { return }
+    if !(s.mode is .Editor) || (for p in paths { if video_editor.core.extension_of(p) == "sxve" { break true } } else { false }) {
+        let pick = paths[0u64].clone()
+        for p in paths { if video_editor.core.extension_of(p) == "sxve" { pick = p.clone(); break } }
+        s.next_file = pick
+        s.leave(.Open)
+        return
+    }
+    let before = s.project.clone()
+    let empty = s.project.is_empty()
+    let added = 0u64
+    let why = ""
+    for path in paths {
+        let m = match move video_editor.core.probe(s.ff, video_editor.core.real(path)) { .Ok(m) => move m, .Err(e) => { why = "${std.path.file_name(path) ?? path}: $e"; continue } }
+        let big = !(m.kind is .Audio)
+        let (w, h, rate) = (m.width, m.height, m.rate.clone())
+        if empty && added == 0u64 && big {
+            s.project.canvas.width = video_editor.core.fit_side(w)
+            s.project.canvas.height = video_editor.core.fit_side(h)
+            if rate is .Some(x) { s.project.canvas.rate = x.clone() }
+        }
+        let id = s.project.add_media(m)
+        added += 1u64
+        if empty { let _ = s.project.add_media_clip(id, s.project.duration()) }
+    }
+    if added > 0u64 { s.project.find_tracks(s.pointer_dir); s.tracks = s.project.tracks_of(); s.done(move before); s.tab = .Media; s.say(if added == 1u64 { "Added 1 file." } else { "Added $added files." }) }
+    if !why.is_empty() { s.wrong(why) }
+}
+
+/// Goes on to another project or closes, and asks first when work would be lost.
+priv fn State.leave(mut s: State, to: Then) needs { std.sys.Fs, std.sys.Process } {
+    s.then = to
+    s.playing = false
+    if s.dirty && !(s.mode is .Player) { s.asking = true; return }
+    s.go_on()
+}
+
+priv fn State.go_on(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let to = s.then
+    s.then = .Stay
+    s.asking = false
+    match to {
+        .Close => { s.closing = true }
+        .New => { s.begin(video_editor.core.new_project()); s.say("New project.") }
+        .Open => { let f = std.mem.replace(mut s.next_file, ""); if !f.is_empty() { s.load(f) } }
+        .Stay => {}
+    }
+}
+
+/// True when the project is on the disk.
+priv fn State.save(mut s: State, ask: bool) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let to = s.path.clone()
+    if ask || to.is_empty() {
+        to = match move choose_place("Save the project", s.base_name(), "sxve") { .Ok(p) => p, .Err(why) => { s.wrong(why); return false } }
+        if to.is_empty() { return false }
+    }
+    if video_editor.core.save_project(s.project, to) is .Some(why) { s.wrong(why); return false }
+    s.path = to.clone()
+    s.dirty = false
+    s.say("Saved ${std.path.file_name(to) ?? to}.")
+    true
+}
+
+/// Writes the project to a file of its own and has this program make the video from it.
+priv fn State.start_export(mut s: State, frame: bool) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.project.is_empty() || s.percent is .Some(_) { return }
+    s.playing = false
+    let ext = if frame { "png" } else { s.export.format.extension() }
+    let name = if frame { "${s.base_name()} ${video_editor.core.num(video_editor.core.secs(s.playhead), 2u32)} s" } else { "${s.base_name()} edited" }
+    let to = match move choose_place(if frame { "Save this picture" } else { "Export the video" }, name, ext) { .Ok(p) => p, .Err(why) => { s.wrong(why); return } }
+    if to.is_empty() { return }
+    if video_editor.core.refusal(s.project, to) is .Some(why) { s.wrong(why); return }
+    s.job_file = std.path.join(s.dir, "export.sxve")
+    if video_editor.core.save_project(s.project, s.job_file) is .Some(why) { s.wrong(why); return }
+    let q = video_editor.cli.JobRequest { contract: video_editor.CONTRACT, action: if frame { "Frame" } else { "Export" }, file: .Some(s.job_file.clone()), output: .Some(to) }
+    if frame { q.at = .Some(video_editor.core.secs(s.playhead)) } else {
+        q.format = .Some(s.export.format.name())
+        q.quality = .Some(s.export.quality.name())
+        if s.export.height > 0u32 { q.height = .Some(s.export.height) }
+        if s.export.rate > 0u32 { q.fps = .Some(s.export.rate) }
+        if s.export.hardware && s.export.format.has_hardware() { q.hardware = .Some(true) }
+        q.progress = .Some(true)
+    }
+    s.job_ask = std.json.encode(q)
+    s.saved_as = ""
+    s.say(if frame { "Saving the picture." } else { "Exporting." })
+}
+
+/// Shows a file in the program that the desktop uses for it.
+priv fn show_file(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.windows() { "explorer.exe" } else if std.os.macos() { "open" } else { "xdg-open" })
+    cmd.args.push(path.clone())
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        let quick: Option<Option<std.sys.Exit>> = try std.sys.IoChild.wait_within(mut child, 300_000_000u64)
+        std.sys.IoChild.close(move child)?
+        std.os.windows() || !(quick is .Some(.Some(.Code { code })) && code != 0u8)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn State.handle(mut s: State, move msg: Msg) needs { std.sys.Fs, std.sys.Process, draw.TextSys, ui.desktop.Host } {
+    match move msg {
+        .Resized { w, h } => s.resized(w, h)
+        .Theme { mode } => { s.theme = mode }
+        .ShowTab { tab } => { s.tab = tab; s.slot = .None }
+        .Import => {
+            s.playing = false
+            match move choose(if s.mode is .Editor { "Add files" } else { "Open a video" }, media_types(true).view_of()) { .Ok(list) => s.take(list.view_of()), .Err(why) => s.wrong(why) }
+        }
+        .New => { s.leave(.New) }
+        .Open => {
+            s.playing = false
+            match move choose(if s.mode is .Editor { "Open a project" } else { "Open a video" }, (if s.mode is .Editor { only_projects() } else { media_types(true) }).view_of()) {
+                .Ok(list) => if !list.is_empty() { s.next_file = list[0u64].clone(); s.leave(.Open) }
+                .Err(why) => s.wrong(why)
+            }
+        }
+        .Save { ask } => { let _ = s.save(ask) }
+        .CloseAsked => {
+            if s.percent is .Some(_) && !s.warned { s.warned = true; s.wrong("An export is running. Close again to cancel it."); return }
+            s.leave(.Close)
+        }
+        .Answer { save } => { if !save || s.save(false) { s.dirty = false; s.go_on() } }
+        .Stay => { s.asking = false; s.then = .Stay; s.next_file = "" }
+        .Dropped { uris } => s.take(uris.view_of())
+        .Add { what } => s.add(what)
+        .Use { media } => {
+            let before = s.project.clone()
+            if s.project.add_media_clip(media, s.playhead) is .Some(id) { s.done(move before); s.select(id, false); s.show_added(id) } else { s.wrong("There is no room for it here.") }
+        }
+        .Forget { media } => {
+            for t in s.project.tracks { for c in t.clips { if c.content.media is .Some(m) && m.media == media { s.wrong("Delete its clips from the timeline first."); return } } }
+            let before = s.project.clone()
+            if s.project.media_index(media) is .Some(i) { match (try s.project.media.remove(i)) { .Ok(_) | .Err(_) => {} }; s.done(move before) }
+        }
+        .Undo => s.back(false)
+        .Redo => s.back(true)
+        .Escape => {
+            if s.helping { s.helping = false; return }
+            if s.choosing_font { s.choosing_font = false; return }
+            if s.asking { s.asking = false; s.then = .Stay; return }
+            if move std.mem.replace(mut s.base, .None) is .Some(b) { s.project = move b; s.drag = .None; s.snapped = .None; s.touched(); return }
+            if s.slot is .Some(_) { s.slot = .None } else { s.select(0u64, false) }
+        }
+        .SelectAll => {
+            s.sel = []
+            for t in s.project.tracks { if !t.locked { for c in t.clips { s.sel.push(c.id) } } }
+            s.match_text()
+        }
+        .Split => s.split()
+        .TrimHere { end } => s.trim_here(end)
+        .Delete { close } => s.delete(close)
+        .CloseGap { track } => s.close_gap(track)
+        .Duplicate => s.duplicate()
+        .Detach => s.detach()
+        .Step { by } => { s.playing = false; s.seek(s.playhead + s.project.canvas.fps().time_of(if by < 0i64 { 0i64 - by } else { by }) * (if by < 0i64 { -1i64 } else { 1i64 })) }
+        .Jump { by } => s.seek(s.playhead + by * video_editor.core.TICKS)
+        .Go { end } => { s.seek(if end { s.last() } else { 0i64 }); s.follow() }
+        .Next { back } => { s.seek(s.cut_near(back)); s.follow() }
+        .Shift { back } => { let (w, _) = s.lanes(); s.left += (if back { -0.5 } else { 0.5 }) * w; s.keep_view() }
+        .TogglePlay => { if !s.project.is_empty() { s.playing = !s.playing; s.play.smaller = 0u32 } }
+        .Zoom { closer } => {
+            let (w, _) = s.lanes()
+            let x = s.x_of(s.playhead)
+            s.zoom_at(if x >= 0.0 && x <= w { x } else { w / 2.0 }, if closer { 1.25 } else { 0.8 })
+        }
+        .Fit => { s.pps = 0.0; s.left = 0.0 }
+        .LineDown { x, y, more } => s.line_down(x, y, more)
+        .LineMove { x, y } => s.line_move(x, y)
+        .LineUp => { if s.drag is .Seek { s.drag = .None } else { s.release() } }
+        .LineWheel { x, dx, dy, zoom, side } => {
+            if zoom { s.zoom_at(x, std.f64.pow(1.0015, 0.0 - std.f64.clamp(dy, -400.0, 400.0))); return }
+            if side || dx != 0.0 { s.left += dx + (if side { dy } else { 0.0 }); s.keep_view(); return }
+            if dy > 0.0 && s.top < s.most_top() { s.top += 1u64 } else if dy < 0.0 && s.top > 0u64 { s.top -= 1u64 }
+        }
+        .StageDown { x, y, more } => s.stage_down(x, y, more)
+        .StageMove { x, y } => s.stage_move(x, y)
+        .StageUp => s.release()
+        .SlideTo { what, at, first } => s.slide(what, at, first)
+        .SlideUp => s.release()
+        .Nudge { what, up } => s.nudge(what, up)
+        .Usual { what } => s.set_value(what, what.range().normal)
+        .SeekTo { at } => s.seek((s.project.duration().to_f64() * std.f64.clamp(at, 0.0, 1.0)).to_i64())
+        .PlayerSeek { at, first } => {
+            if first { s.drag = .Seek }
+            if s.drag is .Seek { s.seek((s.project.duration().to_f64() * std.f64.clamp(at, 0.0, 1.0)).to_i64()) }
+        }
+        .VolumeTo { at } => { s.drag = .Volume; s.volume = std.f64.round(std.f64.clamp(at, 0.0, 1.0) * 100.0) / 100.0; s.quiet = false; s.play_again = true }
+        .Quiet => { s.quiet = !s.quiet; s.play_again = true }
+        .Flip { what } => s.flip(what)
+        .AlignText { to } => s.pick_kind(.Some(to), .None, .None)
+        .ShapeKind { to } => s.pick_kind(.None, .Some(to), .None)
+        .AreaKind { to } => s.pick_kind(.None, .None, .Some(to))
+        .Transition { exit, kind } => s.transition(exit, .Some(kind), .None)
+        .From { exit, side } => s.transition(exit, .None, .Some(side))
+        .ResetPlace => s.lay(false)
+        .FillCanvas => s.lay(true)
+        .TrackFlag { track, lock } => s.flag(track, lock)
+        .TrackPacked { track } => {
+            let before = s.project.clone()
+            if track < s.project.tracks.len() && s.project.set_packed(track, !before.tracks[track].packed) { s.done(move before) }
+        }
+        .TrackGone { track } => {
+            let before = s.project.clone()
+            if s.project.remove_track(track) { s.done(move before) } else { s.wrong("This track has to stay.") }
+        }
+        .AddTrack { sound } => { let before = s.project.clone(); let _ = s.project.add_track(if sound { .Sound } else { .Visual }); s.done(move before); if sound { s.top = s.most_top() } else { s.top = 0u64 } }
+        .CanvasSize { w, h } => s.canvas(w, h, .None)
+        .CanvasOwn => s.canvas_own()
+        .CanvasRate { fps } => s.canvas(s.project.canvas.width, s.project.canvas.height, .Some([fps.to_i64(), 1i64]))
+        .Back { kind } => {
+            if !(kind is .Picture) { s.back_kind(kind, ""); return }
+            let types: Vec<str> = []
+            for e in video_editor.core.picture_extensions() { types.push("$e") }
+            match move choose("Choose a background", types.view_of()) { .Ok(list) => if !list.is_empty() { s.back_kind(.Picture, video_editor.core.real(list[0u64])) }, .Err(why) => s.wrong(why) }
+        }
+        .OpenSlot { slot } => {
+            s.slot = if s.slot == .Some(slot) { .None } else { .Some(slot) }
+            s.hex.set(s.color_of(slot) ?? "")
+        }
+        .Paint { rgba } => { s.paint(rgba); s.hex.set(video_editor.core.show_color(rgba)) }
+        .HexChanged { change } => {
+            let _ = s.hex.apply_change(change)
+            if video_editor.core.parse_color(s.hex.value.trim()) is .Some(v) { s.paint(v) }
+        }
+        .TextChanged { line, change } => { if line < s.lines.len() { let _ = s.lines[line].apply_change(change); s.typed() } }
+        .AddLine => { s.lines.push(ui.TextField {}); s.typed() }
+        .DropLine { line } => { if s.lines.len() > 1u64 && line < s.lines.len() { match move (try s.lines.remove(line)) { .Ok(_) | .Err(_) => {} }; s.typed() } }
+        .OpenFonts => {
+            if s.fonts.is_empty() { s.fonts = draw.font_families() }
+            s.find.set("")
+            s.choosing_font = !s.choosing_font
+        }
+        .FindFont { change } => { let _ = s.find.apply_change(change) }
+        .PickFont { name } => s.pick_font(name)
+        .ClickZooms => s.click_zooms()
+        .Help => { s.helping = !s.helping }
+        .Format { to } => { s.export.format = to }
+        .Quality { to } => { s.export.quality = to }
+        .Height { to } => { s.export.height = to }
+        .Rate { to } => { s.export.rate = to }
+        .Export => s.start_export(false)
+        .SaveFrame => s.start_export(true)
+        .Cancel => { if s.percent is .Some(_) { s.cancel = true } }
+        .Show => { if !s.saved_as.is_empty() && !show_file(s.saved_as) { s.wrong("No program could open the file.") } }
+    }
+}

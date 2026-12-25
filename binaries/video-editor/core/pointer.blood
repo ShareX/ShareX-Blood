@@ -1,0 +1,364 @@
+/// The mouse pointer of a recording: zooms at its clicks, and what is drawn and heard for it.
+namespace video_editor.core
+
+/// Seconds a ring spreads, and the pointer is pressed.
+pub const RING: f64 = 0.55
+pub const PRESS: f64 = 0.16
+/// The ring's pictures side by side, from new to gone.
+pub const RING_STEPS: u64 = 32u64
+/// The arrow's tip from the corner of its picture, as a part of it.
+pub const TIP: f64 = 0.06
+/// Where a hidden thing is put.
+pub const AWAY: f64 = -20_000.0
+
+pub struct Tracks { pub ids: Vec<u64> = [], pub list: Vec<pointer.Track> = [] }
+
+/// Finds the pointer tracks of recordings that this computer made. `dir` is where they are kept.
+pub fn Project.find_tracks(mut p: Project, dir: str) needs { std.sys.Fs } {
+    for i in 0..p.media.len() {
+        if p.media[i].kind is .Video && p.media[i].pointer is .None { p.media[i].pointer = pointer.find(dir, p.media[i].path) }
+    }
+}
+
+pub fn Project.tracks_of(p: Project) -> Tracks needs { std.sys.Fs } {
+    let out = Tracks {}
+    for m in p.media {
+        if m.pointer is .Some(path) && pointer.load(path) is .Some(t) {
+            out.ids.push(m.id)
+            out.list.push(pointer.Track { drawn: t.drawn, moves: t.moves.clone(), clicks: t.clicks.clone() })
+        }
+    }
+    out
+}
+
+/// The track of a clip's file.
+pub fn Tracks.index(t: Tracks, c: Clip) -> Option<u64> {
+    let .Some(m) = c.content.media else { return .None }
+    for i in 0..t.ids.len() { if t.ids[i] == m.media { return .Some(i) } }
+    .None
+}
+
+/// Whether a clip's recording has a pointer track.
+pub fn Project.has_pointer(p: Project, c: Clip) -> bool { if p.media_of(c) is .Some(m) { m.pointer is .Some(_) } else { false } }
+
+pub fn millis(t: i64) -> f64 { secs(t) * 1000.0 }
+
+/// Where a place in a clip's picture is on the canvas, both as parts. None when it is cut off.
+pub fn media_point(p: Project, c: Clip, u: f64, v: f64) -> Option<(f64, f64)> needs { draw.TextSys } {
+    let (w, h) = natural_size(p, c)
+    let at = c.placement
+    let cut = at.crop.valid()
+    let px = (u - cut.left) / (1.0 - cut.left - cut.right)
+    let py = (v - cut.top) / (1.0 - cut.top - cut.bottom)
+    if !(px >= 0.0 && px <= 1.0 && py >= 0.0 && py <= 1.0) { return .None }
+    let dx = (if at.flip_x { 0.5 - px } else { px - 0.5 }) * w * at.scale
+    let dy = (if at.flip_y { 0.5 - py } else { py - 0.5 }) * h * at.scale
+    let turn = at.rotation * std.f64.PI / 180.0
+    let sin = std.f64.sin(turn)
+    let cos = std.f64.cos(turn)
+    let aspect = p.canvas.width.to_f64() / p.canvas.height.to_f64()
+    .Some((0.5 + at.x + (dx * cos - dy * sin) / aspect, 0.5 + at.y + dx * sin + dy * cos))
+}
+
+/// The pointer on the canvas under track `k`, held calm over `width` seconds.
+pub fn pointer_below(p: Project, tracks: Tracks, k: u64, time: i64, width: f64) -> Option<(f64, f64)> needs { draw.TextSys } {
+    for i in k + 1u64..p.tracks.len() {
+        let t: view Track = p.tracks[i]
+        if t.hidden || !(t.kind is .Visual) { continue }
+        for c in t.clips {
+            if !c.contains(time) { continue }
+            let .Some(n) = tracks.index(c) else { continue }
+            let .Some((u, v)) = tracks.list[n].smoothed(millis(c.source_time(time)), width * c.speed()) else { continue }
+            if media_point(p, c, u, v) is .Some((x, y)) { return .Some((std.f64.clamp(x, 0.0, 1.0), std.f64.clamp(y, 0.0, 1.0))) }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct ClickSpan { pub from: i64, pub to: i64, pub x: f64, pub y: f64 }
+
+@derive(Copy)
+priv struct Click { at: f64, x: f64, y: f64 }
+
+/// The zooms that the clicks call for. Clicks near each other share one, and there is none where one is already.
+pub fn Project.click_zooms(p: Project, tracks: Tracks, amount: f64) -> Vec<ClickSpan> needs { draw.TextSys } {
+    let before = 0.9
+    let after = 1.6
+    let wait = 3.0
+    let clicks: Vec<Click> = []
+    for t in p.tracks {
+        if t.hidden || !(t.kind is .Visual) { continue }
+        for c in t.clips {
+            let .Some(n) = tracks.index(c) else { continue }
+            let begins = millis(c.offset())
+            for m in tracks.list[n].clicks_between(begins, millis(c.source_time(c.end()))) {
+                if media_point(p, c, m.x, m.y) is .Some((x, y)) { clicks.push(Click { at: secs(c.start) + (m.ms - begins) / 1000.0 / c.speed(), x, y }) }
+            }
+        }
+    }
+    clicks.sort_by_key(|c| (c.at * 1.0e6).to_i64())
+    // Each group is a range of the clicks.
+    let groups: Vec<(u64, u64)> = []
+    let room = 0.8 / amount
+    for i in 0..clicks.len() {
+        let c = clicks[i]
+        if !groups.is_empty() {
+            let (first, last) = groups[groups.len() - 1u64]
+            let x0 = c.x
+            let x1 = c.x
+            let y0 = c.y
+            let y1 = c.y
+            for j in first..last + 1u64 {
+                x0 = std.f64.min(x0, clicks[j].x)
+                x1 = std.f64.max(x1, clicks[j].x)
+                y0 = std.f64.min(y0, clicks[j].y)
+                y1 = std.f64.max(y1, clicks[j].y)
+            }
+            if c.at - clicks[last].at <= wait && x1 - x0 <= room && y1 - y0 <= room {
+                groups[groups.len() - 1u64] = (first, i)
+                continue
+            }
+        }
+        groups.push((i, i))
+    }
+    let end = secs(p.duration())
+    let rate = p.canvas.fps()
+    let out: Vec<ClickSpan> = []
+    for g in 0..groups.len() {
+        let (first, last) = groups[g]
+        let next = if g + 1u64 < groups.len() { let (n, _) = groups[g + 1u64]; clicks[n].at - before } else { end }
+        let from = std.f64.max(clicks[first].at - before, if out.is_empty() { 0.0 } else { secs(out[out.len() - 1u64].to) })
+        let to = std.f64.min(std.f64.min(clicks[last].at + after, std.f64.max(next, clicks[last].at + 0.3)), end)
+        let x = 0.0
+        let y = 0.0
+        let count = (last - first + 1u64).to_f64()
+        for j in first..last + 1u64 { x += clicks[j].x / count; y += clicks[j].y / count }
+        let a = rate.snap(ticks(from))
+        let b = rate.snap(ticks(to))
+        let free = true
+        for t in p.tracks { for c in t.clips { if c.content.zoom is .Some(_) && c.end() > a && c.start < b { free = false } } }
+        if to - from >= 0.8 && b > a && free { out.push(ClickSpan { from: a, to: b, x, y }) }
+    }
+    out
+}
+
+/// Adds those zooms on a track of their own. They follow the pointer.
+pub fn Project.add_click_zooms(mut p: Project, tracks: Tracks, amount: f64) -> Vec<u64> needs { draw.TextSys } {
+    let spans = p.click_zooms(tracks, amount)
+    let made: Vec<u64> = []
+    if spans.is_empty() { return made }
+    let track = p.add_track(.Visual)
+    let i = p.track_index(track) ?? return made
+    for s in spans {
+        let id = p.new_id()
+        let c = Clip { id, start: s.from, length: s.to - s.from, content: Content {} }
+        c.content.zoom = .Some(Zoom { amount, x: s.x, y: s.y, follow: true })
+        p.tracks[i].clips.push(move c)
+        made.push(id)
+    }
+    made
+}
+
+// --- Values that change over time, as an FFmpeg expression ---
+
+/// What holds from a time in seconds on.
+pub struct Leaf { pub from: f64, pub text: str }
+
+priv fn branch(leaves: Vec<Leaf>, lo: u64, hi: u64, at: str, mut out: std.bytes.Bytes) {
+    if hi - lo == 1u64 { out.push_str(leaves[lo].text); return }
+    let mid = (lo + hi) / 2u64
+    out.push_str("if(lt($at,${num(leaves[mid].from, 6u32)}),")
+    branch(leaves, lo, mid, at, mut out)
+    out.push_byte(',')
+    branch(leaves, mid, hi, at, mut out)
+    out.push_byte(')')
+}
+
+/// A choice between the leaves that takes few steps however many there are. `at` is the time in the expression.
+pub fn choice(leaves: Vec<Leaf>, at: str) -> str {
+    if leaves.is_empty() { return "0" }
+    let out = std.bytes.Bytes.new()
+    branch(leaves, 0u64, leaves.len(), at, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+/// Straight lines through values that come `step` seconds apart from `from` on, never further off than `close`.
+pub fn lines(values: Vec<f64>, from: f64, step: f64, close: f64, places: u32, at: str) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    let i = 0u64
+    while i < values.len() {
+        let lo = -1.0e12
+        let hi = 1.0e12
+        let slope = 0.0
+        let j = i + 1u64
+        while j < values.len() {
+            let span = (j - i).to_f64() * step
+            let a = std.f64.max(lo, (values[j] - close - values[i]) / span)
+            let b = std.f64.min(hi, (values[j] + close - values[i]) / span)
+            if a > b { break }
+            lo = a
+            hi = b
+            slope = if a <= 0.0 && b >= 0.0 { 0.0 } else { (a + b) / 2.0 }
+            j += 1u64
+        }
+        let start = from + i.to_f64() * step
+        let text = if slope == 0.0 { num(values[i], places) } else { "(${num(values[i], places)}+${num(slope, places + 2u32)}*($at-${num(start, 6u32)}))" }
+        // Half a frame early, so a rounded time is on the right side.
+        out.push(Leaf { from: start - step / 2.0, text })
+        i = j
+    }
+    out
+}
+
+// --- Pictures ---
+
+priv fn put(mut out: Vec<u8>, i: u64, r: f64, g: f64, b: f64, a: f64) {
+    out[i] = std.f64.clamp(std.f64.round(r), 0.0, 255.0).to_u8()
+    out[i + 1u64] = std.f64.clamp(std.f64.round(g), 0.0, 255.0).to_u8()
+    out[i + 2u64] = std.f64.clamp(std.f64.round(b), 0.0, 255.0).to_u8()
+    out[i + 3u64] = std.f64.clamp(std.f64.round(a * 255.0), 0.0, 255.0).to_u8()
+}
+
+pub fn ring_cell(tall: f64) -> u32 { std.f64.ceil(tall * 0.1).to_u32() + 2u32 }
+
+/// Every step of a ring, side by side, for a canvas `tall` pixels high.
+pub fn ring_sheet(tall: f64, color: u32) -> Drawing {
+    let cell = ring_cell(tall).to_u64()
+    let wide = cell * RING_STEPS
+    let out = std.Vec.zeroed_u8(wide * cell * 4u64)
+    let r = ((color >> 24u32) & 255u32).to_f64()
+    let g = ((color >> 16u32) & 255u32).to_f64()
+    let b = ((color >> 8u32) & 255u32).to_f64()
+    let alpha = (color & 255u32).to_f64() / 255.0
+    let edge = std.f64.max(tall * 0.004, 0.5)
+    for n in 0u64..RING_STEPS {
+        let part = n.to_f64() / RING_STEPS.to_f64()
+        let e = std.f64.pow(part, 0.6)
+        let radius = tall * (0.03 + 0.07 * (e * e * e * (e * (6.0 * e - 15.0) + 10.0))) / 2.0
+        let left = 1.0 - part * part
+        for y in 0u64..cell {
+            for x in 0u64..cell {
+                let dx = x.to_f64() + 0.5 - cell.to_f64() / 2.0
+                let dy = y.to_f64() + 0.5 - cell.to_f64() / 2.0
+                let d = std.f64.sqrt(dx * dx + dy * dy)
+                let inside = std.f64.clamp(radius - d + 0.5, 0.0, 1.0)
+                if inside <= 0.0 { continue }
+                let rim = std.f64.clamp(d - (radius - edge) + 0.5, 0.0, 1.0)
+                put(mut out, (y * wide + n * cell + x) * 4u64, r, g, b, alpha * inside * (0.35 + 0.65 * rim) * left)
+            }
+        }
+    }
+    Drawing { w: wide.to_u32(), h: cell.to_u32(), pixels: move out }
+}
+
+/// How far a place is from the arrow's edge. Below zero is inside.
+priv fn arrow(x: f64, y: f64) -> f64 {
+    let px = [TIP, TIP, 0.235, 0.345, 0.475, 0.365, 0.60]
+    let py = [TIP, 0.80, 0.645, 0.905, 0.85, 0.595, 0.575]
+    let near = 1.0e9
+    let inside = false
+    let j = 6u64
+    for i in 0u64..7u64 {
+        let ex = px[j] - px[i]
+        let ey = py[j] - py[i]
+        let wx = x - px[i]
+        let wy = y - py[i]
+        let k = std.f64.clamp((wx * ex + wy * ey) / (ex * ex + ey * ey), 0.0, 1.0)
+        let dx = wx - ex * k
+        let dy = wy - ey * k
+        near = std.f64.min(near, dx * dx + dy * dy)
+        if (py[i] > y) != (py[j] > y) && x < (px[j] - px[i]) * (y - py[i]) / (py[j] - py[i]) + px[i] { inside = !inside }
+        j = i
+    }
+    if inside { -std.f64.sqrt(near) } else { std.f64.sqrt(near) }
+}
+
+/// The arrow twice, side by side: as it is, and pressed with its tip in the same place.
+pub fn arrow_sheet(size: f64) -> Drawing {
+    let cell = std.f64.ceil(size).to_u64()
+    let wide = cell * 2u64
+    let out = std.Vec.zeroed_u8(wide * cell * 4u64)
+    for n in 0u64..2u64 {
+        let own = if n == 0u64 { size } else { size * 0.86 }
+        let shift = TIP * (size - own)
+        for y in 0u64..cell {
+            for x in 0u64..cell {
+                let u = (x.to_f64() + 0.5 - shift) / own
+                let v = (y.to_f64() + 0.5 - shift) / own
+                // The shadow: the same arrow a little lower, wider and fainter each time.
+                let shade = 0.0
+                let low = std.f64.abs(arrow(u - 0.012, v - 0.022))
+                for i in 1u64..6u64 {
+                    let reach = (0.02 * i.to_f64() + 0.03) / 2.0
+                    let c = std.f64.clamp((reach - low) * own + 0.5, 0.0, 1.0) * 0.07
+                    shade = c + shade * (1.0 - c)
+                }
+                let d = arrow(u, v)
+                let dark = std.f64.clamp((0.03 - std.f64.abs(d)) * own + 0.5, 0.0, 1.0)
+                let white = std.f64.clamp(0.5 - d * own, 0.0, 1.0)
+                let a1 = dark + shade * (1.0 - dark)
+                let a = white + a1 * (1.0 - white)
+                if a <= 0.0 { continue }
+                let ink = (white * 255.0 + (1.0 - white) * dark * 20.0) / a
+                put(mut out, (y * wide + n * cell + x) * 4u64, ink, ink, ink, a)
+            }
+        }
+    }
+    Drawing { w: wide.to_u32(), h: cell.to_u32(), pixels: move out }
+}
+
+// --- Sound ---
+
+/// A mouse button that goes down, and more quietly up again: 48000 samples a second, up to 0.9.
+pub fn click_sound() -> Vec<f64> {
+    let out: Vec<f64> = []
+    let seed = 1u64
+    let peak = 0.0
+    for i in 0u64..5280u64 {
+        let t = i.to_f64() / 48000.0
+        let sum = 0.0
+        for n in 0u64..2u64 {
+            seed = (seed * 1_664_525u64 + 1_013_904_223u64) & 4_294_967_295u64
+            let at = if n == 0u64 { t } else { t - 0.075 }
+            let pitch = if n == 0u64 { 1.0 } else { 1.2 }
+            if at < 0.0 { continue }
+            let hiss = (seed >> 8u64).to_f64() / 8_388_608.0 - 1.0
+            let turn = at * pitch * std.f64.PI * 2.0
+            let knock = std.f64.min(at / 0.0003, 1.0) * (hiss * 0.5 * std.f64.exp(-at / 0.0012) + std.f64.sin(turn * 2100.0) * std.f64.exp(-at / 0.004) * 0.6
+                + std.f64.sin(turn * 3900.0) * std.f64.exp(-at / 0.0025) * 0.4 + std.f64.sin(turn * 520.0) * std.f64.exp(-at / 0.006) * 0.3)
+            sum += knock * (if n == 0u64 { 1.0 } else { 0.4 })
+        }
+        peak = std.f64.max(peak, std.f64.abs(sum))
+        out.push(sum)
+    }
+    for i in 0..out.len() { out[i] = out[i] * 0.9 / peak }
+    out
+}
+
+/// The samples of clicks that begin at `starts`, counted from the first of them.
+pub fn click_samples(sound: Vec<f64>, starts: [i64]) -> Vec<u8> {
+    if starts.is_empty() || sound.is_empty() { return [] }
+    let sorted: Vec<i64> = Vec.with_capacity(starts.len())
+    for s in starts { sorted.push(s) }
+    sorted.sort()
+    let first = sorted[0u64]
+    let last = sorted[sorted.len() - 1u64]
+    if last < first { return [] }
+    let span = (last - first).to_u64()
+    if span > 48_000u64 * 600u64 { return [] }
+    let len = span + sound.len()
+    let sums = std.Vec.filled<i32>(len, 0i32)
+    for s in sorted {
+        let at = (s - first).to_u64()
+        for i in 0..sound.len() { sums[at + i] = sums[at + i] + std.f64.round(sound[i] * 32767.0).to_i32() }
+    }
+    let out: Vec<u8> = []
+    for v in sums {
+        let c = if v > 32767i32 { 32767i32 } else if v < -32768i32 { -32768i32 } else { v }
+        let u = (if c < 0i32 { c + 65536i32 } else { c }).to_u32()
+        out.push((u & 255u32).to_u8())
+        out.push((u >> 8u32).to_u8())
+    }
+    out
+}

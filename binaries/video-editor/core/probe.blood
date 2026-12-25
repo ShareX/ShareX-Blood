@@ -1,0 +1,123 @@
+/// What a file holds, as FFmpeg reports it.
+namespace video_editor.core
+
+pub fn picture_extensions() -> Vec<str> { ["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff", "ico"] }
+pub fn video_extensions() -> Vec<str> { ["mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "ogv", "gif"] }
+pub fn audio_extensions() -> Vec<str> { ["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif", "mka"] }
+
+pub fn extension_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? path
+    let parts = name.split(".")
+    if parts.len() < 2u64 { "" } else { std.text.ascii_lower_str(parts[parts.len() - 1u64]) }
+}
+
+/// The text after the first `mark`.
+priv fn after(s: str, mark: str) -> Option<str> {
+    let i = match (try s.find(mark)) { .Ok(i) => i, .Err(_) => return .None }
+    .Some("${s[i + mark.len()..s.len()]}")
+}
+
+/// The whole number at the front of the text, and what follows it.
+priv fn front_number(s: str) -> Option<(u64, str)> {
+    let n = 0u64
+    while n < s.len() && n < 9u64 && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1u64 }
+    if n == 0u64 { return .None }
+    let v: Option<u64> = try std.num.parse_u64("${s[0u64..n]}")
+    .Some((v ?? return .None, "${s[n..s.len()]}"))
+}
+
+priv fn front_decimal(s: str) -> Option<f64> {
+    let text = s.trim()
+    let n = 0u64
+    while n < text.len() && ((text.byte(n) >= '0' && text.byte(n) <= '9') || text.byte(n) == '.' || (n == 0u64 && text.byte(n) == '-')) { n += 1u64 }
+    match (try std.num.parse_f64("${text[0u64..n]}")) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// `1280x720` of a video stream's line, as `, 1280x720`.
+priv fn size_of(line: str) -> Option<(u32, u32)> {
+    let rest = line.clone()
+    loop {
+        rest = after(rest, ", ") ?? return .None
+        let .Some((w, tail)) = front_number(rest) else { continue }
+        if !tail.starts_with("x") { continue }
+        let .Some((h, _)) = front_number("${tail[1u64..tail.len()]}") else { continue }
+        if w > 0u64 && h > 0u64 && w < 65_536u64 && h < 65_536u64 { return .Some((w.to_u32(), h.to_u32())) }
+    }
+}
+
+/// The rate a project takes from a video: a file whose frames come at no steady rate can claim thousands.
+priv fn usual_rate(line: str) -> Rate {
+    let sixty = Rate { num: 60i64 }
+    let before = match (try line.find(" fps")) { .Ok(i) => "${line[0u64..i]}", .Err(_) => return sixty }
+    let parts = before.split(", ")
+    let fps = front_decimal(parts[parts.len() - 1u64]) ?? return sixty
+    let near = std.f64.round(fps)
+    if std.f64.abs(fps - near) < 0.02 && near >= 1.0 && near <= 120.0 { return Rate { num: near.to_i64() } }
+    if fps >= 1.0 && fps <= 120.0 { rate_of(fps) } else { sixty }
+}
+
+/// Reads the report of `ffmpeg -i`.
+pub fn read_report(path: str, report: str) -> Result<Media, str> {
+    let m = Media { id: 0u64, path: path.clone(), kind: .Audio }
+    let turned = false
+    let video = false
+    let in_video = false
+    for line in report.lines() {
+        if line.contains("Duration: ") && m.duration == 0i64 {
+            let text = after(line, "Duration: ") ?? ""
+            if ffmpeg.parse_clock(text.split(",")[0u64]) is .Some(s) { m.duration = ticks(s) }
+        }
+        if line.contains("Stream #") {
+            in_video = false
+            if line.contains(": Audio: ") { m.has_audio = true }
+            // A cover picture of a song isn't a video.
+            if !video && line.contains(": Video: ") && !line.contains("(attached pic)") {
+                let rest = after(line, ": Video: ") ?? ""
+                if size_of(rest) is .Some((w, h)) {
+                    video = true
+                    in_video = true
+                    m.width = w
+                    m.height = h
+                    if after(rest, "[SAR ") is .Some(sar) && front_number(sar) is .Some((a, tail)) && tail.starts_with(":") {
+                        if front_number("${tail[1u64..tail.len()]}") is .Some((b, _)) && a > 0u64 && b > 0u64 {
+                            m.width = std.f64.clamp(std.f64.round(w.to_f64() * a.to_f64() / b.to_f64()), 1.0, 65535.0).to_u32()
+                        }
+                    }
+                    let r = usual_rate(rest)
+                    m.rate = .Some([r.num, r.den])
+                }
+            }
+        }
+        if in_video && line.contains("rotation of ") {
+            let text = after(line, "rotation of ") ?? ""
+            let turn = std.f64.abs(front_decimal(text) ?? 0.0)
+            turned = std.f64.abs(turn - 90.0) < 1.0 || std.f64.abs(turn - 270.0) < 1.0
+        }
+    }
+    if turned {
+        let w = m.width
+        m.width = m.height
+        m.height = w
+    }
+    let ext = extension_of(path)
+    if video && picture_extensions().contains(ext) {
+        return .Ok(Media { id: 0u64, path: path.clone(), kind: .Image, width: m.width, height: m.height })
+    }
+    if !video && !m.has_audio { return .Err("The file has no picture and no sound.") }
+    if m.duration <= 0i64 { return .Err("The file has no length.") }
+    if video { m.kind = .Video }
+    .Ok(move m)
+}
+
+pub fn probe(ff: str, path: str) -> Result<Media, str> needs { std.sys.Process, std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there { return .Err("The file is not there.") }
+    let cmd = std.sys.command(ff)
+    cmd.args = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", path.clone()]
+    cmd.timeout_ns = ffmpeg.PROBE_TIMEOUT_NS
+    let report = try { std.sys.Process.run(cmd)?.stderr } catch {
+        std.sys.Nonzero { output } => output.stderr
+        std.sys.IoError { kind, .. } => return .Err(if kind is .NotFound { "FFmpeg is not installed." } else { "FFmpeg could not be started: $kind" })
+    }
+    read_report(path, report)
+}

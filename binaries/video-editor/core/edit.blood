@@ -1,0 +1,382 @@
+/// Changes to a project. Each one leaves it valid: packed clips follow each other, others don't overlap.
+namespace video_editor.core
+
+pub const IMAGE_LENGTH: i64 = 3_528_000_000i64
+pub const ADDED_LENGTH: i64 = 2_116_800_000i64
+pub const FADE_LENGTH: i64 = 176_400_000i64
+
+pub enum TrimEdge { Start, End }
+
+pub fn Project.shortest(p: Project) -> i64 { p.canvas.fps().frame() }
+
+priv fn insert_at<T>(mut v: Vec<T>, i: u64, move x: T) {
+    match (try v.insert(i, move x)) { .Ok(_) | .Err(_) => {} }
+}
+
+priv fn pack(mut t: Track, from: u64) {
+    let at = if from > 0u64 && from <= t.clips.len() { t.clips[from - 1u64].end() } else { 0i64 }
+    for i in from..t.clips.len() {
+        t.clips[i].start = at
+        at = t.clips[i].end()
+    }
+}
+
+/// Fades never last longer than their clip.
+priv fn limit_fades(mut c: Clip) {
+    let len = c.length
+    c.sound.fade_in = min_t(c.sound.fade_in, len)
+    c.sound.fade_out = min_t(c.sound.fade_out, len)
+    if c.entry is .Some(e) { c.entry = .Some(Transition { kind: e.kind, from: e.from, length: min_t(e.length, len) }) }
+    if c.exit is .Some(e) { c.exit = .Some(Transition { kind: e.kind, from: e.from, length: min_t(e.length, len) }) }
+}
+
+/// Moves what is on the other free tracks along with a change of a packed one.
+priv fn shift_others(mut p: Project, except: u64, from: i64, by: i64) {
+    for t in 0..p.tracks.len() {
+        if t == except || p.tracks[t].packed || p.tracks[t].locked { continue }
+        let end = 0i64
+        for i in 0..p.tracks[t].clips.len() {
+            let s = p.tracks[t].clips[i].start
+            let to = if s < from && by > 0i64 { s } else if by > 0i64 { s + by } else if s < from { s } else { max_t(from, s + by) }
+            p.tracks[t].clips[i].start = max_t(to, end)
+            end = p.tracks[t].clips[i].end()
+        }
+    }
+}
+
+/// Adds a file once. The canvas takes the size and rate of the first picture.
+pub fn Project.add_media(mut p: Project, m: Media) -> u64 {
+    for old in p.media { if old.path == m.path { return old.id } }
+    let visual = !(m.kind is .Audio)
+    if visual && (for old in p.media { if !(old.kind is .Audio) { break false } } else { true }) && p.is_empty() {
+        p.canvas.width = fit_side(m.width)
+        p.canvas.height = fit_side(m.height)
+        if m.rate is .Some(r) && rate_from(r.view_of()) is .Some(rate) {
+            // Some files claim a rate of thousands a second.
+            p.canvas.rate = if rate.fps() >= 5.0 && rate.fps() <= 120.0 { [rate.num, rate.den] } else { [30i64, 1i64] }
+        }
+    }
+    let id = p.new_id()
+    let next = m.clone()
+    next.id = id
+    p.media.push(move next)
+    id
+}
+
+pub fn Project.add_track(mut p: Project, kind: TrackKind) -> u64 {
+    let id = p.new_id()
+    let t = Track { id, kind }
+    if kind is .Visual { insert_at(mut p.tracks, 0u64, move t) } else { p.tracks.push(move t) }
+    id
+}
+
+/// Removes a track. The lowest one with pictures stays.
+pub fn Project.remove_track(mut p: Project, i: u64) -> bool {
+    if i >= p.tracks.len() || p.tracks[i].locked || p.main_track() == .Some(i) { return false }
+    match (try p.tracks.remove(i)) { .Ok(_) | .Err(_) => {} }
+    true
+}
+
+pub fn Project.new_clip(mut p: Project, media: u64) -> Option<Clip> {
+    let i = p.media_index(media) ?? return .None
+    let length = if p.media[i].kind is .Image { IMAGE_LENGTH } else { max_t(p.canvas.fps().snap(p.media[i].duration), p.shortest()) }
+    // Rounding up would show time that the file doesn't have.
+    let limit = if p.media[i].kind is .Image { length } else { max_t(min_t(length, p.media[i].duration), 1i64) }
+    let id = p.new_id()
+    .Some(Clip { id, length: limit, content: Content { media: .Some(MediaClip { media }) } })
+}
+
+/// The free place nearest to a time.
+pub fn Track.free_place(t: Track, time: i64, length: i64, except: u64) -> i64 {
+    let best = -1i64
+    let near = MAX_TIME
+    let from = 0i64
+    let want = max_t(time, 0i64)
+    for i in 0..=t.clips.len() {
+        if i < t.clips.len() && t.clips[i].id == except { continue }
+        let to = if i < t.clips.len() { t.clips[i].start } else { MAX_TIME }
+        if to - from >= length {
+            let s = clamp_t(want, from, to - length)
+            let d = if s > want { s - want } else { want - s }
+            if best < 0i64 || d < near { best = s; near = d }
+        }
+        if i < t.clips.len() { from = t.clips[i].end() }
+    }
+    max_t(best, 0i64)
+}
+
+/// Puts a clip on a track. A packed track makes room, another takes the nearest free place.
+pub fn Project.place(mut p: Project, track: u64, clip: Clip, time: i64) -> bool {
+    if track >= p.tracks.len() || p.tracks[track].locked { return false }
+    let c = clip.clone()
+    if p.tracks[track].packed {
+        let at = p.tracks[track].clips.len()
+        for i in 0..p.tracks[track].clips.len() {
+            if p.tracks[track].clips[i].start + p.tracks[track].clips[i].length / 2i64 > time { at = i; break }
+        }
+        let from = if at < p.tracks[track].clips.len() { p.tracks[track].clips[at].start } else { p.tracks[track].end() }
+        let length = c.length
+        let last = at == p.tracks[track].clips.len()
+        insert_at(mut p.tracks[track].clips, at, move c)
+        pack(mut p.tracks[track], at)
+        if !last { shift_others(mut p, track, from, length) }
+        return true
+    }
+    c.start = p.tracks[track].free_place(time, c.length, 0u64)
+    let at = p.tracks[track].clips.len()
+    for i in 0..p.tracks[track].clips.len() { if p.tracks[track].clips[i].start > c.start { at = i; break } }
+    insert_at(mut p.tracks[track].clips, at, move c)
+    true
+}
+
+/// Adds a file's clip where it belongs: pictures on the main track, sound on a sound track.
+pub fn Project.add_media_clip(mut p: Project, media: u64, time: i64) -> Option<u64> {
+    let i = p.media_index(media) ?? return .None
+    let sound = p.media[i].kind is .Audio
+    let clip = p.new_clip(media) ?? return .None
+    let track = if sound { p.sound_track(time, clip.length) } else { p.main_track() ?? return .None }
+    if p.place(track, clip, time) { .Some(clip.id) } else { .None }
+}
+
+/// A sound track that is free at a time, or a new one.
+priv fn Project.sound_track(mut p: Project, time: i64, length: i64) -> u64 {
+    for i in 0..p.tracks.len() {
+        let t: view Track = p.tracks[i]
+        if t.kind is .Sound && !t.locked && t.is_free(time, length) { return i }
+    }
+    let id = p.add_track(.Sound)
+    p.track_index(id) ?? 0u64
+}
+
+pub fn Track.is_free(t: Track, start: i64, length: i64) -> bool {
+    for c in t.clips { if c.start < start + length && start < c.end() { break false } } else { true }
+}
+
+/// Text, shapes, regions and zooms go over the pictures, on a free track of their own.
+pub fn Project.add_content(mut p: Project, content: Content, time: i64) -> u64 {
+    let rate = p.canvas.fps()
+    let at = rate.snap(time)
+    let left = p.duration() - at
+    let length = if left > TICKS / 2i64 { min_t(ADDED_LENGTH, left) } else { ADDED_LENGTH }
+    let fades = content.text is .Some(_) || content.shape is .Some(_)
+    let id = p.new_id()
+    let clip = Clip { id, start: at, length, content: content.clone() }
+    if fades {
+        let f = min_t(FADE_LENGTH, length / 2i64)
+        clip.entry = .Some(Transition { length: f })
+        clip.exit = .Some(Transition { length: f })
+    }
+    let main = p.main_track()
+    let track: Option<u64> = .None
+    for i in 0..p.tracks.len() {
+        let t: view Track = p.tracks[i]
+        if t.kind is .Visual && main != .Some(i) && !t.packed && !t.locked && !t.hidden && t.is_free(at, length) { track = .Some(i); break }
+    }
+    let i = track ?? {
+        let new = p.add_track(.Visual)
+        p.track_index(new) ?? 0u64
+    }
+    if !p.place(i, clip, at) { return 0u64 }
+    id
+}
+
+/// Cuts a clip in two at a time.
+pub fn Project.split(mut p: Project, id: u64, time: i64) -> Option<u64> {
+    let (t, i) = p.find(id) ?? return .None
+    let least = p.shortest()
+    let c = p.tracks[t].clips[i].clone()
+    if p.tracks[t].locked || time - c.start < least || c.end() - time < least { return .None }
+    let right = c.clone()
+    let new = p.new_id()
+    right.id = new
+    right.start = time
+    right.length = c.end() - time
+    right.entry = .None
+    right.sound.fade_in = 0i64
+    if right.content.media is .Some(m) { right.content.media = .Some(MediaClip { media: m.media, offset: c.source_time(time), speed: m.speed }) }
+    let left = move c
+    left.length = time - left.start
+    left.exit = .None
+    left.sound.fade_out = 0i64
+    limit_fades(mut left)
+    limit_fades(mut right)
+    p.tracks[t].clips[i] = move left
+    insert_at(mut p.tracks[t].clips, i + 1u64, move right)
+    .Some(new)
+}
+
+/// Removes clips. A packed track closes the gap, and what lies over it follows.
+pub fn Project.remove(mut p: Project, ids: [u64]) -> bool {
+    let done = false
+    for id in ids {
+        let (t, i) = p.find(id) ?? continue
+        if p.tracks[t].locked { continue }
+        let from = p.tracks[t].clips[i].start
+        let length = p.tracks[t].clips[i].length
+        let last = i + 1u64 == p.tracks[t].clips.len()
+        match (try p.tracks[t].clips.remove(i)) { .Ok(_) | .Err(_) => {} }
+        done = true
+        if p.tracks[t].packed {
+            pack(mut p.tracks[t], i)
+            if !last { shift_others(mut p, t, from, -length) }
+        }
+    }
+    done
+}
+
+/// The room of a clip on a free track: the end of the one before it, and the start of the one after it.
+priv fn room(t: Track, i: u64) -> (i64, i64) {
+    (if i > 0u64 { t.clips[i - 1u64].end() } else { 0i64 }, if i + 1u64 < t.clips.len() { t.clips[i + 1u64].start } else { MAX_TIME })
+}
+
+/// Moves one edge of a clip to a time.
+pub fn Project.trim(mut p: Project, id: u64, edge: TrimEdge, time: i64) -> bool {
+    let (t, i) = p.find(id) ?? return false
+    if p.tracks[t].locked { return false }
+    let packed = p.tracks[t].packed
+    let (low, high) = room(p.tracks[t], i)
+    let c = p.tracks[t].clips[i].clone()
+    let media = p.media_of(c)
+    let timed = if media is .Some(m) { !(m.kind is .Image) } else { false }
+    let least = min_t(p.shortest(), c.length)
+    let old_end = c.end()
+    let next = c.clone()
+    match edge {
+        .Start => {
+            let limit = if timed { c.start - scale_time(c.offset(), 1.0 / c.speed()) } else if packed { -MAX_TIME } else { 0i64 }
+            if !packed { limit = max_t(limit, low) }
+            let s = clamp_t(time, limit, old_end - least)
+            let off = c.offset()
+            if timed { off = max_t(0i64, off + scale_time(s - c.start, c.speed())) }
+            next.length = old_end - s
+            if !packed { next.start = s }
+            if next.content.media is .Some(m) { next.content.media = .Some(MediaClip { media: m.media, offset: off, speed: m.speed }) }
+        }
+        .End => {
+            let limit = MAX_TIME
+            if timed && media is .Some(m) { limit = c.start + scale_time(max_t(m.duration - c.offset(), 0i64), 1.0 / c.speed()) }
+            if !packed { limit = min_t(limit, high) }
+            next.length = max_t(min_t(time, limit) - c.start, least)
+        }
+    }
+    let by = next.length - c.length
+    if next == c { return false }
+    limit_fades(mut next)
+    p.tracks[t].clips[i] = move next
+    if packed {
+        let more = i + 1u64 < p.tracks[t].clips.len()
+        pack(mut p.tracks[t], i)
+        if more { shift_others(mut p, t, old_end + min_t(by, 0i64), by) }
+    }
+    true
+}
+
+/// Moves a clip to a track and time.
+pub fn Project.move_clip(mut p: Project, id: u64, track: u64, time: i64) -> bool {
+    let (t, i) = p.find(id) ?? return false
+    if track >= p.tracks.len() || p.tracks[t].locked || p.tracks[track].locked { return false }
+    let c = p.tracks[t].clips[i].clone()
+    if !(p.tracks[t].kind is .Visual && p.tracks[track].kind is .Visual) && !(p.tracks[t].kind is .Sound && p.tracks[track].kind is .Sound) { return false }
+    match (try p.tracks[t].clips.remove(i)) { .Ok(_) | .Err(_) => {} }
+    if t == track && p.tracks[t].packed {
+        // The clips whose middles it passed come before it.
+        let at = 0u64
+        let from = 0i64
+        for k in 0..p.tracks[t].clips.len() {
+            let mid = from + p.tracks[t].clips[k].length / 2i64
+            let passed = if time < c.start { time > mid } else { time + c.length > mid + (if k >= i { c.length } else { 0i64 }) }
+            if passed { at = k + 1u64 }
+            from += p.tracks[t].clips[k].length
+        }
+        insert_at(mut p.tracks[t].clips, at, move c)
+        pack(mut p.tracks[t], 0u64)
+        return true
+    }
+    if p.tracks[t].packed { pack(mut p.tracks[t], i) }
+    p.place(track, c, time)
+}
+
+/// The same piece of the file, faster or slower.
+pub fn Project.set_speed(mut p: Project, id: u64, speed: f64) -> bool {
+    let (t, i) = p.find(id) ?? return false
+    if p.tracks[t].locked { return false }
+    let c = p.tracks[t].clips[i].clone()
+    let .Some(m) = c.content.media else { return false }
+    let to = std.f64.clamp(speed, SPEED_MIN, SPEED_MAX)
+    let (_, high) = room(p.tracks[t], i)
+    let packed = p.tracks[t].packed
+    let old_end = c.end()
+    let length = max_t(scale_time(c.length, m.speed / to), min_t(p.shortest(), c.length))
+    if !packed { length = min_t(length, high - c.start) }
+    let by = length - c.length
+    c.content.media = .Some(MediaClip { media: m.media, offset: m.offset, speed: to })
+    c.length = length
+    limit_fades(mut c)
+    p.tracks[t].clips[i] = move c
+    if packed {
+        pack(mut p.tracks[t], i)
+        if i + 1u64 < p.tracks[t].clips.len() { shift_others(mut p, t, old_end + min_t(by, 0i64), by) }
+    }
+    true
+}
+
+/// A copy right after the clip.
+pub fn Project.duplicate(mut p: Project, id: u64) -> Option<u64> {
+    let (t, i) = p.find(id) ?? return .None
+    if p.tracks[t].locked { return .None }
+    let c = p.tracks[t].clips[i].clone()
+    let end = c.end()
+    c.id = p.new_id()
+    let new = c.id
+    if p.tracks[t].packed {
+        let length = c.length
+        let more = i + 1u64 < p.tracks[t].clips.len()
+        insert_at(mut p.tracks[t].clips, i + 1u64, move c)
+        pack(mut p.tracks[t], i)
+        if more { shift_others(mut p, t, end, length) }
+        return .Some(new)
+    }
+    if p.place(t, c, end) { .Some(new) } else { .None }
+}
+
+pub fn Project.can_detach(p: Project, id: u64) -> bool {
+    let (t, i) = p.find(id) ?? return false
+    let c: view Clip = p.tracks[t].clips[i]
+    let .Some(m) = p.media_of(c) else { return false }
+    p.tracks[t].kind is .Visual && !p.tracks[t].locked && m.kind is .Video && m.has_audio && !c.sound.muted
+}
+
+/// Puts a video's sound on a sound track, and mutes the video.
+pub fn Project.detach_sound(mut p: Project, id: u64) -> Option<u64> {
+    if !p.can_detach(id) { return .None }
+    let (t, i) = p.find(id) ?? return .None
+    let c = p.tracks[t].clips[i].clone()
+    let new = p.new_id()
+    let s = Clip { id: new, start: c.start, length: c.length, content: c.content.clone(), sound: c.sound }
+    let track = p.sound_track(c.start, c.length)
+    // A new sound track goes last, so the indexes above it stay.
+    if !p.place(track, s, c.start) { return .None }
+    p.tracks[t].clips[i].sound.muted = true
+    .Some(new)
+}
+
+/// Packs a track: every gap goes.
+pub fn Project.set_packed(mut p: Project, t: u64, on: bool) -> bool {
+    if t >= p.tracks.len() || p.tracks[t].locked { return false }
+    p.tracks[t].packed = on
+    if on { pack(mut p.tracks[t], 0u64) }
+    true
+}
+
+/// Puts a changed clip back when it is still valid. Its place and length stay.
+pub fn Project.put(mut p: Project, c: Clip) -> bool {
+    let (t, i) = p.find(c.id) ?? return false
+    if p.tracks[t].locked { return false }
+    let next = c.clone()
+    next.start = p.tracks[t].clips[i].start
+    next.length = p.tracks[t].clips[i].length
+    limit_fades(mut next)
+    if !next.valid() || next == p.tracks[t].clips[i] { return false }
+    p.tracks[t].clips[i] = move next
+    true
+}

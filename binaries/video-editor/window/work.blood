@@ -1,0 +1,322 @@
+/// The slow work: threads that make pictures, and the programs that make and play the sound.
+namespace video_editor.window
+
+pub struct StillAsk { pub rev: u64, pub project: video_editor.core.Project, pub time: i64, pub w: u32, pub h: u32, pub quit: bool = false }
+
+pub struct Still { pub rev: u64, pub w: u32, pub h: u32, pub bytes: std.bytes.Bytes, pub error: str = "" }
+
+pub struct PlayAsk { pub run: u64, pub project: video_editor.core.Project, pub from: i64, pub w: u32, pub h: u32, pub quit: bool = false }
+
+/// The next picture of a run. An empty one is the end.
+pub struct Moving { pub run: u64, pub bytes: std.bytes.Bytes, pub error: str = "" }
+
+priv fn ff_command(ff: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(ff)
+    cmd.args = move args
+    cmd
+}
+
+/// Makes single pictures, with its small files in `dir`. Of the questions that wait it answers only the last.
+priv fn still_loop(ff: str, dir: str, asks: std.sync.Channel<StillAsk>, done: std.sync.Channel<Still>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, draw.TextSys } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
+        while move asks.try_recv() is .Ok(newer) { ask = move newer }
+        if ask.quit { return }
+        let made = match move video_editor.core.frame_args(ask.project, ask.time, ask.w, ask.h, dir) {
+            .Err(why) => Still { rev: ask.rev, w: ask.w, h: ask.h, bytes: std.bytes.Bytes.new(), error: why }
+            .Ok(args) => {
+                for a in ["-f", "rawvideo", "-pix_fmt", "rgba", "-"] { args.push("$a") }
+                let (bytes, error) = one_picture(ff_command(ff, move args), ask.w.to_u64() * ask.h.to_u64() * 4u64, std.sync.Atomic.new(false))
+                Still { rev: ask.rev, w: ask.w, h: ask.h, bytes: move bytes, error }
+            }
+        }
+        let _ = done.try_send(move made)
+    }
+}
+
+/// Asks for the small pictures of a file.
+pub struct ThumbAsk { pub media: u64, pub path: str, pub count: u64, pub duration: i64, pub w: u32, pub quit: bool = false }
+
+pub struct SmallPicture { pub media: u64, pub at: i64, pub w: u32, pub bytes: std.bytes.Bytes }
+
+pub const THUMB_H: u32 = 44u32
+
+/// Makes the small pictures that clips on the timeline show, one after the other.
+priv fn thumb_loop(ff: str, asks: std.sync.Channel<ThumbAsk>, done: std.sync.Channel<SmallPicture>, over: std.sync.Atomic<bool>) needs { std.sys.Process } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
+        if ask.quit { return }
+        for i in 0u64..ask.count {
+            if over.load(std.sync.Ordering.Relaxed) { return }
+            let at = (ask.duration.to_f64() * (i.to_f64() + 0.5) / ask.count.to_f64()).to_i64()
+            let args: Vec<str> = ["-v", "error", "-nostdin"]
+            if ask.duration > 0i64 { args.push("-ss"); args.push(video_editor.core.num(video_editor.core.secs(at), 3u32)) }
+            for a in ["-protocol_whitelist", "file,pipe", "-i", "${ask.path}", "-frames:v", "1", "-an", "-vf", "scale=${ask.w}:$THUMB_H", "-f", "rawvideo", "-pix_fmt", "rgba", "-"] { args.push("$a") }
+            let (bytes, _) = one_picture(ff_command(ff, move args), ask.w.to_u64() * THUMB_H.to_u64() * 4u64, over)
+            if bytes.len() == ask.w.to_u64() * THUMB_H.to_u64() * 4u64 { let _ = done.try_send(SmallPicture { media: ask.media, at, w: ask.w, bytes: move bytes }) }
+        }
+    }
+}
+
+/// Asks how loud a file is.
+pub struct LevelAsk { pub media: u64, pub path: str }
+
+/// Samples of one number of `Levels`: a fiftieth of a second of two channels.
+priv const LEVEL_BYTES: u64 = 960u64 * 2u64 * 2u64
+
+/// Listens to files, one after the other.
+priv fn level_loop(ff: str, asks: std.sync.Channel<LevelAsk>, done: std.sync.Channel<Levels>, over: std.sync.Atomic<bool>) needs { std.sys.Process } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
+        if over.load(std.sync.Ordering.Relaxed) { return }
+        let args: Vec<str> = []
+        for a in ["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", "${ask.path}", "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"] { args.push("$a") }
+        let .Ok(child) = (try std.sys.spawn_io(ff_command(ff, move args), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })) else { continue }
+        let parts: Vec<u8> = []
+        let buf = std.bytes.Bytes.new()
+        while !over.load(std.sync.Ordering.Relaxed) {
+            let n = match (try child.read_stdout_within(mut buf, 100_000_000u64)) { .Ok(n) => n, .Err(_) => 0u64 }
+            if n == 0u64 { if (try child.try_wait()) is .Ok(.Some(_)) { break }; continue }
+            let whole = buf.len() / LEVEL_BYTES
+            if whole == 0u64 { continue }
+            for i in 0u64..whole { parts.push(loudest(buf.view_of()[i * LEVEL_BYTES..(i + 1u64) * LEVEL_BYTES])) }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(buf.view_of()[whole * LEVEL_BYTES..buf.len()])
+            buf = move rest
+        }
+        child.abort()
+        if !parts.is_empty() { let _ = done.try_send(Levels { media: ask.media, parts: move parts }) }
+    }
+}
+
+/// The loudest 16 bit sample, as 0 to 255.
+pub fn loudest(b: [u8]) -> u8 {
+    let most = 0u32
+    for i in 0u64..b.len() / 2u64 {
+        let v = b[i * 2u64].to_u32() + b[i * 2u64 + 1u64].to_u32() * 256u32
+        let a = if v >= 32_768u32 { 65_536u32 - v } else { v }
+        if a > most { most = a }
+    }
+    std.num.min<u32>((most * 255u32 + 16_384u32) / 32_768u32, 255u32).to_u8()
+}
+
+/// Runs FFmpeg for `size` bytes, draining stderr alongside stdout so neither pipe deadlocks.
+priv fn one_picture(cmd: std.sys.Command, size: u64, over: std.sync.Atomic<bool>) -> (std.bytes.Bytes, str) needs { std.sys.Process } {
+    let bytes = std.bytes.Bytes.new()
+    let child = match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+        .Ok(c) => move c
+        .Err(e) => return (move bytes, if e.kind is .NotFound { "FFmpeg is not installed." } else { "FFmpeg could not be started: ${e.kind}" })
+    }
+    let err_buf = std.bytes.Bytes.new()
+    let err_discard = std.bytes.Bytes.new()
+    let idle_ticks = 0u64
+    while bytes.len() < size && !over.load(std.sync.Ordering.Relaxed) {
+        if err_buf.len() < 65_536u64 {
+            let _ = try child.read_stderr_within(mut err_buf, 0u64)
+        } else {
+            err_discard.clear()
+            let _ = try child.read_stderr_within(mut err_discard, 0u64)
+        }
+        match (try child.read_stdout_within(mut bytes, 100_000_000u64)) {
+            .Ok(0u64) => break
+            .Ok(_) => { idle_ticks = 0u64 }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                idle_ticks += 1u64
+                if idle_ticks >= 300u64 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    let error = if bytes.len() == size { "" } else { last_words(mut child, mut err_buf) }
+    child.abort()
+    (move bytes, error)
+}
+
+/// The last line that a program wrote about its trouble.
+priv fn last_words(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> str {
+    while into.len() < 65_536u64 {
+        let n = match (try child.read_stderr_within(mut into, 200_000_000u64)) { .Ok(n) => n, .Err(_) => 0u64 }
+        if n == 0u64 { break }
+    }
+    let words = "This moment can't be shown."
+    for l in std.text.from_utf8_lossy(into.view_of()).split("\n") { if !l.trim().is_empty() { words = "${l.trim()}" } }
+    words
+}
+
+/// Makes the pictures of playback, one run after the other. `want` is the run that is still wanted.
+priv fn play_loop(ff: str, dir: str, asks: std.sync.Channel<PlayAsk>, done: std.sync.Channel<Moving>, want: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, draw.TextSys } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
+        while move asks.try_recv() is .Ok(newer) { ask = move newer }
+        if ask.quit { return }
+        let why = one_run(ff, ask, dir, done, want)
+        if want.load(std.sync.Ordering.Relaxed) == ask.run {
+            let _ = done.send(Moving { run: ask.run, bytes: std.bytes.Bytes.new(), error: why })
+        }
+    }
+}
+
+priv fn one_run(ff: str, ask: PlayAsk, dir: str, done: std.sync.Channel<Moving>, want: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, draw.TextSys } {
+    let p: view video_editor.core.Project = ask.project
+    let v = video_editor.core.View { from: ask.from, to: p.duration(), width: ask.w, height: ask.h, rate: p.canvas.fps(), sound: false, raw: true }
+    let g = match move video_editor.core.graph(p, v, dir) { .Ok(g) => move g, .Err(why) => return why }
+    let args = match move video_editor.core.graph_args(g, dir) { .Ok(a) => move a, .Err(why) => return why }
+    for a in ["-map", "[vout]", "-f", "rawvideo", "-pix_fmt", "rgba", "-"] { args.push("$a") }
+    let child = match move (try std.sys.spawn_io(ff_command(ff, move args), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })) {
+        .Ok(c) => move c
+        .Err(_) => return "FFmpeg could not be started."
+    }
+    let size = ask.w.to_u64() * ask.h.to_u64() * 4u64
+    let buf = std.bytes.Bytes.with_capacity(size + 65_536u64)
+    while want.load(std.sync.Ordering.Relaxed) == ask.run {
+        let n = match (try child.read_stdout_within(mut buf, 100_000_000u64)) { .Ok(n) => n, .Err(_) => 0u64 }
+        if n == 0u64 && (try child.try_wait()) is .Ok(.Some(_)) { break }
+        while buf.len() >= size {
+            let whole = std.bytes.Bytes.with_capacity(size + 65_536u64)
+            whole.push_bytes(buf.view_of()[size..buf.len()])
+            let rest = std.mem.replace(mut buf, move whole)
+            let _ = done.send(Moving { run: ask.run, bytes: move rest })
+        }
+    }
+    child.abort()
+    ""
+}
+
+/// The programs that run next to the window.
+pub struct Kids {
+    /// Makes the sound of what plays.
+    mix: Option<std.sys.IoChild> = .None
+    /// Plays it, and says how far it is.
+    player: Option<std.sys.IoChild> = .None
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// This program again, for an export.
+    export: Option<std.sys.IoChild> = .None
+}
+
+priv fn stop_child(move c: Option<std.sys.IoChild>) needs { std.sys.Process } { if move c is .Some(k) { k.abort() } }
+
+pub fn Kids.hush(mut k: Kids) needs { std.sys.Process } {
+    stop_child(std.mem.replace(mut k.player, .None))
+    stop_child(std.mem.replace(mut k.mix, .None))
+    k.heard.clear()
+}
+
+/// Starts to make the sound from `from` on. False when there is none.
+pub fn Kids.start_mix(mut k: Kids, ff: str, p: video_editor.core.Project, from: i64, dir: str, file: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, draw.TextSys } {
+    let v = video_editor.core.View { from, to: p.duration(), width: 16u32, height: 16u32, rate: p.canvas.fps(), picture: false }
+    let .Ok(g) = video_editor.core.graph(p, v, dir) else { return false }
+    if !g.sound { return false }
+    let .Ok(args) = video_editor.core.graph_args(g, dir) else { return false }
+    for a in ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-f", "wav", "-flush_packets", "1", "-y", "$file"] { args.push("$a") }
+    match move (try std.sys.spawn_io(ff_command(ff, move args), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })) {
+        .Ok(c) => { stop_child(std.mem.replace(mut k.mix, .Some(move c))); true }
+        .Err(_) => false
+    }
+}
+
+/// Plays the file once enough of it is there. False when that can't be done.
+pub fn Kids.start_player(mut k: Kids, ff: str, file: str, volume: f64) -> bool needs { std.sys.Process } {
+    let near = std.path.parent(ff) ?? ""
+    let cmd = std.sys.command(if near.is_empty() { "ffplay" } else { std.path.join(near, "ffplay") })
+    cmd.args = ["-hide_banner", "-nodisp", "-autoexit", "-v", "error", "-stats", "-volume", "${std.f64.round(volume * 100.0).to_u64()}", file.clone()]
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+        .Ok(c) => { k.heard.clear(); stop_child(std.mem.replace(mut k.player, .Some(move c))); true }
+        .Err(_) => false
+    }
+}
+
+/// How many seconds of sound have played, when the player has something new to say.
+pub fn Kids.listen(mut k: Kids) -> Option<f64> needs { std.sys.Process } {
+    let .Some(p) = std.mem.replace(mut k.player, .None) else { return .None }
+    let news = false
+    for _ in 0u64..16u64 {
+        match (try p.read_stderr_within(mut k.heard, 0u64)) { .Ok(n) => { if n == 0u64 { break }; news = true }, .Err(_) => break }
+    }
+    stop_child(std.mem.replace(mut k.player, .Some(move p)))
+    if !news { return .None }
+    let at = heard_at(k.heard.view_of())
+    if k.heard.len() > 4096u64 { k.heard.clear() }
+    at
+}
+
+/// Reads the last whole status line of `ffplay`: `   1.23 M-A:  0.000 fd=...`, each ended by a return.
+pub fn heard_at(text: [u8]) -> Option<f64> {
+    let last: Option<f64> = .None
+    for l in std.text.from_utf8_lossy(text).split("\r") {
+        if !l.contains("M-A:") { continue }
+        let words = l.trim().split(" ")
+        if words.is_empty() { continue }
+        let v: Option<f64> = try std.num.parse_f64("${words[0u64]}")
+        if v is .Some(x) && x >= 0.0 && x < 1.0e7 { last = .Some(x) }
+    }
+    last
+}
+
+priv fn has_ended(mut c: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    let .Some(k) = std.mem.replace(mut c, .None) else { return true }
+    let over = !((try k.try_wait()) is .Ok(.None))
+    stop_child(std.mem.replace(mut c, .Some(move k)))
+    over
+}
+
+/// Starts this program again for an export or a picture.
+pub fn Kids.start_job(mut k: Kids, question: str) -> str needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args.push("--job")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        if (try child.write_all(std.bytes.of_str(question).view_of())) is .Err(e) {
+            child.abort()
+            return "The export could not be asked for: ${e.kind}"
+        }
+        child.close_stdin()
+        stop_child(std.mem.replace(mut k.export, .Some(move child)))
+        ""
+    } catch { std.sys.IoError { kind, .. } => "The export could not be started: $kind" }
+}
+
+/// Asks the export to end; it tidies up by itself.
+pub fn Kids.end_job(mut k: Kids) needs { std.sys.Process } {
+    let .Some(c) = std.mem.replace(mut k.export, .None) else { return }
+    if std.os.windows() { c.abort(); return }
+    let pid = c.pid()
+    if pid > 0u32 {
+        let cmd = std.sys.command("kill")
+        cmd.args = ["-TERM", "$pid"]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+    stop_child(std.mem.replace(mut k.export, .Some(move c)))
+}
+
+/// Reads what the export said. True when it has ended.
+pub fn Kids.job_news(mut k: Kids, mut into: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    let .Some(c) = std.mem.replace(mut k.export, .None) else { return true }
+    let over = !((try c.try_wait()) is .Ok(.None))
+    for _ in 0u64..64u64 {
+        match (try c.read_stdout_within(mut into, if over { 50_000_000u64 } else { 0u64 })) { .Ok(n) => { if n == 0u64 { break } }, .Err(_) => break }
+    }
+    stop_child(std.mem.replace(mut k.export, .Some(move c)))
+    over
+}
+
+pub fn Kids.finish_job(mut k: Kids) needs { std.sys.Process } { stop_child(std.mem.replace(mut k.export, .None)) }
+
+/// Ends everything. The export is asked to tidy up and gets a moment for it.
+pub fn Kids.end(move k: Kids) needs { std.sys.Process } {
+    k.hush()
+    if k.export is .Some(_) {
+        k.end_job()
+        if move std.mem.replace(mut k.export, .None) is .Some(c) {
+            match (try c.wait_within(3_000_000_000u64)) { .Ok(_) | .Err(_) => {} }
+            c.abort()
+        }
+    }
+    let Kids { mix, player, heard, export } = move k
+    let _ = heard
+    stop_child(move mix)
+    stop_child(move player)
+    stop_child(move export)
+}
+
+pub fn Kids.mix_over(mut k: Kids) -> bool needs { std.sys.Process } { has_ended(mut k.mix) }
+pub fn Kids.player_over(mut k: Kids) -> bool needs { std.sys.Process } { has_ended(mut k.player) }

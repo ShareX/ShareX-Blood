@@ -1,0 +1,115 @@
+/// Text and shapes as pictures. Sizes are parts of a canvas 1080 pixels high, as in ShareX.
+namespace video_editor.core
+
+pub const LAYOUT: f64 = 1080.0
+
+pub struct Drawing { pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+priv fn font_of(t: Text, by: f64) -> draw.Font {
+    draw.Font {
+        family: t.font.clone(),
+        size: std.f64.clamp(t.size * LAYOUT * by, 2.0, 4000.0).to_f32(),
+        bold: t.bold,
+        italic: t.italic,
+        align: match t.align { .Left => .Left, .Center => .Center, .Right => .Right },
+        color: rgba(t.color),
+    }
+}
+
+priv fn rgba(s: str) -> draw.Color {
+    let v = parse_color(s) ?? 255u32
+    draw.argb((v >> 8u32) | ((v & 255u32) << 24u32))
+}
+
+priv fn text_room(t: Text) -> f64 { if t.background is .Some(_) { t.size * LAYOUT * 0.28 } else if t.shadow { t.size * LAYOUT * 0.12 } else { 0.0 } }
+
+priv fn text_size(t: Text) -> (f64, f64) needs { draw.TextSys } {
+    let shown = if t.text.trim().is_empty() { " " } else { t.text.clone() }
+    let font = font_of(t, 1.0)
+    let (w, h) = try {
+        let l = draw.layout(shown, font, 0.0)?
+        (l.width.to_f64(), l.height.to_f64())
+    } catch { _ => (t.size * LAYOUT * 4.0, t.size * LAYOUT * 1.33) }
+    let room = (text_room(t) + 8.0 + t.outline * LAYOUT) * 2.0
+    (std.f64.max(std.f64.ceil(w + room), 16.0), std.f64.max(std.f64.ceil(h + room), 16.0))
+}
+
+pub fn shape_room(s: Shape) -> f64 {
+    (match s.kind { .Rectangle | .Ellipse => 0.0, .Line => s.stroke, .Arrow => s.stroke * 5.0 }) + (if s.shadow { 0.03 } else { 0.0 })
+}
+
+/// How large a clip is before it is placed, in canvas heights. `aspect` is the canvas's.
+pub fn natural_size(p: Project, c: Clip) -> (f64, f64) needs { draw.TextSys } {
+    let k = c.content
+    if k.text is .Some(t) { let (w, h) = text_size(t); return (w / LAYOUT, h / LAYOUT) }
+    if k.shape is .Some(s) {
+        let room = shape_room(s)
+        return (s.width + room, if s.kind.is_line() { std.f64.max(room, 0.004) } else { s.height + room })
+    }
+    if k.area is .Some(a) { return (a.width, a.height) }
+    let aspect = p.canvas.width.to_f64() / p.canvas.height.to_f64()
+    let .Some(m) = p.media_of(c) else { return (aspect, 1.0) }
+    let cut = c.placement.crop.valid()
+    let own = std.f64.max(m.width.to_f64() * (1.0 - cut.left - cut.right), 1.0) / std.f64.max(m.height.to_f64() * (1.0 - cut.top - cut.bottom), 1.0)
+    if own > aspect { (aspect, aspect / own) } else { (own, 1.0) }
+}
+
+priv fn soft_shadow(size: f64) -> draw.Shadow {
+    draw.Shadow { color: draw.argb(0xA0000000u32), blur_radius: size.to_f32(), opacity: 1.0, dx: (size * 0.4).to_f32(), dy: (size * 0.4).to_f32() }
+}
+
+/// Draws text or a shape `w` by `h` pixels.
+pub fn draw_content(c: Content, w: u32, h: u32) -> Option<Drawing> needs { std.tasks.Tasks, draw.TextSys } {
+    let canvas = try { imaging.blank(w, h)? } catch { _ => return .None }
+    try {
+        if c.text is .Some(t) {
+            let (tw, th) = text_size(t)
+            let k = std.f64.min(w.to_f64() / tw, h.to_f64() / th)
+            if t.background is .Some(b) {
+                draw.apply(mut canvas, draw.Mark {
+                    kind: .Rectangle { radius: (t.size * LAYOUT * 0.22 * k).to_f32() },
+                    start: draw.point(0.0, 0.0), end: draw.point(w.to_f32(), h.to_f32()),
+                    style: draw.Style { stroke: draw.Stroke { color: draw.argb(0u32), width: 0.0, dash: .Solid }, fill: rgba(b) },
+                })?
+            }
+            let room = text_room(t)
+            // The text's own padding is always 8 pixels. A few more keep rounding from wrapping the last word.
+            let slack = t.size * LAYOUT * k * 0.1 + 4.0
+            let left = (room + 8.0) * k - 8.0 - (match t.align { .Left => 0.0, .Center => slack, .Right => slack })
+            let right = (tw - room - 8.0) * k + 8.0 + (match t.align { .Left => slack, .Center => slack, .Right => 0.0 })
+            draw.apply(mut canvas, draw.Mark {
+                kind: .Text { text: t.text.clone(), font: font_of(t, k) },
+                start: draw.point(left.to_f32(), ((room + 8.0) * k - 8.0).to_f32()), end: draw.point(right.to_f32(), ((th - room) * k + 8.0).to_f32()),
+                style: draw.Style {
+                    stroke: draw.Stroke { color: rgba(t.outline_color), width: (t.outline * LAYOUT * k).to_f32(), dash: .Solid },
+                    fill: draw.argb(0u32),
+                    shadow: if t.shadow { .Some(soft_shadow(t.size * LAYOUT * 0.09 * k)) } else { .None },
+                },
+            })?
+        }
+        if c.shape is .Some(s) {
+            let k = w.to_f64() / ((s.width + shape_room(s)) * LAYOUT)
+            let stroke = s.stroke * LAYOUT * k
+            let half = (if s.kind.is_line() { stroke / 2.0 } else { 0.0 }) + (if s.shadow { 0.015 * LAYOUT * k } else { 0.0 })
+            let line = s.kind.is_line()
+            let mid = h.to_f64() / 2.0
+            let start = if line { draw.point(half.to_f32(), mid.to_f32()) } else { draw.point(half.to_f32(), half.to_f32()) }
+            let end = if line { draw.point((w.to_f64() - half).to_f32(), mid.to_f32()) } else { draw.point((w.to_f64() - half).to_f32(), (h.to_f64() - half).to_f32()) }
+            draw.apply(mut canvas, draw.Mark {
+                kind: match s.kind {
+                    .Rectangle => .Rectangle { radius: (s.radius * LAYOUT * k).to_f32() },
+                    .Ellipse => .Ellipse,
+                    .Line => .Line { curve: .None },
+                    .Arrow => .Arrow { head: .Classic, curve: .None, rounded: true },
+                },
+                start, end,
+                style: draw.Style {
+                    stroke: draw.Stroke { color: rgba(s.stroke_color), width: stroke.to_f32(), dash: .Solid },
+                    fill: rgba(s.fill),
+                    shadow: if s.shadow { .Some(soft_shadow(0.006 * LAYOUT * k)) } else { .None },
+                },
+            })?
+        }
+    } catch { _ => return .None }
+    .Some(Drawing { w, h, pixels: canvas.pixels.clone() })
+}

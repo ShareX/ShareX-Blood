@@ -1,0 +1,330 @@
+/// Command line and `--job` JSON of `video-editor`.
+namespace video_editor.cli
+
+priv const HELP: str = "video-editor: cuts, layers and exports videos, and plays them\n\nUsage:\n  video-editor [FILE]                        Open the editor (a video, sound, picture or .sxve project)\n  video-editor --trim [FILE]                 Open the trimmer\n  video-editor --play [FILE]                 Open the player\n  video-editor info FILE                     Print the size, length and frame rate\n  video-editor export INPUT --out FILE [options]\n                                             Make a video of a project or a file\n  video-editor trim INPUT --keep FROM-TO [--keep FROM-TO ...] --out FILE [options]\n                                             Keep only these parts, joined\n  video-editor frame INPUT --at TIME --out FILE.png\n                                             Save one picture\n  video-editor --job                         Read one JSON request on stdin, answer on stdout\n  video-editor --version\n\nTimes are seconds (12.5) or clocks (1:02.5).\n\nOptions:\n  --format mp4|hevc|webm|gif   default: from the file name\n  --quality small|balanced|high\n  --height PIXELS              smaller than the original\n  --fps N                      fewer frames than the original\n  --hardware                   encode on the graphics card when it can\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Editor, Trimmer, Player }
+
+pub struct WindowRequest { pub file: str = "", pub mode: Mode = .Editor, pub job: bool = false }
+
+pub struct ExportRequest {
+    pub input: str
+    pub output: str
+    /// The parts to keep, in seconds. All of it when empty.
+    pub keep: Vec<(f64, f64)> = []
+    pub settings: video_editor.core.ExportSettings = video_editor.core.ExportSettings {}
+    pub progress: bool = false
+}
+
+pub enum Next {
+    Exit { code: u8 }
+    Window { request: WindowRequest }
+    Info { file: str, job: bool }
+    Export { request: ExportRequest, job: bool }
+    Frame { input: str, at: f64, output: str, job: bool }
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Part {
+    @std.Json(rename: "From") pub from: f64
+    @std.Json(rename: "To") pub to: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct JobRequest {
+    @std.Json(rename: "Contract") pub contract: u64
+    @std.Json(rename: "Action") pub action: str
+    @std.Json(rename: "File", omit_empty: true) pub file: Option<str> = .None
+    @std.Json(rename: "Mode", omit_empty: true) pub mode: Option<str> = .None
+    @std.Json(rename: "Output", omit_empty: true) pub output: Option<str> = .None
+    @std.Json(rename: "Keep", omit_empty: true) pub keep: Option<Vec<Part>> = .None
+    @std.Json(rename: "At", omit_empty: true) pub at: Option<f64> = .None
+    @std.Json(rename: "Format", omit_empty: true) pub format: Option<str> = .None
+    @std.Json(rename: "Quality", omit_empty: true) pub quality: Option<str> = .None
+    @std.Json(rename: "Height", omit_empty: true) pub height: Option<u32> = .None
+    @std.Json(rename: "Fps", omit_empty: true) pub fps: Option<u32> = .None
+    @std.Json(rename: "Hardware", omit_empty: true) pub hardware: Option<bool> = .None
+    @std.Json(rename: "Progress", omit_empty: true) pub progress: Option<bool> = .None
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: failed(false, EXIT_USAGE, "", "an argument is not valid text") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("video-editor ${video_editor.VERSION} contract ${video_editor.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of()) {
+        .Ok(next) => move next
+        .Err(why) => .Exit { code: failed(false, EXIT_USAGE, "", why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    let first = args[0u64].clone()
+    match first {
+        "--trim" | "--play" => {
+            if args.len() > 2u64 || (args.len() == 2u64 && args[1u64].starts_with("-")) { return .Err("$first takes one FILE") }
+            return .Ok(.Window { request: WindowRequest { file: if args.len() == 2u64 { args[1u64].clone() } else { "" }, mode: if first == "--trim" { .Trimmer } else { .Player } } })
+        }
+        "info" | "export" | "trim" | "frame" => {}
+        _ => {
+            if args.len() == 1u64 && !first.starts_with("-") { return .Ok(.Window { request: WindowRequest { file: first } }) }
+            return .Err("unknown argument '$first' (try --help)")
+        }
+    }
+    // The same checks as for a job: the command line only fills in the request.
+    let q = JobRequest { contract: video_editor.CONTRACT, action: match first { "info" => "Info", "frame" => "Frame", _ => "Export" } }
+    let keep: Vec<Part> = []
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if a == "--hardware" { q.hardware = .Some(true); continue }
+        if !a.starts_with("-") {
+            if q.file is .Some(_) { return .Err("one file at a time: '$a' is one too many") }
+            q.file = .Some(a)
+            continue
+        }
+        if i >= args.len() { return .Err("$a needs a value, or is unknown (try --help)") }
+        let v = args[i].clone()
+        i += 1u64
+        match a {
+            "--out" => q.output = .Some(v)
+            "--format" => q.format = .Some(v)
+            "--quality" => q.quality = .Some(v)
+            "--height" => q.height = .Some(whole(v) ?? return .Err("--height needs a whole number"))
+            "--fps" => q.fps = .Some(whole(v) ?? return .Err("--fps needs a whole number"))
+            "--at" => q.at = .Some(video_editor.core.parse_time(v) ?? return .Err("--at needs a time"))
+            "--keep" => {
+                let ends = v.split("-")
+                if ends.len() != 2u64 { return .Err("--keep needs FROM-TO") }
+                keep.push(Part { from: video_editor.core.parse_time(ends[0u64]) ?? return .Err("--keep needs FROM-TO"), to: video_editor.core.parse_time(ends[1u64]) ?? return .Err("--keep needs FROM-TO") })
+            }
+            _ => return .Err("unknown option '$a' (try --help)")
+        }
+    }
+    if first == "trim" && keep.is_empty() { return .Err("trim needs --keep FROM-TO") }
+    if first != "trim" && !keep.is_empty() { return .Err("--keep belongs to trim") }
+    if !keep.is_empty() { q.keep = .Some(move keep) }
+    next_of(q, false)
+}
+
+priv fn whole(s: str) -> Option<u32> {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    if v is .Some(x) && x <= 1_000_000u64 { .Some(x.to_u32()) } else { .None }
+}
+
+priv fn run_job() -> Next needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "stdin could not be read: $kind") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST { return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "the request is larger than 64 KiB") } }
+    }
+    if !std.bytes.is_valid_utf8(buf.view_of()) { return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "the request is not valid text") } }
+    match move parse_job_json(std.text.from_utf8_lossy(buf.view_of())) {
+        .Ok(next) => move next
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
+}
+
+pub fn parse_job_json(text: str) -> Result<Next, (str, str)> {
+    let q = match move (try std.json.decode<JobRequest>(text)) {
+        .Ok(q) => move q
+        .Err(e) => return .Err(("bad-request", "the request is not usable: $e"))
+    }
+    if q.contract != video_editor.CONTRACT { return .Err(("unsupported-contract", "unsupported contract ${q.contract}")) }
+    if q.file is .Some(f) && !video_editor.core.is_absolute(f) { return .Err(("bad-request", "File must be an absolute path")) }
+    if q.output is .Some(f) && !video_editor.core.is_absolute(f) { return .Err(("bad-request", "Output must be an absolute path")) }
+    match move next_of(q, true) { .Ok(n) => .Ok(move n), .Err(e) => .Err(("bad-request", e)) }
+}
+
+/// Whether the request has fields its action has no use for.
+priv fn has_export_fields(q: JobRequest) -> bool {
+    q.keep is .Some(_) || q.format is .Some(_) || q.quality is .Some(_) || q.height is .Some(_) || q.fps is .Some(_) || q.hardware is .Some(_) || q.progress is .Some(_)
+}
+
+/// Checks every value and fills in the defaults.
+priv fn next_of(q: JobRequest, job: bool) -> Result<Next, str> {
+    if !(q.action == "Export") && has_export_fields(q) { return .Err("the format, quality, size and parts belong to an export") }
+    if q.action != "Open" && q.mode is .Some(_) { return .Err("Mode belongs to Open") }
+    if q.action != "Frame" && q.at is .Some(_) { return .Err("a time belongs to a saved picture") }
+    let file = q.file.clone() ?? ""
+    let output = q.output.clone() ?? ""
+    if q.action == "Open" {
+        if !output.is_empty() { return .Err("Open has no output") }
+        let mode: Mode = match q.mode ?? "Editor" { "Editor" => .Editor, "Trimmer" => .Trimmer, "Player" => .Player, _ => return .Err("unknown mode '${q.mode ?? ""}'") }
+        return .Ok(.Window { request: WindowRequest { file, mode, job } })
+    }
+    if q.action != "Info" && q.action != "Export" && q.action != "Frame" { return .Err("unknown action '${q.action}'") }
+    if file.is_empty() { return .Err("a file is needed") }
+    if q.action == "Info" {
+        if !output.is_empty() { return .Err("Info has no output") }
+        return .Ok(.Info { file, job })
+    }
+    if output.is_empty() { return .Err("an output file is needed") }
+    let ext = video_editor.core.extension_of(output)
+    if q.action == "Frame" {
+        if ext != "png" { return .Err("a picture is saved as .png") }
+        let at = q.at ?? 0.0
+        if !(at >= 0.0 && at <= 86_400.0) { return .Err("the time must be 0 to 86400 seconds") }
+        return .Ok(.Frame { input: file, at, output, job })
+    }
+    let r = ExportRequest { input: file, output, progress: q.progress ?? false }
+    r.settings.format = if q.format is .Some(name) { video_editor.core.format_named(name) ?? return .Err("unknown format '$name'") } else {
+        match ext { "mp4" => .Mp4, "webm" => .WebM, "gif" => .Gif, _ => return .Err("give the file name .mp4, .webm or .gif, or a format") }
+    }
+    if ext != r.settings.format.extension() { return .Err("a ${r.settings.format.title()} video needs a name that ends in .${r.settings.format.extension()}") }
+    if q.quality is .Some(name) { r.settings.quality = video_editor.core.quality_named(name) ?? return .Err("unknown quality '$name'") }
+    r.settings.height = q.height ?? 0u32
+    if q.height is .Some(h) && (h < 16u32 || h > video_editor.core.MAX_SIDE) { return .Err("the height must be 16 to 8192") }
+    r.settings.rate = q.fps ?? 0u32
+    if q.fps is .Some(f) && (f < 1u32 || f > 240u32) { return .Err("the frame rate must be 1 to 240") }
+    r.settings.hardware = q.hardware ?? false
+    if q.keep is .Some(list) {
+        if list.is_empty() || list.len() > 1000u64 { return .Err("1 to 1000 parts can be kept") }
+        for part in list {
+            if !(part.from >= 0.0 && part.to <= 86_400.0 && part.to - part.from >= 0.02) { return .Err("a part must end after it starts") }
+            r.keep.push((part.from, part.to))
+        }
+    }
+    .Ok(.Export { request: move r, job })
+}
+
+// --- Doing it ---
+
+/// A project file, or a new project with this one file.
+pub fn open_input(ff: str, path: str) -> Result<video_editor.core.Project, str> needs { std.sys.Fs, std.sys.Process } {
+    if video_editor.core.extension_of(path) == "sxve" { return video_editor.core.load_project(video_editor.core.real(path)) }
+    let m = match move video_editor.core.probe(ff, video_editor.core.real(path)) { .Ok(m) => move m, .Err(e) => return .Err(e) }
+    let p = video_editor.core.new_project()
+    let id = p.add_media(m)
+    if p.add_media_clip(id, 0i64) is .None { return .Err("The file cannot be put on the timeline.") }
+    .Ok(move p)
+}
+
+/// Leaves only the parts of the project, one after another.
+pub fn keep_parts(p: video_editor.core.Project, keep: [(f64, f64)]) -> Result<video_editor.core.Project, str> {
+    let t = p.main_track() ?? return .Err("There is nothing to cut.")
+    if p.tracks.len() != 1u64 || p.tracks[t].clips.len() != 1u64 || p.tracks[t].clips[0u64].content.media is .None { return .Err("Only a video can be cut to parts, not a project.") }
+    let whole_clip = p.tracks[t].clips[0u64].clone()
+    let out = p.clone()
+    out.tracks[t].clips = []
+    let at = 0i64
+    for (from, to) in keep {
+        let a = video_editor.core.clamp_t(video_editor.core.ticks(from), 0i64, whole_clip.length)
+        let b = video_editor.core.clamp_t(video_editor.core.ticks(to), 0i64, whole_clip.length)
+        if b - a < p.shortest() { continue }
+        let c = whole_clip.clone()
+        c.id = out.new_id()
+        c.start = at
+        c.length = b - a
+        if whole_clip.content.media is .Some(m) { c.content.media = .Some(video_editor.core.MediaClip { media: m.media, offset: m.offset + a, speed: m.speed }) }
+        at += c.length
+        out.tracks[t].clips.push(move c)
+    }
+    if at <= 0i64 { return .Err("The parts are outside of the video.") }
+    .Ok(move out)
+}
+
+@derive(std.Json)
+priv struct InfoResp {
+    @std.Json(rename: "Contract") contract: u64 = 1u64
+    @std.Json(rename: "Ok") ok: bool = true
+    @std.Json(rename: "Action") action: str = "Info"
+    @std.Json(rename: "Kind") kind: str
+    @std.Json(rename: "Width") width: u32
+    @std.Json(rename: "Height") height: u32
+    @std.Json(rename: "Duration") duration: f64
+    @std.Json(rename: "Fps") fps: f64
+    @std.Json(rename: "HasAudio") has_audio: bool
+}
+
+pub fn exec_info(file: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ff = ffmpeg.find_ffmpeg()
+    let r = if video_editor.core.extension_of(file) == "sxve" {
+        let p = match move video_editor.core.load_project(file) { .Ok(p) => move p, .Err(e) => return failed(job, EXIT_FAILED, "bad-file", e) }
+        let heard = for t in p.tracks { if (for c in t.clips { if p.heard(t, c) { break true } } else { false }) { break true } } else { false }
+        InfoResp { kind: "project", width: p.canvas.width, height: p.canvas.height, duration: video_editor.core.secs(p.duration()), fps: p.canvas.fps().fps(), has_audio: heard }
+    } else {
+        let m = match move video_editor.core.probe(ff, file) { .Ok(m) => move m, .Err(e) => return failed(job, EXIT_FAILED, "bad-file", e) }
+        let fps = if m.rate is .Some(r) && video_editor.core.rate_from(r.view_of()) is .Some(x) { x.fps() } else { 0.0 }
+        InfoResp { kind: match m.kind { .Video => "video", .Audio => "audio", .Image => "image" }, width: m.width, height: m.height, duration: video_editor.core.secs(m.duration), fps, has_audio: m.has_audio }
+    }
+    if job { return write_out("${std.json.encode(r)}\n") }
+    write_out("Kind: ${r.kind}\nSize: ${r.width}x${r.height}\nLength: ${video_editor.core.num(r.duration, 3u32)} s\nFrame rate: ${video_editor.core.num(r.fps, 3u32)}\nSound: ${if r.has_audio { "yes" } else { "no" }}\n")
+}
+
+/// The answer to an export or a saved picture. The window reads it too.
+@derive(std.Json)
+pub struct SavedResp {
+    @std.Json(rename: "Contract") pub contract: u64 = 1u64
+    @std.Json(rename: "Ok") pub ok: bool = false
+    @std.Json(rename: "Action") pub action: str = "Export"
+    @std.Json(rename: "Output") pub output: str = ""
+    @std.Json(rename: "Bytes") pub bytes: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct Fault {
+    @std.Json(rename: "Code") pub code: str
+    @std.Json(rename: "Message") pub message: str
+}
+
+@derive(std.Json)
+pub struct FailedResp {
+    @std.Json(rename: "Contract") pub contract: u64 = 1u64
+    @std.Json(rename: "Ok") pub ok: bool = false
+    @std.Json(rename: "Error") pub error: Fault
+}
+
+priv fn deliver(end: video_editor.core.Ending, action: str, output: str, job: bool) -> u8 needs { std.sys.Stdio } {
+    match end {
+        .Done { bytes } => if job { write_out("${std.json.encode(SavedResp { ok: true, action: action.clone(), output: output.clone(), bytes })}\n") } else { write_out("$output\n") }
+        .Stopped => failed(job, EXIT_FAILED, "cancelled", "Cancelled.")
+        .Failed { message } => failed(job, EXIT_FAILED, "export-failed", message)
+    }
+}
+
+pub fn exec_export(r: ExportRequest, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let ff = ffmpeg.find_ffmpeg()
+    let p = match move open_input(ff, r.input) { .Ok(p) => move p, .Err(e) => return failed(job, EXIT_FAILED, "bad-file", e) }
+    p.find_tracks(pointer.folder())
+    if !r.keep.is_empty() { p = match move keep_parts(p, r.keep.view_of()) { .Ok(x) => move x, .Err(e) => return failed(job, EXIT_FAILED, "bad-file", e) } }
+    deliver(video_editor.core.export(ff, p, r.settings, r.output, r.progress && job), "Export", r.output, job)
+}
+
+pub fn exec_frame(input: str, at: f64, output: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let ff = ffmpeg.find_ffmpeg()
+    let p = match move open_input(ff, input) { .Ok(p) => move p, .Err(e) => return failed(job, EXIT_FAILED, "bad-file", e) }
+    p.find_tracks(pointer.folder())
+    deliver(video_editor.core.save_frame(ff, p, video_editor.core.ticks(at), output), "Frame", output, job)
+}
+
+priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; 0u8 } catch { std.sys.IoError { .. } => EXIT_FAILED }
+}
+
+pub fn failed(job: bool, exit: u8, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job { let _ = write_out("${std.json.encode(FailedResp { error: Fault { code: code.clone(), message: message.clone() } })}\n") }
+    else { std.sys.Stdio.eprintln("video-editor: $message") }
+    exit
+}

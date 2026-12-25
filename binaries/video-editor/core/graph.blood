@@ -1,0 +1,729 @@
+/// The filter graph that FFmpeg makes a project's picture and sound with. One graph for the preview, playback and export.
+namespace video_editor.core
+
+/// Frames before the one that is sought, so a slow video still has one there.
+priv const LEAD: f64 = 0.5
+
+@derive(Copy)
+pub struct View {
+    pub from: i64
+    pub to: i64
+    pub width: u32
+    pub height: u32
+    pub rate: Rate
+    pub picture: bool = true
+    pub sound: bool = true
+    /// Frames as raw RGBA for a window, not for a video.
+    pub raw: bool = false
+}
+
+pub struct Graph {
+    pub inputs: Vec<str>
+    /// Empty when there is neither picture nor sound.
+    pub filter: str
+    pub sound: bool
+}
+
+priv struct Builder {
+    inputs: Vec<str> = []
+    count: u64 = 0u64
+    chains: Vec<str> = []
+    labels: u64 = 0u64
+    dir: str
+    tracks: Tracks = Tracks {}
+}
+
+priv fn Builder.label(mut b: Builder) -> str { b.labels += 1u64; "v${b.labels}" }
+
+priv fn Builder.input(mut b: Builder, before: [str], path: str) -> u64 {
+    for a in before { b.inputs.push(a.clone()) }
+    b.inputs.push("-protocol_whitelist")
+    b.inputs.push("file,pipe")
+    b.inputs.push("-i")
+    b.inputs.push(path.clone())
+    b.count += 1u64
+    b.count - 1u64
+}
+
+/// A name for a picture that is the same for the same picture.
+priv fn key_of(s: str) -> str {
+    let a = 7u64
+    let b = 11u64
+    for i in 0..s.len() {
+        a = (a * 257u64 + s.byte(i).to_u64()) % 4_294_967_291u64
+        b = (b * 263u64 + s.byte(i).to_u64()) % 4_294_967_279u64
+    }
+    "p$a-$b"
+}
+
+/// A picture as an endless stream of frames, `seconds` long.
+priv fn Builder.still(mut b: Builder, d: Drawing, name: str, rate: Rate, seconds: f64) -> Result<str, str> needs { std.sys.Fs } {
+    let path = std.path.join(b.dir, name)
+    try { std.sys.Fs.write(path, d.pixels.clone())? } catch { std.sys.IoError { .. } => return .Err("A temporary picture cannot be written.") }
+    .Ok(b.still_file(path, d.w, d.h, rate, seconds))
+}
+
+priv fn Builder.still_file(mut b: Builder, path: str, w: u32, h: u32, rate: Rate, seconds: f64) -> str {
+    let before: Vec<str> = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${w}x$h"]
+    let i = b.input(before.view_of(), path)
+    let out = b.label()
+    b.chains.push("[$i:v]format=gbrap,${endless(rate, seconds)}[$out]")
+    out
+}
+
+priv fn endless(rate: Rate, seconds: f64) -> str { "loop=loop=-1:size=1:start=0,setpts=N*${rate.den}/${rate.num}/TB,fps=${rate.num}/${rate.den},trim=end=${num(seconds, 6u32)}" }
+
+priv fn Builder.paint(mut b: Builder, p: Paint, w: u32, h: u32, rate: Rate, seconds: f64) -> Result<str, str> needs { std.sys.Fs } {
+    let name = key_of("$p ${w}x$h")
+    let path = std.path.join(b.dir, name)
+    if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { return .Ok(b.still_file(path, w, h, rate, seconds)) }
+    b.still(paint(p, w, h), name, rate, seconds)
+}
+
+/// `t` in an expression, eased from 0 to 1 over `length` seconds.
+priv fn eased(t: str, length: f64) -> str { "(st(0,clip(($t)/${num(std.f64.max(length, 0.0001), 6u32)},0,1));pow(ld(0),3)*(ld(0)*(6*ld(0)-15)+10))" }
+
+/// Where a clip is on the canvas, in pixels, before it moves.
+@derive(Copy)
+priv struct Spot { x: f64, y: f64, w: f64, h: f64 }
+
+priv fn spot_of(p: Project, c: Clip, v: View) -> Spot needs { draw.TextSys } {
+    let (nw, nh) = natural_size(p, c)
+    let k = v.height.to_f64() * c.placement.scale
+    let w = nw * k
+    let h = nh * k
+    // A larger one would take more memory than it can show.
+    let cut = std.f64.min(1.0, MAX_LAYER / std.f64.max(std.f64.max(w, h), 1.0))
+    Spot { x: (0.5 + c.placement.x) * v.width.to_f64(), y: (0.5 + c.placement.y) * v.height.to_f64(), w: std.f64.max(w * cut, 2.0), h: std.f64.max(h * cut, 2.0) }
+}
+
+/// When a clip is drawn, and how it comes and goes.
+@derive(Copy)
+priv struct Shown {
+    /// From the clip's own start, in seconds.
+    begin: f64
+    end: f64
+    /// The clip's start in the view, in seconds. Below zero when the view starts later.
+    start: f64
+    length: f64
+    entry: Option<Transition>
+    exit: Option<Transition>
+    /// The next clip, when it comes over this one.
+    next: Option<Transition>
+}
+
+priv fn shown_at(t: Track, i: u64, v: View) -> Option<Shown> {
+    let c: view Clip = t.clips[i]
+    let next: Option<Transition> = if t.joined(i + 1u64) { t.clips[i + 1u64].entry } else { .None }
+    let tail = if next is .Some(n) { min_t(n.length, t.clips[i + 1u64].length) } else { 0i64 }
+    let a = max_t(c.start, v.from)
+    let b = min_t(c.end() + tail, v.to)
+    if b <= a { return .None }
+    let follows = t.joined(i + 1u64)
+    .Some(Shown {
+        begin: secs(a - c.start), end: secs(b - c.start), start: secs(c.start - v.from), length: secs(c.length),
+        entry: c.entry, exit: if follows { .None } else { c.exit }, next,
+    })
+}
+
+priv fn even(v: f64) -> u32 { (std.f64.max(std.f64.ceil(v / 2.0), 1.0) * 2.0).to_u32() }
+priv fn whole(v: f64) -> u32 { std.f64.max(std.f64.round(v), 2.0).to_u32() }
+
+priv fn grade_filters(g: Grade) -> str {
+    let out = ""
+    if g.exposure != 0.0 || g.contrast != 0.0 {
+        let gain = std.f64.pow(2.0, g.exposure * 2.0)
+        let by = 1.0 + g.contrast * (if g.contrast > 0.0 { 1.0 } else { 0.8 })
+        let e = "'clip((val*${num(gain, 6u32)}-127.5)*${num(by, 6u32)}+127.5,0,255)'"
+        out = "$out,lutrgb=r=$e:g=$e:b=$e"
+    }
+    if g.saturation != 0.0 || g.temperature != 0.0 {
+        let s = 1.0 + g.saturation
+        let red = 1.0 + g.temperature * 0.25
+        let blue = 1.0 - g.temperature * 0.25
+        let r = 0.2126 * (1.0 - s)
+        let n = 0.7152 * (1.0 - s)
+        let b = 0.0722 * (1.0 - s)
+        out = "$out,colorchannelmixer=rr=${num((r + s) * red, 5u32)}:rg=${num(n * red, 5u32)}:rb=${num(b * red, 5u32)}:gr=${num(r, 5u32)}:gg=${num(n + s, 5u32)}:gb=${num(b, 5u32)}:br=${num(r * blue, 5u32)}:bg=${num(n * blue, 5u32)}:bb=${num((b + s) * blue, 5u32)}"
+    }
+    out
+}
+
+/// A file's picture for the time it is shown, `filters` on it. Its times count from the clip's start.
+priv fn Builder.source(mut b: Builder, m: Media, c: Clip, s: Shown, v: View, filters: str) -> str {
+    let length = s.end - s.begin
+    let out = b.label()
+    if m.kind is .Image {
+        let before: Vec<str> = []
+        if !std.text.ascii_lower_str(m.path).ends_with(".ico") { before = ["-f", "image2", "-pattern_type", "none"] }
+        let i = b.input(before.view_of(), m.path)
+        b.chains.push("[$i:v]$filters,${endless(v.rate, length)},setpts=PTS+${num(s.begin, 6u32)}/TB[$out]")
+        return out
+    }
+    let speed = c.speed()
+    let at = std.f64.max(secs(c.offset()) + s.begin * speed, 0.0)
+    let lead = std.f64.min(at, LEAD)
+    let before: Vec<str> = ["-ss", num(at - lead, 6u32), "-t", num(lead + length * speed + 0.2, 6u32)]
+    let i = b.input(before.view_of(), m.path)
+    b.chains.push("[$i:v:0]setpts=(PTS-${num(lead, 6u32)}/TB)/${num(speed, 6u32)},fps=${v.rate.num}/${v.rate.den}:start_time=0,$filters,tpad=stop=-1:stop_mode=clone,trim=end=${num(length, 6u32)},setpts=PTS+${num(s.begin, 6u32)}/TB[$out]")
+    out
+}
+
+/// How a layer fades, with times from the clip's start.
+priv fn fades(s: Shown) -> str {
+    let out = ""
+    if s.entry is .Some(e) && (e.kind is .Fade || e.kind is .Grow) {
+        out = "$out,fade=t=in:st=0:d=${num(std.f64.max(secs(e.length) * (if e.kind is .Grow { 0.625 } else { 1.0 }), 0.0001), 6u32)}"
+    }
+    if s.exit is .Some(e) && (e.kind is .Fade || e.kind is .Grow) {
+        let d = std.f64.max(secs(e.length) * (if e.kind is .Grow { 0.625 } else { 1.0 }), 0.0001)
+        out = "$out,fade=t=out:st=${num(std.f64.max(s.length - d, 0.0), 6u32)}:d=${num(d, 6u32)}"
+    }
+    out
+}
+
+/// Uncovers a layer from one side of the canvas to the other.
+priv fn Builder.wipe(mut b: Builder, layer: str, e: Transition, s: Shown, at: Spot, w: u32, h: u32, v: View, out_way: bool) -> str {
+    let along = e.from is .Left || e.from is .Right
+    let whole_side = if along { v.width } else { v.height }.to_f64()
+    let side = if along { w } else { h }.to_f64()
+    let near = std.f64.clamp((if along { at.x } else { at.y }) - side / 2.0, -side, whole_side)
+    let len = std.f64.max(secs(e.length), 0.0001)
+    let part = if out_way { eased("${num(s.length, 6u32)}-t", len) } else { eased("t", len) }
+    let first = e.from is .Left || e.from is .Top
+    let slide = if first { "${num(side + near, 2u32)}+${num(whole_side, 0u32)}*(1-$part)" } else { "${num(side + near, 2u32)}+${num(whole_side, 0u32)}*$part" }
+    let long = even(whole_side * 2.0 + side * 2.0 + 4.0)
+    let edge = std.f64.round(whole_side + side).to_u64()
+    let size = if along { "${long}x$h" } else { "${w}x$long" }
+    // White where the layer shows: before the edge from the left or top, after it otherwise.
+    let start = if first { 0u64 } else { edge }
+    let span = if first { edge } else { long.to_u64() - edge }
+    let light = if along { "x=$start:y=0:w=$span:h=$h" } else { "x=0:y=$start:w=$w:h=$span" }
+    let mask = b.label()
+    let cut = if along { "crop=$w:$h:x='$slide':y=0" } else { "crop=$w:$h:x=0:y='$slide'" }
+    b.chains.push("color=c=white@0:s=$size:r=${v.rate.num}/${v.rate.den}:d=${num(s.end - s.begin, 6u32)},format=rgba,drawbox=$light:c=white@1:t=fill:replace=1,setpts=PTS+${num(s.begin, 6u32)}/TB,$cut,format=gbrap[$mask]")
+    let out = b.label()
+    b.chains.push("[$layer][$mask]blend=all_mode=multiply:shortest=1[$out]")
+    out
+}
+
+/// How large a layer is while it grows or shrinks, or 1. `t` is the time from the clip's start.
+priv fn growth(s: Shown, t: str) -> str {
+    let grow = "1"
+    if s.entry is .Some(e) && e.kind is .Grow { grow = "$grow*(0.6+0.4*${eased(t, secs(e.length))})" }
+    if s.exit is .Some(e) && e.kind is .Grow { grow = "$grow*(0.6+0.4*${eased("${num(s.length, 6u32)}-$t", secs(e.length))})" }
+    grow
+}
+
+/// How far a layer is from its place, to be added to `x` and `y` of an overlay, which counts time from the view's start.
+priv fn motion(s: Shown, v: View) -> (str, str) {
+    let t = "(t-${num(s.start, 6u32)})"
+    let x = ""
+    let y = ""
+    if s.entry is .Some(e) && (e.kind is .Slide || e.kind is .Push) {
+        let (dx, dy) = e.from.direction()
+        let part = "(1-${eased(t, secs(e.length))})"
+        if dx != 0.0 { x = "$x+${num(dx * v.width.to_f64(), 0u32)}*$part" }
+        if dy != 0.0 { y = "$y+${num(dy * v.height.to_f64(), 0u32)}*$part" }
+    }
+    if s.exit is .Some(e) && (e.kind is .Slide || e.kind is .Push) {
+        let (dx, dy) = e.from.direction()
+        let part = "(1-${eased("${num(s.length, 6u32)}-$t", secs(e.length))})"
+        if dx != 0.0 { x = "$x+${num(dx * v.width.to_f64(), 0u32)}*$part" }
+        if dy != 0.0 { y = "$y+${num(dy * v.height.to_f64(), 0u32)}*$part" }
+    }
+    if s.next is .Some(e) && e.kind is .Push {
+        let (dx, dy) = e.from.direction()
+        let part = eased("$t-${num(s.length, 6u32)}", secs(e.length))
+        if dx != 0.0 { x = "$x+${num(-dx * v.width.to_f64(), 0u32)}*$part" }
+        if dy != 0.0 { y = "$y+${num(-dy * v.height.to_f64(), 0u32)}*$part" }
+    }
+    (x, y)
+}
+
+/// Turns, fades and moves a layer, and puts it on what is there.
+priv fn Builder.compose(mut b: Builder, base: str, layer: str, c: Clip, s: Shown, at: Spot, size: (u32, u32), v: View) -> str {
+    let (w, h) = size
+    let now = layer.clone()
+    let turn = c.placement.rotation * std.f64.PI / 180.0
+    let tidy = ""
+    if std.f64.abs(std.f64.sin(turn / 2.0)) > 0.0001 {
+        let cos = std.f64.abs(std.f64.cos(turn))
+        let sin = std.f64.abs(std.f64.sin(turn))
+        let rw = even(w.to_f64() * cos + h.to_f64() * sin)
+        let rh = even(w.to_f64() * sin + h.to_f64() * cos)
+        tidy = "$tidy,rotate=a=${num(turn, 6u32)}:ow=$rw:oh=$rh:c=black@0"
+        w = rw
+        h = rh
+    }
+    if c.placement.opacity < 1.0 { tidy = "$tidy,colorchannelmixer=aa=${num(c.placement.opacity, 4u32)}" }
+    let fade = fades(s)
+    if !fade.is_empty() { tidy = "$tidy${fade.replace(":d=", ":alpha=1:d=")}" }
+    if !tidy.is_empty() {
+        let next = b.label()
+        b.chains.push("[$now]format=gbrap$tidy[$next]")
+        now = next
+    }
+    if s.entry is .Some(e) && e.kind is .Wipe { now = b.wipe(now, e, s, at, w, h, v, false) }
+    if s.exit is .Some(e) && e.kind is .Wipe { now = b.wipe(now, e, s, at, w, h, v, true) }
+    let grow = growth(s, "t")
+    if grow != "1" {
+        let next = b.label()
+        b.chains.push("[$now]scale=eval=frame:w='max(2,trunc($w*$grow))':h='max(2,trunc($h*$grow))'[$next]")
+        now = next
+    }
+    let (mx, my) = motion(s, v)
+    let x = "${num(at.x, 2u32)}-w/2$mx"
+    let y = "${num(at.y, 2u32)}-h/2$my"
+    let timed = b.label()
+    let out = b.label()
+    b.chains.push("[$now]setpts=PTS+${num(s.start, 6u32)}/TB[$timed]")
+    b.chains.push("[$base][$timed]overlay=x='round($x)':y='round($y)':eof_action=pass:format=gbrp[$out]")
+    out
+}
+
+/// A clip with a file, text or a shape.
+priv fn Builder.layer(mut b: Builder, p: Project, c: Clip, s: Shown, base: str, v: View) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let at = spot_of(p, c, v)
+    let w = whole(at.w)
+    let h = whole(at.h)
+    let length = s.end - s.begin
+    if c.content.media is .None {
+        let name = key_of("${std.json.encode(c.content)} ${w}x$h")
+        let path = std.path.join(b.dir, name)
+        let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        let still = if there { b.still_file(path, w, h, v.rate, length) } else {
+            let d = draw_content(c.content, w, h) ?? return .Err("Text or a shape cannot be drawn.")
+            match b.still(d, name, v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        }
+        let layer = b.label()
+        b.chains.push("[$still]setpts=PTS+${num(s.begin, 6u32)}/TB[$layer]")
+        return .Ok(b.compose(base, layer, c, s, at, (w, h), v))
+    }
+    let .Some(m) = p.media_of(c) else { return .Ok(base.clone()) }
+    let cut = c.placement.crop.valid()
+    let filters = ""
+    if cut.left + cut.right + cut.top + cut.bottom > 0.0 {
+        filters = "crop=w='max(1,iw*${num(1.0 - cut.left - cut.right, 6u32)})':h='max(1,ih*${num(1.0 - cut.top - cut.bottom, 6u32)})':x='iw*${num(cut.left, 6u32)}':y='ih*${num(cut.top, 6u32)}':exact=1,"
+    }
+    filters = "${filters}scale=$w:$h,setsar=1,format=gbrap"
+    if c.placement.flip_x { filters = "$filters,hflip" }
+    if c.placement.flip_y { filters = "$filters,vflip" }
+    filters = "$filters${grade_filters(c.color)}"
+    let layer = b.source(m, c, s, v, filters)
+    let tall = v.height.to_f64()
+    let shorter = std.f64.min(w.to_f64(), h.to_f64()) / 2.0
+    let radius = std.f64.clamp(c.look.radius * tall * std.f64.min(c.placement.scale, 1.0), 0.0, shorter)
+    let border = std.f64.clamp(c.look.border * tall, 0.0, shorter)
+    if border > 0.0 {
+        let ring = match b.paint(.Ring { radius, border, color: parse_color(c.look.border_color) ?? 0u32 }, w, h, v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let next = b.label()
+        b.chains.push("[$ring]setpts=PTS+${num(s.begin, 6u32)}/TB[${next}r]")
+        b.chains.push("[$layer][${next}r]overlay=format=gbrp:shortest=1[$next]")
+        layer = next
+    }
+    if radius > 0.0 || c.color.vignette > 0.0 {
+        let mask = match b.paint(.Frame { radius, vignette: c.color.vignette }, w, h, v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let next = b.label()
+        b.chains.push("[$mask]setpts=PTS+${num(s.begin, 6u32)}/TB[${next}m]")
+        b.chains.push("[$layer][${next}m]blend=all_mode=multiply:shortest=1[$next]")
+        layer = next
+    }
+    if c.look.shadow > 0.0 {
+        let blur = tall * 0.035
+        let room = std.f64.ceil(blur * 1.4)
+        let sw = w + room.to_u32() * 2u32
+        let sh = h + room.to_u32() * 2u32
+        let shade = match b.paint(.Shadow { room, radius, blur, dark: c.look.shadow }, sw, sh, v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let next = b.label()
+        b.chains.push("[$shade]setpts=PTS+${num(s.begin, 6u32)}/TB[${next}s]")
+        b.chains.push("[${next}s][$layer]overlay=x=${num(room, 0u32)}:y=${num(room, 0u32)}:format=gbrp:shortest=1[$next]")
+        layer = next
+        w = sw
+        h = sh
+    }
+    .Ok(b.compose(base, layer, c, s, at, (w, h), v))
+}
+
+/// A picture that `draw` gives, made once.
+priv fn Builder.sheet(mut b: Builder, name: str, w: u32, h: u32, v: View, seconds: f64, make: || -> Drawing) -> Result<str, str> needs { std.sys.Fs } {
+    let path = std.path.join(b.dir, name)
+    if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { return .Ok(b.still_file(path, w, h, v.rate, seconds)) }
+    b.still(make(), name, v.rate, seconds)
+}
+
+/// Rings where a recording was clicked, and its pointer, over the clip that `compose` has just put on the canvas.
+priv fn Builder.pointer_layers(mut b: Builder, p: Project, c: Clip, s: Shown, base: str, v: View) -> Result<str, str> needs { std.sys.Fs, draw.TextSys } {
+    let look = c.pointer
+    if !look.clicks && !look.show { return .Ok(base.clone()) }
+    let n = b.tracks.index(c) ?? return .Ok(base.clone())
+    let speed = c.speed()
+    let wide = v.width.to_f64()
+    let tall = v.height.to_f64()
+    let length = s.end - s.begin
+    let from = s.start + s.begin
+    let begins = millis(c.offset())
+    // Clicks with their second in the view.
+    let first = millis(c.offset()) + s.begin * 1000.0 * speed
+    let clicks = b.tracks.list[n].clicks_between(first - RING * 1000.0 * speed, first + length * 1000.0 * speed)
+    let fade = fades(s)
+    let look_of = if c.placement.opacity < 1.0 { ",colorchannelmixer=aa=${num(c.placement.opacity, 4u32)}" } else { "" }
+    if !fade.is_empty() { look_of = "$look_of${fade.replace(":d=", ":alpha=1:d=")}" }
+    let grow = growth(s, "t")
+    if grow != "1" { look_of = "$look_of,scale=eval=frame:w='max(2,trunc(iw*$grow))':h='max(2,trunc(ih*$grow))'" }
+    let (mx, my) = motion(s, v)
+    let big = growth(s, "(t-${num(s.start, 6u32)})")
+    let hx = num((0.5 + c.placement.x) * wide, 2u32)
+    let hy = num((0.5 + c.placement.y) * tall, 2u32)
+    let out = base.clone()
+    if look.clicks && !clicks.is_empty() {
+        let cell = ring_cell(tall)
+        let color = parse_color(look.click_color) ?? 4_291_307_775u32
+        // Rings that are there at the same time are layers of their own.
+        let lanes: Vec<Vec<(f64, f64, f64)>> = []
+        for m in clicks {
+            let .Some((x, y)) = media_point(p, c, m.x, m.y) else { continue }
+            let at = s.start + (m.ms - begins) / 1000.0 / speed
+            let lane: Option<u64> = .None
+            for i in 0..lanes.len() {
+                let (last, _, _) = lanes[i][lanes[i].len() - 1u64]
+                if last + RING <= at { lane = .Some(i); break }
+            }
+            if lane is .Some(i) { lanes[i].push((at, x * wide, y * tall)) } else if lanes.len() < 8u64 { lanes.push([(at, x * wide, y * tall)]) }
+        }
+        for lane in lanes {
+            let xs: Vec<Leaf> = [Leaf { from: 0.0, text: num(AWAY, 0u32) }]
+            let ys: Vec<Leaf> = [Leaf { from: 0.0, text: num(AWAY, 0u32) }]
+            let steps: Vec<Leaf> = [Leaf { from: 0.0, text: "0" }]
+            for (at, x, y) in lane {
+                xs.push(Leaf { from: at, text: num(x, 2u32) })
+                ys.push(Leaf { from: at, text: num(y, 2u32) })
+                xs.push(Leaf { from: at + RING, text: num(AWAY, 0u32) })
+                ys.push(Leaf { from: at + RING, text: num(AWAY, 0u32) })
+                // The cut counts time from the clip's start.
+                let own = at - s.start
+                steps.push(Leaf { from: own, text: "$cell*min(${RING_STEPS - 1u64},floor((t-${num(own, 6u32)})*${num(RING_STEPS.to_f64() / RING, 6u32)}))" })
+            }
+            let still = match b.sheet(key_of("ring $color $cell"), cell * RING_STEPS.to_u32(), cell, v, length, || ring_sheet(tall, color)) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let next = b.label()
+            b.chains.push("[$still]setpts=PTS+${num(s.begin, 6u32)}/TB,crop=$cell:$cell:x='${choice(steps, "t")}':y=0:exact=1$look_of,setpts=PTS+${num(s.start, 6u32)}/TB[${next}r]")
+            let x = if big == "1" { choice(xs, "t") } else { "$hx+(${choice(xs, "t")}-$hx)*$big" }
+            let y = if big == "1" { choice(ys, "t") } else { "$hy+(${choice(ys, "t")}-$hy)*$big" }
+            b.chains.push("[$out][${next}r]overlay=x='round($x-w/2$mx)':y='round($y-h/2$my)':eof_action=pass:format=gbrp[$next]")
+            out = next
+        }
+    }
+    if look.show {
+        let step = v.rate.den.to_f64() / v.rate.num.to_f64()
+        let start = std.f64.floor(from / step + 0.001) * step
+        let count = std.f64.ceil(length / step).to_u64() + 1u64
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let smooth = std.f64.clamp(look.smooth, 0.0, 1.0) * 0.6 * speed
+        for i in 0u64..count {
+            let ms = begins + (start + i.to_f64() * step - s.start) * 1000.0 * speed
+            let at: Option<(f64, f64)> = if b.tracks.list[n].smoothed(ms, smooth) is .Some((x, y)) { media_point(p, c, x, y) } else { .None }
+            let (x, y) = at ?? (AWAY / wide, AWAY / tall)
+            xs.push(x * wide)
+            ys.push(y * tall)
+        }
+        if xs.is_empty() || (for x in xs { if x > AWAY + 1.0 { break false } } else { true }) { return .Ok(out) }
+        let size = tall * std.f64.clamp(look.size, 0.005, 0.3)
+        let cell = std.f64.ceil(size).to_u32()
+        let steps: Vec<Leaf> = [Leaf { from: 0.0, text: "0" }]
+        for i in 0..clicks.len() {
+            let own = (clicks[i].ms - begins) / 1000.0 / speed
+            steps.push(Leaf { from: own, text: "$cell" })
+            let over = own + PRESS
+            if i + 1u64 == clicks.len() || (clicks[i + 1u64].ms - begins) / 1000.0 / speed > over { steps.push(Leaf { from: over, text: "0" }) }
+        }
+        let still = match b.sheet(key_of("arrow ${num(size, 3u32)}"), cell * 2u32, cell, v, length, || arrow_sheet(size)) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let next = b.label()
+        b.chains.push("[$still]setpts=PTS+${num(s.begin, 6u32)}/TB,crop=$cell:$cell:x='${choice(steps, "t")}':y=0:exact=1$look_of,setpts=PTS+${num(s.start, 6u32)}/TB[${next}p]")
+        let tip = num(TIP * size, 2u32)
+        let px = choice(lines(xs, start, step, 0.3, 2u32, "t"), "t")
+        let py = choice(lines(ys, start, step, 0.3, 2u32, "t"), "t")
+        let x = if big == "1" { "$px-$tip" } else { "$hx+($px-$hx-$tip)*$big" }
+        let y = if big == "1" { "$py-$tip" } else { "$hy+($py-$hy-$tip)*$big" }
+        b.chains.push("[$out][${next}p]overlay=x='round($x$mx)':y='round($y$my)':eof_action=pass:format=gbrp[$next]")
+        out = next
+    }
+    .Ok(out)
+}
+
+/// A blurred, pixelated or lit piece of what is below. It only fades: a region doesn't slide.
+priv fn Builder.region_layer(mut b: Builder, p: Project, c: Clip, a: Area, s: Shown, base: str, v: View) -> Result<str, str> needs { std.sys.Fs, draw.TextSys } {
+    let at = spot_of(p, c, v)
+    let length = s.end - s.begin
+    let tall = v.height.to_f64()
+    let shorter = std.f64.min(at.w, at.h) / 2.0
+    let round = a.round * shorter
+    let soft = a.feather * shorter
+    let turn = c.placement.rotation
+    let soft_s = Shown { begin: s.begin, end: s.end, start: s.start, length: s.length, entry: faded(s.entry), exit: faded(s.exit), next: .None }
+    if a.kind is .Spotlight {
+        let dark = c.placement.opacity * (0.25 + 0.7 * a.strength)
+        let cx = v.width.to_f64() / 2.0
+        let cy = tall / 2.0
+        let still = match b.paint(.Around { dx: at.x - cx, dy: at.y - cy, w: at.w, h: at.h, degrees: turn, round, soft, dark }, v.width, v.height, v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let layer = b.label()
+        b.chains.push("[$still]setpts=PTS+${num(s.begin, 6u32)}/TB[$layer]")
+        let plain = c.clone()
+        plain.placement = Placement {}
+        return .Ok(b.compose(base, layer, plain, soft_s, Spot { x: cx, y: cy, w: v.width.to_f64(), h: tall }, (v.width, v.height), v))
+    }
+    // The part of the canvas around the turned box.
+    let cos = std.f64.abs(std.f64.cos(turn * std.f64.PI / 180.0))
+    let sin = std.f64.abs(std.f64.sin(turn * std.f64.PI / 180.0))
+    let bw = at.w * cos + at.h * sin
+    let bh = at.w * sin + at.h * cos
+    let x0 = std.f64.floor(std.f64.clamp(at.x - bw / 2.0, 0.0, v.width.to_f64()))
+    let y0 = std.f64.floor(std.f64.clamp(at.y - bh / 2.0, 0.0, tall))
+    let w = std.f64.min(std.f64.ceil(at.x + bw / 2.0), v.width.to_f64()) - x0
+    let h = std.f64.min(std.f64.ceil(at.y + bh / 2.0), tall) - y0
+    if w < 2.0 || h < 2.0 { return .Ok(base.clone()) }
+    let effect = if a.kind is .Blur { "gblur=sigma=${num(tall * (0.004 + 0.076 * a.strength) * 0.55, 3u32)}:steps=2" } else {
+        let square = std.f64.clamp(std.f64.round(tall * (0.008 + 0.05 * a.strength)), 2.0, 1024.0).to_u32()
+        "pixelize=w=$square:h=$square"
+    }
+    // A blur reads around the region, so its edge has the right colours.
+    let around = if a.kind is .Blur { std.f64.ceil(tall * (0.004 + 0.076 * a.strength)) } else { 0.0 }
+    let gx = std.f64.max(x0 - around, 0.0)
+    let gy = std.f64.max(y0 - around, 0.0)
+    let gw = std.f64.min(x0 + w + around, v.width.to_f64()) - gx
+    let gh = std.f64.min(y0 + h + around, tall) - gy
+    let mask = match b.paint(.Box { dx: at.x - (x0 + w / 2.0), dy: at.y - (y0 + h / 2.0), w: at.w, h: at.h, degrees: turn, round, soft }, w.to_u32(), h.to_u32(), v.rate, length) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let n = b.label()
+    let begin = s.start + s.begin
+    b.chains.push("[$base]split[${n}a][${n}b]")
+    b.chains.push("[${n}b]trim=start=${num(begin - 0.0001, 6u32)}:end=${num(begin + length - 0.0001, 6u32)},setpts=PTS-${num(s.start, 6u32)}/TB,crop=${num(gw, 0u32)}:${num(gh, 0u32)}:${num(gx, 0u32)}:${num(gy, 0u32)}:exact=1,$effect,crop=${num(w, 0u32)}:${num(h, 0u32)}:${num(x0 - gx, 0u32)}:${num(y0 - gy, 0u32)}:exact=1,format=gbrap[${n}c]")
+    let gray = if c.placement.opacity < 1.0 { "lutrgb=r=val*${num(c.placement.opacity, 4u32)}:g=val*${num(c.placement.opacity, 4u32)}:b=val*${num(c.placement.opacity, 4u32)}," } else { "" }
+    b.chains.push("[$mask]setpts=PTS+${num(s.begin, 6u32)}/TB,${gray}format=gray${fades(soft_s)}[${n}m]")
+    b.chains.push("[${n}c][${n}m]alphamerge=shortest=1,setpts=PTS+${num(s.start, 6u32)}/TB[${n}d]")
+    b.chains.push("[${n}a][${n}d]overlay=x=${num(x0, 0u32)}:y=${num(y0, 0u32)}:eof_action=pass:format=gbrp[$n]")
+    .Ok(n)
+}
+
+priv fn faded(t: Option<Transition>) -> Option<Transition> { if t is .Some(x) { .Some(Transition { length: x.length }) } else { .None } }
+
+/// Shows a part of everything below larger.
+priv fn Builder.zoom(mut b: Builder, p: Project, k: u64, z: Zoom, s: Shown, base: str, v: View) -> str needs { draw.TextSys } {
+    let cx = num(z.x, 5u32)
+    let cy = num(z.y, 5u32)
+    if z.follow && !b.tracks.ids.is_empty() {
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let moves = false
+        let step = v.rate.den.to_f64() / v.rate.num.to_f64()
+        let from = std.f64.floor((s.start + s.begin) / step) * step
+        let count = std.f64.ceil((s.end - s.begin) / step).to_u64() + 2u64
+        for i in 0u64..count {
+            let at = v.from + ticks(from + i.to_f64() * step)
+            let (x, y) = if pointer_below(p, b.tracks, k, at, 1.6) is .Some(m) { moves = true; m } else { (z.x, z.y) }
+            xs.push(x)
+            ys.push(y)
+        }
+        if moves {
+            let time = "(on*${v.rate.den}/${v.rate.num})"
+            cx = choice(lines(xs, from, step, 0.0003, 5u32, time), time)
+            cy = choice(lines(ys, from, step, 0.0003, 5u32, time), time)
+        }
+    }
+    let half = std.f64.max(std.f64.min(secs(z.ease), s.length / 2.0), 0.0001)
+    // `on` counts the frames.
+    let t = "(on*${v.rate.den}/${v.rate.num}-${num(s.start, 6u32)})"
+    let part = "${eased(t, half)}*${eased("${num(s.length, 6u32)}-$t", half)}"
+    // 1: half of what is seen. 2: its middle.
+    let seen = "st(1,0.5/pow(${num(z.amount, 5u32)},$part))"
+    let left = "$seen;st(2,clip($cx,ld(1),1-ld(1)))"
+    let top = "$seen;st(2,clip($cy,ld(1),1-ld(1)))"
+    let x0 = "$left;W*(ld(2)-ld(1))"
+    let x1 = "$left;W*(ld(2)+ld(1))"
+    let y0 = "$top;H*(ld(2)-ld(1))"
+    let y1 = "$top;H*(ld(2)+ld(1))"
+    let out = b.label()
+    let begin = s.start + s.begin
+    b.chains.push("[$base]perspective=x0='$x0':y0='$y0':x1='$x1':y1='$y0':x2='$x0':y2='$y1':x3='$x1':y3='$y1':sense=source:eval=frame:enable='between(t,${num(begin - 0.0001, 6u32)},${num(begin + s.end - s.begin - 0.0001, 6u32)})'[$out]")
+    out
+}
+
+/// The canvas behind every clip.
+priv fn Builder.backdrop(mut b: Builder, p: Project, v: View, seconds: f64) -> Result<str, str> needs { std.sys.Fs } {
+    let back = p.canvas.backdrop
+    let w = v.width
+    let h = v.height
+    if back.gradient is .Some(g) {
+        return match b.paint(.Gradient { from: parse_color(g.from) ?? 255u32, to: parse_color(g.to) ?? 255u32, degrees: g.angle }, w, h, v.rate, seconds) {
+            .Ok(x) => { let out = b.label(); b.chains.push("[$x]format=gbrp[$out]"); .Ok(out) }
+            .Err(e) => .Err(e)
+        }
+    }
+    let color = if back.color is .Some(c) { parse_color(c) ?? 255u32 } else { 255u32 }
+    let hex: str = show_color(color)
+    let base = b.label()
+    b.chains.push("color=c=0x${hex[1u64..7u64]}:s=${w}x$h:r=${v.rate.num}/${v.rate.den}:d=${num(seconds, 6u32)},format=gbrp[$base]")
+    let cover = "scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,setsar=1"
+    if back.image is .Some(i) {
+        if !(try { std.sys.Fs.exists(i.path)? } catch { std.sys.IoError { .. } => false }) { return .Ok(base) }
+        let before: Vec<str> = ["-f", "image2", "-pattern_type", "none"]
+        let n = b.input(before.view_of(), i.path)
+        let out = b.label()
+        b.chains.push("[$n:v]$cover,format=gbrap,${endless(v.rate, seconds)}[${out}i]")
+        b.chains.push("[$base][${out}i]overlay=format=gbrp:eof_action=pass[$out]")
+        return .Ok(out)
+    }
+    if back.blur is .Some(x) {
+        let main = p.main_track() ?? return .Ok(base)
+        let t: view Track = p.tracks[main]
+        if t.hidden { return .Ok(base) }
+        // A blur hides that it is made from a small picture.
+        let sw = even(w.to_f64() / 4.0)
+        let sh = even(h.to_f64() / 4.0)
+        let sigma = std.f64.clamp(x.strength, 0.05, 1.0) * h.to_f64() * 0.09 * 0.55 / 4.0
+        for i in 0..t.clips.len() {
+            let .Some(s) = shown_at(t, i, v) else { continue }
+            let .Some(m) = p.media_of(t.clips[i]) else { continue }
+            let filters = "scale=$sw:$sh:force_original_aspect_ratio=increase,crop=$sw:$sh,setsar=1,format=gbrp${grade_filters(t.clips[i].color)},gblur=sigma=${num(sigma, 3u32)}:steps=2,scale=$w:$h:flags=bilinear,colorchannelmixer=rr=0.7:gg=0.7:bb=0.7"
+            let layer = b.source(m, t.clips[i], s, v, filters)
+            let out = b.label()
+            b.chains.push("[$layer]setpts=PTS+${num(s.start, 6u32)}/TB[${out}l]")
+            b.chains.push("[$base][${out}l]overlay=eof_action=pass:format=gbrp[$out]")
+            base = out
+        }
+    }
+    .Ok(base)
+}
+
+/// Whether a clip is heard.
+pub fn Project.heard(p: Project, t: Track, c: Clip) -> bool {
+    if t.muted || c.sound.muted || c.sound.volume <= 0.0 { return false }
+    if p.media_of(c) is .Some(m) { m.has_audio } else { false }
+}
+
+/// `atempo` takes a half to a hundred times at once.
+priv fn tempo(speed: f64) -> str {
+    let out = ""
+    let left = speed
+    while left < 0.5 { out = "$out,atempo=0.5"; left = left / 0.5 }
+    if std.f64.abs(left - 1.0) > 0.0001 { out = "$out,atempo=${num(left, 6u32)}" }
+    out
+}
+
+priv fn Builder.sounds(mut b: Builder, p: Project, v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p.tracks {
+        for i in 0..t.clips.len() {
+            let c: view Clip = t.clips[i]
+            if !p.heard(t, c) { continue }
+            let .Some(s) = shown_at(t, i, v) else { continue }
+            let .Some(m) = p.media_of(c) else { continue }
+            let length = s.end - s.begin
+            let speed = c.speed()
+            let before: Vec<str> = ["-ss", num(std.f64.max(secs(c.offset()) + s.begin * speed, 0.0), 6u32), "-t", num(length * speed + 0.1, 6u32), "-vn"]
+            let n = b.input(before.view_of(), m.path)
+            let f = "aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo${tempo(speed)}"
+            if c.sound.denoise { f = "$f,afftdn=nr=20:nf=-31" }
+            if c.sound.level { f = "$f,dynaudnorm=f=250:g=11:p=0.85:m=12:b=1" }
+            if std.f64.abs(c.sound.volume - 1.0) > 0.0001 { f = "$f,volume=${num(c.sound.volume, 4u32)}" }
+            f = "$f,atrim=end=${num(length, 6u32)},asetpts=PTS+${num(s.begin, 6u32)}/TB"
+            let joined_in = t.joined(i) && s.entry is .Some(_)
+            let rise = std.f64.min(std.f64.max(secs(c.sound.fade_in), if joined_in && s.entry is .Some(e) { secs(e.length) } else { 0.0 }), s.length)
+            if rise > 0.0 { f = "$f,afade=t=in:st=0:d=${num(rise, 6u32)}:curve=qsin" }
+            if s.next is .Some(e) { f = "$f,afade=t=out:st=${num(s.length, 6u32)}:d=${num(std.f64.max(secs(e.length), 0.001), 6u32)}:curve=qsin" }
+            else if c.sound.fade_out > 0i64 {
+                let fd = std.f64.min(secs(c.sound.fade_out), s.length)
+                if fd > 0.0 {
+                    let st = std.f64.max(s.length - fd, 0.0)
+                    f = "$f,afade=t=out:st=${num(st, 6u32)}:d=${num(fd, 6u32)}:curve=qsin"
+                }
+            }
+            let delay = std.f64.round((s.start + s.begin) * 48000.0).to_u64()
+            let label = "a$n"
+            b.chains.push("[$n:a:0]$f,asetpts=PTS-STARTPTS,adelay=delays=${delay}S:all=1[$label]")
+            out.push(label)
+        }
+    }
+    out
+}
+
+/// The clicks of recordings. A file each for clicks that are near each other.
+priv fn Builder.click_sounds(mut b: Builder, p: Project, v: View, mut out: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let sound: Vec<f64> = []
+    for t in p.tracks {
+        if t.muted || t.hidden { continue }
+        for c in t.clips {
+            if !c.pointer.click_sound || c.pointer.click_volume <= 0.0 || c.end() <= v.from || c.start >= v.to { continue }
+            let n = b.tracks.index(c) ?? continue
+            if sound.is_empty() { sound = click_sound() }
+            let begins = millis(c.offset())
+            let ats: Vec<i64> = []
+            for m in b.tracks.list[n].clicks_between(begins, millis(c.source_time(c.end()))) {
+                let at = std.f64.round((secs(c.start - v.from) + (m.ms - begins) / 1000.0 / c.speed()) * 48000.0).to_i64()
+                if at < 0i64 || at >= std.f64.round(secs(v.to - v.from) * 48000.0).to_i64() { continue }
+                ats.push(at)
+            }
+            ats.sort()
+            let runs: Vec<Vec<i64>> = []
+            for at in ats {
+                let near = !runs.is_empty() && at - runs[runs.len() - 1u64][runs[runs.len() - 1u64].len() - 1u64] < 960_000i64
+                if near { let last = runs.len() - 1u64; runs[last].push(at) } else { runs.push([at]) }
+            }
+            for run in runs {
+                let path = std.path.join(b.dir, "clicks-${b.count}")
+                try { std.sys.Fs.write(path, click_samples(sound, run.view_of()))? } catch { std.sys.IoError { .. } => return .Some("The sound of the clicks cannot be written.") }
+                let before: Vec<str> = ["-f", "s16le", "-ar", "48000", "-ac", "1"]
+                let i = b.input(before.view_of(), path)
+                let label = "a$i"
+                b.chains.push("[$i:a:0]aformat=sample_fmts=fltp,pan=stereo|c0=c0|c1=c0,volume=${num(std.f64.min(c.pointer.click_volume, 1.0), 4u32)},adelay=delays=${run[0u64]}S:all=1[$label]")
+                out.push(label)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the graph for a part of a project. Its pictures go to `dir`, which the caller removes.
+pub fn graph(p: Project, v: View, dir: str) -> Result<Graph, str> needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let b = Builder { dir: dir.clone(), tracks: p.tracks_of() }
+    let seconds = secs(v.to - v.from)
+    if v.picture {
+        let base = match b.backdrop(p, v, seconds) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        for k in 0..p.tracks.len() {
+            let t: view Track = p.tracks[p.tracks.len() - 1u64 - k]
+            if t.hidden || t.kind is .Sound { continue }
+            for i in 0..t.clips.len() {
+                let .Some(s) = shown_at(t, i, v) else { continue }
+                let c: view Clip = t.clips[i]
+                if c.content.zoom is .Some(z) {
+                    if s.begin < s.length { base = b.zoom(p, p.tracks.len() - 1u64 - k, z, s, base, v) }
+                    continue
+                }
+                let made: Result<str, str> = if c.content.area is .Some(a) { b.region_layer(p, c, a, s, base, v) } else {
+                    match b.layer(p, c, s, base, v) { .Ok(x) => b.pointer_layers(p, c, s, x, v), .Err(e) => Result<str, str>.Err(e) }
+                }
+                base = match move made { .Ok(x) => x, .Err(e) => return .Err(e) }
+            }
+        }
+        let last = if v.raw { "format=rgba" } else { "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" }
+        b.chains.push("[$base]$last[vout]")
+    }
+    let sound = false
+    if v.sound {
+        let all = b.sounds(p, v)
+        if b.click_sounds(p, v, mut all) is .Some(why) { return .Err(why) }
+        if !all.is_empty() {
+            let from = ""
+            for a in all { from = "$from[$a]" }
+            let mix = if all.len() > 1u64 { "amix=inputs=${all.len()}:duration=longest:normalize=0:dropout_transition=0," } else { "" }
+            b.chains.push("$from${mix}apad=whole_dur=${num(seconds, 6u32)},atrim=end=${num(seconds, 6u32)},alimiter=limit=0.97:level=0:latency=1[aout]")
+            sound = true
+        }
+    }
+    let filter = std.bytes.Bytes.new()
+    for i in 0..b.chains.len() {
+        if i > 0u64 { filter.push_byte(';') }
+        filter.push_str(b.chains[i])
+    }
+    let text = try { filter.to_str()? } catch { std.Malformed { .. } => "" }
+    .Ok(Graph { inputs: b.inputs.clone(), filter: text, sound })
+}

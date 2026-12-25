@@ -1,0 +1,96 @@
+/// Pictures the filters can't make: soft shapes, frames, shadows, gradients. Raw RGBA, white with the shape as alpha.
+namespace video_editor.core
+
+pub const MAX_LAYER: f64 = 8192.0
+
+/// How far a point is from a rounded box around the middle. Below zero inside.
+pub fn box_distance(x: f64, y: f64, hw: f64, hh: f64, radius: f64) -> f64 {
+    let qx = std.f64.abs(x) - hw + radius
+    let qy = std.f64.abs(y) - hh + radius
+    let ox = std.f64.max(qx, 0.0)
+    let oy = std.f64.max(qy, 0.0)
+    let inside = std.f64.min(std.f64.max(qx, qy), 0.0)
+    let out = if ox > 0.0 && oy > 0.0 { std.f64.sqrt(ox * ox + oy * oy) } else { ox + oy }
+    out + inside - radius
+}
+
+pub fn coverage(distance: f64, soft: f64) -> f64 {
+    if soft <= 1.0 { return std.f64.clamp(0.5 - distance, 0.0, 1.0) }
+    1.0 - std.f64.smoothstep(-soft, 0.0, distance)
+}
+
+priv fn level(v: f64) -> u8 { std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
+
+/// What a generated picture shows. Lengths are in pixels.
+@derive(Copy, Show)
+pub enum Paint {
+    /// What a picture is multiplied with for round corners and a vignette.
+    Frame { radius: f64, vignette: f64 }
+    /// A border just inside the edge.
+    Ring { radius: f64, border: f64, color: u32 }
+    /// The shadow of a box, with `room` around it.
+    Shadow { room: f64, radius: f64, blur: f64, dark: f64 }
+    /// A turned soft box whose middle is `(dx, dy)` from the picture's.
+    Box { dx: f64, dy: f64, w: f64, h: f64, degrees: f64, round: f64, soft: f64 }
+    /// Dark everywhere but in such a box.
+    Around { dx: f64, dy: f64, w: f64, h: f64, degrees: f64, round: f64, soft: f64, dark: f64 }
+    Gradient { from: u32, to: u32, degrees: f64 }
+}
+
+pub fn parts(color: u32) -> (f64, f64, f64, f64) {
+    ((color >> 24u32).to_f64() / 255.0, ((color >> 16u32) & 255u32).to_f64() / 255.0, ((color >> 8u32) & 255u32).to_f64() / 255.0, (color & 255u32).to_f64() / 255.0)
+}
+
+priv fn turned(x: f64, y: f64, cos: f64, sin: f64) -> (f64, f64) { (x * cos + y * sin, y * cos - x * sin) }
+
+pub fn paint(p: Paint, w: u32, h: u32) -> Drawing {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    let hw = w.to_f64() / 2.0
+    let hh = h.to_f64() / 2.0
+    let degrees = match p { .Box { degrees, .. } | .Around { degrees, .. } | .Gradient { degrees, .. } => degrees, _ => 0.0 }
+    let cos = std.f64.cos(degrees * std.f64.PI / 180.0)
+    let sin = std.f64.sin(degrees * std.f64.PI / 180.0)
+    for row in 0u32..h {
+        for col in 0u32..w {
+            let x = col.to_f64() + 0.5 - hw
+            let y = row.to_f64() + 0.5 - hh
+            let (r, g, b, a): (f64, f64, f64, f64) = match p {
+                .Frame { radius, vignette } => {
+                    let far = std.f64.sqrt((x / hw) * (x / hw) + (y / hh) * (y / hh)) / 1.4142
+                    let v = 1.0 - vignette * std.f64.smoothstep(0.45, 1.05, far)
+                    (v, v, v, if radius > 0.0 { coverage(box_distance(x, y, hw, hh, radius), 0.0) } else { 1.0 })
+                }
+                .Ring { radius, border, color } => {
+                    let (cr, cg, cb, ca) = parts(color)
+                    let d = box_distance(x, y, hw, hh, radius)
+                    (cr, cg, cb, ca * coverage(d, 0.0) * (1.0 - coverage(d + border, 0.0)))
+                }
+                .Shadow { room, radius, blur, dark } => {
+                    let shade = 1.0 - std.f64.smoothstep(-blur, blur, box_distance(x, y - blur * 0.35, hw - room, hh - room, radius))
+                    (0.0, 0.0, 0.0, shade * dark * 0.85)
+                }
+                .Box { dx, dy, w: bw, h: bh, round, soft, .. } => {
+                    let (px, py) = turned(x - dx, y - dy, cos, sin)
+                    let v = coverage(box_distance(px, py, bw / 2.0, bh / 2.0, round), soft)
+                    (v, v, v, 1.0)
+                }
+                .Around { dx, dy, w: bw, h: bh, round, soft, dark, .. } => {
+                    let (px, py) = turned(x - dx, y - dy, cos, sin)
+                    (0.0, 0.0, 0.0, (1.0 - coverage(box_distance(px, py, bw / 2.0, bh / 2.0, round), soft)) * dark)
+                }
+                .Gradient { from, to, .. } => {
+                    let reach = std.f64.abs(sin) * hw * 2.0 + std.f64.abs(cos) * hh * 2.0
+                    let t = std.f64.clamp((y * cos - x * sin) / reach + 0.5, 0.0, 1.0)
+                    let (r1, g1, b1, _) = parts(from)
+                    let (r2, g2, b2, _) = parts(to)
+                    (r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t, 1.0)
+                }
+            }
+            out.push(level(r))
+            out.push(level(g))
+            out.push(level(b))
+            out.push(level(a))
+        }
+    }
+    Drawing { w, h, pixels: out }
+}

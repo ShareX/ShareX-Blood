@@ -1,0 +1,595 @@
+/// What each action does to the project. Nothing here draws or waits.
+namespace video_editor.window
+
+/// How far a zoom at a click goes in.
+priv const CLICK_ZOOM: f64 = 1.8
+
+priv const MOST_STEPS: u64 = 200u64
+
+/// The picture has to be made again.
+pub fn State.touched(mut s: State) {
+    s.rev += 1u64
+    let kept: Vec<u64> = []
+    for id in s.sel { if s.project.find(id) is .Some(_) { kept.push(id) } }
+    s.sel = move kept
+    s.playhead = video_editor.core.clamp_t(s.playhead, 0i64, s.last())
+    s.play_again = true
+    s.keep_view()
+    s.match_text()
+}
+
+/// The last moment that shows a picture.
+pub fn State.last(s: State) -> i64 {
+    let d = s.project.duration()
+    if d <= 0i64 { 0i64 } else { s.project.canvas.fps().snap(video_editor.core.max_t(d - s.project.canvas.fps().frame(), 0i64)) }
+}
+
+/// One step that can be undone. `before` is the project as it was.
+pub fn State.done(mut s: State, move before: video_editor.core.Project) {
+    s.undo.push(move before)
+    if s.undo.len() > MOST_STEPS { match (try s.undo.remove(0u64)) { .Ok(_) | .Err(_) => {} } }
+    s.redo.clear()
+    s.dirty = true
+    s.typing = 0u64
+    s.touched()
+}
+
+/// The text field shows the words of the selected clip. A line break is one sign in it.
+pub fn State.match_text(mut s: State) {
+    let some = false
+    let list: Vec<str> = []
+    if s.clip() is .Some(c) && c.content.text is .Some(x) {
+        some = true
+        for l in x.text.split("\n") { list.push("$l") }
+    }
+    if s.text_of != s.first() { s.slot = .None; s.choosing_font = false; s.lines = [] }
+    if !some { s.lines = []; s.text_of = s.first(); return }
+    while s.lines.len() > list.len() { match (try s.lines.pop()) { .Ok(_) | .Err(_) => {} } }
+    while s.lines.len() < list.len() { s.lines.push(ui.TextField {}) }
+    for i in 0..list.len() { if s.lines[i].value != list[i] { s.lines[i].set(list[i]) } }
+    s.text_of = s.first()
+}
+
+pub fn State.select(mut s: State, id: u64, more: bool) {
+    if !more { s.sel = if id == 0u64 { [] } else { [id] } } else if id != 0u64 {
+        let was = s.has(id)
+        let kept: Vec<u64> = []
+        for x in s.sel { if x != id { kept.push(x) } }
+        if !was { kept.push(id) }
+        s.sel = move kept
+    }
+    s.typing = 0u64
+    s.match_text()
+    if id != 0u64 { s.tab = .Clip }
+}
+
+pub fn State.back(mut s: State, again: bool) {
+    let now = s.project.clone()
+    if again {
+        let .Ok(p) = (try s.redo.pop()) else { return }
+        s.project = move p
+        s.undo.push(move now)
+    } else {
+        let .Ok(p) = (try s.undo.pop()) else { return }
+        s.project = move p
+        s.redo.push(move now)
+    }
+    s.dirty = true
+    s.typing = 0u64
+    s.touched()
+}
+
+/// The clips an action is for: those selected, else every one under the playhead on the main track.
+priv fn State.targets(s: State) -> Vec<u64> {
+    if !s.sel.is_empty() { return s.sel.clone() }
+    if s.project.main_track() is .Some(t) { for c in s.project.tracks[t].clips { if c.contains(s.playhead) { return [c.id] } } }
+    []
+}
+
+pub fn State.can_split(s: State) -> bool {
+    for id in s.targets() { if s.project.find(id) is .Some((t, i)) && !s.project.tracks[t].locked {
+        let c: view video_editor.core.Clip = s.project.tracks[t].clips[i]
+        if s.playhead > c.start && s.playhead < c.end() { return true }
+    } }
+    false
+}
+
+pub fn State.split(mut s: State) {
+    let before = s.project.clone()
+    let made = 0u64
+    for id in s.targets() { if s.project.split(id, s.playhead) is .Some(new) { made = new } }
+    if made == 0u64 { s.wrong("Put the playhead on a clip to split it."); return }
+    s.done(move before)
+    s.select(made, false)
+}
+
+pub fn State.trim_here(mut s: State, end: bool) {
+    let before = s.project.clone()
+    let any = false
+    for id in s.targets() {
+        let .Some((t, i)) = s.project.find(id) else { continue }
+        let start = s.project.tracks[t].clips[i].start
+        let packed = s.project.tracks[t].packed
+        if !s.project.tracks[t].clips[i].contains(s.playhead) { continue }
+        if s.project.trim(id, if end { .End } else { .Start }, s.playhead) {
+            any = true
+            if !end && packed { s.playhead = start }
+        }
+    }
+    if any { s.done(move before) } else { s.wrong("Put the playhead on a clip to cut its ${if end { "end" } else { "start" }}.") }
+}
+
+pub fn State.delete(mut s: State, close: bool) {
+    let ids = s.targets()
+    if ids.is_empty() { s.wrong("Select a clip to delete it."); return }
+    let before = s.project.clone()
+    // The place of the first one, to close the gap it leaves.
+    let gap: Option<(u64, i64, i64)> = .None
+    if ids.len() == 1u64 && s.project.find(ids[0u64]) is .Some((t, i)) && !s.project.tracks[t].packed {
+        let c: view video_editor.core.Clip = s.project.tracks[t].clips[i]
+        gap = .Some((t, c.end(), c.length))
+    }
+    if !s.project.remove(ids.view_of()) { s.wrong("The track is locked."); return }
+    if close && gap is .Some((t, from, by)) && t < s.project.tracks.len() {
+        for i in 0..s.project.tracks[t].clips.len() { if s.project.tracks[t].clips[i].start >= from { s.project.tracks[t].clips[i].start -= by } }
+    }
+    s.done(move before)
+    s.say("Deleted.")
+}
+
+/// Moves the clips after the playhead on a track to the left until nothing is empty there.
+pub fn State.close_gap(mut s: State, track: u64) {
+    if track >= s.project.tracks.len() || s.project.tracks[track].locked { return }
+    let before = s.project.clone()
+    let end = 0i64
+    let by = 0i64
+    for i in 0..s.project.tracks[track].clips.len() {
+        let start = s.project.tracks[track].clips[i].start
+        if by == 0i64 && start > end && start > s.playhead { by = start - end }
+        end = s.project.tracks[track].clips[i].end()
+        s.project.tracks[track].clips[i].start = start - by
+    }
+    if by == 0i64 { s.wrong("There is no gap here."); return }
+    s.done(move before)
+}
+
+pub fn State.duplicate(mut s: State) {
+    let before = s.project.clone()
+    let made: Vec<u64> = []
+    for id in s.sel.clone() { if s.project.duplicate(id) is .Some(n) { made.push(n) } }
+    if made.is_empty() { s.wrong("Select a clip to copy it."); return }
+    s.done(move before)
+    s.sel = move made
+    s.match_text()
+}
+
+pub fn State.detach(mut s: State) {
+    let before = s.project.clone()
+    let made = s.project.detach_sound(s.first()) ?? { s.wrong("This clip has no sound to detach."); return }
+    s.done(move before)
+    s.select(made, false)
+}
+
+pub fn State.add(mut s: State, what: Added) {
+    let c = video_editor.core.Content {}
+    match what {
+        .Text => { c.text = .Some(video_editor.core.Text { text: "Text" }) }
+        .Rectangle => { c.shape = .Some(video_editor.core.Shape {}) }
+        .Ellipse => { c.shape = .Some(video_editor.core.Shape { kind: .Ellipse }) }
+        .Arrow => { c.shape = .Some(video_editor.core.Shape { kind: .Arrow }) }
+        .Line => { c.shape = .Some(video_editor.core.Shape { kind: .Line }) }
+        .Blur => { c.area = .Some(video_editor.core.Area { kind: .Blur }) }
+        .Pixelate => { c.area = .Some(video_editor.core.Area { kind: .Pixelate }) }
+        .Spotlight => { c.area = .Some(video_editor.core.Area { kind: .Spotlight }) }
+        .Zoom => { c.zoom = .Some(video_editor.core.Zoom {}) }
+    }
+    let before = s.project.clone()
+    let id = s.project.add_content(c, s.playhead)
+    if id == 0u64 { s.project = move before; s.wrong("There is no room for it here."); return }
+    s.done(move before)
+    s.select(id, false)
+    s.show_added(id)
+}
+
+/// Changes the selected clip, as one step.
+priv fn State.put_clip(mut s: State, c: video_editor.core.Clip) {
+    let before = s.project.clone()
+    if s.project.put(c) && !(s.project == before) { s.done(move before) }
+}
+
+pub fn State.flip(mut s: State, what: Switch) {
+    if what is .Hardware { s.export.hardware = !s.export.hardware; return }
+    if what is .Snapping { s.snapping = !s.snapping; return }
+    let c = s.clip() ?? return
+    match what {
+        .TextBold => { if c.content.text is .Some(x) { let t = x.clone(); t.bold = !t.bold; c.content.text = .Some(t) } }
+        .TextItalic => { if c.content.text is .Some(x) { let t = x.clone(); t.italic = !t.italic; c.content.text = .Some(t) } }
+        .TextShadow => { if c.content.text is .Some(x) { let t = x.clone(); t.shadow = !t.shadow; c.content.text = .Some(t) } }
+        .TextLabel => { if c.content.text is .Some(x) { let t = x.clone(); t.background = if t.background is .Some(_) { .None } else { .Some("#000000B3") }; c.content.text = .Some(t) } }
+        .ShapeShadow => { if c.content.shape is .Some(x) { let t = x.clone(); t.shadow = !t.shadow; c.content.shape = .Some(t) } }
+        .FlipX => { c.placement.flip_x = !c.placement.flip_x }
+        .FlipY => { c.placement.flip_y = !c.placement.flip_y }
+        .Mute => { c.sound.muted = !c.sound.muted }
+        .Denoise => { c.sound.denoise = !c.sound.denoise }
+        .Level => { c.sound.level = !c.sound.level }
+        .Clicks => { c.pointer.clicks = !c.pointer.clicks }
+        .ClickSound => { c.pointer.click_sound = !c.pointer.click_sound }
+        .ShowPointer => { c.pointer.show = !c.pointer.show }
+        .Follow => { if c.content.zoom is .Some(x) { let z = x; z.follow = !z.follow; c.content.zoom = .Some(z) } }
+        .Hardware | .Snapping => {}
+    }
+    s.put_clip(c)
+}
+
+pub fn State.pick_kind(mut s: State, align: Option<video_editor.core.Align>, shape: Option<video_editor.core.ShapeKind>, area: Option<video_editor.core.AreaKind>) {
+    let c = s.clip() ?? return
+    if align is .Some(a) && c.content.text is .Some(x) { let t = x.clone(); t.align = a; c.content.text = .Some(t) }
+    if shape is .Some(a) && c.content.shape is .Some(x) { let t = x.clone(); t.kind = a; c.content.shape = .Some(t) }
+    if area is .Some(a) && c.content.area is .Some(x) { let t = x; t.kind = a; c.content.area = .Some(t) }
+    s.put_clip(c)
+}
+
+pub fn State.transition(mut s: State, exit: bool, kind: Option<u64>, side: Option<video_editor.core.Side>) {
+    let c = s.clip() ?? return
+    let now = if exit { c.exit } else { c.entry }
+    if kind is .Some(k) {
+        now = if k == 0u64 { .None } else {
+            let t = now ?? video_editor.core.Transition { length: video_editor.core.min_t(352_800_000i64, c.length / 2i64) }
+            t.kind = match k { 1u64 => .Fade, 2u64 => .Slide, 3u64 => .Push, 4u64 => .Wipe, _ => .Grow }
+            .Some(t)
+        }
+    }
+    if side is .Some(x) && now is .Some(y) { let t = y; t.from = x; now = .Some(t) }
+    if exit { c.exit = now } else { c.entry = now }
+    s.put_clip(c)
+}
+
+/// Puts the clip back in the middle, as large as it was at first; or makes it cover the canvas.
+pub fn State.lay(mut s: State, fill: bool) needs { draw.TextSys } {
+    let c = s.clip() ?? return
+    c.placement.x = 0.0
+    c.placement.y = 0.0
+    c.placement.rotation = 0.0
+    c.placement.scale = 1.0
+    if fill {
+        let (w, h) = video_editor.core.natural_size(s.project, c)
+        let aspect = s.project.canvas.width.to_f64() / s.project.canvas.height.to_f64()
+        c.placement.scale = std.f64.clamp(std.f64.max(aspect / std.f64.max(w, 0.001), 1.0 / std.f64.max(h, 0.001)), 0.05, 100.0)
+    }
+    s.put_clip(c)
+}
+
+pub fn State.flag(mut s: State, track: u64, lock: bool) {
+    if track >= s.project.tracks.len() { return }
+    let before = s.project.clone()
+    let t = s.project.tracks[track].kind
+    if lock { s.project.tracks[track].locked = !s.project.tracks[track].locked }
+    else if t is .Visual { s.project.tracks[track].hidden = !s.project.tracks[track].hidden }
+    else { s.project.tracks[track].muted = !s.project.tracks[track].muted }
+    s.done(move before)
+}
+
+pub fn State.canvas(mut s: State, w: u32, h: u32, rate: Option<Vec<i64>>) {
+    let before = s.project.clone()
+    s.project.canvas.width = video_editor.core.fit_side(w)
+    s.project.canvas.height = video_editor.core.fit_side(h)
+    if rate is .Some(r) { s.project.canvas.rate = r.clone() }
+    if !(s.project == before) { s.done(move before) }
+}
+
+/// The canvas as large and fast as the first video or picture.
+pub fn State.canvas_own(mut s: State) {
+    let t = s.project.main_track() ?? return
+    for c in s.project.tracks[t].clips {
+        let .Some(m) = s.project.media_of(c) else { continue }
+        s.canvas(m.width, m.height, m.rate)
+        return
+    }
+    s.wrong("There is no video whose size the canvas could take.")
+}
+
+pub fn State.back_kind(mut s: State, kind: BackKind, picture: str) {
+    let before = s.project.clone()
+    s.project.canvas.backdrop = match kind {
+        .Color => video_editor.core.Backdrop { color: .Some("#000000FF") }
+        .Gradient => video_editor.core.Backdrop { gradient: .Some(video_editor.core.Gradient {}) }
+        .Blur => video_editor.core.Backdrop { blur: .Some(video_editor.core.BackBlur {}) }
+        .Picture => video_editor.core.Backdrop { image: .Some(video_editor.core.BackImage { path: picture.clone() }) }
+    }
+    s.slot = .None
+    if !(s.project == before) { s.done(move before) }
+}
+
+pub fn State.color_of(s: State, slot: Slot) -> Option<str> {
+    let b: view video_editor.core.Backdrop = s.project.canvas.backdrop
+    match slot {
+        .Back => return b.color.clone()
+        .From => return if b.gradient is .Some(g) { .Some(g.from.clone()) } else { .None }
+        .To => return if b.gradient is .Some(g) { .Some(g.to.clone()) } else { .None }
+        _ => {}
+    }
+    let c = s.clip() ?? return .None
+    match slot {
+        .Text => if c.content.text is .Some(t) { .Some(t.color.clone()) } else { .None }
+        .Outline => if c.content.text is .Some(t) { .Some(t.outline_color.clone()) } else { .None }
+        .Label => if c.content.text is .Some(x) { let t = x.clone(); t.background.clone() } else { .None }
+        .Stroke => if c.content.shape is .Some(t) { .Some(t.stroke_color.clone()) } else { .None }
+        .Fill => if c.content.shape is .Some(t) { .Some(t.fill.clone()) } else { .None }
+        .Border => .Some(c.look.border_color.clone())
+        .Click => .Some(c.pointer.click_color.clone())
+        .Back | .From | .To => .None
+    }
+}
+
+pub fn State.paint(mut s: State, rgba: u32) {
+    let slot = s.slot ?? return
+    let v = video_editor.core.show_color(rgba)
+    if slot is .Back || slot is .From || slot is .To {
+        let before = s.project.clone()
+        if slot is .Back { s.project.canvas.backdrop.color = .Some(v) }
+        else if s.project.canvas.backdrop.gradient is .Some(g) {
+            let new = g.clone()
+            if slot is .From { new.from = v } else { new.to = v }
+            s.project.canvas.backdrop.gradient = .Some(new)
+        }
+        if !(s.project == before) { s.done(move before) }
+        return
+    }
+    let c = s.clip() ?? return
+    if slot is .Click { c.pointer.click_color = v }
+    else if slot is .Border { c.look.border_color = v }
+    else if c.content.text is .Some(x) {
+        let t = x.clone()
+        match slot { .Text => { t.color = v }, .Outline => { t.outline_color = v }, .Label => { t.background = .Some(v) }, _ => {} }
+        c.content.text = .Some(t)
+    } else if c.content.shape is .Some(x) {
+        let t = x.clone()
+        match slot { .Stroke => { t.stroke_color = v }, .Fill => { t.fill = v }, _ => {} }
+        c.content.shape = .Some(t)
+    }
+    s.put_clip(c)
+}
+
+pub fn State.pick_font(mut s: State, name: str) {
+    let c = s.clip() ?? return
+    let .Some(old) = c.content.text else { return }
+    let t = old.clone()
+    t.font = name.clone()
+    c.content.text = .Some(t)
+    s.choosing_font = false
+    s.put_clip(c)
+}
+
+/// Zooms in on the clicks of the selected recording.
+pub fn State.click_zooms(mut s: State) needs { draw.TextSys } {
+    let before = s.project.clone()
+    let made = s.project.add_click_zooms(s.tracks, CLICK_ZOOM)
+    if made.is_empty() { s.wrong("There is no room for zooms at the clicks."); return }
+    s.done(move before)
+    s.say(if made.len() == 1u64 { "Added 1 zoom." } else { "Added ${made.len()} zooms." })
+}
+
+/// Shows a clip that was just added: the moment at which it is all there.
+pub fn State.show_added(mut s: State, id: u64) {
+    let (t, i) = s.project.find(id) ?? return
+    let c: view video_editor.core.Clip = s.project.tracks[t].clips[i]
+    let after = if c.entry is .Some(e) { e.length } else { 0i64 }
+    s.seek(c.start + after)
+}
+
+/// The words of the selected clip, after each key.
+pub fn State.typed(mut s: State) {
+    let c = s.clip() ?? return
+    let .Some(old) = c.content.text else { return }
+    let t = old.clone()
+    let list: Vec<str> = []
+    for l in s.lines { list.push(l.value.clone()) }
+    let words = std.text.join(list, "\n")
+    if words == t.text { return }
+    let id = c.id
+    let before = s.project.clone()
+    t.text = words
+    c.content.text = .Some(t)
+    if !s.project.put(c) { return }
+    if s.typing == id { s.dirty = true; s.touched() } else { s.done(move before) }
+    s.typing = id
+}
+
+pub fn State.slide(mut s: State, what: video_editor.core.Param, at: f64, first: bool) {
+    if first {
+        s.base = .Some(s.project.clone())
+        s.drag = .Slide { what }
+    }
+    if !(s.drag == .Slide { what }) { return }
+    let .Some(b) = s.base else { return }
+    let p = b.clone()
+    let _ = p.set(s.first(), what, what.range().value(at))
+    s.project = move p
+    s.touched()
+}
+
+/// Ends what the pointer did: one step, however long the way was.
+pub fn State.release(mut s: State) {
+    s.drag = .None
+    s.snapped = .None
+    if move std.mem.replace(mut s.base, .None) is .Some(b) { if !(b == s.project) { s.done(move b) } }
+}
+
+pub fn State.set_value(mut s: State, what: video_editor.core.Param, v: f64) {
+    let before = s.project.clone()
+    let _ = s.project.set(s.first(), what, v)
+    if !(s.project == before) { s.done(move before) }
+}
+
+pub fn State.nudge(mut s: State, what: video_editor.core.Param, up: bool) {
+    let r = what.range()
+    let now = s.project.get(s.first(), what) ?? return
+    let step = match r.shown { .Percent => if r.hi <= 0.05 { 0.001 } else { 0.01 }, .Seconds => 0.1, .Degrees => 1.0, .Times => 0.05 }
+    s.set_value(what, std.f64.clamp(now + (if up { step } else { 0.0 - step }), r.lo, r.hi))
+}
+
+pub fn State.seek(mut s: State, t: i64) {
+    s.playhead = video_editor.core.clamp_t(s.project.canvas.fps().snap(t), 0i64, s.last())
+    s.rev += 1u64
+    s.play_again = true
+}
+
+/// The next or the previous cut of any track.
+pub fn State.cut_near(s: State, back: bool) -> i64 {
+    let best = if back { 0i64 } else { s.last() }
+    for t in s.project.tracks { for c in t.clips { for e in [c.start, c.end()] {
+        if back && e < s.playhead && e > best { best = e }
+        if !back && e > s.playhead && e < best { best = e }
+    } } }
+    best
+}
+
+// The pointer on the timeline. `y` starts at the ruler's top.
+
+pub fn State.line_down(mut s: State, x: f64, y: f64, more: bool) {
+    if y < RULER_H { s.drag = .Seek; s.seek(s.time_at(x)); return }
+    let hit = s.clip_at(x, y - RULER_H) ?? {
+        if !more { s.select(0u64, false) }
+        s.drag = .Seek
+        s.seek(s.time_at(x))
+        return
+    }
+    if more || !s.has(hit.clip) { s.select(hit.clip, more) } else if s.first() != hit.clip {
+        let kept: Vec<u64> = []
+        for i in s.sel { if i != hit.clip { kept.push(i) } }
+        kept.push(hit.clip)
+        s.sel = move kept
+        s.match_text()
+    }
+    s.tab = .Clip
+    if more || s.project.tracks[hit.track].locked { return }
+    let (t, i) = s.project.find(hit.clip) ?? return
+    s.grab_x = x
+    s.grab_y = y
+    s.base = .Some(s.project.clone())
+    s.drag = if hit.edge != 0i32 { .Trim { id: hit.clip, end: hit.edge > 0i32 } } else { .Move { id: hit.clip, grab: s.time_at(x) - s.project.tracks[t].clips[i].start } }
+}
+
+pub fn State.line_move(mut s: State, x: f64, y: f64) {
+    match s.drag {
+        .Seek => { let to = s.time_at(x); s.seek(s.snap_time(s.project, to, 0u64, false) ?? to) }
+        .Trim { id, end } => {
+            let .Some(b) = s.base else { return }
+            let p = b.clone()
+            let to = video_editor.core.max_t(s.time_at(x), 0i64)
+            s.snapped = s.snap_time(p, to, id, true)
+            if p.trim(id, if end { .End } else { .Start }, s.snapped ?? to) { s.project = move p; s.touched() }
+        }
+        .Move { id, grab } => {
+            if std.f64.abs(x - s.grab_x) < 4.0 && std.f64.abs(y - s.grab_y) < 6.0 && s.snapped is .None { if s.base is .Some(b) && s.project == b { return } }
+            let .Some(b) = s.base else { return }
+            let p = b.clone()
+            let (t, i) = p.find(id) ?? return
+            let length = p.tracks[t].clips[i].length
+            let start = video_editor.core.max_t(s.time_at(x) - grab, 0i64)
+            s.snapped = .None
+            if s.snap_time(p, start, id, true) is .Some(v) { start = v; s.snapped = .Some(v) }
+            else if s.snap_time(p, start + length, id, true) is .Some(v) && v >= length { start = v - length; s.snapped = .Some(v) }
+            let to = s.track_at(y - RULER_H) ?? t
+            if p.move_clip(id, to, start) { s.project = move p; s.touched(); return }
+            let q = b.clone()
+            if q.move_clip(id, t, start) { s.project = move q; s.touched() }
+        }
+        _ => {}
+    }
+}
+
+// The pointer on the picture. `x` and `y` start at the pane's corner.
+
+priv const GRIP: f64 = 11.0
+pub const TURN_GAP: f64 = 24.0
+
+pub fn State.place_of(s: State, c: video_editor.core.Clip) -> Option<Placed> needs { draw.TextSys } {
+    if c.content.zoom is .Some(_) { return .None }
+    let at = s.stage()
+    let (w, h) = video_editor.core.natural_size(s.project, c)
+    let k = at.h * c.placement.scale
+    .Some(Placed { x: at.x + at.w * (0.5 + c.placement.x), y: at.y + at.h * (0.5 + c.placement.y), w: w * k, h: h * k, turn: c.placement.rotation })
+}
+
+/// The place of the selected clip, when the picture shows it.
+pub fn State.settle(mut s: State) needs { draw.TextSys } {
+    s.box = .None
+    if s.mode is .Player || s.running { return }
+    let c = s.clip() ?? return
+    let (t, _) = s.project.find(c.id) ?? return
+    if s.project.tracks[t].kind is .Sound || s.project.tracks[t].hidden || !c.contains(s.playhead) { return }
+    s.box = s.place_of(c)
+}
+
+/// A point as the turned box sees it, from its middle.
+priv fn Placed.inside(b: Placed, x: f64, y: f64) -> (f64, f64) {
+    let a = 0.0 - b.turn * std.f64.PI / 180.0
+    let dx = x - b.x
+    let dy = y - b.y
+    (dx * std.f64.cos(a) - dy * std.f64.sin(a), dx * std.f64.sin(a) + dy * std.f64.cos(a))
+}
+
+pub fn State.stage_down(mut s: State, x: f64, y: f64, more: bool) needs { draw.TextSys } {
+    if s.mode is .Player { s.playing = !s.playing; return }
+    s.grab_x = x
+    s.grab_y = y
+    let locked = if s.project.find(s.first()) is .Some((t, _)) { s.project.tracks[t].locked } else { true }
+    if s.box is .Some(b) && !locked && !more {
+        let (dx, dy) = b.inside(x, y)
+        let what: Drag = if std.f64.abs(dx) < GRIP && std.f64.abs(dy + b.h / 2.0 + TURN_GAP) < GRIP { .Turn }
+            else if std.f64.abs(std.f64.abs(dx) - b.w / 2.0) < GRIP && std.f64.abs(std.f64.abs(dy) - b.h / 2.0) < GRIP { .Size }
+            else { .None }
+        if !(what is .None) { s.drag = what; s.base = .Some(s.project.clone()); return }
+    }
+    let found = 0u64
+    let free = false
+    for t in s.project.tracks {
+        if t.kind is .Sound || t.hidden { continue }
+        for c in t.clips {
+            if !c.contains(s.playhead) { continue }
+            let .Some(b) = s.place_of(c) else { continue }
+            let (dx, dy) = b.inside(x, y)
+            if std.f64.abs(dx) <= std.f64.max(b.w / 2.0, 8.0) && std.f64.abs(dy) <= std.f64.max(b.h / 2.0, 8.0) { found = c.id; free = !t.locked }
+        }
+        if found != 0u64 { break }
+    }
+    s.select(found, more)
+    if found != 0u64 && free && !more { s.drag = .Stage; s.base = .Some(s.project.clone()) }
+}
+
+pub fn State.stage_move(mut s: State, x: f64, y: f64) needs { draw.TextSys } {
+    let .Some(b) = s.base else { return }
+    let p = b.clone()
+    let id = s.first()
+    let (t, i) = p.find(id) ?? return
+    let was = p.tracks[t].clips[i].placement
+    let at = s.stage()
+    let mx = at.x + at.w * (0.5 + was.x)
+    let my = at.y + at.h * (0.5 + was.y)
+    match s.drag {
+        .Stage => {
+            if std.f64.abs(x - s.grab_x) < 3.0 && std.f64.abs(y - s.grab_y) < 3.0 && s.project == b { return }
+            let near = 7.0
+            let to_x = was.x + (x - s.grab_x) / at.w
+            let to_y = was.y + (y - s.grab_y) / at.h
+            if s.snapping && std.f64.abs(to_x * at.w) < near { to_x = 0.0 }
+            if s.snapping && std.f64.abs(to_y * at.h) < near { to_y = 0.0 }
+            let _ = p.set(id, .X, std.f64.clamp(to_x, -3.0, 3.0))
+            let _ = p.set(id, .Y, std.f64.clamp(to_y, -3.0, 3.0))
+        }
+        .Size => {
+            let from = std.f64.max(std.f64.hypot(s.grab_x - mx, s.grab_y - my), 4.0)
+            let _ = p.set(id, .Scale, std.f64.clamp(was.scale * std.f64.hypot(x - mx, y - my) / from, 0.02, 20.0))
+        }
+        .Turn => {
+            let deg = std.f64.atan2(x - mx, my - y) * 180.0 / std.f64.PI
+            let even = std.f64.round(deg / 45.0) * 45.0
+            if s.snapping && std.f64.abs(deg - even) < 4.0 { deg = even }
+            let _ = p.set(id, .Turn, std.f64.round(deg * 10.0) / 10.0)
+        }
+        _ => return
+    }
+    s.project = move p
+    s.touched()
+}
