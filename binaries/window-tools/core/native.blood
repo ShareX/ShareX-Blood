@@ -1,0 +1,238 @@
+/// Native window backend FFI service (`x11_linux.c` on Linux X11, `win32_windows.c` on Windows).
+namespace window_tools.core
+
+pub shareable extern service NativeWin {
+    priv fn available() -> i32 = "blood_wt_available"
+    priv fn list_raw(ignore_pid: i64, mut out: [u8]) -> u64 = "blood_wt_list"
+    priv fn active_hwnd() -> i64 = "blood_wt_active"
+    priv fn details_raw(handle: i64, mut out: [u8]) -> u64 = "blood_wt_details"
+    priv fn set_topmost(handle: i64, on: i32) -> i32 = "blood_wt_set_topmost"
+    priv fn set_opacity(handle: i64, alpha: i32) -> i32 = "blood_wt_set_opacity"
+    priv fn set_borderless(
+        handle: i64,
+        style: u32,
+        ex_style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        restore_first: i32,
+        has_rect: i32,
+    ) -> i32 = "blood_wt_set_borderless"
+    priv fn window_at_point(x: i32, y: i32, ignored: i64) -> i64 = "blood_wt_window_at_point"
+}
+
+pub struct NativeDetails {
+    pub details: WindowDetails = WindowDetails {}
+    pub minimized: bool = false
+    pub monitor_rect: Rect = Rect {}
+    pub work_rect: Rect = Rect {}
+}
+
+pub fn unescape_field(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let next = s.byte(i + 1u64)
+            if next == 'n' { out.push_byte('\n') }
+            else if next == 'r' { out.push_byte('\r') }
+            else if next == 't' { out.push_byte('\t') }
+            else { out.push_byte(next) }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_i64_field(s: str) -> Option<i64> {
+    let x: Option<i64> = try std.num.parse_i64(s)
+    x
+}
+
+priv fn parse_u64_field(s: str) -> Option<u64> {
+    let x: Option<u64> = try std.num.parse_u64(s)
+    x
+}
+
+priv fn parse_rect_csv(s: str) -> Rect {
+    let parts = s.split(",")
+    if parts.len() != 4u64 { return Rect {} }
+    let .Some(x) = parse_i64_field(parts[0u64]) else { return Rect {} }
+    let .Some(y) = parse_i64_field(parts[1u64]) else { return Rect {} }
+    let .Some(w) = parse_i64_field(parts[2u64]) else { return Rect {} }
+    let .Some(h) = parse_i64_field(parts[3u64]) else { return Rect {} }
+    Rect { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() }
+}
+
+/// Parses tab-separated native window lines in their original front-to-back Z-order.
+pub fn parse_native_list_zorder(raw: str) -> Vec<ListedWindow> {
+    let out: Vec<ListedWindow> = Vec.new()
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 8u64 { continue }
+        let .Some(h) = parse_i64_field(cols[0u64]) else { continue }
+        let x = parse_i64_field(cols[1u64]) ?? 0i64
+        let y = parse_i64_field(cols[2u64]) ?? 0i64
+        let w = parse_i64_field(cols[3u64]) ?? 0i64
+        let hh = parse_i64_field(cols[4u64]) ?? 0i64
+        out.push(ListedWindow {
+            handle: h
+            address: format_handle(h)
+            title: unescape_field(cols[5u64])
+            class_name: unescape_field(cols[6u64])
+            process_name: unescape_field(cols[7u64])
+            rect: Rect { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: hh.to_i32() }
+        })
+    }
+    out
+}
+
+pub fn parse_native_list(raw: str) -> Vec<ListedWindow> {
+    let out = parse_native_list_zorder(raw)
+    out.sort_by_key(|w| ascii_lower(w.title))
+    out
+}
+
+pub fn parse_native_details(handle: i64, raw: str) -> NativeDetails {
+    let d = WindowDetails { handle, address: format_handle(handle), opacity: 255u8 }
+    let nd = NativeDetails { details: move d }
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let eq = try { line.find("=")? } catch { NotFound { .. } => continue }
+        let k: view str = line[0u64..eq]
+        let v_raw: view str = line[(eq + 1u64)..]
+        let v = unescape_field(v_raw.to_owned())
+        match k {
+            "title" => nd.details.title = v
+            "class" => nd.details.class_name = v
+            "instance" => nd.details.instance_name = v
+            "proc" => nd.details.process_name = v
+            "file" => nd.details.process_file_name = v
+            "pid" => {
+                let p = parse_u64_field(v) ?? 0u64
+                nd.details.process_id = if p > 0u64 && p <= 0xFFFF_FFFFu64 { .Some(p.to_u32()) } else { .None }
+            }
+            "rect" => nd.details.rectangle = parse_rect_csv(v)
+            "client" => nd.details.client_rectangle = parse_rect_csv(v)
+            "style" => nd.details.style = (parse_u64_field(v) ?? 0u64).to_u32()
+            "ex_style" => nd.details.ex_style = (parse_u64_field(v) ?? 0u64).to_u32()
+            "top_most" => nd.details.top_most = v == "1"
+            "opacity" => {
+                let a = parse_u64_field(v) ?? 255u64
+                nd.details.opacity = if a > 255u64 { 255u8 } else { a.to_u8() }
+            }
+            "minimized" => nd.minimized = v == "1"
+            "mon" => nd.monitor_rect = parse_rect_csv(v)
+            "work" => nd.work_rect = parse_rect_csv(v)
+            "types" => {
+                let ts: Vec<str> = Vec.new()
+                if !v.is_empty() {
+                    for part in v.split("|") {
+                        if !part.is_empty() { ts.push(part.clone()) }
+                    }
+                }
+                nd.details.window_types = move ts
+            }
+            "states" => {
+                let ss: Vec<str> = Vec.new()
+                if !v.is_empty() {
+                    for part in v.split("|") {
+                        if !part.is_empty() { ss.push(part.clone()) }
+                    }
+                }
+                nd.details.window_states = move ss
+            }
+            _ => {}
+        }
+    }
+    if std.os.windows() {
+        nd.details.fullscreen = covers_monitor(nd.details.class_name, nd.details.rectangle, nd.monitor_rect)
+    }
+    nd
+}
+
+pub fn native_available() -> bool needs { NativeWin } {
+    NativeWin.available() != 0i32
+}
+
+priv fn native_list_raw_text(ignore_pid: i64) -> Option<str> needs { NativeWin } {
+    let cap: u64 = 65_536u64
+    let buf: Vec<u8> = Vec.zeroed_u8(cap)
+    let need = NativeWin.list_raw(ignore_pid, mut buf.view_of_mut())
+    if need > cap {
+        buf = Vec.zeroed_u8(need + 4096u64)
+        need = NativeWin.list_raw(ignore_pid, mut buf.view_of_mut())
+        if need > buf.len() { return .None }
+    }
+    if need == 0u64 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..need]))
+}
+
+pub fn native_list_windows_zorder(ignore_pid: i64) -> Vec<ListedWindow> needs { NativeWin } {
+    match native_list_raw_text(ignore_pid) {
+        .Some(raw) => parse_native_list_zorder(raw)
+        .None => Vec.new()
+    }
+}
+
+pub fn native_list_windows(ignore_pid: i64) -> Vec<ListedWindow> needs { NativeWin } {
+    match native_list_raw_text(ignore_pid) {
+        .Some(raw) => parse_native_list(raw)
+        .None => Vec.new()
+    }
+}
+
+pub fn native_active_handle() -> i64 needs { NativeWin } {
+    NativeWin.active_hwnd()
+}
+
+pub fn native_window_details(handle: i64) -> Option<NativeDetails> needs { NativeWin } {
+    if handle == 0i64 { return .None }
+    let cap: u64 = 16_384u64
+    let buf: Vec<u8> = Vec.zeroed_u8(cap)
+    let need = NativeWin.details_raw(handle, mut buf.view_of_mut())
+    if need == 0u64 { return .None }
+    if need > cap {
+        buf = Vec.zeroed_u8(need + 1024u64)
+        need = NativeWin.details_raw(handle, mut buf.view_of_mut())
+        if need == 0u64 || need > buf.len() { return .None }
+    }
+    .Some(parse_native_details(handle, std.text.from_utf8_lossy(buf.view_of()[0u64..need])))
+}
+
+pub fn native_set_topmost(handle: i64, want: bool) -> bool needs { NativeWin } {
+    NativeWin.set_topmost(handle, if want { 1i32 } else { 0i32 }) != 0i32
+}
+
+pub fn native_set_opacity(handle: i64, alpha: u8) -> bool needs { NativeWin } {
+    NativeWin.set_opacity(handle, alpha.to_i32()) != 0i32
+}
+
+pub fn native_set_borderless(
+    handle: i64,
+    style: u32,
+    ex_style: u32,
+    rect: Option<Rect>,
+    restore_first: bool,
+) -> bool needs { NativeWin } {
+    let (x, y, w, h, has) = match rect {
+        .Some(r) if !r.is_empty() => (r.x, r.y, r.w, r.h, 1i32)
+        _ => (0i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    NativeWin.set_borderless(
+        handle, style, ex_style, x, y, w, h,
+        if restore_first { 1i32 } else { 0i32 },
+        has,
+    ) != 0i32
+}
+
+pub fn native_window_at_point(x: i32, y: i32, ignored: i64) -> i64 needs { NativeWin } {
+    NativeWin.window_at_point(x, y, ignored)
+}

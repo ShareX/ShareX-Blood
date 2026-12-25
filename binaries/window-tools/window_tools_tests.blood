@@ -77,27 +77,115 @@ test "CLI and job parsing validate window-tools arguments" {
     assert window_tools.cli.parse_job_json("{\"Contract\":1,\"Action\":\"FormatStyles\",\"Value\":0}") is .Ok(.Styles { .. })
     assert window_tools.cli.parse_job_json("{\"Contract\":2,\"Action\":\"List\"}") is .Err(_)
     // Empty window target must fail instead of matching the first mapped window.
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, window_tools.core.NativeWin } {
         assert window_tools.core.find_window("") is .Err(_)
         assert window_tools.core.find_window("   ") is .Err(_)
     }
+    assert window_tools.cli.parse_cli_args(["pick"]) is .Ok(.Pick { .. })
+    assert window_tools.cli.parse_job_json("{\"Contract\":1,\"Action\":\"Pick\"}") is .Ok(.Pick { .. })
+}
+
+test "native backend parsers and Windows settings path work deterministically" {
+    // Escaped tab-separated list parser and hit-testing.
+    let list_raw = "101\t10\t20\t400\t300\tHello\\tWorld\tMyClass\tapp\n202\t0\t0\t800\t600\tAlpha\tOther\tbin\n"
+    let listed = window_tools.core.parse_native_list(list_raw)
+    assert listed.len() == 2u64
+    std.test.assert_eq("sorted_first", listed[0u64].title, "Alpha")
+    std.test.assert_eq("unesc_title", listed[1u64].title, "Hello\tWorld")
+    assert window_tools.core.window_hit_list(listed.view_of(), 50i32, 50i32) == .Some(0u64)
+
+    // Key-value details parser.
+    let det_raw = "title=Test\\nLine\nclass=Notepad\nproc=notepad\nfile=notepad.exe\npid=1234\nrect=10,20,800,600\nclient=12,50,796,568\nstyle=349110272\nex_style=264\ntop_most=1\nopacity=128\nminimized=1\nmon=0,0,1920,1080\nwork=0,0,1920,1032\ntypes=_NET_WM_WINDOW_TYPE_NORMAL\nstates=_NET_WM_STATE_ABOVE|_NET_WM_STATE_FOCUSED\n"
+    let nd = window_tools.core.parse_native_details(42i64, det_raw)
+    std.test.assert_eq("d_title", nd.details.title, "Test\nLine")
+    std.test.assert_eq("d_file", nd.details.process_file_name, "notepad.exe")
+    assert nd.details.process_id == .Some(1234u32)
+    assert nd.details.top_most && nd.minimized
+    assert nd.details.opacity == 128u8
+    assert nd.work_rect.h == 1032i32
+    assert nd.details.window_states.len() == 2u64
+
+    // Windows settings paths fall back cleanly when HOME is unset.
+    std.test.assert_eq(
+        "win_local",
+        window_tools.core.data_file_for(true, "", "C:\\Users\\demo\\AppData\\Local", "", "", "", "state.json"),
+        "C:\\Users\\demo\\AppData\\Local\\sharex-blood\\window-tools\\state.json",
+    )
+    std.test.assert_eq(
+        "win_profile",
+        window_tools.core.data_file_for(true, "", "", "", "C:\\Users\\demo", "", "state.json"),
+        "C:\\Users\\demo\\AppData\\Local\\sharex-blood\\window-tools\\state.json",
+    )
+    std.test.assert_eq(
+        "linux_xdg",
+        window_tools.core.data_file_for(false, "/tmp/xdg", "", "", "", "/home/demo", "state.json"),
+        "/tmp/xdg/sharex-blood/window-tools/state.json",
+    )
 }
 
 test "Hyprland commands emit Lua 0.57 form first with classic fallback" {
     let tm = window_tools.core.top_most_hypr_commands("0x1a2b", false, true)
     assert tm.len() == 2u64
-    std.test.assert_eq("float_lua", tm[0u64].0, "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:0x1a2b\", action = \"float\" }))")
+    std.test.assert_eq("float_lua", tm[0u64].0, "/eval hl.dispatch(hl.dsp.window.float({ window = \"address:0x1a2b\", action = \"enable\" }))")
     std.test.assert_eq("float_classic", tm[0u64].1, "/dispatch setfloating address:0x1a2b")
-    std.test.assert_eq("pin_lua", tm[1u64].0, "/eval hl.dispatch(hl.dsp.window.pin({ window = \"address:0x1a2b\" }))")
+    std.test.assert_eq("pin_lua", tm[1u64].0, "/eval hl.dispatch(hl.dsp.window.pin({ window = \"address:0x1a2b\", action = \"enable\" }))")
     std.test.assert_eq("pin_classic", tm[1u64].1, "/dispatch pin address:0x1a2b")
 
-    let (op_lua, op_classic) = window_tools.core.opacity_hypr_command("0x1a2b", "0.75")
-    std.test.assert_eq("op_lua", op_lua, "/eval hl.dispatch(hl.dsp.window.set_prop({ window = \"address:0x1a2b\", prop = \"alpha\", value = \"0.75 lock\" }))")
-    std.test.assert_eq("op_classic", op_classic, "/dispatch setprop address:0x1a2b alpha 0.75 lock")
+    let tm_off = window_tools.core.top_most_hypr_commands("0x1a2b", true, false)
+    assert tm_off.len() == 1u64
+    std.test.assert_eq("unpin_lua", tm_off[0u64].0, "/eval hl.dispatch(hl.dsp.window.pin({ window = \"address:0x1a2b\", action = \"disable\" }))")
+    std.test.assert_eq("unpin_classic", tm_off[0u64].1, "/dispatch pin address:0x1a2b")
+
+    let op = window_tools.core.opacity_hypr_command("0x1a2b", "0.75")
+    assert op.len() == 2u64
+    std.test.assert_eq("op_lua", op[0u64].0, "/eval hl.dispatch(hl.dsp.window.set_prop({ window = \"address:0x1a2b\", prop = \"opacity\", value = \"0.75\" }))")
+    std.test.assert_eq("op_classic", op[0u64].1, "/dispatch setprop address:0x1a2b alpha 0.75 lock")
+    std.test.assert_eq("op_ovr_lua", op[1u64].0, "/eval hl.dispatch(hl.dsp.window.set_prop({ window = \"address:0x1a2b\", prop = \"opacity_override\", value = \"true\" }))")
+    std.test.assert_eq("op_ovr_classic", op[1u64].1, "/dispatch setprop address:0x1a2b alpha 0.75 lock")
 
     let ((foc_lua, foc_classic), (fs_lua, fs_classic)) = window_tools.core.borderless_hypr_commands("0x1a2b")
     std.test.assert_eq("foc_lua", foc_lua, "/eval hl.dispatch(hl.dsp.focus({ window = \"address:0x1a2b\" }))")
     std.test.assert_eq("foc_classic", foc_classic, "/dispatch focuswindow address:0x1a2b")
     std.test.assert_eq("fs_lua", fs_lua, "/eval hl.dispatch(hl.dsp.window.fullscreen({ mode = \"fullscreen\" }))")
     std.test.assert_eq("fs_classic", fs_classic, "/dispatch fullscreen 0")
+}
+
+test "pick_windows preserves native z-order over overlapping rectangles" {
+    // 101 ("Zeta") is frontmost on native stack, overlapping 202 ("Alpha") behind it.
+    let list_raw = "101\t10\t20\t400\t300\tZeta\tTop\tapp\n202\t0\t0\t800\t600\tAlpha\tBack\tbin\n"
+    let sorted = window_tools.core.parse_native_list(list_raw)
+    let zorder = window_tools.core.parse_native_list_zorder(list_raw)
+    std.test.assert_eq("sorted_first", sorted[0u64].title, "Alpha")
+    std.test.assert_eq("zorder_first", zorder[0u64].title, "Zeta")
+    // Point (50, 50) lies inside both windows; z-order must pick Zeta (index 0, handle 101).
+    let hit = window_tools.core.window_hit_list(zorder.view_of(), 50i32, 50i32)
+    assert hit == .Some(0u64)
+    std.test.assert_eq("hit_title", zorder[0u64].title, "Zeta")
+    // Point (500, 500) lies only inside Alpha behind Zeta.
+    assert window_tools.core.window_hit_list(zorder.view_of(), 500i32, 500i32) == .Some(1u64)
+}
+
+test "pick_windows_from_hypr filters workspaces and sorts front-to-back" {
+    let monitors = "[{\"id\":0,\"name\":\"DP-1\",\"activeWorkspace\":{\"id\":1,\"name\":\"1\"},\"specialWorkspace\":{\"id\":-98,\"name\":\"special:scratch\"}}]"
+    let rows: Vec<str> = [
+        "{\"address\":\"0x1\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":2,\"name\":\"2\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":10,\"class\":\"HiddenWs\",\"title\":\"Other WS\",\"focusHistoryID\":0}",
+        "{\"address\":\"0x2\",\"mapped\":true,\"hidden\":true,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":true,\"pinned\":true,\"monitor\":0,\"pid\":11,\"class\":\"Hid\",\"title\":\"Hidden\",\"focusHistoryID\":0}",
+        "{\"address\":\"0x3\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":999,\"class\":\"Self\",\"title\":\"Own\",\"focusHistoryID\":0}",
+        "{\"address\":\"0x4\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":12,\"class\":\"Tile\",\"title\":\"Tiled Older\",\"focusHistoryID\":2}",
+        "{\"address\":\"0x5\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":13,\"class\":\"Tile\",\"title\":\"Tiled Newer\",\"focusHistoryID\":1}",
+        "{\"address\":\"0x6\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":14,\"class\":\"Tile\",\"title\":\"Tiled Never Focused\",\"focusHistoryID\":-1}",
+        "{\"address\":\"0x7\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":-98,\"name\":\"special:scratch\"},\"floating\":false,\"pinned\":false,\"monitor\":0,\"pid\":15,\"class\":\"Spec\",\"title\":\"Special WS\",\"focusHistoryID\":3}",
+        "{\"address\":\"0x8\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":1,\"name\":\"1\"},\"floating\":true,\"pinned\":false,\"monitor\":0,\"pid\":16,\"class\":\"Float\",\"title\":\"Floating Top\",\"focusHistoryID\":0}",
+        "{\"address\":\"0x9\",\"mapped\":true,\"hidden\":false,\"at\":[0,0],\"size\":[800,600],\"workspace\":{\"id\":2,\"name\":\"2\"},\"floating\":true,\"pinned\":true,\"monitor\":0,\"pid\":17,\"class\":\"Pin\",\"title\":\"Pinned Any WS\",\"focusHistoryID\":5}",
+    ]
+    let clients = "[${std.text.join(rows, ",")}]"
+    let pick = window_tools.core.pick_windows_from_hypr(monitors, clients, 999i64)
+    assert pick.len() == 6u64
+    std.test.assert_eq("p0", pick[0u64].address, "0x9")
+    std.test.assert_eq("p1", pick[1u64].address, "0x8")
+    std.test.assert_eq("p2", pick[2u64].address, "0x7")
+    std.test.assert_eq("p3", pick[3u64].address, "0x5")
+    std.test.assert_eq("p4", pick[4u64].address, "0x4")
+    std.test.assert_eq("p5", pick[5u64].address, "0x6")
+    assert window_tools.core.window_hit_list(pick.view_of(), 100i32, 100i32) == .Some(0u64)
 }
