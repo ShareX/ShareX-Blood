@@ -1,0 +1,435 @@
+/// One recording from the first picture to the finished file. Every pause ends a part; the parts are
+/// joined at the end, so FFmpeg never waits and the sound stops together with the picture.
+namespace screen_recorder.core
+
+pub const WAITING: u64 = 0u64
+pub const RECORDING: u64 = 1u64
+pub const PAUSED: u64 = 2u64
+pub const ENCODING: u64 = 3u64
+
+priv const SECOND_NS: u64 = 1_000_000_000u64
+/// Longest nap before the next look at the buttons.
+priv const NAP_NS: u64 = 20_000_000u64
+priv const READ_TRIES: u64 = 5u64
+/// How long FFmpeg may take to finish a file it was told to end.
+priv const FINISH_NS: u64 = 30_000_000_000u64
+priv const ERROR_MAX: u64 = 16_384u64
+
+/// What the recording thread and the thread with the buttons tell each other.
+pub struct Control {
+    pub stop: std.sync.Atomic<bool>,
+    pub paused: std.sync.Atomic<bool>,
+    pub abort: std.sync.Atomic<bool>,
+    pub restart: std.sync.Atomic<bool>,
+    pub state: std.sync.Atomic<u64>,
+    pub frames: std.sync.Atomic<u64>,
+    pub elapsed_ms: std.sync.Atomic<u64>,
+    pub percent: std.sync.Atomic<u64>,
+    pub done: std.sync.Atomic<bool>,
+}
+
+pub fn new_control() -> Control {
+    Control {
+        stop: std.sync.Atomic.new(false),
+        paused: std.sync.Atomic.new(false),
+        abort: std.sync.Atomic.new(false),
+        restart: std.sync.Atomic.new(false),
+        state: std.sync.Atomic.new(WAITING),
+        frames: std.sync.Atomic.new(0u64),
+        elapsed_ms: std.sync.Atomic.new(0u64),
+        percent: std.sync.Atomic.new(0u64),
+        done: std.sync.Atomic.new(false),
+    }
+}
+
+/// What to record: the place on the desktop, FFmpeg, the options, and the file.
+pub struct Work {
+    pub ffmpeg_bin: str,
+    pub opts: RecorderOptions,
+    pub area: Area,
+    pub output: str,
+}
+
+pub struct Recorded {
+    pub path: str = "",
+    pub frames: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    /// Why it ended before it was told to; empty otherwise.
+    pub warning: str = "",
+}
+
+/// How a part ended.
+priv enum End { Told, Finished, Lost { code: str, why: str } }
+
+priv struct Part {
+    end: End,
+    frames: u64,
+    ns: u64,
+}
+
+pub fn on(flag: std.sync.Atomic<bool>) -> bool { flag.load(std.sync.Ordering.Relaxed) }
+
+priv fn told(c: Control) -> bool { on(c.stop) || on(c.abort) || on(c.restart) || on(c.paused) }
+
+pub fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+
+/// Records until told to stop. The error is `(code, message)` of the contract.
+pub fn record(w: Work, c: Control) -> Result<Recorded, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.ScreenHost } {
+    let result = run_work(w, c)
+    c.done.store(true, std.sync.Ordering.Release)
+    result
+}
+
+priv fn run_work(w: Work, c: Control) -> Result<Recorded, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.ScreenHost } {
+    if check_options(w.opts) is .Err(e) { return .Err(("bad-request", e)) }
+    let folder = std.path.parent(w.output) ?? ""
+    if folder != "" && (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { return .Err(("io-error", "The folder of the recording could not be made: ${e.kind}")) }
+    if !count_down(w.opts.start_delay_s, c) { return .Err(("cancelled", "Recording aborted.")) }
+
+    let name = std.path.file_name(w.output) ?? "recording"
+    let stem = name.clone()
+    for i in 0..name.len() { if i > 0u64 && name.byte(i) == '.' { stem = name[0u64..i].clone() } }
+    let base = std.path.join(folder, ".$stem-recording-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let parts: Vec<str> = []
+    let result = record_parts(w, c, base, mut parts)
+    for p in parts { let _ = try std.sys.Fs.remove(p) }
+    result
+}
+
+/// Waits before the recording; false when it was called off.
+priv fn count_down(seconds: f64, c: Control) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + (std.num.max<f64>(0.0, seconds) * SECOND_NS.to_f64()).to_u64()
+    c.state.store(WAITING, std.sync.Ordering.Relaxed)
+    loop {
+        if on(c.stop) || on(c.abort) { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        c.elapsed_ms.store((until - now) / 1_000_000u64, std.sync.Ordering.Relaxed)
+        nap(std.num.min<u64>(NAP_NS, until - now))
+    }
+    c.elapsed_ms.store(0u64, std.sync.Ordering.Relaxed)
+    true
+}
+
+/// `files` gets every file made on the way; the caller removes what is left of them.
+priv fn record_parts(w: Work, c: Control, base: str, mut files: Vec<str>) -> Result<Recorded, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.ScreenHost } {
+    let ext = output_extension(w.opts)
+    let later = encodes_later(w.opts)
+    let live_ext = if later { "mp4" } else { ext }
+    let out = with_extension(w.output, ext)
+    let parts: Vec<str> = []
+    let size: Option<(u64, u64)> = .None
+    let done_ns = 0u64
+    let frames = 0u64
+    let warning = ""
+    let number = 0u64
+    loop {
+        number += 1u64
+        let file = "$base.seg$number.$live_ext"
+        files.push(file.clone())
+        let o = w.opts.clone()
+        if o.duration_s > 0.0 { o.duration_s = std.num.max<f64>(0.1, o.duration_s - done_ns.to_f64() / SECOND_NS.to_f64()) }
+        c.state.store(RECORDING, std.sync.Ordering.Relaxed)
+        let part = if feeds_frames(o) { feed_part(w.ffmpeg_bin, o, w.area, file, later, c, done_ns, frames, mut size) } else { grab_part(w.ffmpeg_bin, o, w.area, file, later, c, done_ns, frames) }
+        if on(c.abort) { return .Err(("cancelled", "Recording aborted.")) }
+        if on(c.restart) {
+            for p in files { let _ = try std.sys.Fs.remove(p) }
+            files.clear()
+            parts.clear()
+            done_ns = 0u64
+            frames = 0u64
+            size = .None
+            c.paused.store(false, std.sync.Ordering.Relaxed)
+            c.restart.store(false, std.sync.Ordering.Relaxed)
+            show(c, 0u64, 0u64)
+            continue
+        }
+        if file_size(file) > 0u64 {
+            parts.push(file)
+            done_ns += part.ns
+            frames += part.frames
+        }
+        show(c, done_ns, frames)
+        match part.end {
+            .Finished => break
+            .Lost { code, why } => {
+                if parts.is_empty() { return .Err((code, why)) }
+                warning = "Recording ended early: $why"
+                break
+            }
+            .Told => {}
+        }
+        if w.opts.duration_s > 0.0 && done_ns.to_f64() / SECOND_NS.to_f64() >= w.opts.duration_s - 0.05 { break }
+        if on(c.paused) && !on(c.stop) {
+            c.state.store(PAUSED, std.sync.Ordering.Relaxed)
+            while on(c.paused) && !on(c.stop) && !on(c.abort) && !on(c.restart) { nap(NAP_NS) }
+        }
+        if on(c.abort) { return .Err(("cancelled", "Recording aborted.")) }
+        if on(c.stop) { break }
+        if on(c.restart) {
+            // The next part starts and is thrown away at once, together with the ones before it.
+            continue
+        }
+    }
+    if parts.is_empty() { return .Err(("ffmpeg-failed", "FFmpeg did not produce a recording output file.")) }
+    c.state.store(ENCODING, std.sync.Ordering.Relaxed)
+
+    let whole = parts[0u64].clone()
+    if parts.len() > 1u64 {
+        whole = "$base.merged.$live_ext"
+        files.push(whole.clone())
+        let list = "$whole.concat.txt"
+        files.push(list.clone())
+        for p in parts { if p.contains("\n") || p.contains("\r") { return .Err(("io-error", "The folder name has a line break, which FFmpeg cannot join files in")) } }
+        if (try std.sys.write_text(list, format_concat_list(parts.view_of()))) is .Err(e) { return .Err(("io-error", "The parts could not be joined: ${e.kind}")) }
+        if run_ffmpeg(w.ffmpeg_bin, build_concat_args(list, whole), c) is .Err(e) { return .Err(e) }
+    }
+    if later {
+        c.percent.store(0u64, std.sync.Ordering.Relaxed)
+        let made = "$base.encoded.$ext"
+        files.push(made.clone())
+        if run_ffmpeg(w.ffmpeg_bin, build_encode_args(w.opts, whole, made), c) is .Err(e) { return .Err(e) }
+        whole = made
+    }
+    if file_size(whole) == 0u64 { return .Err(("ffmpeg-failed", "FFmpeg did not produce a recording output file.")) }
+    if (try std.sys.Fs.rename(whole, out)) is .Err(e) { return .Err(("io-error", "The recording could not be put in its place: ${e.kind}")) }
+    .Ok(Recorded { path: out, frames, elapsed_ms: done_ns / 1_000_000u64, warning })
+}
+
+priv fn show(c: Control, ns: u64, frames: u64) {
+    c.elapsed_ms.store(ns / 1_000_000u64, std.sync.Ordering.Relaxed)
+    c.frames.store(frames, std.sync.Ordering.Relaxed)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64
+    }
+}
+
+priv fn run_ffmpeg(bin: str, args: Vec<str>, c: Control) -> Result<(), (str, str)> needs { std.sys.Process, std.sys.Clock } {
+    match ffmpeg.run_with_progress(bin, args.view_of(), c.abort, c.percent) {
+        .Succeeded { .. } => .Ok(())
+        .Stopped => .Err(("cancelled", "Recording aborted."))
+        .Failed { message } => {
+            let code = if message.contains("NotFound") { "missing-tool" } else { "ffmpeg-failed" }
+            .Err((code, message))
+        }
+    }
+}
+
+/// Starts FFmpeg quietly, so whatever it writes is the reason of a failure.
+priv fn start(bin: str, args: Vec<str>) -> Result<std.sys.IoChild, (str, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    let all: Vec<str> = ["-hide_banner", "-loglevel", "error", "-nostats"]
+    for a in args { all.push(a.clone()) }
+    cmd.args = move all
+    // Its own group: Ctrl+C must reach this program only, which then ends the file properly.
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+        .Ok(child) => .Ok(move child)
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Err(("missing-tool", "FFmpeg was not found ($bin)"))
+        .Err(e) => .Err(("ffmpeg-failed", "Could not start FFmpeg: ${e.kind}"))
+    }
+}
+
+/// Takes what FFmpeg said so far, waiting up to `ns`.
+priv fn listen(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, ns: u64) {
+    let chunk = std.bytes.Bytes.new()
+    let _ = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, ns)
+    if said.len() < ERROR_MAX { said.push_bytes(chunk.view_of()) }
+}
+
+/// Waits until FFmpeg has ended; empty when it says that all went well.
+priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, c: Control) -> str needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + FINISH_NS
+    let exit: Option<std.sys.Exit> = .None
+    while !on(c.abort) && std.sys.Clock.now() < until {
+        listen(mut child, mut said, 1_000_000u64)
+        match (try std.sys.IoChild.wait_within(mut child, NAP_NS)) {
+            .Ok(.Some(e)) => {
+                exit = .Some(e)
+                break
+            }
+            .Ok(.None) => {}
+            .Err(_) => break
+        }
+    }
+    listen(mut child, mut said, 1_000_000u64)
+    std.sys.IoChild.abort(move child)
+    if exit is .Some(.Code { code: 0u8 }) { return "" }
+    last_line(std.text.from_utf8_lossy(said.view_of()))
+}
+
+/// The last thing FFmpeg said, which names the reason.
+pub fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.split("\n") { if !line.trim().is_empty() { last = line.trim().clone() } }
+    if last.is_empty() { "FFmpeg ended without an answer" } else { last }
+}
+
+/// FFmpeg reads the screen or the sound itself; this only says when to end.
+priv fn grab_part(bin: str, o: RecorderOptions, area: Area, file: str, lossless: bool, c: Control, before_ns: u64, frames_before: u64) -> Part needs { std.sys.Process, std.sys.Clock } {
+    let args = match build_ffmpeg_args(o, area.pixels(), file, lossless, false) {
+        .Ok(a) => a
+        .Err(e) => return Part { end: .Lost { code: "bad-request", why: e }, frames: 0u64, ns: 0u64 }
+    }
+    let child = match move start(bin, args) {
+        .Ok(ch) => move ch
+        .Err((code, why)) => return Part { end: .Lost { code, why }, frames: 0u64, ns: 0u64 }
+    }
+    let said = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    let stopped = false
+    loop {
+        listen(mut child, mut said, 1_000_000u64)
+        if !((try std.sys.IoChild.wait_within(mut child, NAP_NS)) is .Ok(.None)) { break }
+        let ns = std.sys.Clock.now() - began
+        show(c, before_ns + ns, frames_before + (if has_video(o) { frames_in(ns, o.fps) } else { 0u64 }))
+        if told(c) {
+            stopped = true
+            break
+        }
+    }
+    let ns = std.sys.Clock.now() - began
+    if on(c.abort) || on(c.restart) {
+        std.sys.IoChild.abort(move child)
+        return Part { end: .Told, frames: 0u64, ns: 0u64 }
+    }
+    if stopped {
+        let _ = try std.sys.IoChild.write_all(mut child, b"q")
+        std.sys.IoChild.close_stdin(mut child)
+    }
+    let why = finish(move child, mut said, c)
+    let frames = if has_video(o) { frames_in(ns, o.fps) } else { 0u64 }
+    let end: End = if stopped { .Told } else if why.is_empty() { .Finished } else { .Lost { code: "ffmpeg-failed", why } }
+    Part { end, frames, ns }
+}
+
+priv fn frames_in(ns: u64, fps: u32) -> u64 { ns / 1_000u64 * fps.to_u64() / 1_000_000u64 }
+
+/// Pictures of the screen go to FFmpeg at a steady rate: when reading takes longer than a picture may
+/// last, the last one is written again, so the film is never faster than what happened.
+priv fn feed_part(bin: str, o: RecorderOptions, area: Area, file: str, lossless: bool, c: Control, before_ns: u64, frames_before: u64, mut size: Option<(u64, u64)>) -> Part needs { std.sys.Process, std.sys.Clock, ui.ScreenHost } {
+    // The picture memory and the way to the desktop are kept until the part is over.
+    let picture = Picture { rgba: Vec.new<u8>(), w: 0u64, h: 0u64 }
+    defer ui.end_screen_reading()
+    if read_picture(area, o.draw_cursor, mut picture) is .Err(e) {
+        return Part { end: .Lost { code: "capture-failed", why: e }, frames: 0u64, ns: 0u64 }
+    }
+    // The first part decides the size; the others must join it.
+    if size is .None {
+        let even = lossless || o.video_codec.needs_even_size()
+        size = .Some((if even { picture.w & 0xFFFF_FFFE } else { picture.w }, if even { picture.h & 0xFFFF_FFFE } else { picture.h }))
+    }
+    let (w, h) = size ?? (0u64, 0u64)
+    if w == 0u64 || h == 0u64 { return Part { end: .Lost { code: "capture-failed", why: "The area is too small to record" }, frames: 0u64, ns: 0u64 } }
+    let args = match build_ffmpeg_args(o, PixelRect { x: 0i32, y: 0i32, width: w.to_u32(), height: h.to_u32() }, file, lossless, false) {
+        .Ok(a) => a
+        .Err(e) => return Part { end: .Lost { code: "bad-request", why: e }, frames: 0u64, ns: 0u64 }
+    }
+    let child = match move start(bin, args) {
+        .Ok(ch) => move ch
+        .Err((code, why)) => return Part { end: .Lost { code, why }, frames: 0u64, ns: 0u64 }
+    }
+    let said = std.bytes.Bytes.new()
+    let fps = std.num.max<u64>(1u64, o.fps.to_u64())
+    let limit = if o.duration_s > 0.0 { std.num.max<u64>(1u64, std.f64.round(o.duration_s * fps.to_f64()).to_u64()) } else { 0u64 }
+    let written = 0u64
+    let began = std.sys.Clock.now()
+    let end: End = .Told
+    let closed = false
+    loop {
+        // At least one picture, so a part that is ended at once is still a film.
+        if written > 0u64 && told(c) { break }
+        if limit > 0u64 && written >= limit {
+            end = .Finished
+            break
+        }
+        let due = (std.sys.Clock.now() - began) / 1_000u64 * fps / 1_000_000u64 + 1u64
+        if limit > 0u64 { due = std.num.min<u64>(due, limit) }
+        if written >= due {
+            let next = began + written * SECOND_NS / fps
+            let now = std.sys.Clock.now()
+            if next > now { nap(std.num.min<u64>(NAP_NS, next - now)) }
+            continue
+        }
+        if written > 0u64 {
+            let tries = 0u64
+            loop {
+                match move read_picture(area, o.draw_cursor, mut picture) {
+                    .Ok(_) => break
+                    .Err(e) => {
+                        tries += 1u64
+                        if tries >= READ_TRIES {
+                            end = .Lost { code: "capture-failed", why: e }
+                            break
+                        }
+                        nap(NAP_NS)
+                    }
+                }
+            }
+            if end is .Lost { .. } { break }
+            if picture.w < w || picture.h < h {
+                end = .Lost { code: "capture-failed", why: "The display changed its size" }
+                break
+            }
+        }
+        // A slow read, so more is due by now: the desktop copies the next one while FFmpeg takes this one.
+        let late = (std.sys.Clock.now() - began) / 1_000u64 * fps / 1_000_000u64 + 1u64 > due
+        if late || written + 1u64 < due { ui.ask_screen_area_ahead(area.x, area.y, o.draw_cursor) }
+        fit(mut picture, w, h)
+        while written < due {
+            if (try std.sys.IoChild.write_all(mut child, picture.rgba.view_of())) is .Err(_) {
+                closed = true
+                break
+            }
+            written += 1u64
+            show(c, before_ns + written * SECOND_NS / fps, frames_before + written)
+            if on(c.abort) || on(c.restart) { break }
+        }
+        listen(mut child, mut said, 0u64)
+        if closed { break }
+    }
+    if on(c.abort) || on(c.restart) {
+        std.sys.IoChild.abort(move child)
+        return Part { end: .Told, frames: 0u64, ns: 0u64 }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let why = finish(move child, mut said, c)
+    // FFmpeg took no more pictures: its own answer says whether it was done or broke.
+    if closed { end = if why.is_empty() { .Finished } else { .Lost { code: "ffmpeg-failed", why } } }
+    else if !why.is_empty() && !(end is .Lost { .. }) { end = .Lost { code: "ffmpeg-failed", why } }
+    Part { end, frames: written, ns: written * SECOND_NS / fps }
+}
+
+priv struct Picture {
+    rgba: Vec<u8>,
+    w: u64,
+    h: u64,
+}
+
+priv fn read_picture(a: Area, pointer: bool, mut into: Picture) -> Result<(), str> needs { ui.ScreenHost } {
+    match move ui.read_screen_area_again(a.x, a.y, a.w.to_u32(), a.h.to_u32(), pointer, mut into.rgba) {
+        .Ok { pixel_w, pixel_h } => {
+            into.w = pixel_w.to_u64()
+            into.h = pixel_h.to_u64()
+            .Ok(())
+        }
+        .Cancelled => .Err("Reading the screen was cancelled")
+        .Denied => .Err("The system does not let this program read the screen")
+        .Unsupported => .Err("This desktop does not let programs read the screen")
+        .Unavailable { reason } => .Err("The screen could not be read: $reason")
+    }
+}
+
+/// Cuts the picture to `w` x `h` from its top-left corner, in place.
+priv fn fit(mut p: Picture, w: u64, h: u64) {
+    if p.w == w && p.h == h { return }
+    let whole = w * h * 4u64
+    let out = Vec.zeroed_u8(whole)
+    for y in 0..h { out.copy_from_slice(y * w * 4u64, p.rgba.view_of(), y * p.w * 4u64, w * 4u64) }
+    p.rgba = move out
+    p.w = w
+    p.h = h
+}

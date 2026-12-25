@@ -1,0 +1,172 @@
+/// What the window knows, and what its controls ask for.
+namespace screen_recorder.window
+
+pub enum Msg {
+    Start,
+    Tab { options: bool },
+    Theme { mode: blood_sheet.ThemeMode },
+    Target { target: screen_recorder.cli.Target },
+    Codec { codec: screen_recorder.core.VideoCodec },
+    AudioCodec { codec: screen_recorder.core.AudioCodec },
+    Sound { source: str },
+    Rate { bitrate: bool },
+    Preset { index: u64 },
+    Stats { index: u64 },
+    Dither { index: u64 },
+    Flip { which: Switch },
+    Step { which: Number, up: bool },
+    Text { which: Field, change: ui.FieldChange },
+    Open,
+    Folder,
+    CopyCommand,
+}
+
+@derive(Copy, Eq)
+pub enum Switch { Cursor, HideBar, TwoPass }
+
+@derive(Copy, Eq)
+pub enum Number { Fps, Limit, Delay, Rate }
+
+@derive(Copy, Eq)
+pub enum Field { Number { which: Number }, Sound, Command, Extra }
+
+pub struct State {
+    w: f32 = OPEN_W,
+    h: f32 = OPEN_H,
+    theme: blood_sheet.ThemeMode = .Dark,
+    saved: screen_recorder.core.Saved = screen_recorder.core.Saved {},
+    platform: screen_recorder.core.CapturePlatform = .LinuxWayland,
+    /// The settings file could not be read; it is replaced only after a change in the window.
+    broken: bool = false,
+    changed: bool = false,
+    options_tab: bool = false,
+    target: screen_recorder.cli.Target = .Display { index: 0u32 },
+    displays: u64 = 1u64,
+    note: str = "",
+    note_bad: bool = false,
+    /// The last recording, empty before the first one.
+    made: str = "",
+    fps_f: ui.TextField = ui.TextField {},
+    limit_f: ui.TextField = ui.TextField {},
+    delay_f: ui.TextField = ui.TextField {},
+    rate_f: ui.TextField = ui.TextField {},
+    sound_f: ui.TextField = ui.TextField {},
+    command_f: ui.TextField = ui.TextField {},
+    extra_f: ui.TextField = ui.TextField {},
+    /// A recording is asked for; the loop starts it.
+    wanted: bool = false,
+    place: Option<screen_recorder.core.OwnWindowGeom> = .None,
+    place_tries: u64 = 0u64,
+    redraw: bool = true,
+}
+
+priv fn codec_of(s: State) -> screen_recorder.core.VideoCodec { screen_recorder.core.video_codec_from_name(s.saved.codec) ?? .Libx264 }
+
+/// Lowest, highest and step of a number.
+priv fn limits(s: State, which: Number) -> (f64, f64, f64) {
+    match which {
+        .Fps => (1.0, 120.0, 5.0)
+        .Limit => (0.0, 86_400.0, 5.0)
+        .Delay => (0.0, 3600.0, 1.0)
+        .Rate => if s.saved.use_bitrate { (100.0, 100_000.0, 500.0) } else { (0.0, 51.0, 1.0) }
+    }
+}
+
+priv fn number_of(s: State, which: Number) -> f64 {
+    match which {
+        .Fps => if codec_of(s).is_animation() { s.saved.gif_fps.to_f64() } else { s.saved.fps.to_f64() }
+        .Limit => s.saved.duration_s
+        .Delay => s.saved.start_delay_s
+        .Rate => if s.saved.use_bitrate { s.saved.bitrate_kbps.to_f64() } else { s.saved.crf.to_f64() }
+    }
+}
+
+priv fn put_number(mut s: State, which: Number, value: f64) {
+    let whole = std.f64.round(value).to_u32()
+    match which {
+        .Fps => if codec_of(s).is_animation() { s.saved.gif_fps = whole } else { s.saved.fps = whole }
+        .Limit => s.saved.duration_s = value
+        .Delay => s.saved.start_delay_s = value
+        .Rate => if s.saved.use_bitrate { s.saved.bitrate_kbps = whole } else { s.saved.crf = whole }
+    }
+    s.changed = true
+}
+
+/// A number without needless zeros.
+pub fn number_text(v: f64) -> str {
+    let tenths = std.f64.round(v * 10.0).to_u64()
+    if tenths % 10u64 == 0u64 { "${tenths / 10u64}" } else { "${tenths / 10u64}.${tenths % 10u64}" }
+}
+
+/// A typed number inside the limits; seconds may have a fraction.
+pub fn typed_number(text: str, min: f64, max: f64, fraction: bool) -> Option<f64> {
+    let t = text.trim().replace(",", ".")
+    match (try std.num.parse_f64(t)) {
+        .Ok(v) if v >= min && v <= max && (fraction || std.f64.round(v) == v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn typed(s: State, which: Number) -> Option<f64> {
+    let (min, max, _) = limits(s, which)
+    let text = match which {
+        .Fps => s.fps_f.value.clone()
+        .Limit => s.limit_f.value.clone()
+        .Delay => s.delay_f.value.clone()
+        .Rate => s.rate_f.value.clone()
+    }
+    typed_number(text, min, max, which == .Limit || which == .Delay)
+}
+
+priv fn set_field(mut s: State, which: Number) {
+    let text = number_text(number_of(s, which))
+    match which {
+        .Fps => s.fps_f.set(text)
+        .Limit => s.limit_f.set(text)
+        .Delay => s.delay_f.set(text)
+        .Rate => s.rate_f.set(text)
+    }
+}
+
+priv fn fill_fields(mut s: State) {
+    set_field(mut s, .Fps)
+    set_field(mut s, .Limit)
+    set_field(mut s, .Delay)
+    set_field(mut s, .Rate)
+    s.sound_f.set(s.saved.audio_source.clone())
+    s.command_f.set(s.saved.custom_command.clone())
+    s.extra_f.set(s.saved.user_args.clone())
+}
+
+priv fn step_number(mut s: State, which: Number, up: bool) {
+    let (min, max, step) = limits(s, which)
+    let now = typed(s, which) ?? number_of(s, which)
+    put_number(mut s, which, std.num.clamp<f64>(if up { now + step } else { now - step }, min, max))
+    set_field(mut s, which)
+}
+
+/// The first number that cannot be used, in words.
+priv fn wrong_number(s: State) -> Option<str> {
+    let all: Vec<(Number, str)> = [(.Fps, "Frames per second"), (.Limit, "Stop after"), (.Delay, "Start delay"), (.Rate, if s.saved.use_bitrate { "Bitrate" } else { "Quality" })]
+    for (which, name) in all {
+        if typed(s, which) is .Some(_) { continue }
+        let (min, max, _) = limits(s, which)
+        return .Some("$name must be ${number_text(min)} to ${number_text(max)}")
+    }
+    .None
+}
+
+priv fn say(mut s: State, text: str, bad: bool) {
+    s.note = text.clone()
+    s.note_bad = bad
+    s.redraw = true
+}
+
+/// The command line that the recording will use, with ShareX's placeholders.
+priv fn preview(s: State) -> str {
+    let o = screen_recorder.core.options_of(s.saved, s.platform)
+    match move screen_recorder.core.build_ffmpeg_args(o, screen_recorder.core.PixelRect {}, "output", false, true) {
+        .Ok(args) => screen_recorder.core.command_line("ffmpeg", args.view_of())
+        .Err(why) => why
+    }
+}

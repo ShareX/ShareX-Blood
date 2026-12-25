@@ -1,0 +1,335 @@
+/// One recording from start to end: find the area, frame it, record on a second thread, and offer
+/// the buttons the whole time.
+namespace screen_recorder.window
+
+priv const PICK_WAIT_NS: u64 = 40_000_000u64
+priv const TICK_MS: u64 = 40u64
+/// Free space between the area and its frame, so the frame is in no picture.
+priv const FRAME_GAP: i32 = 1i32
+priv const FRAME_W: i32 = 2i32
+priv const EVENTS: u64 = 32u64
+/// How long Abort waits for its second press.
+priv const SURE_NS: u64 = 3_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum StripMsg { Stop, Pause, Restart, Abort }
+
+/// Runs the recording. The error is `(code, message)` of the contract.
+pub fn run_record(r: screen_recorder.cli.RecordRequest) -> Result<screen_recorder.core.Recorded, (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost, ui.ScreenHost } {
+    if screen_recorder.core.tell("record", "STOP") > 0u64 {
+        return .Err(("busy", "A recording was running. It has been told to stop"))
+    }
+    if screen_recorder.core.check_options(r.opts) is .Err(why) { return .Err(("bad-request", why)) }
+    let dir = match screen_recorder.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(why) => return .Err(("io-error", why))
+    }
+    let listener = match screen_recorder.core.listen_at(screen_recorder.core.unique_socket_path(dir, "record")) {
+        .Ok(l) => l
+        .Err(why) => return .Err(("io-error", why))
+    }
+    defer listener.close()
+    let ffmpeg_bin = ffmpeg.find_ffmpeg()
+    let opts = r.opts.clone()
+    let displays = read_displays()
+    // The active window is asked for before anything of this program is shown.
+    let wanted: Option<screen_recorder.core.Area> = .None
+    if screen_recorder.core.has_video(opts) {
+        match find_area(r.target, displays.view_of(), listener) {
+            .Ok(a) => wanted = .Some(a)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let area = wanted ?? screen_recorder.core.Area {}
+    let home: Option<screen_recorder.core.Display> = .None
+    if wanted is .Some(asked) {
+        if displays.is_empty() {
+            area = asked
+        } else {
+            let .Some((on, part)) = screen_recorder.core.home_of(asked, displays.view_of()) else { return .Err(("no-target", "The area is on no display")) }
+            home = .Some(on)
+            area = part
+        }
+        screen_recorder.core.remember_area(area)
+    } else if !displays.is_empty() { home = .Some(displays[0u64]) }
+    let ext = screen_recorder.core.output_extension(opts)
+    let output = if r.output.is_empty() { screen_recorder.core.default_file(ext) } else { r.output.clone() }
+    let w = screen_recorder.core.Work { ffmpeg_bin, opts: move opts, area, output }
+    // Read here: the threads of the recording may not look at the environment.
+    let socket = if screen_recorder.core.keeps_track(w.opts) { screen_recorder.core.hypr_socket_path() ?? "" } else { "" }
+    let tracks = pointer.folder()
+    record_area(w, home, displays.view_of(), r.hide_bar, listener, socket, tracks)
+}
+
+/// The place on the desktop that `target` means.
+priv fn find_area(target: screen_recorder.cli.Target, displays: [screen_recorder.core.Display], listener: screen_recorder.core.Listener) -> Result<screen_recorder.core.Area, (str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    match target {
+        .Area { area } => .Ok(area)
+        .Pick => pick(listener)
+        .Last => match screen_recorder.core.last_area() {
+            .Some(a) => .Ok(a)
+            .None => .Err(("no-target", "No area was recorded before"))
+        }
+        .ActiveWindow => match screen_recorder.core.read_active_window() {
+            .Some(a) => .Ok(a)
+            .None => .Err(("no-target", "The active window could not be found. This works on Hyprland only"))
+        }
+        .Display { index } => {
+            if displays.is_empty() { return .Err(("open-failed", "The displays could not be read. Give the area with --area")) }
+            if index.to_u64() >= displays.len() { return .Err(("no-target", "There is no display $index; the first one is 0")) }
+            .Ok(displays[index.to_u64()].area)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct PickAnswer {
+    @std.Json(rename: "Ok")
+    ok: bool = false,
+    @std.Json(rename: "X")
+    x: f64 = 0.0,
+    @std.Json(rename: "Y")
+    y: f64 = 0.0,
+    @std.Json(rename: "Width")
+    w: f64 = 0.0,
+    @std.Json(rename: "Height")
+    h: f64 = 0.0,
+    @std.Json(rename: "Error")
+    error: Option<PickError> = .None,
+}
+
+@derive(std.Json)
+priv struct PickError {
+    @std.Json(rename: "Code")
+    code: str = "",
+    @std.Json(rename: "Message")
+    message: str = "",
+}
+
+/// Lets `capture` pick the area. A second start, or `--stop`, ends the picking.
+priv fn pick(listener: screen_recorder.core.Listener) -> Result<screen_recorder.core.Area, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let program = sibling("capture") ?? return .Err(("missing-tool", "Picking an area needs the capture program next to this one"))
+    try {
+        let cmd = std.sys.command(program)
+        cmd.args.push("--job")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let question = std.bytes.of_str("{\"Contract\":1,\"Action\":\"PickRegion\"}")
+        if (try std.sys.IoChild.write_all(mut child, question.view_of())) is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            return .Err(("missing-tool", "The capture program could not be asked: ${e.kind}"))
+        }
+        std.sys.IoChild.close_stdin(mut child)
+        loop {
+            match (try std.sys.IoChild.wait_within(mut child, PICK_WAIT_NS)) {
+                .Ok(.Some(_)) => break
+                .Ok(.None) => {}
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    return .Err(("missing-tool", "The capture program failed: ${e.kind}"))
+                }
+            }
+            if listener.serve_command() is .Some(cmd) && (cmd == "STOP" || cmd == "ABORT") {
+                std.sys.IoChild.abort(move child)
+                return .Err(("cancelled", "Selection cancelled"))
+            }
+        }
+        let answer = read_answer(mut child)
+        std.sys.IoChild.abort(move child)
+        picked(answer)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(("missing-tool", "The capture program could not be started: $kind"))
+    }
+}
+
+/// What a finished child wrote on stdout, up to 64 KiB.
+pub fn read_answer(mut child: std.sys.IoChild) -> str {
+    let into = std.bytes.Bytes.new()
+    while into.len() < 65_536u64 {
+        let n = match (try std.sys.IoChild.read_stdout_some(mut child, mut into)) {
+            .Ok(n) => n
+            .Err(_) => break
+        }
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(into.view_of())
+}
+
+/// The area in the answer of a `PickRegion` job.
+pub fn picked(answer: str) -> Result<screen_recorder.core.Area, (str, str)> {
+    let a = try { std.json.decode<PickAnswer>(answer)? } catch { std.json.Bad { .. } => return .Err(("missing-tool", "The capture program gave no usable answer")) }
+    if a.ok {
+        let .Some(area) = screen_recorder.core.area_of(a.x, a.y, a.w, a.h) else { return .Err(("pick-failed", "The picked area is empty")) }
+        return .Ok(area)
+    }
+    match a.error {
+        .Some(e) if e.code == "cancelled" => .Err(("cancelled", "Selection cancelled"))
+        .Some(e) => .Err(("pick-failed", e.message.clone()))
+        .None => .Err(("missing-tool", "The capture program gave no usable answer"))
+    }
+}
+
+/// A program in the folder of this one.
+pub fn sibling(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return .None }
+    let dir = try { std.path.parent(me)? } catch { std.NotFound { .. } => return .None }
+    let path = std.path.join(dir, if std.os.windows() { "$name.exe" } else { name.clone() })
+    if std.sys.Fs.exists(path) ?? false { .Some(path) } else { .None }
+}
+
+/// The displays are known only to a window, so this opens one that is never drawn.
+priv fn read_displays() -> Vec<screen_recorder.core.Display> needs { ui.WindowHost, ui.WaylandHost } {
+    let out: Vec<screen_recorder.core.Display> = []
+    let mode: ui.SurfaceMode = .FloatingPanel { focus: .NonActivating }
+    let win = ui.Window.open_layer(8.0, 8.0, "ShareX - Screen recorder", .Dark, mode, ui.WaylandOptions { layer: .Some(.Background), keyboard: .None, top: .Some(0i32), left: .Some(0i32) })
+    let h = win.host_handle()
+    if win.is_open() && h != 0u64 {
+        let empty: Vec<ui.DisplayMetrics> = []
+        let count = ui.WindowHost.displays(h, mut empty.slice_mut(0u64, 0u64))
+        let raw: Vec<ui.DisplayMetrics> = Vec.with_capacity(count)
+        for _ in 0..count { raw.push(ui.DisplayMetrics.zero()) }
+        let got = ui.WindowHost.displays(h, mut raw.slice_mut(0u64, count))
+        for i in 0..got {
+            let f = raw[i].frame_rect()
+            let .Some(area) = screen_recorder.core.area_of(f.x.to_f64(), f.y.to_f64(), f.w.to_f64(), f.h.to_f64()) else { continue }
+            out.push(screen_recorder.core.Display { index: i.to_u32(), area })
+        }
+    }
+    win.close()
+    out
+}
+
+priv fn open_at(place: screen_recorder.core.Area, on: screen_recorder.core.Display, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let x = place.x - on.area.x
+    let y = place.y - on.area.y
+    let win = ui.Window.open_layer(place.w.to_f32(), place.h.to_f32(), "ShareX - Screen recorder", .Dark, mode, ui.WaylandOptions {
+        layer: .Some(.Overlay), top: .Some(y), left: .Some(x), exclusive_zone: -1i32, keyboard: .None, output: .Some(on.index),
+    })
+    if win.is_open() { let _ = win.set_panel_origin(x.to_f32(), y.to_f32()) }
+    win
+}
+
+/// The frame around `area`, on the display that shows it. It may stick out of the display.
+priv fn frame_area(area: screen_recorder.core.Area) -> screen_recorder.core.Area {
+    let m = FRAME_GAP + FRAME_W
+    screen_recorder.core.Area { x: area.x - m, y: area.y - m, w: area.w + m * 2i32, h: area.h + m * 2i32 }
+}
+
+priv fn press(c: screen_recorder.core.Control, m: StripMsg) {
+    match m {
+        .Stop => c.stop.store(true, std.sync.Ordering.Relaxed)
+        .Pause => c.paused.store(!c.paused.load(std.sync.Ordering.Relaxed), std.sync.Ordering.Relaxed)
+        .Restart => c.restart.store(true, std.sync.Ordering.Relaxed)
+        .Abort => c.abort.store(true, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Pausing and starting again mean nothing before the first picture and after the last one.
+priv fn takes(state: u64, m: StripMsg) -> bool {
+    match m {
+        .Stop | .Abort => true
+        .Pause | .Restart => state == screen_recorder.core.RECORDING || state == screen_recorder.core.PAUSED
+    }
+}
+
+priv fn asked_for(command: str) -> Option<StripMsg> {
+    match command {
+        "STOP" => .Some(.Stop)
+        "PAUSE" => .Some(.Pause)
+        "RESTART" => .Some(.Restart)
+        "ABORT" => .Some(.Abort)
+        _ => .None
+    }
+}
+
+priv fn record_area(w: screen_recorder.core.Work, home: Option<screen_recorder.core.Display>, displays: [screen_recorder.core.Display], hide_bar: bool, listener: screen_recorder.core.Listener, socket: str, tracks: str) -> Result<screen_recorder.core.Recorded, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost, ui.ScreenHost } {
+    let filmed = w.area.w > 0i32
+    let around = frame_area(w.area)
+    let fr_w = around.w.to_f32()
+    let fr_h = around.h.to_f32()
+    let frame: Option<ui.Window> = .None
+    let strip: Option<ui.Window> = .None
+    if home is .Some(d) {
+        if filmed && w.area != d.area {
+            let win = open_at(around, d, .OverlayHud { ignores_mouse: true })
+            if win.is_open() { frame = .Some(win) }
+        }
+        if !hide_bar {
+            let outside: Option<(screen_recorder.core.Display, screen_recorder.core.Area)> = if filmed { screen_recorder.core.strip_place(w.area, d, displays) } else { .None }
+            let (on, place) = outside ?? (d, screen_recorder.core.strip_inside(d))
+            let win = open_at(place, on, .FloatingPanel { focus: .NonActivating })
+            if win.is_open() { strip = .Some(win) }
+        }
+    }
+    let c = screen_recorder.core.new_control()
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
+    for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let bar_w = screen_recorder.core.STRIP_W.to_f32()
+    let bar_h = screen_recorder.core.STRIP_H.to_f32()
+    let frame_scene = ui.Scene.new<StripMsg>(fr_w, fr_h)
+    let strip_scene = ui.Scene.new<StripMsg>(bar_w, bar_h)
+    frame_scene.invalidate()
+    strip_scene.invalidate()
+    // Before the second thread starts, so the signals reach this watcher only.
+    let signals: Option<std.sys.SignalWatcher> = match move (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+    let outcome: Result<screen_recorder.core.Recorded, (str, str)> = .Err(("capture-failed", "The recording ended without an answer"))
+    let track = pointer.Track {}
+    scope {
+        let worker = fork { screen_recorder.core.record(w, c) }
+        let follower = fork { if socket.is_empty() { pointer.Track {} } else { screen_recorder.core.follow_pointer(socket, w.area, w.opts.draw_cursor, c) } }
+        let shown = Shown {}
+        let sure_until = 0u64
+        while !c.done.load(std.sync.Ordering.Acquire) {
+            let clock = std.sys.Clock.now()
+            let now = Shown {
+                state: c.state.load(std.sync.Ordering.Relaxed),
+                tenths: c.elapsed_ms.load(std.sync.Ordering.Relaxed) / 100u64,
+                frames: c.frames.load(std.sync.Ordering.Relaxed),
+                percent: c.percent.load(std.sync.Ordering.Relaxed),
+                ending: c.stop.load(std.sync.Ordering.Relaxed) || c.abort.load(std.sync.Ordering.Relaxed),
+                sure: clock < sure_until,
+            }
+            if now != shown {
+                shown = now
+                strip_scene.invalidate()
+            }
+            let taken = std.mem.replace<Option<ui.Window>>(mut frame, .None)
+            if move taken is .Some(win) {
+                let _ = present<StripMsg>(mut win, mut frame_scene, fr_w, fr_h, |mut v| { draw_frame(fr_w, fr_h, mut v) })
+                let _ = win.poll(0u64, mut evs.slice_mut(0u64, EVENTS))
+                frame = .Some(win)
+            }
+            let taken = std.mem.replace<Option<ui.Window>>(mut strip, .None)
+            if move taken is .Some(win) {
+                let _ = present<StripMsg>(mut win, mut strip_scene, bar_w, bar_h, |mut v| { draw_strip(now, mut v) })
+                let n = win.poll(TICK_MS, mut evs.slice_mut(0u64, EVENTS))
+                for i in 0..n {
+                    if evs[i].kind == ui.engine.EV_QUIT { press(c, .Stop) }
+                    let .Some(m) = strip_event(now, mut win, mut strip_scene, evs[i]) else { continue }
+                    if m == .Abort && std.sys.Clock.now() >= sure_until {
+                        sure_until = std.sys.Clock.now() + SURE_NS
+                    } else if takes(now.state, m) { press(c, m) }
+                }
+                strip = .Some(win)
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: TICK_MS.to_i64() * 1_000_000i64 })
+            }
+            if listener.serve_command() is .Some(text) {
+                if asked_for(text) is .Some(m) && takes(now.state, m) { press(c, m) }
+            }
+            if signals is .Some(s) {
+                if (try std.sys.Signals.try_recv(s)) is .Ok(.Some(_)) { press(c, .Stop) }
+            }
+        }
+        outcome = worker.join_ok()
+        track = follower.join_ok()
+    }
+    // A film without its track is still a good film.
+    if outcome is .Ok(made) { let _ = pointer.save(tracks, made.path, track) }
+    if move signals is .Some(s) { let _ = try s.close() }
+    if move frame is .Some(win) { win.close() }
+    if move strip is .Some(win) { win.close() }
+    outcome
+}

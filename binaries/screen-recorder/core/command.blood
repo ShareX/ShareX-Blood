@@ -1,0 +1,380 @@
+/// The FFmpeg command lines: recording, the encode after it, and joining the parts between pauses.
+namespace screen_recorder.core
+
+priv fn add(mut args: Vec<str>, name: str, value: str) {
+    args.push(name.clone())
+    args.push(value.clone())
+}
+
+priv fn push_audio_input(mut args: Vec<str>, o: RecorderOptions) {
+    let src = o.audio_source.trim()
+    match o.platform {
+        .Windows => {
+            add(mut args, "-f", "dshow")
+            add(mut args, "-rtbufsize", "256M")
+            add(mut args, "-audio_buffer_size", "80")
+            add(mut args, "-i", "audio=$src")
+        }
+        .MacOs => {
+            add(mut args, "-f", "avfoundation")
+            add(mut args, "-i", ":$src")
+        }
+        .LinuxX11 | .LinuxWayland => {
+            let alsa = src.starts_with("alsa:")
+            let dev = if alsa { src[5u64..src.len()].clone() } else if src.starts_with("pulse:") { src[6u64..src.len()].clone() } else { src.clone() }
+            if dev.is_empty() || (!alsa && dev == "pulse") { dev = "default" }
+            add(mut args, "-f", if alsa { "alsa" } else { "pulse" })
+            add(mut args, "-i", dev)
+        }
+    }
+}
+
+priv fn fmt_one_dec(v: f64) -> str {
+    let t = std.f64.round(v * 10.0).to_u64()
+    "${t / 10u64}.${t % 10u64}"
+}
+
+/// What the recorder writes for each placeholder, or the placeholder itself in a template.
+priv struct Values {
+    fps: str,
+    x: str,
+    y: str,
+    w: str,
+    h: str,
+    cursor: str,
+    duration: str,
+    output: str,
+}
+
+priv fn values(o: RecorderOptions, area: PixelRect, output: str, template: bool) -> Values {
+    if template {
+        return Values { fps: "$$fps$$", x: "$$area_x$$", y: "$$area_y$$", w: "$$area_width$$", h: "$$area_height$$", cursor: "$$cursor$$", duration: "$$duration$$", output: "$$output$$" }
+    }
+    Values {
+        fps: std.text.show(std.num.max<u32>(1u32, o.fps)),
+        x: std.text.show(area.x),
+        y: std.text.show(area.y),
+        w: std.text.show(area.width),
+        h: std.text.show(area.height),
+        cursor: if o.draw_cursor { "1" } else { "0" },
+        duration: fmt_one_dec(std.num.max<f64>(0.1, o.duration_s)),
+        output: ffmpeg.safe_path_arg(output),
+    }
+}
+
+/// True when this program reads the screen and FFmpeg takes the pictures from its stdin.
+pub fn feeds_frames(o: RecorderOptions) -> bool {
+    if !has_video(o) { return false }
+    let s = effective_video_source(o.platform, o.video_source)
+    let lo = std.text.ascii_lower_str(s.trim())
+    lo == "rawvideo" || lo == "pipe"
+}
+
+/// True when the recording is stored without loss first and gets its format afterwards.
+pub fn encodes_later(o: RecorderOptions) -> bool {
+    has_video(o) && o.custom_command.trim().is_empty() && (o.two_pass || o.video_codec.is_animation())
+}
+
+/// The ending the file must have for this format.
+pub fn output_extension(o: RecorderOptions) -> str {
+    if has_video(o) { return o.video_codec.extension() }
+    match o.audio_codec {
+        .Aac => "m4a"
+        .Opus => "opus"
+        .Vorbis => "ogg"
+        .Mp3 => "mp3"
+    }
+}
+
+/// `path` with the ending `ext`.
+pub fn with_extension(path: str, ext: str) -> str {
+    let from = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1u64 } }
+    let dot = path.len()
+    for i in from..path.len() { if path.byte(i) == '.' && i > from { dot = i } }
+    "${path[0u64..dot]}.$ext"
+}
+
+priv fn push_video_codec(mut args: Vec<str>, o: RecorderOptions, fps: str, live: bool) {
+    if !(o.video_codec is .Apng) { add(mut args, "-c:v", o.video_codec.cli_name()) }
+    add(mut args, "-r", fps)
+    let rate = "${o.bitrate_kbps}k"
+    match o.video_codec {
+        .Libx264 | .Libx265 => {
+            add(mut args, "-preset", o.preset)
+            if live { add(mut args, "-tune", "zerolatency") }
+            if o.use_bitrate { add(mut args, "-b:v", rate) } else { add(mut args, "-crf", std.text.show(o.crf)) }
+            add(mut args, "-pix_fmt", "yuv420p")
+            add(mut args, "-movflags", "+faststart")
+        }
+        .Libvpx | .LibvpxVp9 => {
+            if live { add(mut args, "-deadline", "realtime") }
+            add(mut args, "-b:v", rate)
+            add(mut args, "-pix_fmt", "yuv420p")
+        }
+        .Libxvid => add(mut args, "-qscale:v", std.text.show(std.num.clamp<u32>(o.xvid_quality, 1u32, 31u32)))
+        .H264Nvenc | .HevcNvenc => {
+            add(mut args, "-preset", "p4")
+            add(mut args, "-tune", "ll")
+            add(mut args, "-b:v", rate)
+            add(mut args, "-movflags", "+faststart")
+        }
+        .H264Amf | .HevcAmf => {
+            add(mut args, "-usage", "lowlatency")
+            add(mut args, "-quality", "speed")
+            add(mut args, "-b:v", rate)
+            add(mut args, "-pix_fmt", "yuv420p")
+        }
+        .H264Qsv | .HevcQsv => {
+            add(mut args, "-preset", "fast")
+            add(mut args, "-b:v", rate)
+        }
+        .Gif => {}
+        .Libwebp => {
+            add(mut args, "-lossless", "0")
+            add(mut args, "-preset", "default")
+            add(mut args, "-loop", "0")
+        }
+        .Apng => {
+            add(mut args, "-f", "apng")
+            add(mut args, "-plays", "0")
+        }
+    }
+    // Without this tag Apple players refuse HEVC in MP4.
+    if o.video_codec is .Libx265 || o.video_codec is .HevcNvenc || o.video_codec is .HevcAmf || o.video_codec is .HevcQsv { add(mut args, "-tag:v", "hvc1") }
+}
+
+priv fn push_audio_codec(mut args: Vec<str>, c: AudioCodec) {
+    add(mut args, "-c:a", c.cli_name())
+    match c {
+        .Aac => {
+            add(mut args, "-ac", "2")
+            add(mut args, "-b:a", "128k")
+        }
+        .Opus => add(mut args, "-b:a", "128k")
+        .Vorbis => add(mut args, "-qscale:a", "3")
+        .Mp3 => add(mut args, "-qscale:a", "4")
+    }
+}
+
+/// Says why these options cannot give a file.
+pub fn check_options(o: RecorderOptions) -> Result<(), str> {
+    if !has_video(o) && !has_audio(o) { return .Err("Neither a video source nor an audio source is selected.") }
+    let webm = o.video_codec is .Libvpx || o.video_codec is .LibvpxVp9
+    if o.custom_command.trim().is_empty() && has_video(o) && has_audio(o) && webm && (o.audio_codec is .Aac || o.audio_codec is .Mp3) {
+        return .Err("VP8 and VP9 videos need the Opus or Vorbis audio codec.")
+    }
+    .Ok(())
+}
+
+/// The arguments of the recording. `lossless` is the first pass of a recording that gets its format
+/// afterwards; `template` writes ShareX's placeholders in place of the values.
+pub fn build_ffmpeg_args(o: RecorderOptions, raw_area: PixelRect, output: str, lossless: bool, template: bool) -> Result<Vec<str>, str> {
+    if check_options(o) is .Err(e) { return .Err(e) }
+    let area = if lossless || o.video_codec.needs_even_size() { even_rect(raw_area) } else { raw_area }
+    let v = values(o, area, output, template)
+    if !lossless && !template && !o.custom_command.trim().is_empty() {
+        return .Ok(split_cli_args(expand(o.custom_command, v)))
+    }
+    let args: Vec<str> = []
+    let sound = has_audio(o)
+    let pipe = feeds_frames(o)
+    let crop = false
+    if has_video(o) {
+        let source = effective_video_source(o.platform, o.video_source)
+        let kind = std.text.ascii_lower_str(source.trim())
+        if pipe {
+            add(mut args, "-f", "rawvideo")
+            add(mut args, "-pixel_format", o.raw_pix_fmt)
+            add(mut args, "-video_size", "${v.w}x${v.h}")
+            add(mut args, "-framerate", v.fps)
+            add(mut args, "-i", "pipe:0")
+            if sound { push_audio_input(mut args, o) }
+        } else if kind == "x11grab" {
+            add(mut args, "-f", "x11grab")
+            add(mut args, "-framerate", v.fps)
+            add(mut args, "-draw_mouse", v.cursor)
+            add(mut args, "-video_size", "${v.w}x${v.h}")
+            add(mut args, "-i", "${o.x11_display}+${v.x},${v.y}")
+            if sound { push_audio_input(mut args, o) }
+        } else if kind == "gdigrab" {
+            if sound { push_audio_input(mut args, o) }
+            add(mut args, "-f", "gdigrab")
+            add(mut args, "-rtbufsize", "256M")
+            add(mut args, "-framerate", v.fps)
+            add(mut args, "-offset_x", v.x)
+            add(mut args, "-offset_y", v.y)
+            add(mut args, "-video_size", "${v.w}x${v.h}")
+            add(mut args, "-draw_mouse", v.cursor)
+            add(mut args, "-i", "desktop")
+        } else if kind == "ddagrab" {
+            if sound { push_audio_input(mut args, o) }
+            let mouse = if template { v.cursor.clone() } else if o.draw_cursor { "true" } else { "false" }
+            // NVENC takes the pictures on the graphics card; the others need them in memory.
+            let fetch = if o.video_codec is .H264Nvenc || o.video_codec is .HevcNvenc { "" } else { ",hwdownload,format=bgra" }
+            add(mut args, "-f", "lavfi")
+            add(mut args, "-rtbufsize", "256M")
+            add(mut args, "-i", "ddagrab=output_idx=${o.display}:draw_mouse=$mouse:framerate=${v.fps}:offset_x=${v.x}:offset_y=${v.y}:video_size=${v.w}x${v.h}:output_fmt=bgra$fetch")
+        } else if kind == "avfoundation" || kind.starts_with("avfoundation:") {
+            let screen = if kind.starts_with("avfoundation:") { source.trim()[13u64..source.trim().len()].clone() } else { "Capture screen 0" }
+            let heard = if sound { o.audio_source.trim().clone() } else { "none" }
+            add(mut args, "-f", "avfoundation")
+            add(mut args, "-framerate", v.fps)
+            add(mut args, "-capture_cursor", v.cursor)
+            add(mut args, "-i", "$screen:$heard")
+            crop = true
+        } else {
+            add(mut args, "-f", "dshow")
+            add(mut args, "-rtbufsize", "256M")
+            add(mut args, "-framerate", v.fps)
+            if sound { add(mut args, "-audio_buffer_size", "80") }
+            add(mut args, "-i", if sound { "video=${source.trim()}:audio=${o.audio_source.trim()}" } else { "video=${source.trim()}" })
+        }
+    } else {
+        push_audio_input(mut args, o)
+    }
+    if crop { add(mut args, "-vf", "crop=${v.w}:${v.h}:${v.x}:${v.y}") }
+    for extra in split_cli_args(o.user_args) { args.push(extra.clone()) }
+
+    if has_video(o) {
+        if lossless {
+            add(mut args, "-c:v", "libx264")
+            add(mut args, "-r", v.fps)
+            add(mut args, "-preset", "ultrafast")
+            add(mut args, "-tune", "zerolatency")
+            add(mut args, "-qp", "0")
+        } else {
+            push_video_codec(mut args, o, v.fps, true)
+        }
+    }
+    if sound { push_audio_codec(mut args, o.audio_codec) }
+    if o.duration_s > 0.0 { add(mut args, "-t", v.duration) }
+    if pipe && sound { args.push("-shortest") }
+    add(mut args, "-y", v.output)
+    .Ok(move args)
+}
+
+/// Turns the lossless recording into the wanted format.
+pub fn build_encode_args(o: RecorderOptions, input: str, output: str) -> Vec<str> {
+    if o.video_codec is .Gif { return build_two_pass_gif_args(o, input, output) }
+    let args: Vec<str> = []
+    add(mut args, "-i", ffmpeg.safe_path_arg(input))
+    push_video_codec(mut args, o, std.text.show(std.num.max<u32>(1u32, o.fps)), false)
+    // The sound has its codec already.
+    if has_audio(o) { add(mut args, "-c:a", "copy") } else { args.push("-an") }
+    add(mut args, "-y", ffmpeg.safe_path_arg(output))
+    args
+}
+
+/// GIF from a video: one pass finds the colours, the other uses them.
+pub fn build_two_pass_gif_args(o: RecorderOptions, input: str, output: str) -> Vec<str> {
+    let stats = if o.gif_stats_mode.is_empty() { "full" } else { o.gif_stats_mode.clone() }
+    let dither = if o.gif_dither.is_empty() { "sierra2_4a" } else { o.gif_dither.clone() }
+    let filter = "palettegen=stats_mode=$stats[palette],[0:v][palette]paletteuse=dither=$dither"
+    if dither == "bayer" { filter.push(":bayer_scale=${std.num.min<u32>(5u32, o.bayer_scale)}") }
+    // One palette per picture needs the filter to take a new one each time.
+    if stats == "single" { filter.push(":new=1") }
+    let args: Vec<str> = []
+    add(mut args, "-i", ffmpeg.safe_path_arg(input))
+    add(mut args, "-lavfi", filter)
+    add(mut args, "-y", ffmpeg.safe_path_arg(output))
+    args
+}
+
+/// Joins recordings of one format without encoding them again.
+pub fn build_concat_args(list: str, output: str) -> Vec<str> {
+    ["-f", "concat", "-safe", "0", "-i", ffmpeg.safe_path_arg(list), "-c", "copy", "-y", ffmpeg.safe_path_arg(output)]
+}
+
+/// Puts the values in ShareX's placeholders, in capital or small letters.
+priv fn expand(text: str, v: Values) -> str {
+    let names: Vec<(str, str)> = [
+        ("$$fps$$", v.fps.clone()), ("$$area_x$$", v.x.clone()), ("$$area_y$$", v.y.clone()),
+        ("$$area_width$$", v.w.clone()), ("$$area_height$$", v.h.clone()), ("$$cursor$$", v.cursor.clone()),
+        ("$$duration$$", v.duration.clone()), ("$$output$$", v.output.clone()),
+    ]
+    let low = std.text.ascii_lower_str(text)
+    let out = ""
+    let i = 0u64
+    let from = 0u64
+    while i < text.len() {
+        let hit = false
+        if text.byte(i) == '$' {
+            for j in 0..names.len() {
+                let (name, value) = names[j]
+                if low[i..low.len()].starts_with(name) {
+                    out.push(text[from..i])
+                    out.push(value)
+                    i += name.len()
+                    from = i
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit { i += 1u64 }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Splits a command line the way Windows does, as ShareX's saved commands expect: blanks separate
+/// outside double quotes, and backslashes count only in front of a quote.
+pub fn split_cli_args(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = std.bytes.Bytes.new()
+    let open = false
+    let quoted = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' {
+            let n = 0u64
+            while i < line.len() && line.byte(i) == '\\' {
+                n += 1u64
+                i += 1u64
+            }
+            open = true
+            let before_quote = i < line.len() && line.byte(i) == '"'
+            for _ in 0..(if before_quote { n / 2u64 } else { n }) { part.push_byte('\\') }
+            if before_quote && n % 2u64 == 1u64 {
+                part.push_byte('"')
+                i += 1u64
+            }
+            continue
+        }
+        if b == '"' {
+            open = true
+            if quoted && i + 1u64 < line.len() && line.byte(i + 1u64) == '"' {
+                part.push_byte('"')
+                i += 2u64
+                continue
+            }
+            quoted = !quoted
+        } else if !quoted && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if open { out.push(std.text.from_utf8_lossy(part.view_of())) }
+            part.clear()
+            open = false
+        } else {
+            part.push_byte(b)
+            open = true
+        }
+        i += 1u64
+    }
+    if open { out.push(std.text.from_utf8_lossy(part.view_of())) }
+    out
+}
+
+/// One line for a person to read, with quotes where a value has blanks.
+pub fn command_line(program: str, args: [str]) -> str {
+    let out = program.clone()
+    for a in args {
+        out.push(" ")
+        if a.is_empty() || a.contains(" ") || a.contains(";") || a.contains("[") {
+            out.push("\"")
+            out.push(a)
+            out.push("\"")
+        } else { out.push(a) }
+    }
+    out
+}

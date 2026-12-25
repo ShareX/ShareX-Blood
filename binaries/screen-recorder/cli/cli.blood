@@ -1,0 +1,538 @@
+/// Command line and `--job` JSON of `screen-recorder`.
+namespace screen_recorder.cli
+
+priv const HELP: str = "screen-recorder: records the screen to a video or an animated picture\n\nUsage:\n  screen-recorder [--record | --options]   Open the window\n  screen-recorder record [options]         Record; Ctrl+C or STOP ends and saves it\n  screen-recorder args [options]           Print the FFmpeg command line\n  screen-recorder devices                  List picture and sound sources\n  screen-recorder --stop | --pause | --restart | --abort\n                                           Tell the running recording (--pause also goes on)\n  screen-recorder --job                    Read one JSON request on stdin, answer on stdout\n  screen-recorder --version\n\nWhat to record:\n  --display N        a whole display, 0 is the first (the default)\n  --area X,Y,W,H     a place on the desktop, in points\n  --pick             choose the area on the screen\n  --last             the area of the last recording\n  --active-window    the window with the focus (Hyprland)\n\nHow:\n  --out FILE         default: a new file in ShareX's Screenshots folder\n  --codec NAME       libx264, libx265, libvpx, libvpx-vp9, libxvid, h264_nvenc, hevc_nvenc,\n                     h264_amf, hevc_amf, h264_qsv, hevc_qsv, gif, libwebp, apng\n  --gif              the same as --codec gif\n  --audio-codec NAME aac, opus, vorbis, mp3\n  --audio SRC        none (default), pulse, pulse:DEVICE, alsa:DEVICE\n  --video SRC        picture source; none records only sound\n  --fps N            1..120 (30, animated pictures 15)\n  --duration SEC     stop after this time; 0 records until stopped\n  --delay SEC        wait before the start\n  --crf N            quality 0 (best) to 51\n  --bitrate KBPS     100..100000, instead of --crf\n  --preset NAME      ultrafast to veryslow\n  --two-pass         record without loss, encode afterwards\n  --command LINE     your own FFmpeg arguments with ShareX's placeholders\n  --user-args LINE   more FFmpeg arguments\n  --no-cursor        leave the pointer out\n  --no-bar           do not show the strip with the buttons\n  --platform NAME    wayland, x11, windows, macos (args only)\n  --template         print the placeholders in place of the values (args only)\n\nExit codes: 0 done, 1 failed or cancelled, 2 bad arguments.\n"
+
+pub const EXIT_FAILED: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+priv const MAX_REQUEST: u64 = 65_536u64
+
+pub struct WindowRequest {
+    pub options_tab: bool = false,
+    pub job: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Display { index: u32 },
+    Area { area: screen_recorder.core.Area },
+    Pick,
+    Last,
+    ActiveWindow,
+}
+
+pub struct RecordRequest {
+    pub opts: screen_recorder.core.RecorderOptions = screen_recorder.core.RecorderOptions {},
+    pub target: Target = .Display { index: 0u32 },
+    /// Empty: a new file in ShareX's Screenshots folder.
+    pub output: str = "",
+    pub template: bool = false,
+    pub hide_bar: bool = false,
+}
+
+pub enum Next {
+    Exit { code: u8 },
+    Window { request: WindowRequest },
+    BuildArgs { request: RecordRequest, job: bool },
+    Devices { job: bool },
+    Record { request: RecordRequest, job: bool },
+    /// Tells the running recording `STOP`, `PAUSE`, `RESTART` or `ABORT`.
+    Tell { command: str, job: bool },
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if !std.bytes.is_valid_utf8(raw[i].view_of()) { return .Exit { code: refuse("an argument is not valid text") } }
+        args.push(std.text.from_utf8_lossy(raw[i].view_of()))
+    }
+    if args.len() == 1u64 {
+        match args[0u64] {
+            "-h" | "--help" => return .Exit { code: write_out(HELP) }
+            "-V" | "--version" => return .Exit { code: write_out("screen-recorder ${screen_recorder.VERSION} contract ${screen_recorder.CONTRACT}\n") }
+            "--job" => return run_job()
+            _ => {}
+        }
+    }
+    match move parse_cli_args(args.view_of(), screen_recorder.core.detect_platform()) {
+        .Ok(next) => move next
+        .Err(why) => .Exit { code: refuse(why) }
+    }
+}
+
+pub fn parse_cli_args(args: [str], platform: screen_recorder.core.CapturePlatform) -> Result<Next, str> {
+    if args.is_empty() { return .Ok(.Window { request: WindowRequest {} }) }
+    let first = args[0u64].clone()
+    if first == "record" || first == "args" {
+        let r = match move parse_record(args, platform, first == "record") {
+            .Ok(r) => move r
+            .Err(e) => return .Err(e)
+        }
+        return if first == "record" { .Ok(.Record { request: move r, job: false }) } else { .Ok(.BuildArgs { request: move r, job: false }) }
+    }
+    if args.len() > 1u64 { return .Err("'$first' takes nothing after it (try --help)") }
+    match first {
+        "--record" => .Ok(.Window { request: WindowRequest {} })
+        "--options" => .Ok(.Window { request: WindowRequest { options_tab: true } })
+        "devices" => .Ok(.Devices { job: false })
+        "--stop" => .Ok(.Tell { command: "STOP", job: false })
+        "--pause" => .Ok(.Tell { command: "PAUSE", job: false })
+        "--restart" => .Ok(.Tell { command: "RESTART", job: false })
+        "--abort" => .Ok(.Tell { command: "ABORT", job: false })
+        _ => .Err("unknown command '$first' (try --help)")
+    }
+}
+
+priv fn parse_record(args: [str], platform: screen_recorder.core.CapturePlatform, live: bool) -> Result<RecordRequest, str> {
+    // The same checks as for a job: the command line only fills in the request.
+    let q = JobRequest { contract: screen_recorder.CONTRACT, action: if live { "Record" } else { "BuildArgs" } }
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        let plain = true
+        match a {
+            "--gif" => q.codec = .Some("gif")
+            "--template" => q.template = .Some(true)
+            "--no-cursor" => q.cursor = .Some(false)
+            "--no-bar" => q.hide_bar = .Some(true)
+            "--two-pass" => q.two_pass = .Some(true)
+            "--pick" => q.target = .Some("Pick")
+            "--last" => q.target = .Some("Last")
+            "--active-window" => q.target = .Some("ActiveWindow")
+            _ => plain = false
+        }
+        if plain { continue }
+        if i >= args.len() { return .Err(if a.starts_with("--") { "$a needs a value, or is unknown (try --help)" } else { "unknown option '$a'" }) }
+        let v = args[i].clone()
+        i += 1u64
+        match a {
+            "--out" => q.output = .Some(v)
+            "--codec" => q.codec = .Some(v)
+            "--audio-codec" => q.audio_codec = .Some(v)
+            "--audio" => q.audio = .Some(v)
+            "--video" => q.video = .Some(v)
+            "--preset" => q.preset = .Some(v)
+            "--platform" => q.platform = .Some(v)
+            "--command" => q.custom = .Some(v)
+            "--user-args" => q.user_args = .Some(v)
+            "--fps" => q.fps = .Some(whole(v) ?? return .Err("--fps needs a whole number"))
+            "--crf" => {
+                q.crf = .Some(whole(v) ?? return .Err("--crf needs a whole number"))
+                q.use_bitrate = .Some(false)
+            }
+            "--bitrate" => {
+                q.bitrate = .Some(whole(v) ?? return .Err("--bitrate needs a whole number"))
+                q.use_bitrate = .Some(true)
+            }
+            "--display" => q.display = .Some(whole(v) ?? return .Err("--display needs a whole number"))
+            "--duration" => q.duration = .Some(number(v) ?? return .Err("--duration needs a number of seconds"))
+            "--delay" => q.delay = .Some(number(v) ?? return .Err("--delay needs a number of seconds"))
+            "--area" => q.area = .Some(parse_area(v) ?? return .Err("--area needs X,Y,W,H with a width and a height above 0"))
+            _ => return .Err("unknown option '$a' (try --help)")
+        }
+    }
+    request_of(q, platform)
+}
+
+priv fn whole(s: str) -> Option<u32> {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    match v {
+        .Some(v) if v <= 1_000_000u64 => .Some(v.to_u32())
+        _ => .None
+    }
+}
+
+priv fn number(s: str) -> Option<f64> {
+    match (try std.num.parse_f64(s)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_area(text: str) -> Option<JobArea> {
+    let n: Vec<f64> = Vec.new()
+    for part in text.split(",") { n.push(number(part.trim()) ?? return .None) }
+    if n.len() != 4u64 { return .None }
+    if screen_recorder.core.area_of(n[0u64], n[1u64], n[2u64], n[3u64]) is .None { return .None }
+    .Some(JobArea { x: n[0u64], y: n[1u64], w: n[2u64], h: n[3u64] })
+}
+
+// --- Jobs ---
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct JobArea {
+    @std.Json(rename: "X")
+    x: f64 = 0.0,
+    @std.Json(rename: "Y")
+    y: f64 = 0.0,
+    @std.Json(rename: "Width")
+    w: f64,
+    @std.Json(rename: "Height")
+    h: f64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobRequest {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Tab")
+    tab: Option<str> = .None,
+    @std.Json(rename: "Output")
+    output: Option<str> = .None,
+    @std.Json(rename: "Target")
+    target: Option<str> = .None,
+    @std.Json(rename: "Display")
+    display: Option<u32> = .None,
+    @std.Json(rename: "Area")
+    area: Option<JobArea> = .None,
+    @std.Json(rename: "Fps")
+    fps: Option<u32> = .None,
+    @std.Json(rename: "Duration")
+    duration: Option<f64> = .None,
+    @std.Json(rename: "StartDelay")
+    delay: Option<f64> = .None,
+    @std.Json(rename: "Codec")
+    codec: Option<str> = .None,
+    @std.Json(rename: "AudioCodec")
+    audio_codec: Option<str> = .None,
+    @std.Json(rename: "VideoSource")
+    video: Option<str> = .None,
+    @std.Json(rename: "AudioSource")
+    audio: Option<str> = .None,
+    @std.Json(rename: "Crf")
+    crf: Option<u32> = .None,
+    @std.Json(rename: "UseBitrate")
+    use_bitrate: Option<bool> = .None,
+    @std.Json(rename: "Bitrate")
+    bitrate: Option<u32> = .None,
+    @std.Json(rename: "Preset")
+    preset: Option<str> = .None,
+    @std.Json(rename: "DrawCursor")
+    cursor: Option<bool> = .None,
+    @std.Json(rename: "TwoPass")
+    two_pass: Option<bool> = .None,
+    @std.Json(rename: "GifStatsMode")
+    stats: Option<str> = .None,
+    @std.Json(rename: "GifDither")
+    dither: Option<str> = .None,
+    @std.Json(rename: "CustomCommand")
+    custom: Option<str> = .None,
+    @std.Json(rename: "UserArgs")
+    user_args: Option<str> = .None,
+    @std.Json(rename: "HideBar")
+    hide_bar: Option<bool> = .None,
+    @std.Json(rename: "Platform")
+    platform: Option<str> = .None,
+    @std.Json(rename: "Template")
+    template: Option<bool> = .None,
+}
+
+priv fn run_job() -> Next needs { std.sys.Env, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => return .Exit { code: failed(true, EXIT_FAILED, "io-error", "stdin could not be read: $kind") }
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_REQUEST { return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "the request is larger than 64 KiB") } }
+    }
+    if !std.bytes.is_valid_utf8(buf.view_of()) { return .Exit { code: failed(true, EXIT_USAGE, "bad-request", "the request is not valid text") } }
+    match move parse_job_json(std.text.from_utf8_lossy(buf.view_of()), screen_recorder.core.detect_platform()) {
+        .Ok(next) => move next
+        .Err((code, message)) => .Exit { code: failed(true, EXIT_USAGE, code, message) }
+    }
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    p.len() >= 3u64 && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+}
+
+pub fn parse_job_json(text: str, platform: screen_recorder.core.CapturePlatform) -> Result<Next, (str, str)> {
+    let q = match move (try std.json.decode<JobRequest>(text)) {
+        .Ok(q) => move q
+        .Err(e) => return .Err(("bad-request", "the request is not usable: $e"))
+    }
+    if q.contract != screen_recorder.CONTRACT { return .Err(("unsupported-contract", "unsupported contract ${q.contract}")) }
+    match q.action {
+        "Record" | "BuildArgs" => {}
+        "Open" => {
+            let tab = q.tab ?? "Record"
+            if tab != "Record" && tab != "Options" { return .Err(("bad-request", "unknown Tab '$tab'")) }
+            return .Ok(.Window { request: WindowRequest { options_tab: tab == "Options", job: true } })
+        }
+        "Devices" => return .Ok(.Devices { job: true })
+        "Stop" => return .Ok(.Tell { command: "STOP", job: true })
+        "Pause" => return .Ok(.Tell { command: "PAUSE", job: true })
+        "Restart" => return .Ok(.Tell { command: "RESTART", job: true })
+        "Abort" => return .Ok(.Tell { command: "ABORT", job: true })
+        _ => return .Err(("bad-request", "unknown Action '${q.action}'"))
+    }
+    if q.output is .Some(o) && !is_abs_path(o) { return .Err(("bad-request", "Output must be an absolute path")) }
+    match move request_of(q, platform) {
+        .Ok(r) => if q.action == "Record" { .Ok(.Record { request: move r, job: true }) } else { .Ok(.BuildArgs { request: move r, job: true }) }
+        .Err(e) => .Err(("bad-request", e))
+    }
+}
+
+/// Checks every value and fills in the defaults.
+priv fn request_of(q: JobRequest, here: screen_recorder.core.CapturePlatform) -> Result<RecordRequest, str> {
+    let live = q.action == "Record"
+    let r = RecordRequest {}
+    r.opts.platform = here
+    if q.platform is .Some(name) {
+        if live { return .Err("a platform can be chosen for the command line preview only") }
+        r.opts.platform = screen_recorder.core.platform_from_name(name) ?? return .Err("unknown platform '$name'")
+    }
+    if live && q.template is .Some(_) { return .Err("a template can be asked for the command line preview only") }
+    r.template = q.template ?? false
+    r.opts.video_source = q.video.clone() ?? r.opts.platform.default_video_source()
+    r.opts.audio_source = q.audio.clone() ?? "none"
+    if q.codec is .Some(name) { r.opts.video_codec = screen_recorder.core.video_codec_from_name(name) ?? return .Err("unknown codec '$name'") }
+    if q.audio_codec is .Some(name) { r.opts.audio_codec = screen_recorder.core.audio_codec_from_name(name) ?? return .Err("unknown audio codec '$name'") }
+    r.opts.fps = q.fps ?? (if r.opts.video_codec.is_animation() { 15u32 } else { 30u32 })
+    if r.opts.fps < 1u32 || r.opts.fps > 120u32 { return .Err("the frame rate must be 1 to 120") }
+    r.opts.crf = q.crf ?? 28u32
+    if r.opts.crf > 51u32 { return .Err("the quality (CRF) must be 0 to 51") }
+    r.opts.use_bitrate = q.use_bitrate ?? false
+    r.opts.bitrate_kbps = q.bitrate ?? 3000u32
+    if r.opts.bitrate_kbps < 100u32 || r.opts.bitrate_kbps > 100_000u32 { return .Err("the bitrate must be 100 to 100000 kb/s") }
+    r.opts.preset = q.preset.clone() ?? "ultrafast"
+    if !screen_recorder.core.presets().contains(r.opts.preset) { return .Err("unknown preset '${r.opts.preset}'") }
+    r.opts.gif_stats_mode = q.stats.clone() ?? "full"
+    if !screen_recorder.core.stats_modes().contains(r.opts.gif_stats_mode) { return .Err("unknown GIF statistics mode '${r.opts.gif_stats_mode}'") }
+    r.opts.gif_dither = q.dither.clone() ?? "sierra2_4a"
+    if !screen_recorder.core.dithers().contains(r.opts.gif_dither) { return .Err("unknown GIF dither '${r.opts.gif_dither}'") }
+    r.opts.duration_s = q.duration ?? 0.0
+    if !(r.opts.duration_s >= 0.0 && r.opts.duration_s <= 86_400.0) { return .Err("the duration must be 0 to 86400 seconds") }
+    r.opts.start_delay_s = q.delay ?? 0.0
+    if !(r.opts.start_delay_s >= 0.0 && r.opts.start_delay_s <= 3600.0) { return .Err("the start delay must be 0 to 3600 seconds") }
+    r.opts.draw_cursor = q.cursor ?? true
+    r.opts.two_pass = q.two_pass ?? false
+    r.opts.custom_command = q.custom.clone() ?? ""
+    r.opts.user_args = q.user_args.clone() ?? ""
+    r.hide_bar = q.hide_bar ?? false
+    r.opts.display = q.display ?? 0u32
+    r.output = q.output.clone() ?? ""
+
+    let named = 0u64
+    if q.target is .Some(_) { named += 1u64 }
+    if q.area is .Some(_) { named += 1u64 }
+    if named > 1u64 || (q.display is .Some(_) && (q.area is .Some(_) || (q.target ?? "Display") != "Display")) { return .Err("choose one of display, area, pick, last and active window") }
+    r.target = .Display { index: q.display ?? 0u32 }
+    if q.area is .Some(a) {
+        let .Some(area) = screen_recorder.core.area_of(a.x, a.y, a.w, a.h) else { return .Err("the area needs a width and a height above 0") }
+        r.target = .Area { area }
+    }
+    match q.target ?? "Display" {
+        "Display" => {}
+        "Pick" => r.target = .Pick
+        "Last" => r.target = .Last
+        "ActiveWindow" => r.target = .ActiveWindow
+        _ => return .Err("unknown target '${q.target ?? ""}'")
+    }
+    .Ok(move r)
+}
+
+/// The job that makes another start of this program do the recording.
+pub fn request_json(o: screen_recorder.core.RecorderOptions, target: Target, hide_bar: bool) -> str {
+    let q = JobRequest {
+        contract: screen_recorder.CONTRACT, action: "Record", fps: .Some(o.fps), duration: .Some(o.duration_s), delay: .Some(o.start_delay_s),
+        codec: .Some(o.video_codec.cli_name()), audio_codec: .Some(o.audio_codec.cli_name()), video: .Some(o.video_source.clone()), audio: .Some(o.audio_source.clone()),
+        crf: .Some(o.crf), use_bitrate: .Some(o.use_bitrate), bitrate: .Some(o.bitrate_kbps), preset: .Some(o.preset.clone()), cursor: .Some(o.draw_cursor),
+        two_pass: .Some(o.two_pass), stats: .Some(o.gif_stats_mode.clone()), dither: .Some(o.gif_dither.clone()), custom: .Some(o.custom_command.clone()),
+        user_args: .Some(o.user_args.clone()), hide_bar: .Some(hide_bar),
+    }
+    match target {
+        .Display { index } => q.display = .Some(index)
+        .Area { area } => q.area = .Some(JobArea { x: area.x.to_f64(), y: area.y.to_f64(), w: area.w.to_f64(), h: area.h.to_f64() })
+        .Pick => q.target = .Some("Pick")
+        .Last => q.target = .Some("Last")
+        .ActiveWindow => q.target = .Some("ActiveWindow")
+    }
+    std.json.encode<JobRequest>(q)
+}
+
+// --- Answers ---
+
+@derive(std.Json)
+priv struct ArgsResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Args")
+    args: Vec<str>,
+}
+
+pub fn exec_args(r: RecordRequest, job: bool) -> u8 needs { std.sys.Stdio } {
+    let area = match r.target {
+        .Area { area } => area.pixels()
+        _ => screen_recorder.core.PixelRect {}
+    }
+    let output = if r.output.is_empty() { "recording.${screen_recorder.core.output_extension(r.opts)}" } else { r.output.clone() }
+    let args = match move screen_recorder.core.build_ffmpeg_args(r.opts, area, output, false, r.template) {
+        .Ok(a) => move a
+        .Err(e) => return failed(job, EXIT_USAGE, "bad-request", e)
+    }
+    if job { return write_out("${std.json.encode<ArgsResp>(ArgsResp { contract: screen_recorder.CONTRACT, ok: true, action: "BuildArgs", args: move args })}\n") }
+    write_out("${screen_recorder.core.command_line("ffmpeg", args.view_of())}\n")
+}
+
+@derive(std.Json)
+priv struct Device {
+    @std.Json(rename: "Value")
+    value: str,
+    @std.Json(rename: "Title")
+    title: str,
+}
+
+@derive(std.Json)
+priv struct DevicesResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Platform")
+    platform: str,
+    @std.Json(rename: "Video")
+    video: Vec<Device>,
+    @std.Json(rename: "Audio")
+    audio: Vec<Device>,
+}
+
+priv fn devices_of(list: Vec<screen_recorder.core.DeviceEntry>) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for d in list { out.push(Device { value: d.value.clone(), title: d.title.clone() }) }
+    out
+}
+
+pub fn exec_devices(job: bool) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let platform = screen_recorder.core.detect_platform()
+    let (video, audio) = screen_recorder.core.list_sources(platform)
+    if job {
+        return write_out("${std.json.encode<DevicesResp>(DevicesResp { contract: screen_recorder.CONTRACT, ok: true, action: "Devices", platform: platform.name(), video: devices_of(video), audio: devices_of(audio) })}\n")
+    }
+    let out = "Platform: ${platform.name()}\nPicture sources:\n"
+    for d in video { out.push("  ${d.value}  (${d.title})\n") }
+    out.push("Sound sources:\n")
+    for d in audio { out.push("  ${d.value}  (${d.title})\n") }
+    write_out(out)
+}
+
+/// The answer to `Record`. The window reads it too.
+@derive(std.Json)
+pub struct RecordResp {
+    @std.Json(rename: "Contract")
+    pub contract: u32 = 1u32,
+    @std.Json(rename: "Ok")
+    pub ok: bool = false,
+    @std.Json(rename: "Action")
+    pub action: str = "Record",
+    @std.Json(rename: "Output")
+    pub output: str = "",
+    @std.Json(rename: "Frames")
+    pub frames: u64 = 0u64,
+    @std.Json(rename: "Bytes")
+    pub bytes: u64 = 0u64,
+    /// Seconds recorded, without the pauses.
+    @std.Json(rename: "Duration")
+    pub duration: f64 = 0.0,
+    @std.Json(rename: "Warning")
+    pub warning: Option<str> = .None,
+}
+
+pub fn deliver(r: screen_recorder.core.Recorded, job: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = match (try std.sys.Fs.stat(r.path)) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64
+    }
+    let warning: Option<str> = if r.warning.is_empty() { .None } else { .Some(r.warning.clone()) }
+    if job {
+        return write_out("${std.json.encode<RecordResp>(RecordResp { ok: true, output: r.path.clone(), frames: r.frames, bytes, duration: r.elapsed_ms.to_f64() / 1000.0, warning: move warning })}\n")
+    }
+    if !r.warning.is_empty() { std.sys.Stdio.eprintln("screen-recorder: ${r.warning}") }
+    write_out("${r.path}\n")
+}
+
+@derive(std.Json)
+priv struct TellResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+    @std.Json(rename: "Told")
+    told: u64,
+}
+
+pub fn exec_tell(command: str, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let n = screen_recorder.core.tell("record", command)
+    let action = match command {
+        "PAUSE" => "Pause"
+        "RESTART" => "Restart"
+        "ABORT" => "Abort"
+        _ => "Stop"
+    }
+    if n == 0u64 { return failed(job, EXIT_FAILED, "not-running", "nothing is being recorded") }
+    if job { return write_out("${std.json.encode<TellResp>(TellResp { contract: screen_recorder.CONTRACT, ok: true, action, told: n })}\n") }
+    0u8
+}
+
+@derive(std.Json)
+priv struct OpenResp {
+    @std.Json(rename: "Contract")
+    contract: u32,
+    @std.Json(rename: "Ok")
+    ok: bool,
+    @std.Json(rename: "Action")
+    action: str,
+}
+
+/// Answers an `Open` job once the window is there.
+pub fn opened() needs { std.sys.Stdio } {
+    let _ = write_out("${std.json.encode<OpenResp>(OpenResp { contract: screen_recorder.CONTRACT, ok: true, action: "Open" })}\n")
+}
+
+@derive(std.Json)
+pub struct Failure {
+    @std.Json(rename: "Code")
+    pub code: str = "",
+    @std.Json(rename: "Message")
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct FailedResp {
+    @std.Json(rename: "Contract")
+    pub contract: u32 = 1u32,
+    @std.Json(rename: "Ok")
+    pub ok: bool = false,
+    @std.Json(rename: "Error")
+    pub error: Failure,
+}
+
+/// Reports a failure and gives back `code`.
+pub fn failed(job: bool, code: u8, error: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if job {
+        let _ = write_out("${std.json.encode<FailedResp>(FailedResp { error: Failure { code: error.clone(), message: message.clone() } })}\n")
+    } else { std.sys.Stdio.eprintln("screen-recorder: $message") }
+    code
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())) is .Err(_) { return EXIT_FAILED }
+    0u8
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } { failed(false, EXIT_USAGE, "bad-request", why) }

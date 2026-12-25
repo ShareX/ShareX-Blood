@@ -1,0 +1,294 @@
+/// The event loop of the window.
+namespace screen_recorder.window
+
+pub const TITLE: str = "ShareX - Screen recorder"
+priv const EV_ASKED: u32 = 0x4301u32
+priv const IDLE_WAIT_MS: u64 = 60_000u64
+priv const CHILD_WAIT_NS: u64 = 40_000_000u64
+/// The compositor needs a moment to take the hidden window off the picture.
+priv const HIDE_WAIT_NS: i64 = 250_000_000i64
+priv const RESTORE_TRIES: u64 = 60u64
+
+/// Opens the window; a second start shows the first one instead.
+pub fn run_window(r: screen_recorder.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    if screen_recorder.core.tell("window", if r.options_tab { "OPTIONS" } else { "SHOW" }) > 0u64 {
+        if r.job { screen_recorder.cli.opened() }
+        return 0u8
+    }
+    let dir = match screen_recorder.core.ensure_runtime_dir() {
+        .Ok(d) => d
+        .Err(why) => return screen_recorder.cli.failed(r.job, screen_recorder.cli.EXIT_FAILED, "io-error", why)
+    }
+    let listener = match screen_recorder.core.listen_at(screen_recorder.core.unique_socket_path(dir, "window")) {
+        .Ok(l) => l
+        .Err(why) => return screen_recorder.cli.failed(r.job, screen_recorder.cli.EXIT_FAILED, "io-error", why)
+    }
+    defer listener.close()
+
+    let s = State { options_tab: r.options_tab, platform: screen_recorder.core.detect_platform() }
+    match screen_recorder.core.load_settings() {
+        .Ok(saved) => s.saved = saved
+        .Err(why) => {
+            s.broken = true
+            say(mut s, "The saved settings cannot be read ($why). A change here replaces them.", true)
+        }
+    }
+    if !s.saved.dark { s.theme = .Light }
+    fill_fields(mut s)
+
+    let win = ui.Window.open(s.w, s.h, TITLE, blood_sheet.host_theme(s.theme), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    if !win.is_open() { return screen_recorder.cli.failed(r.job, screen_recorder.cli.EXIT_FAILED, "open-failed", "The window could not be opened") }
+    if r.job { screen_recorder.cli.opened() }
+    event_loop(mut s, mut win, listener)
+    store(mut s)
+    if win.is_open() { win.close() }
+    0u8
+}
+
+priv fn event_loop(mut s: State, mut win: ui.Window, listener: screen_recorder.core.Listener) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    let watch = win.watch_fd(listener.fd(), EV_ASKED)
+    let scene = ui.Scene.new<Msg>(s.w, s.h)
+    let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(EVENTS)
+    for _ in 0..EVENTS { evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let quit = false
+    while !quit && win.is_open() {
+        if s.wanted {
+            s.wanted = false
+            record_once(mut s, mut win, listener, mut evs)
+        }
+        let h = win.host_handle()
+        if h != 0u64 {
+            let empty: Vec<ui.DisplayMetrics> = []
+            let count = std.num.max<u64>(1u64, ui.WindowHost.displays(h, mut empty.slice_mut(0u64, 0u64)))
+            if count != s.displays {
+                s.displays = count
+                s.redraw = true
+            }
+        }
+        if s.redraw {
+            s.redraw = false
+            scene.invalidate()
+        }
+        let moving = show(s, mut win, mut scene) || s.place is .Some(_)
+        // The desktop knows the window again only once it was drawn.
+        put_back(mut s)
+        let n = win.poll(if moving { 16u64 } else { IDLE_WAIT_MS }, mut evs.slice_mut(0u64, EVENTS))
+        for i in 0..n {
+            let ev = evs[i]
+            if ev.kind == EV_ASKED {
+                while listener.serve_command() is .Some(asked) {
+                    if asked == "OPTIONS" {
+                        s.options_tab = true
+                        s.redraw = true
+                    }
+                    screen_recorder.core.focus_own_window(TITLE)
+                }
+                if watch is .Some(w) { let _ = w.rearm() }
+            } else if ev.kind == ui.engine.EV_QUIT {
+                quit = true
+                break
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                resized(mut s, ev)
+            } else { route(mut s, mut win, mut scene, ev) }
+        }
+    }
+    match move watch {
+        .Some(w) => w.close()
+        .None => {}
+    }
+}
+
+priv fn show(s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    present<Msg>(mut win, mut scene, s.w, s.h, |mut v| { draw_window(s, mut v) })
+}
+
+priv fn route(mut s: State, mut win: ui.Window, mut scene: ui.Scene<Msg>, ev: ui.engine.HostEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_window(s, mut scene.draft)
+                let (next_rd, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_p
+            }
+            .On { msg } => {
+                handle(mut s, mut win, move msg)
+                s.redraw = true
+                pump = .Draw
+            }
+        }
+    }
+}
+
+priv fn handle(mut s: State, mut win: ui.Window, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let typing = false
+    match move msg {
+        .Start => {
+            if wrong_number(s) is .Some(why) { say(mut s, why, true) } else { s.wanted = true }
+        }
+        .Tab { options } => s.options_tab = options
+        .Theme { mode } => {
+            s.theme = mode
+            s.saved.dark = mode is .Dark
+            s.changed = true
+            let _ = win.set_theme(blood_sheet.host_theme(mode))
+        }
+        .Target { target } => s.target = target
+        .Codec { codec } => {
+            s.saved.codec = codec.cli_name()
+            s.changed = true
+            set_field(mut s, .Fps)
+        }
+        .AudioCodec { codec } => {
+            s.saved.audio_codec = codec.cli_name()
+            s.changed = true
+        }
+        .Sound { source } => {
+            s.sound_f.set(source.clone())
+            s.saved.audio_source = source
+            s.changed = true
+        }
+        .Rate { bitrate } => {
+            s.saved.use_bitrate = bitrate
+            s.changed = true
+            set_field(mut s, .Rate)
+        }
+        .Preset { index } => {
+            s.saved.preset = screen_recorder.core.presets()[index].clone()
+            s.changed = true
+        }
+        .Stats { index } => {
+            s.saved.gif_stats_mode = screen_recorder.core.stats_modes()[index].clone()
+            s.changed = true
+        }
+        .Dither { index } => {
+            s.saved.gif_dither = screen_recorder.core.dithers()[index].clone()
+            s.changed = true
+        }
+        .Flip { which } => {
+            match which {
+                .Cursor => s.saved.draw_cursor = !s.saved.draw_cursor
+                .HideBar => s.saved.hide_bar = !s.saved.hide_bar
+                .TwoPass => s.saved.two_pass = !s.saved.two_pass
+            }
+            s.changed = true
+        }
+        .Step { which, up } => step_number(mut s, which, up)
+        .Text { which, change } => {
+            typing = true
+            match which {
+                .Number { which: n } => {
+                    match n {
+                        .Fps => { let _ = s.fps_f.apply_change(change) }
+                        .Limit => { let _ = s.limit_f.apply_change(change) }
+                        .Delay => { let _ = s.delay_f.apply_change(change) }
+                        .Rate => { let _ = s.rate_f.apply_change(change) }
+                    }
+                    if typed(s, n) is .Some(value) && value != number_of(s, n) { put_number(mut s, n, value) }
+                }
+                .Sound => {
+                    let _ = s.sound_f.apply_change(change)
+                    let text = s.sound_f.value.trim()
+                    s.saved.audio_source = if text.is_empty() { "none" } else { text }
+                    s.changed = true
+                }
+                .Command => {
+                    let _ = s.command_f.apply_change(change)
+                    s.saved.custom_command = s.command_f.value.clone()
+                    s.changed = true
+                }
+                .Extra => {
+                    let _ = s.extra_f.apply_change(change)
+                    s.saved.user_args = s.extra_f.value.clone()
+                    s.changed = true
+                }
+            }
+        }
+        .Open => {
+            if !open_file(s.made) { say(mut s, "The recording could not be opened", true) }
+        }
+        .Folder => {
+            if (try ui.desktop.reveal_file(s.made)) is .Err(_) { say(mut s, "The folder could not be opened", true) }
+        }
+        .CopyCommand => {
+            if ui.engine.host_clipboard_write(win.host_handle(), preview(s)) { say(mut s, "Command copied", false) } else { say(mut s, "The command could not be copied", true) }
+        }
+    }
+    // Typed text is stored with the next click, at the start of a recording, and at the end.
+    if !typing { store(mut s) }
+}
+
+priv fn store(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.changed { return }
+    s.changed = false
+    if (try screen_recorder.core.save_settings(s.saved)) is .Err(e) {
+        say(mut s, "The settings could not be saved: ${e.kind}", true)
+        return
+    }
+    if s.broken {
+        s.broken = false
+        say(mut s, "", false)
+    }
+}
+
+/// Hides the window, records in another process, and shows the window again where it was.
+priv fn record_once(mut s: State, mut win: ui.Window, listener: screen_recorder.core.Listener, mut evs: Vec<ui.engine.HostEvent>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    store(mut s)
+    let place = screen_recorder.core.read_own_window(TITLE)
+    win.set_visible(false)
+    std.sys.Clock.sleep(std.time.Duration { ns: HIDE_WAIT_NS })
+    match move begin(screen_recorder.core.options_of(s.saved, s.platform), s.target, s.saved.hide_bar) {
+        .Ok(child) => {
+            while !ended(mut child, CHILD_WAIT_NS) {
+                // Starting the program again while it records means: stop.
+                if listener.serve_command() is .Some(_) { let _ = screen_recorder.core.tell("record", "STOP") }
+                let n = win.poll(0u64, mut evs.slice_mut(0u64, EVENTS))
+                for i in 0..n { if evs[i].kind == ui.engine.EV_RESIZE { resized(mut s, evs[i]) } }
+            }
+            show_result(mut s, finish(move child))
+        }
+        .Err(why) => say(mut s, why, true)
+    }
+    win.set_visible(true)
+    s.place = move place
+    s.place_tries = RESTORE_TRIES
+    s.redraw = true
+}
+
+priv fn show_result(mut s: State, move result: Result<screen_recorder.cli.RecordResp, (str, str)>) {
+    match move result {
+        .Ok(a) => {
+            s.made = a.output.clone()
+            let name = "${std.path.file_name(a.output) ?? a.output.clone()} saved, ${number_text(a.duration)} s, ${size_text(a.bytes)}"
+            match a.warning {
+                .Some(w) => say(mut s, "$name. $w", true)
+                .None => say(mut s, name, false)
+            }
+        }
+        .Err((code, message)) => say(mut s, message, code != "cancelled" && code != "aborted")
+    }
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_024u64 { return "$bytes B" }
+    if bytes < 1_048_576u64 { return "${bytes / 1_024u64} KB" }
+    "${number_text(bytes.to_f64() / 1_048_576.0)} MB"
+}
+
+/// One try to put the window where it was before it was hidden.
+priv fn put_back(mut s: State) needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let done = if s.place is .Some(at) { screen_recorder.core.restore_own_window(at, TITLE) } else { return }
+    s.place_tries -= 1u64
+    if done || s.place_tries == 0u64 { s.place = .None }
+}
+
+priv fn resized(mut s: State, ev: ui.engine.HostEvent) {
+    let w = ev.a.to_f32() / 16.0
+    let h = ev.b.to_f32() / 16.0
+    if w <= 10.0 || h <= 10.0 { return }
+    s.w = w
+    s.h = h
+    s.redraw = true
+}

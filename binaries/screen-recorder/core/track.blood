@@ -1,0 +1,93 @@
+/// Notes where the mouse pointer is while a film is made, for Video Editor. Only Hyprland tells a
+/// program that; elsewhere nothing is noted.
+namespace screen_recorder.core
+
+/// Time between two questions, and the least time between two marks.
+priv const LOOK_NS: u64 = 16_000_000u64
+/// How far the film's clock is trusted to go on by itself between two of its steps.
+priv const DRIFT_MS: f64 = 100.0
+/// The film's steps and the clock between them differ by less than this; a longer way back is a new start.
+priv const AGAIN_MS: f64 = 150.0
+priv const MOVES_MAX: u64 = 450_000u64
+
+/// The answer to `j/cursorpos`, in desktop points.
+@derive(std.Json, Copy)
+pub struct HyprPoint { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+/// The places noted so far.
+pub struct Notes {
+    pub area: Area,
+    pub track: pointer.Track,
+    last: Option<pointer.Mark> = .None,
+}
+
+pub fn new_notes(area: Area, drawn: bool) -> Notes { Notes { area, track: pointer.Track { drawn } } }
+
+/// Films that Video Editor opens. Animated pictures and sound have no track.
+pub fn keeps_track(o: RecorderOptions) -> bool {
+    if !has_video(o) { return false }
+    match output_extension(o) {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => true
+        _ => false
+    }
+}
+
+/// A place as a part of the area: 0 is its left or top edge, 1 the other one. Four digits, like ShareX.
+pub fn part_of(at: f64, from: i32, size: i32) -> f64 {
+    let v = (at - from.to_f64() + 0.5) / std.f64.max(size.to_f64(), 1.0)
+    std.f64.round(std.f64.clamp(v, -0.02, 1.02) * 10_000.0) / 10_000.0
+}
+
+/// Notes the pointer at a time of the film. A pointer that rests adds nothing until it moves again;
+/// then the end of its rest is noted too, so it doesn't seem to drift there.
+pub fn Notes.look(mut n: Notes, at_ms: f64, x: f64, y: f64) {
+    let ms = at_ms
+    if n.last is .Some(before) {
+        if ms + AGAIN_MS < before.ms {
+            // The film's clock was set back: it started again.
+            n.track.moves.clear()
+        } else { ms = std.f64.max(ms, before.ms + 1.0) }
+    }
+    let now = pointer.Mark { ms, x: part_of(x, n.area.x, n.area.w), y: part_of(y, n.area.y, n.area.h) }
+    let count = n.track.moves.len()
+    if count == 0u64 {
+        n.track.moves.push(now)
+    } else {
+        let kept = n.track.moves[count - 1u64]
+        if (now.x != kept.x || now.y != kept.y) && count + 1u64 < MOVES_MAX {
+            if n.last is .Some(rest) && rest.ms > kept.ms { n.track.moves.push(rest) }
+            n.track.moves.push(now)
+        }
+    }
+    n.last = .Some(now)
+}
+
+/// Looks at the pointer until the recording is over. `socket` is Hyprland's.
+pub fn follow_pointer(socket: str, area: Area, drawn: bool, c: Control) -> pointer.Track needs { std.sys.Clock, std.os.Libc } {
+    let notes = new_notes(area, drawn)
+    let film = 0u64
+    let seen_at = 0u64
+    while !on(c.done) && !on(c.stop) && !on(c.abort) {
+        let began = std.sys.Clock.now()
+        let ms = c.elapsed_ms.load(std.sync.Ordering.Relaxed)
+        if c.state.load(std.sync.Ordering.Relaxed) != RECORDING || on(c.restart) || ms == 0u64 {
+            seen_at = 0u64
+        } else {
+            if seen_at == 0u64 || ms != film {
+                film = ms
+                seen_at = began
+            }
+            if ask(socket, "j/cursorpos") is .Some(text) && point_of(text) is .Some(p) {
+                let since = std.f64.min((began - seen_at).to_f64() / 1_000_000.0, DRIFT_MS)
+                notes.look(film.to_f64() + since, p.x, p.y)
+            }
+        }
+        let spent = std.sys.Clock.now() - began
+        if spent < LOOK_NS { nap(LOOK_NS - spent) }
+    }
+    notes.track
+}
+
+pub fn point_of(text: str) -> Option<HyprPoint> {
+    try { .Some(std.json.decode<HyprPoint>(text)?) } catch { std.json.Bad { .. } => .None }
+}
