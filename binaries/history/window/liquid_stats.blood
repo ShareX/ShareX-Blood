@@ -1,0 +1,837 @@
+/// Pure layout and liquid spring/wave physics for the History Stats tab.
+/// `squarify`, `between`, wave modes, and splash physics are adapted from Leech
+/// (`cyriltovena/leech` map.blood), MIT, Copyright (c) 2026 Cyril Tovena. See LEECH-LICENSE.txt.
+namespace history_app.window
+
+priv const LIQUID_GRAVITY: f32 = 700.0
+priv const LIQUID_MODES: u64 = 3u64
+priv const TREEMAP_MAX_NAMED: u64 = 7u64
+/// Shared scale factor so the fullest treemap block leaves a visible meniscus below the rim.
+pub const TREEMAP_MAX_FILL: f32 = 0.88
+pub const HEATMAP_WEEKS: u64 = 26u64
+pub const HEATMAP_ROWS: u64 = 7u64
+pub const HEATMAP_GAP: f32 = 3.0
+pub const HOUR_TUBE_COUNT: u64 = 24u64
+pub const HOUR_TUBE_H: f32 = 84.0
+pub const HOUR_TUBE_GAP: f32 = 3.0
+pub const WEEKDAY_CARD_W: f32 = 256.0
+pub const WEEKDAY_TUBE_H: f32 = 66.0
+pub const WEEKDAY_TUBE_GAP: f32 = 5.0
+
+/// Text placement relative to a liquid surface inside a vessel.
+@derive(Copy, std.Eq, std.Show)
+pub enum TextLiquidZone {
+    Above
+    Crossing
+    Below
+}
+
+/// Returns the truthful fill goal for a treemap block (`count / max_count * TREEMAP_MAX_FILL`).
+/// Every block, including Other, uses the same rule so equal counts produce equal fill heights.
+pub fn treemap_block_goal(count: u64, max_count: u64) -> f32 {
+    if max_count == 0u64 || count == 0u64 { return 0.0 }
+    std.num.clamp((count.to_f32() / max_count.to_f32()) * TREEMAP_MAX_FILL, 0.0, TREEMAP_MAX_FILL)
+}
+
+/// Computes the vertical coordinate (from top of vessel) of the liquid surface, matching `vessel_fs`.
+/// Maps the full `[0, 1]` level range onto the height below the air gap so near-full vessels stay distinct.
+pub fn vessel_surface_y(h: f32, level: f32) -> f32 {
+    let lvl = std.num.clamp(level, 0.0, 1.0)
+    if lvl <= 0.002 { return h + 10.0 }
+    let air = if h < 32.0 { 0.0 } else { std.num.min(h * 0.12, 20.0) }
+    if lvl > 0.985 && air == 0.0 { return -32.0 }
+    air + (h - air) * (1.0 - lvl)
+}
+
+/// Reports whether a text band `[y0, y1]` sits cleanly above, across, or below the liquid line.
+pub fn text_liquid_zone(h: f32, level: f32, dry: bool, y0: f32, y1: f32) -> TextLiquidZone {
+    if dry || level <= 0.002 { return .Above }
+    let top = vessel_surface_y(h, level)
+    let margin: f32 = 5.0
+    if top > y1 + margin { .Above }
+    else if top < y0 - margin { .Below }
+    else { .Crossing }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TreemapMode {
+    Apps
+    Destinations
+    FileTypes
+}
+
+pub struct TreemapBreakdown {
+    pub shown: Vec<history.StatsEntry> = Vec.new()
+    pub other: Vec<history.StatsEntry> = Vec.new()
+    pub total: u64 = 0u64
+}
+
+pub struct LiquidTile {
+    pub key: str = ""
+    pub label: str = ""
+    pub count: u64 = 0u64
+    pub share: f32 = 0.0
+    pub is_other: bool = false
+    pub is_leader: bool = false
+    pub rect: ui.Rect = ui.Rect.zero()
+    pub at: ui.Rect = ui.Rect.zero()
+    pub seen: f32 = 1.0
+    pub level: f32 = 0.0
+    pub goal: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub wave: [f32; 3] = [0.0, 0.0, 0.0]
+    pub push: [f32; 3] = [0.0, 0.0, 0.0]
+    pub stir: f32 = 0.0
+    pub contact: f32 = 0.5
+    pub contact_y: f32 = 0.5
+    pub light: f32 = 0.0
+    pub seed: u32 = 0u32
+    pub dry: bool = false
+}
+
+pub struct LiquidState {
+    pub shader_tried: bool = false
+    pub shader_ok: bool = false
+    pub reduced_motion: bool = false
+    pub time: f32 = 0.0
+    pub last_ns: u64 = 0u64
+    pub moving: bool = false
+    pub mode: TreemapMode = .Apps
+    pub map_w: f32 = 600.0
+    pub map_h: f32 = 220.0
+    pub tiles: Vec<LiquidTile> = Vec.new()
+    pub other_entries: Vec<history.StatsEntry> = Vec.new()
+    pub total_count: u64 = 0u64
+    pub hover_tile: Option<u64> = .None
+    pub other_open: bool = false
+    pub vessels: [LiquidTile; 5] = [
+        LiquidTile { key: "k_tot", label: "TOTAL", dry: true, seed: 1u32 },
+        LiquidTile { key: "k_day", label: "TODAY", seed: 5u32 },
+        LiquidTile { key: "k_wk", label: "PAST 7 DAYS", seed: 11u32 },
+        LiquidTile { key: "k_str", label: "STREAK", seed: 17u32 },
+        LiquidTile { key: "k_busy", label: "BUSIEST DAY", dry: true, seed: 23u32 },
+    ]
+    pub hover_vessel: Option<u64> = .None
+    pub tubes_hour: Vec<LiquidTile> = Vec.new()
+    pub hover_hour: Option<u64> = .None
+    pub hour_max: u64 = 0u64
+    pub hour_peak: Option<u64> = .None
+    pub tubes_day: Vec<LiquidTile> = Vec.new()
+    pub hover_weekday: Option<u64> = .None
+    pub weekday_max: u64 = 0u64
+    pub wave_progress: f32 = 1.0
+    pub hover_day: Option<u64> = .None
+    pub mouse_x: f32 = -1.0
+    pub mouse_y: f32 = -1.0
+    pub has_mouse: bool = false
+    pub data_rev: u64 = 0u64
+    pub synced_rev: u64 = 0u64
+}
+
+pub fn liquid_initial() -> LiquidState {
+    LiquidState {}
+}
+
+/// Computes the responsive cell size for the 26-week heatmap grid.
+pub fn heatmap_cell_size(viewport_w: f32) -> f32 {
+    let inner_w = std.num.max(viewport_w - 28.0 - 24.0, 260.0)
+    let raw = std.f32.floor((inner_w - (HEATMAP_WEEKS - 1u64).to_f32() * HEATMAP_GAP) / HEATMAP_WEEKS.to_f32())
+    std.num.clamp(raw, 10.0, 14.0)
+}
+
+/// Computes the inner width of the 24-hour tube rack matching `draw_stats.blood`.
+pub fn hour_tubes_inner_w(viewport_w: f32) -> f32 {
+    std.num.max(viewport_w - 28.0 - 10.0 - WEEKDAY_CARD_W - 24.0, 260.0)
+}
+
+/// Computes the inner width of the 7-day weekday tube rack matching `draw_stats.blood`.
+pub fn weekday_tubes_inner_w() -> f32 {
+    WEEKDAY_CARD_W - 24.0
+}
+
+/// Hit-tests `(x, y)` inside a horizontal rack of `count` equal-width glass tubes separated by `gap`.
+pub fn tube_hit_index(count: u64, x: f32, y: f32, w: f32, h: f32, gap: f32) -> Option<u64> {
+    if count == 0u64 || w <= 0.0 || h <= 0.0 || x < 0.0 || y < 0.0 || x >= w || y >= h {
+        return .None
+    }
+    let slot = (w - (count - 1u64).to_f32() * gap) / count.to_f32()
+    if slot <= 0.0 { return .None }
+    let stride = slot + gap
+    let idx_f = std.f32.floor(x / stride)
+    let idx = idx_f.to_u64()
+    if idx >= count { return .None }
+    if x - idx_f * stride > slot { return .None }
+    .Some(idx)
+}
+
+/// Hit-tests `(x, y)` inside the 26-week heatmap grid. Returns `week * 7 + row` or `.None` on gaps.
+pub fn heatmap_hit_cell(x: f32, y: f32, cell: f32, gap: f32, weeks: u64) -> Option<u64> {
+    let stride = cell + gap
+    if x < 0.0 || y < 0.0 || cell <= 0.0 || stride <= 0.0 { return .None }
+    let col_f = std.f32.floor(x / stride)
+    let row_f = std.f32.floor(y / stride)
+    let col = col_f.to_u64()
+    let row = row_f.to_u64()
+    if col >= weeks || row >= HEATMAP_ROWS { return .None }
+    if x - col_f * stride > cell || y - row_f * stride > cell { return .None }
+    .Some(col * HEATMAP_ROWS + row)
+}
+
+/// Returns the reveal amount (0..1) for one heatmap cell during the diagonal wave-in animation.
+pub fn heatmap_cell_reveal(wave_progress: f32, week: u64, row: u64, weeks: u64) -> f32 {
+    if wave_progress >= 1.0 { return 1.0 }
+    let wf = if weeks > 1u64 { week.to_f32() / (weeks - 1u64).to_f32() } else { 0.0 }
+    let rf = row.to_f32() / 6.0
+    let start = wf * 0.68 + rf * 0.14
+    std.num.clamp((wave_progress - start) / 0.18, 0.0, 1.0)
+}
+
+/// Starts the short heatmap wave-in (or snaps straight to rest under reduced motion).
+pub fn trigger_heatmap_wave(mut ls: LiquidState) {
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+    } else {
+        ls.wave_progress = 0.0
+        ls.moving = true
+    }
+}
+
+/// Ensures the hour and weekday tube vectors exist with their fixed counts.
+priv fn ensure_tube_vectors(mut ls: LiquidState) {
+    if ls.tubes_hour.len() != HOUR_TUBE_COUNT {
+        ls.tubes_hour = Vec.new()
+        for h in 0..HOUR_TUBE_COUNT {
+            ls.tubes_hour.push(LiquidTile {
+                key: "hr_$h"
+                label: "${history.pad2(h.to_u32())}:00"
+                seed: ((h * 3u64 + 2u64) % 32u64).to_u32()
+            })
+        }
+    }
+    if ls.tubes_day.len() != 7u64 {
+        ls.tubes_day = Vec.new()
+        for w in 0..7u64 {
+            ls.tubes_day.push(LiquidTile {
+                key: "wd_$w"
+                label: history.weekday_short(w)
+                seed: ((w * 5u64 + 9u64) % 32u64).to_u32()
+            })
+        }
+    }
+}
+
+/// Clears all liquid statistics series when no database is loaded.
+pub fn liquid_clear(mut ls: LiquidState) {
+    ls.tiles = Vec.new()
+    ls.other_entries = Vec.new()
+    ls.total_count = 0u64
+    ls.hover_tile = .None
+    ls.hover_vessel = .None
+    ls.hover_hour = .None
+    ls.hover_weekday = .None
+    ls.hover_day = .None
+    ls.other_open = false
+    ls.hour_max = 0u64
+    ls.hour_peak = .None
+    ls.weekday_max = 0u64
+    ls.wave_progress = 1.0
+    for t in mut ls.tubes_hour {
+        t.count = 0u64
+        t.goal = 0.0
+        t.level = 0.0
+        t.is_leader = false
+    }
+    for t in mut ls.tubes_day {
+        t.count = 0u64
+        t.goal = 0.0
+        t.level = 0.0
+        t.is_leader = false
+    }
+    ls.moving = false
+}
+
+/// Splits `area` into one rectangle per positive descending size, each as close to square as possible
+/// (Bruls, Huizing and van Wijk, "Squarified Treemaps"). Ported from Leech (MIT).
+pub fn treemap_squarify(sizes: [f64], area: ui.Rect) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = Vec.new()
+    let total: f64 = 0.0
+    for s in sizes {
+        if s > 0.0 { total = total + s }
+    }
+    if !(total > 0.0) || area.w <= 0.0 || area.h <= 0.0 { return out }
+    let scale = area.w.to_f64() * area.h.to_f64() / total
+    let left = area
+    let i: u64 = 0u64
+    while i < sizes.len() {
+        let side = std.num.min(left.w, left.h).to_f64()
+        if side <= 0.0001 { break }
+        let sum: f64 = 0.0
+        let worst: f64 = std.f64.INFINITY
+        let j = i
+        while j < sizes.len() {
+            let next = sum + sizes[j] * scale
+            let big = sizes[i] * scale
+            let small = sizes[j] * scale
+            let w = if small > 0.0 && next > 0.0 {
+                std.num.max(side * side * big / (next * next), next * next / (side * side * small))
+            } else {
+                std.f64.INFINITY
+            }
+            if w > worst { break }
+            worst = w
+            sum = next
+            j = j + 1u64
+        }
+        let thick = (sum / side).to_f32()
+        let at: f32 = 0.0
+        for k in i..j {
+            let long = (sizes[k] * scale / (sum / side)).to_f32()
+            let r = if left.w >= left.h {
+                ui.Rect.new(left.x, left.y + at, thick, long)
+            } else {
+                ui.Rect.new(left.x + at, left.y, long, thick)
+            }
+            out.push(r)
+            at = at + long
+        }
+        left = if left.w >= left.h {
+            ui.Rect.new(left.x + thick, left.y, left.w - thick, left.h)
+        } else {
+            ui.Rect.new(left.x, left.y + thick, left.w, left.h - thick)
+        }
+        i = j
+    }
+    out
+}
+
+priv fn rect_crisp(v: f32) -> f32 { std.f32.floor(v * 2.0 + 0.5) * 0.5 }
+
+priv fn rect_between(a: ui.Rect, b: ui.Rect, k: f32) -> ui.Rect {
+    ui.Rect.new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.w + (b.w - a.w) * k, a.h + (b.h - a.h) * k)
+}
+
+priv fn tile_off(t: view LiquidTile) -> f32 {
+    let dw = std.num.max((t.rect.x - t.at.x).abs(), (t.rect.y - t.at.y).abs())
+    let ds = std.num.max((t.rect.w - t.at.w).abs(), (t.rect.h - t.at.h).abs())
+    std.num.max(dw, ds)
+}
+
+/// Returns the front tile index under `(x, y)` inside the treemap canvas.
+pub fn liquid_hit_tile(tiles: [LiquidTile], x: f32, y: f32) -> Option<u64> {
+    let i: u64 = tiles.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let r = tiles[idx].at
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+            return .Some(idx)
+        }
+        i = idx
+    }
+    .None
+}
+
+priv fn tile_depth_now(t: view LiquidTile) -> f32 {
+    let air = if t.at.h < 32.0 { 0.0 } else { std.num.min(t.at.h * 0.12, 20.0) }
+    std.num.max((t.at.h - air) * std.num.clamp(t.level, 0.0, 1.0), 1.0)
+}
+
+priv fn tile_k(t: view LiquidTile, n: u64) -> f32 {
+    (n + 1u64).to_f32() * 3.14159265 / std.num.max(t.at.w, 1.0)
+}
+
+priv fn tile_rate2(t: view LiquidTile, n: u64, deep: f32) -> f32 {
+    let k = tile_k(t, n)
+    let e = std.f32.exp(-2.0 * std.num.min(k * deep, 8.0))
+    LIQUID_GRAVITY * k * (1.0 - e) / (1.0 + e)
+}
+
+/// Applies a pointer impulse to a liquid vessel (or illuminates a dry glass vessel).
+pub fn tile_splash(mut t: LiquidTile, x: f32, y: f32, force: f32, reduced_motion: bool) {
+    if reduced_motion { return }
+    let w = std.num.max(t.at.w, 1.0)
+    let h = std.num.max(t.at.h, 1.0)
+    t.contact = std.num.clamp(x / w, 0.0, 1.0)
+    t.contact_y = std.num.clamp(y / h, 0.0, 1.0)
+    if t.dry || t.level <= 0.002 {
+        t.light = 1.0
+        return
+    }
+    if h < 26.0 { return }
+    let deep = tile_depth_now(t)
+    for n in 0..LIQUID_MODES {
+        let rate2 = tile_rate2(t, n, deep)
+        let most = std.f32.sqrt(rate2) * std.num.min(h * 0.09, 16.0) / (n + 1u64).to_f32()
+        let next = t.push[n] + force * std.f32.cos(tile_k(t, n) * x) / (n + 1u64).to_f32()
+        t.push[n] = std.num.clamp(next, -most, most)
+    }
+    t.stir = std.num.min(1.0, t.stir + force.abs() * 0.014)
+}
+
+/// Advances one tile's rect morph, fill spring, and wave modes by `dt` seconds.
+/// Returns `true` if still moving.
+priv fn step_tile(mut t: LiquidTile, dt: f32, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        t.at = t.rect
+        t.level = t.goal
+        t.speed = 0.0
+        t.wave = [0.0, 0.0, 0.0]
+        t.push = [0.0, 0.0, 0.0]
+        t.stir = 0.0
+        t.light = 0.0
+        t.seen = 1.0
+        return false
+    }
+    let moving = false
+    if tile_off(t) > 0.35 {
+        let k = 1.0 - std.f32.exp(-dt * 11.0)
+        t.at = rect_between(t.at, t.rect, k)
+        moving = true
+    } else {
+        t.at = t.rect
+    }
+    if t.seen < 1.0 {
+        t.seen = std.num.min(1.0, t.seen + dt * 4.5)
+        if t.seen < 1.0 { moving = true }
+    }
+    // Underdamped spring so liquid levels arrive with a gentle slosh.
+    let pull = (t.goal - t.level) * 44.0 - t.speed * 7.5
+    t.speed = t.speed + pull * dt
+    t.level = t.level + t.speed * dt
+    if (t.goal - t.level).abs() < 0.001 && t.speed.abs() < 0.004 {
+        t.level = t.goal
+        t.speed = 0.0
+    } else {
+        moving = true
+    }
+    if t.dry || (t.level <= 0.001 && t.goal <= 0.001) {
+        t.light = std.num.max(0.0, t.light - dt * 2.2)
+        t.wave = [0.0, 0.0, 0.0]
+        t.push = [0.0, 0.0, 0.0]
+        t.stir = 0.0
+        return moving || t.light > 0.005
+    }
+    t.light = 0.0
+    let deep = tile_depth_now(t)
+    for n in 0..LIQUID_MODES {
+        let rate2 = tile_rate2(t, n, deep)
+        for _ in 0..2u64 {
+            t.push[n] = t.push[n] + (-rate2 * t.wave[n] - (0.85 + 0.5 * n.to_f32()) * t.push[n]) * dt * 0.5
+            t.wave[n] = t.wave[n] + t.push[n] * dt * 0.5
+        }
+        if t.wave[n].abs() > 0.04 || t.push[n].abs() > 0.45 {
+            moving = true
+        } else {
+            t.wave[n] = 0.0
+            t.push[n] = 0.0
+        }
+    }
+    t.stir = t.stir * std.f32.exp(-dt * 1.55)
+    if t.stir < 0.015 { t.stir = 0.0 } else { moving = true }
+    moving
+}
+
+/// Advances all treemap tiles, KPI vessels, hour/weekday tubes, and the heatmap wave.
+/// Sets `ls.moving = false` when settled so the frame timer stops completely.
+pub fn liquid_step(mut ls: LiquidState, dt_raw: f32) -> bool {
+    let dt = std.num.clamp(dt_raw, 0.001, 0.05)
+    let any_moving = false
+    for t in mut ls.tiles {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    for i in 0..5u64 {
+        let m = step_tile(mut ls.vessels[i], dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    for t in mut ls.tubes_hour {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    for t in mut ls.tubes_day {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+    } else if ls.wave_progress < 1.0 {
+        ls.wave_progress = std.num.min(1.0, ls.wave_progress + dt * 1.65)
+        if ls.wave_progress < 1.0 { any_moving = true }
+    }
+    if any_moving && !ls.reduced_motion {
+        ls.time = ls.time + dt
+        if ls.time >= 8.0 { ls.time = ls.time - 8.0 }
+    }
+    ls.moving = any_moving
+    any_moving
+}
+
+priv struct RawCi {
+    lower: str
+    display: str
+    count: u64
+}
+
+priv fn raw_ci_inc(mut list: Vec<RawCi>, name: str) {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 { return }
+    let lk = history.lower_ascii(trimmed)
+    for i in 0..list.len() {
+        if list[i].lower == lk {
+            list[i].count = list[i].count + 1u64
+            return
+        }
+    }
+    list.push(RawCi { lower: lk, display: trimmed.clone(), count: 1u64 })
+}
+
+priv fn item_ext_upper(it: view history.HistoryItem) -> str {
+    let name = if it.file_name.len() == 0u64 { it.file_path } else { it.file_name }
+    let ext = history.last_extension(name)
+    if ext.len() == 0u64 || ext.len() > 6u64 { return "" }
+    let out = ""
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) }
+        else if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') { out.push_byte(b) }
+        else { return "" }
+    }
+    out
+}
+
+/// Filters items for the Stats dashboard by media filter and date range.
+pub fn filter_stats_items(
+    items: [history.HistoryItem],
+    filter: history.StatsFilter,
+    range: StatsRange,
+    now_dt: history.ParsedDate,
+) -> Vec<history.HistoryItem> {
+    let today_days = history.date_to_days(history.parsed_to_naive_date(now_dt))
+    let min_days = today_days - 364
+    let out: Vec<history.HistoryItem> = Vec.new()
+    for i in 0..items.len() {
+        let it = items[i]
+        let .Some(dt) = history.parse_date(it.date_time) else { continue }
+        if range is .PastYear {
+            let d = history.date_to_days(history.parsed_to_naive_date(dt))
+            if d < min_days { continue }
+        }
+        let kind = history.stats_kind_of(it)
+        let keep = match filter {
+            .All => true
+            .Images => kind is .Image
+            .Recordings => kind is .Recording
+        }
+        if keep { out.push(history.clone_item(it)) }
+    }
+    out
+}
+
+/// Builds the full sorted breakdown for one treemap mode, folding small entries into `other`.
+pub fn build_treemap_breakdown(items: [history.HistoryItem], mode: TreemapMode) -> TreemapBreakdown {
+    let raw: Vec<RawCi> = Vec.new()
+    for i in 0..items.len() {
+        let it = items[i]
+        match mode {
+            .Apps => match history.item_process_name(it) {
+                .Some(pn) => raw_ci_inc(mut raw, pn)
+                .None => ()
+            }
+            .Destinations => raw_ci_inc(mut raw, it.host)
+            .FileTypes => raw_ci_inc(mut raw, item_ext_upper(it))
+        }
+    }
+    raw.sort_by(|a: RawCi, b: RawCi| {
+        if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else {
+            history.str_ord(a.lower, b.lower)
+        }
+    })
+    let total: u64 = 0u64
+    for i in 0..raw.len() { total = total + raw[i].count }
+
+    let shown: Vec<history.StatsEntry> = Vec.new()
+    let other: Vec<history.StatsEntry> = Vec.new()
+    if raw.len() > TREEMAP_MAX_NAMED + 1u64 {
+        for i in 0..TREEMAP_MAX_NAMED {
+            shown.push(history.StatsEntry { name: raw[i].display.clone(), count: raw[i].count })
+        }
+        let rest: u64 = 0u64
+        for i in TREEMAP_MAX_NAMED..raw.len() {
+            rest = rest + raw[i].count
+            other.push(history.StatsEntry { name: raw[i].display.clone(), count: raw[i].count })
+        }
+        if rest > 0u64 {
+            shown.push(history.StatsEntry { name: "Other", count: rest })
+        }
+    } else {
+        for i in 0..raw.len() {
+            shown.push(history.StatsEntry { name: raw[i].display.clone(), count: raw[i].count })
+        }
+    }
+    TreemapBreakdown { shown, other, total }
+}
+
+/// Computes a deterministic hash seed (0..31) from a tile key so wave phase stays stable across morphs.
+priv fn key_seed(s: str) -> u32 {
+    let h: u32 = 216613u32
+    for i in 0..s.len() {
+        h = (h * 31u32 + s.byte(i).to_u32()) % 1000003u32
+    }
+    h % 32u32
+}
+
+priv fn find_old_tile(old: [LiquidTile], key: str) -> Option<u64> {
+    for i in 0..old.len() {
+        if old[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Rebuilds treemap tiles from `bd` and sets KPI vessel and tube goals from `st`.
+/// Reuses existing physics state by key so switching filters/ranges/modes flows smoothly.
+pub fn liquid_sync(mut ls: LiquidState, move bd: TreemapBreakdown, st: view history.HistoryStats, map_w: f32, map_h: f32) {
+    ensure_tube_vectors(mut ls)
+    ls.map_w = std.num.max(map_w, 120.0)
+    ls.map_h = std.num.max(map_h, 120.0)
+    ls.total_count = bd.total
+    ls.other_entries = bd.other
+    if ls.other_entries.len() == 0u64 { ls.other_open = false }
+
+    // 1. KPI glass vessel goals (strictly truthful fills):
+    //    0 TOTAL: dry glass (no made-up fill)
+    //    1 TODAY: today vs busiest day
+    //    2 PAST 7 DAYS: past 7 days vs previous 7 days
+    //    3 STREAK: streak vs longest streak
+    //    4 BUSIEST DAY: dry glass (benchmark)
+    let today_c = history.tally_total(st.today_tally)
+    let today_goal: f32 = if st.busiest_day_count > 0u64 {
+        std.num.clamp(today_c.to_f32() / st.busiest_day_count.to_f32(), 0.0, 1.0)
+    } else { 0.0 }
+    let wk_goal: f32 = if st.previous_7_days > 0u64 {
+        std.num.clamp(st.past_7_days.to_f32() / st.previous_7_days.to_f32(), 0.0, 1.0)
+    } else if st.past_7_days > 0u64 { 1.0 } else { 0.0 }
+    let str_goal: f32 = if st.longest_streak > 0u64 {
+        std.num.clamp(st.streak.to_f32() / st.longest_streak.to_f32(), 0.0, 1.0)
+    } else { 0.0 }
+    let goals: [f32; 5] = [0.0, today_goal, wk_goal, str_goal, 0.0]
+    for i in 0..5u64 {
+        let prev_goal = ls.vessels[i].goal
+        ls.vessels[i].goal = goals[i]
+        ls.vessels[i].at = ui.Rect.new(0.0, 0.0, 160.0, 84.0)
+        ls.vessels[i].rect = ls.vessels[i].at
+        if ls.reduced_motion {
+            ls.vessels[i].level = goals[i]
+        } else if (prev_goal - goals[i]).abs() > 0.01 && !ls.vessels[i].dry && goals[i] > 0.0 {
+            tile_splash(mut ls.vessels[i], 80.0, 42.0, 62.0, false)
+        }
+    }
+
+    // 2. Hero treemap squarify layout (sorted descending for optimal aspect ratio).
+    let n = bd.shown.len()
+    let area = ui.Rect.new(0.0, 0.0, ls.map_w, ls.map_h)
+    let sizes: Vec<f64> = Vec.new()
+    let max_c: u64 = 1u64
+    let sum_c: u64 = 0u64
+    for i in 0..n {
+        let c = bd.shown[i].count
+        sizes.push(c.to_f64())
+        sum_c = sum_c + c
+        if c > max_c { max_c = c }
+    }
+    let rects = treemap_squarify(sizes.view_of(), area)
+    let gap: f32 = 5.0
+    let old = std.mem.replace(mut ls.tiles, Vec.new())
+    let next: Vec<LiquidTile> = Vec.new()
+    let denom = if sum_c > 0u64 { sum_c.to_f32() } else { 1.0 }
+    for i in 0..rects.len() {
+        let entry = bd.shown[i]
+        let is_other = entry.name == "Other" && i + 1u64 == n && ls.other_entries.len() > 0u64
+        let is_leader = i == 0u64 && !is_other
+        let raw_r = rects[i]
+        let x = rect_crisp(raw_r.x + gap * 0.5)
+        let y = rect_crisp(raw_r.y + gap * 0.5)
+        let r = ui.Rect.new(
+            x,
+            y,
+            std.num.max(rect_crisp(raw_r.x + raw_r.w - gap * 0.5) - x, 2.0),
+            std.num.max(rect_crisp(raw_r.y + raw_r.h - gap * 0.5) - y, 2.0),
+        )
+        let key = if is_other { "other" } else { history.lower_ascii(entry.name) }
+        let share = entry.count.to_f32() / denom
+        // One truthful rule for every block (Other included): level scales linearly with count / max shown count.
+        let goal = treemap_block_goal(entry.count, max_c)
+        let tile = match find_old_tile(old.view_of(), key) {
+            .Some(oi) => {
+                let prev = old[oi]
+                LiquidTile {
+                    key: key.clone()
+                    label: entry.name.clone()
+                    count: entry.count
+                    share
+                    is_other
+                    is_leader
+                    rect: r
+                    at: if ls.reduced_motion { r } else { prev.at }
+                    seen: if ls.reduced_motion { 1.0 } else { prev.seen }
+                    level: if ls.reduced_motion { goal } else { prev.level }
+                    goal
+                    speed: if ls.reduced_motion { 0.0 } else { prev.speed }
+                    wave: if ls.reduced_motion { [0.0, 0.0, 0.0] } else { prev.wave }
+                    push: if ls.reduced_motion { [0.0, 0.0, 0.0] } else { prev.push }
+                    stir: if ls.reduced_motion { 0.0 } else { prev.stir }
+                    contact: prev.contact
+                    contact_y: prev.contact_y
+                    light: prev.light
+                    seed: key_seed(key)
+                    dry: false
+                }
+            }
+            .None => {
+                let t = LiquidTile {
+                    key: key.clone()
+                    label: entry.name.clone()
+                    count: entry.count
+                    share
+                    is_other
+                    is_leader
+                    rect: r
+                    at: r
+                    seen: if ls.reduced_motion { 1.0 } else { 0.15 }
+                    level: if ls.reduced_motion { goal } else { 0.04 }
+                    goal
+                    seed: key_seed(key)
+                    dry: false
+                }
+                if !ls.reduced_motion {
+                    tile_splash(mut t, r.w * 0.5, r.h * 0.5, 58.0, false)
+                }
+                t
+            }
+        }
+        next.push(move tile)
+    }
+    ls.tiles = move next
+    ls.hover_tile = .None
+
+    // 3. Time-of-day glass tubes (24 hours, level = count / peak hour).
+    let max_h: u64 = 0u64
+    let peak_h: Option<u64> = .None
+    for h in 0..HOUR_TUBE_COUNT {
+        let c = history.tally_total(st.hours[h])
+        if c > max_h {
+            max_h = c
+            peak_h = .Some(h)
+        }
+    }
+    ls.hour_max = max_h
+    ls.hour_peak = peak_h
+    for h in 0..HOUR_TUBE_COUNT {
+        let c = history.tally_total(st.hours[h])
+        let g: f32 = if max_h > 0u64 { std.num.clamp(c.to_f32() / max_h.to_f32(), 0.0, 1.0) } else { 0.0 }
+        let prev_g = ls.tubes_hour[h].goal
+        ls.tubes_hour[h].count = c
+        ls.tubes_hour[h].goal = g
+        ls.tubes_hour[h].is_leader = match peak_h { .Some(ph) => ph == h && max_h > 0u64, .None => false }
+        ls.tubes_hour[h].at = ui.Rect.new(0.0, 0.0, 18.0, HOUR_TUBE_H)
+        ls.tubes_hour[h].rect = ls.tubes_hour[h].at
+        if ls.reduced_motion {
+            ls.tubes_hour[h].level = g
+            ls.tubes_hour[h].speed = 0.0
+        } else if (prev_g - g).abs() > 0.01 && g > 0.0 {
+            tile_splash(mut ls.tubes_hour[h], 9.0, HOUR_TUBE_H * 0.5, 42.0, false)
+        }
+    }
+
+    // 4. Day-of-week glass tubes (7 days, level = count / busiest weekday).
+    let max_w: u64 = 0u64
+    for w in 0..7u64 {
+        let c = history.tally_total(st.weekdays[w])
+        if c > max_w { max_w = c }
+    }
+    ls.weekday_max = max_w
+    for w in 0..7u64 {
+        let c = history.tally_total(st.weekdays[w])
+        let g: f32 = if max_w > 0u64 { std.num.clamp(c.to_f32() / max_w.to_f32(), 0.0, 1.0) } else { 0.0 }
+        let prev_g = ls.tubes_day[w].goal
+        ls.tubes_day[w].count = c
+        ls.tubes_day[w].goal = g
+        ls.tubes_day[w].is_leader = max_w > 0u64 && c == max_w
+        ls.tubes_day[w].at = ui.Rect.new(0.0, 0.0, 28.0, WEEKDAY_TUBE_H)
+        ls.tubes_day[w].rect = ls.tubes_day[w].at
+        if ls.reduced_motion {
+            ls.tubes_day[w].level = g
+            ls.tubes_day[w].speed = 0.0
+        } else if (prev_g - g).abs() > 0.01 && g > 0.0 {
+            tile_splash(mut ls.tubes_day[w], 14.0, WEEKDAY_TUBE_H * 0.5, 46.0, false)
+        }
+    }
+
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+        ls.moving = false
+    } else {
+        ls.moving = true
+    }
+}
+
+/// Returns the formatted share percentage string (e.g. "42.3%" or "<1%").
+pub fn format_share_pct(share: f32) -> str {
+    let tenths = std.f32.round(share * 1000.0).to_i64()
+    if tenths <= 0 { return "0%" }
+    if tenths < 10 { return "<1%" }
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 { "$whole%" } else { "$whole.$frac%" }
+}
+
+/// Returns the heatmap cell color for intensity step `0..=3` so legend and cells share one monotonic ramp.
+/// Light mode runs pale to dark (`s2 -> burgundy_2 -> red -> red_deep`); dark mode runs dark to bright crimson.
+pub fn heatmap_step_color(step: u64, is_light: bool, pal: blood_sheet.Palette) -> ui.Color {
+    if is_light {
+        match step {
+            0u64 => pal.s2
+            1u64 => pal.burgundy_2
+            2u64 => pal.red
+            _ => pal.red_deep
+        }
+    } else {
+        match step {
+            0u64 => pal.s3
+            1u64 => pal.burgundy_2
+            2u64 => pal.red_deep
+            _ => pal.red
+        }
+    }
+}
+
+/// Returns the heatmap intensity bucket `0..=3` for `count` relative to `max_count`.
+pub fn heatmap_step_for_count(count: u64, max_count: u64) -> u64 {
+    if count == 0u64 || max_count == 0u64 { 0u64 }
+    else if count * 4u64 <= max_count { 1u64 }
+    else if count * 2u64 <= max_count { 2u64 }
+    else { 3u64 }
+}
+
+/// Returns an empty-state hint tailored to the active filter, range, and breakdown mode.
+pub fn empty_treemap_hint(filter: history.StatsFilter, range: StatsRange, has_captures: bool, mode: TreemapMode) -> str {
+    let all_types = filter is .All
+    let all_years = range is .AllYears
+    if all_types && all_years {
+        if has_captures {
+            match mode {
+                .Apps => "No app data for these captures."
+                .Destinations => "No destination data for these captures."
+                .FileTypes => "No file type data for these captures."
+            }
+        } else {
+            "No captures recorded yet."
+        }
+    } else if all_types {
+        "Try switching to All years."
+    } else if all_years {
+        "Try switching to All."
+    } else {
+        "Try switching to All or All years."
+    }
+}

@@ -1,5 +1,5 @@
-/// Unit tests for `about` suite catalog, Blood Constellation geometry/rendering/hit-testing,
-/// diagnostics formatting, CLI flags, and `--job` JSON contract.
+/// Unit tests for the revamped `about` vessel physics, suite catalog, Suite Map grid nav,
+/// diagnostics formatting, intro marker, CLI flags, and `--job` JSON contract.
 namespace about_tests
 
 priv fn mock_suite() -> Vec<about.core.SuiteStatus> {
@@ -20,7 +20,12 @@ priv fn mock_suite() -> Vec<about.core.SuiteStatus> {
     out
 }
 
-test "suite_catalog contains all 37 unique binaries including sharex, toast, and about" {
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "suite_catalog contains all 37 unique binaries and maps every icon slug" {
     let cat = about.core.suite_catalog()
     assert cat.len() == 37u64
     let seen_sharex = false
@@ -30,45 +35,89 @@ test "suite_catalog contains all 37 unique binaries including sharex, toast, and
         if cat[i].id == "sharex" { seen_sharex = true }
         if cat[i].id == "toast" { seen_toast = true }
         if cat[i].id == "about" { seen_about = true }
+        assert !about.core.icon_slug_for_program(cat[i].id).is_empty()
         for j in (i + 1u64)..cat.len() {
             assert cat[i].id != cat[j].id
         }
     }
-    assert seen_sharex
-    assert seen_toast
-    assert seen_about
+    assert seen_sharex && seen_toast && seen_about
+    assert about.core.icon_slug_for_program("capture") == "camera"
+    assert about.core.icon_slug_for_program("history") == "history"
+    assert about.core.icon_slug_for_program("sharex-launcher") == "rocket"
 }
 
-test "constellation positions, hit-testing, and RGBA rendering work deterministically" {
+test "ring counts, fill level, and keyboard navigation match spec" {
     let suite = mock_suite()
-    let pos = about.core.compute_node_positions(suite.view_of(), 1.25)
-    assert pos.len() == 37u64
+    let (c_got, c_tot) = about.core.ring_installed_count(suite.view_of(), .CoreShell)
+    let (m_got, m_tot) = about.core.ring_installed_count(suite.view_of(), .CaptureMedia)
+    let (t_got, t_tot) = about.core.ring_installed_count(suite.view_of(), .ToolsUtilities)
+    assert c_tot == 6u64 && m_tot == 15u64 && t_tot == 16u64
+    assert c_got + m_got + t_got == 19u64
 
-    // Center hit returns Core
-    let cx = about.core.CANVAS_W.to_f32() * 0.5
-    let cy = about.core.CANVAS_H.to_f32() * 0.5
-    assert about.core.hit_test_constellation(pos.view_of(), cx, cy) == .Core
+    // 7-column grid navigation clamps cleanly at edges
+    assert about.core.suite_grid_move(0u64, 37u64, -1, 0) == 0u64
+    assert about.core.suite_grid_move(0u64, 37u64, 1, 0) == 1u64
+    assert about.core.suite_grid_move(0u64, 37u64, 0, 1) == 7u64
+    assert about.core.suite_grid_move(35u64, 37u64, 0, 1) == 36u64
 
-    // Clicking exact position of node 0 returns Node { index: 0 }
-    assert about.core.hit_test_constellation(pos.view_of(), pos[0u64].x, pos[0u64].y) == .Node { index: 0u64 }
+    // Tabs cycle cleanly left/right
+    assert about.core.step_tab(.Overview, 1) == .Suite
+    assert about.core.step_tab(.Suite, 1) == .Credits
+    assert about.core.step_tab(.Credits, 1) == .Overview
+    assert about.core.step_tab(.Overview, -1) == .Credits
+}
 
-    // Corner far from center and nodes returns None
-    assert about.core.hit_test_constellation(pos.view_of(), 2.0, 2.0) == .None
+test "vessel intro plays once, skips cleanly, honours reduced motion, and stops idle" {
+    let s = about.core.vessel_init(29u64, 37u64, true)
+    assert s.intro_active && about.core.vessel_moving(s)
+    assert s.shown_count == 0u64 && near(s.level, 0.0, 0.001)
 
-    // Render frame into RGBA buffer and verify opaque center pixel is crimson-dominant
-    let len = about.core.CANVAS_W.to_u64() * about.core.CANVAS_H.to_u64() * 4u64
-    let rgba = Vec.filled(len, 0u8)
-    about.core.render_constellation(mut rgba, suite.view_of(), pos.view_of(), 1.25, 0.3, .Node { index: 0u64 }, true)
-    let mid_idx = ((about.core.CANVAS_H / 2u32) * about.core.CANVAS_W + (about.core.CANVAS_W / 2u32)).to_u64() * 4u64
-    assert rgba[mid_idx + 3u64] == 255u8
-    assert rgba[mid_idx] > rgba[mid_idx + 1u64]
-    assert rgba[mid_idx] > rgba[mid_idx + 2u64]
+    // Advance past intro box open (0.45s) and mid-rise
+    for _ in 0u64..40u64 {
+        let _ = about.core.vessel_advance(mut s, 0.025, false)
+    }
+    assert s.box_progress > 0.99 && s.level > 0.4 && s.shown_count > 10u64
+
+    // Advance to completion (2.4s total)
+    for _ in 0u64..80u64 {
+        let _ = about.core.vessel_advance(mut s, 0.025, false)
+    }
+    assert !s.intro_active && !about.core.vessel_moving(s)
+    assert s.shown_count == 29u64 && near(s.level, 29.0 / 37.0, 0.001)
+
+    // Reduced motion snaps straight to finished state with zero motion
+    let rm = about.core.vessel_init(29u64, 37u64, true)
+    assert !about.core.vessel_advance(mut rm, 0.016, true)
+    assert !rm.intro_active && rm.shown_count == 29u64 && near(rm.wave_amp, 0.0, 0.001)
+
+    // Hover wave respects 1.2s cooldown and decays below 0.3px to stop redraws
+    about.core.vessel_hover_wave(mut rm, false)
+    assert rm.wave_amp >= 6.9
+    rm.wave_amp = 0.0
+    about.core.vessel_hover_wave(mut rm, false)
+    assert near(rm.wave_amp, 0.0, 0.001)
+
+    // Copy wave (3px) triggers and decays cleanly to zero
+    about.core.vessel_copy_wave(mut rm, false)
+    assert rm.wave_amp >= 2.9 && about.core.vessel_moving(rm)
+    for _ in 0u64..60u64 {
+        let _ = about.core.vessel_advance(mut rm, 0.025, false)
+    }
+    assert !about.core.vessel_moving(rm) && near(rm.wave_amp, 0.0, 0.001)
+
+    // Rescan count change kicks an 8px wave and glides level
+    about.core.vessel_set_count(mut rm, 37u64, 37u64, false)
+    assert rm.wave_amp >= 7.9 && about.core.vessel_moving(rm)
+    for _ in 0u64..80u64 {
+        let _ = about.core.vessel_advance(mut rm, 0.025, false)
+    }
+    assert !about.core.vessel_moving(rm) && near(rm.level, 1.0, 0.002)
 }
 
 test "format_system_info and encode_suite_json include version, Blood version, and installed count" {
     let suite = mock_suite()
     let info = about.core.format_system_info("/opt/sharex/about", "/opt/sharex", suite.view_of())
-    assert info.contains("ShareX Blood 0.3.1")
+    assert info.contains("ShareX Blood 0.4.0")
     assert info.contains("Blood Version: 0.0.23+sharex.1 (8b164856, 32 fork patches)")
     assert info.contains("19/37 binaries installed")
     assert info.contains("GPL-3.0-or-later")
@@ -83,19 +132,21 @@ test "format_system_info and encode_suite_json include version, Blood version, a
 }
 
 test "CLI parse_args and --job JSON parser handle flags and errors" {
-    let args: [str; 6] = ["--theme", "light", "--tab", "suite", "--tools-folder", "/tmp/bin"]
+    let args: [str; 8] = ["--theme", "light", "--tab", "suite", "--tools-folder", "/tmp/bin", "--reduced-motion", "--replay-intro"]
     match about.cli.parse_args(args) {
         .Ok(.Open { options }) => {
             assert !options.dark
             assert options.tab == .Suite
             assert options.tools_folder == "/tmp/bin"
-        },
+            assert options.reduced_motion
+            assert options.replay_intro
+        }
         _ => assert false,
     }
 
     let info_args: [str; 1] = ["--info"]
     match about.cli.parse_args(info_args) {
-        .Ok(.Info { .. }) => {},
+        .Ok(.Info { .. }) => {}
         _ => assert false,
     }
 
@@ -108,4 +159,26 @@ test "CLI parse_args and --job JSON parser handle flags and errors" {
         .Err((code, _)) => assert code == "unsupported-contract",
         _ => assert false,
     }
+}
+
+test "slosh_full_level dips on hover and returns cleanly to full" {
+    assert near(about.core.slosh_full_level(-1.0), 1.0, 0.0001)
+    assert near(about.core.slosh_full_level(0.0), 1.0, 0.0001)
+    assert about.core.slosh_full_level(0.45) < 0.85
+    assert near(about.core.slosh_full_level(0.9), 1.0, 0.0001)
+    assert near(about.core.slosh_full_level(2.0), 1.0, 0.0001)
+}
+
+test "vessel_finish snaps intro and wave cleanly to settled idle" {
+    let s = about.core.vessel_init(12u64, 37u64, true)
+    assert s.intro_active
+    about.core.vessel_finish(mut s)
+    assert !s.intro_active
+    assert !about.core.vessel_moving(s)
+    assert s.shown_count == 12u64
+    assert near(s.level, 12.0 / 37.0, 0.0001)
+    assert near(s.box_progress, 1.0, 0.0001)
+    assert near(s.logo_opacity, 1.0, 0.0001)
+    assert near(s.logo_scale, 1.0, 0.0001)
+    assert near(s.wave_amp, 0.0, 0.0001)
 }

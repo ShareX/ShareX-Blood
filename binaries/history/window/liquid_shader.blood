@@ -1,0 +1,420 @@
+/// Custom WGSL (Linux) and Metal (macOS) liquid glass shaders for History Stats.
+/// Adapted from Leech (cyriltovena/leech), MIT, Copyright (c) 2026 Cyril Tovena. See LEECH-LICENSE.txt.
+/// WGSL backend port adapted from Aravinth-Earth's Leech PR #22 (1d6882b3), MIT.
+namespace history_app.window
+
+pub const VESSEL_SLOT: u32 = 1u32
+pub const HALO_SLOT: u32 = 2u32
+pub const HALO_REACH: f32 = 28.0
+
+/// Bit flags packed into `border_color.b` (`q.second_ink.z`) for the vessel shader.
+pub const BIT_HOT: u32 = 32u32
+pub const BIT_PICKED: u32 = 64u32
+pub const BIT_DRY: u32 = 128u32
+pub const BIT_OTHER: u32 = 256u32
+pub const BIT_LIGHT: u32 = 512u32
+pub const BIT_LEADER: u32 = 1024u32
+pub const BIT_TANK: u32 = 2048u32
+
+extern service LiquidSkin {
+    @target(os: "macos") fn register_metal(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material"
+    @target(os: "linux") fn register_wgsl(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_linux_register_material"
+}
+
+/// Registers the vessel and halo materials on platforms that support app shaders.
+/// Returns `false` when unavailable or if shader compilation fails; callers render flat tiles.
+pub fn register_liquid_materials(handle: u64) -> bool needs { LiquidSkin } {
+    if handle == 0u64 { return false }
+    if std.os.linux() {
+        return LiquidSkin.register_wgsl(handle, VESSEL_SLOT, WGSL_STATS, "vessel_fs") == VESSEL_SLOT
+            && LiquidSkin.register_wgsl(handle, HALO_SLOT, WGSL_STATS, "halo_fs") == HALO_SLOT
+    }
+    if std.os.target_os() == 1 {
+        return LiquidSkin.register_metal(handle, VESSEL_SLOT, MSL_STATS, "vessel_fs") == VESSEL_SLOT
+            && LiquidSkin.register_metal(handle, HALO_SLOT, MSL_STATS, "halo_fs") == HALO_SLOT
+    }
+    false
+}
+
+/// Encodes one liquid glass vessel quad. `level` is 0..1; `wave` holds 3 standing-wave modes.
+pub fn stats_vessel_mark(
+    r: ui.Rect,
+    level: f32,
+    wave: [f32; 3],
+    stir: f32,
+    contact: f32,
+    contact_y: f32,
+    light: f32,
+    alpha: f32,
+    seed: u32,
+    flags: u32,
+    time: f32,
+) -> ui.PaintRect {
+    let t = time - std.f32.floor(time / 8.0) * 8.0
+    let dry = (flags & BIT_DRY) != 0u32
+    let bits = (seed % 32u32) | flags
+    let clamped_level = std.num.clamp(level, 0.0, 1.0)
+    // Dry glass reuses wave/stir channels for pointer reflection; negative stir selects dry mode.
+    let fill = if dry {
+        ui.Color { r: 0.0, g: contact_y, b: 0.0, a: alpha }
+    } else {
+        ui.Color { r: clamped_level, g: wave[0], b: wave[1], a: alpha }
+    }
+    let border_color = if dry {
+        ui.Color { r: contact_y, g: -1.0 - std.num.clamp(light, 0.0, 1.0), b: bits.to_f32(), a: 1.0 }
+    } else {
+        ui.Color { r: wave[2], g: std.num.clamp(stir, 0.0, 1.0), b: bits.to_f32(), a: 1.0 }
+    }
+    ui.PaintRect {
+        at: r
+        material: VESSEL_SLOT
+        radius: std.num.clamp(contact, 0.0, 1.0)
+        border_w: 1.0 + t
+        fill
+        border_color
+    }
+}
+
+/// Encodes an additive ambient glow quad around a vessel.
+pub fn stats_halo_mark(r: ui.Rect, strength: f32, is_light: bool) -> ui.PaintRect {
+    ui.PaintRect {
+        at: ui.Rect.new(r.x - HALO_REACH, r.y - HALO_REACH, r.w + 2.0 * HALO_REACH, r.h + 2.0 * HALO_REACH)
+        material: HALO_SLOT
+        fill: ui.Color { r: std.num.clamp(strength, 0.0, 1.0), g: if is_light { 1.0 } else { 0.0 }, b: 0.0, a: 1.0 }
+    }
+}
+
+// WGSL shader adapted from Leech (cyriltovena/leech), MIT, Copyright (c) 2026 Cyril Tovena,
+// and tuned for ShareX Blood's Obsidian (dark) and Parchment (light) palettes.
+priv const WGSL_STATS: str = """
+const SX_PI2: f32 = 6.28318530718;
+
+fn sx_hash1(n: f32) -> f32 { return fract(sin(n * 127.1) * 43758.5453); }
+fn sx_hash2(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+fn sx_grad2(i: vec2<f32>) -> vec2<f32> { let a = SX_PI2 * sx_hash2(i); return vec2<f32>(cos(a), sin(a)); }
+fn sx_noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let k = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let low = mix(dot(sx_grad2(i), f), dot(sx_grad2(i + vec2<f32>(1.0, 0.0)), f - vec2<f32>(1.0, 0.0)), k.x);
+    let high = mix(dot(sx_grad2(i + vec2<f32>(0.0, 1.0)), f - vec2<f32>(0.0, 1.0)), dot(sx_grad2(i + vec2<f32>(1.0, 1.0)), f - vec2<f32>(1.0, 1.0)), k.x);
+    return 0.5 + 0.75 * mix(low, high, k.y);
+}
+fn sx_turned(p: vec2<f32>) -> vec2<f32> { return vec2<f32>(0.8 * p.x + 0.6 * p.y, 0.8 * p.y - 0.6 * p.x); }
+fn sx_back(a: f32, b: f32, x: f32) -> f32 { return 1.0 - smoothstep(b, a, x); }
+fn sx_sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+fn sx_held(s: f32, up: f32, down: f32) -> f32 {
+    let most = max(select(down, up, s < 0.0), 0.01);
+    return most * tanh(s / most);
+}
+fn sx_swell(x: f32, w: f32, wave: vec3<f32>, stir: f32, seed: f32, t: f32) -> f32 {
+    let k = SX_PI2 * 0.5 * x / max(w, 1.0);
+    var s = wave.x * cos(k) + wave.y * cos(2.0 * k) + wave.z * cos(3.0 * k);
+    let a = SX_PI2 * t;
+    s += stir * (1.8 * sin(x * 0.043 + 3.0 * a + seed) + 1.1 * sin(x * 0.097 - 5.0 * a + seed * 2.3) + 0.5 * sin(x * 0.21 + 8.0 * a + seed * 4.1));
+    return s;
+}
+
+@fragment
+fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+    let q = quads[in.iid];
+    let pt = in.pt;
+    let aa = 0.5 / max(u.scale, 1.0);
+    var cover = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        let slot = q.flags >> 16u;
+        if (slot >= arrayLength(&clips)) { return vec4<f32>(0.0); }
+        cover = clip_coverage(clips[slot], pt, aa);
+        if (cover <= 0.0005) { return vec4<f32>(0.0); }
+    } else if (clipped(q.clip, pt)) {
+        return vec4<f32>(0.0);
+    }
+
+    let fill = f16x4(q.fill);
+    let sec = f16x4(q.second_ink);
+    let brd = f16x4(q.border);
+    let rad4 = f16x4(q.radii);
+    let alpha = fill.w;
+    var level = fill.x / max(alpha, 1e-4);
+    let wave = vec3<f32>(fill.y / max(alpha, 1e-4), fill.z / max(alpha, 1e-4), sec.x);
+    let stir = sec.y;
+    let bits = u32(sec.z + 0.5);
+    let seed = f32(bits & 31u);
+    let hot = (bits & 32u) != 0u;
+    let picked = (bits & 64u) != 0u;
+    let dry_flag = (bits & 128u) != 0u;
+    let is_other = (bits & 256u) != 0u;
+    let is_light = (bits & 512u) != 0u;
+    let is_leader = (bits & 1024u) != 0u;
+    let is_tank = (bits & 2048u) != 0u;
+
+    let time = brd.x - 1.0;
+    let turn = time / 8.0;
+    let dry = dry_flag || stir < 0.0;
+    if (dry) { level = 0.0; }
+
+    let size = q.rect.zw;
+    let half_size = size * 0.5;
+    let p = pt - q.rect.xy;
+    let small = min(size.x, size.y);
+    let radius = select(min(7.0, small * 0.18), min(8.0, small * 0.12), is_tank);
+    let d = sdf_rrect(p - half_size, half_size, radius, true);
+    let inside = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
+    cover *= inside * alpha;
+    if (cover <= 0.001) { return vec4<f32>(0.0); }
+    let inset = max(-d, 0.0);
+    let fine = smoothstep(10.0, 36.0, small);
+    let down = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
+
+    // Base glass color matched to ShareX Blood Obsidian / Parchment tokens (linear sRGB).
+    var c = vec3<f32>(0.0);
+    if (is_light) {
+        if (is_tank) {
+            c = mix(vec3<f32>(0.865, 0.820, 0.775), vec3<f32>(0.805, 0.755, 0.708), down);
+        } else if (is_other) {
+            c = mix(vec3<f32>(0.720, 0.672, 0.635), vec3<f32>(0.620, 0.570, 0.535), down);
+        } else {
+            let tone = 0.96 + 0.04 * sx_hash1(seed + 3.0);
+            c = mix(vec3<f32>(0.992, 0.975, 0.955), vec3<f32>(0.905, 0.865, 0.825), smoothstep(0.0, 1.0, down)) * tone;
+            c *= 0.92 + 0.08 * smoothstep(0.0, 0.18 * small + 2.0, inset);
+        }
+        if (hot && !is_tank) { c = mix(c, vec3<f32>(1.0, 0.96, 0.95), 0.35); }
+    } else {
+        if (is_tank) {
+            c = mix(vec3<f32>(0.0052, 0.0048, 0.0052), vec3<f32>(0.0036, 0.0032, 0.0036), down);
+        } else if (is_other) {
+            let tone = 0.90 + 0.20 * sx_hash1(seed + 7.0);
+            c = mix(vec3<f32>(0.022, 0.017, 0.019), vec3<f32>(0.011, 0.0085, 0.0095), down) * tone;
+        } else {
+            let tone = 0.88 + 0.24 * sx_hash1(seed + 3.0);
+            // Obsidian glass: #101010..#1f1f1f with subtle crimson warmth at edges.
+            c = mix(vec3<f32>(0.0155, 0.0125, 0.0135), vec3<f32>(0.0068, 0.0054, 0.0060), smoothstep(0.0, 1.0, down)) * tone;
+            c *= 0.68 + 0.32 * smoothstep(0.0, 0.22 * small + 2.0, inset);
+            c += fine * 0.0075 * exp(-length(p / vec2<f32>(size.x * 0.55, size.y * 0.38 + 12.0)) * 1.6);
+        }
+        if (hot && !is_tank) { c *= 1.45; }
+    }
+
+    // Subtle pointer shimmer on dry glass vessels (TOTAL and BUSIEST DAY).
+    if (dry && !is_tank && stir < -1.0) {
+        let touch = sx_sat(-stir - 1.0);
+        let delta = p - vec2<f32>(rad4.x, wave.z) * size;
+        let dist = length(delta);
+        let glow = touch * exp(-dist * 0.022);
+        let ripple = touch * exp(-abs(dist - (1.0 - touch) * 68.0) * 0.11);
+        let tint = select(vec3<f32>(0.88, 0.72, 0.58), vec3<f32>(0.68, 0.10, 0.16), is_light);
+        c += tint * (select(0.060, 0.045, is_light) * glow + select(0.032, 0.024, is_light) * ripple);
+    }
+
+    var wet = 0.0;
+    if (!is_tank && !dry && level > 0.002) {
+        let air = select(min(size.y * 0.12, 20.0), 0.0, size.y < 32.0);
+        let brim = level > 0.985 && air == 0.0;
+        let top = select(air + (size.y - air) * (1.0 - level), -32.0, brim);
+        let up = top * 0.85;
+        let below = min((size.y - top) * 0.65, 56.0);
+        let dx = (p.x - rad4.x * size.x) / clamp(size.x * 0.13, 10.0, 44.0);
+        let wake = min(14.0, size.y * 0.09) * stir * (1.0 - dx * dx) * exp(-0.5 * dx * dx);
+        let s = select(sx_held(wake + sx_swell(p.x, size.x, wave, stir, seed, turn), up, below), 0.0, brim);
+        let lip = select(min(clamp(size.x * 0.018 + 2.0, 1.0, 6.0), min(up, below)), 0.0, brim);
+        let back_raw = top - lip + select(sx_held(wake * 0.78 + sx_swell(p.x + 21.0, size.x, wave * 0.8, stir * 0.8, seed + 1.7, turn), up, below), 0.0, brim);
+        let front = top + s;
+        let back = min(back_raw, front - 0.35 * lip);
+        wet = clamp(0.5 + (p.y - front) / (2.0 * aa), 0.0, 1.0);
+        let face = clamp(0.5 + (p.y - back) / (2.0 * aa), 0.0, 1.0) * (1.0 - wet);
+
+        let sunk = max(p.y - max(front, 0.0), 0.0);
+        // ShareX Blood crimson ramp: #f23652 / #dc1f3a / #a11730 / deep oxblood.
+        var fresh = vec3<f32>(0.84, 0.032, 0.068);
+        var rich = vec3<f32>(0.42, 0.008, 0.024);
+        var deep = vec3<f32>(0.085, 0.0022, 0.0085);
+        if (is_other) {
+            fresh = vec3<f32>(0.24, 0.14, 0.15);
+            rich = vec3<f32>(0.11, 0.062, 0.068);
+            deep = vec3<f32>(0.038, 0.020, 0.024);
+        } else if (is_leader) {
+            fresh = vec3<f32>(0.94, 0.042, 0.082);
+            rich = vec3<f32>(0.50, 0.011, 0.030);
+            deep = vec3<f32>(0.105, 0.003, 0.011);
+        }
+        if (is_light && !is_other) {
+            fresh = vec3<f32>(0.76, 0.032, 0.068);
+            rich = vec3<f32>(0.48, 0.012, 0.032);
+            deep = vec3<f32>(0.20, 0.005, 0.016);
+        } else if (is_light && is_other) {
+            fresh = vec3<f32>(0.36, 0.28, 0.27);
+            rich = vec3<f32>(0.23, 0.17, 0.17);
+            deep = vec3<f32>(0.13, 0.095, 0.095);
+        }
+        let reach = clamp(size.y * 0.92, 36.0, 380.0);
+        var blood = mix(fresh, rich, smoothstep(0.0, reach * 0.44, sunk));
+        blood = mix(blood, deep, smoothstep(reach * 0.24, reach, sunk));
+        // Soft internal vignette at the bottom so overlaid labels stay crisp with no hard scrim edge.
+        let label_shade = smoothstep(0.42, 0.98, down) * select(0.46, 0.38, is_light);
+        blood *= 1.0 - label_shade;
+
+        // Thicker look near the glass walls.
+        let wall = exp(-inset / (3.0 + small * 0.045));
+        blood = mix(blood, blood * select(0.46, 0.72, is_light), wall * 0.70);
+
+        if (fine > 0.0) {
+            let g = vec2<f32>(p.x, sunk) * 0.030 + vec2<f32>(seed);
+            let drift = sin(SX_PI2 * turn) * 0.9;
+            let n1 = sx_noise2(g * vec2<f32>(1.0, 1.7) + vec2<f32>(drift, cos(SX_PI2 * turn) * 0.6));
+            let n2 = sx_noise2(sx_turned(g) * 2.1 + vec2<f32>(-cos(SX_PI2 * turn) * 0.8, drift));
+            let ridge = 1.0 - abs(n1 + n2 - 1.0) * 2.6;
+            let caustic_hue = select(vec3<f32>(0.58, 0.055, 0.058), vec3<f32>(0.22, 0.14, 0.13), is_other);
+            blood += fine * caustic_hue * pow(clamp(ridge, 0.0, 1.0), 3.0) * exp(-sunk / (reach * 0.22)) * 0.56;
+            let h2 = sx_turned(vec2<f32>(p.x, p.y * 1.4)) * 0.011 + vec2<f32>(seed * 3.0 + drift * 0.25, 0.0);
+            blood *= 1.0 - fine * 0.28 * smoothstep(0.30, 0.80, 0.68 * sx_noise2(h2) + 0.32 * sx_noise2(sx_turned(h2) * 2.3));
+            for (var i = 0; i < 4; i++) {
+                if (stir <= 0.03) { break; }
+                let h = sx_hash1(seed * 7.0 + f32(i) * 13.7);
+                let rise = fract(turn * f32(1 + i % 3) + h);
+                let at = vec2<f32>((0.10 + 0.80 * sx_hash1(h * 91.0)) * size.x + sin(rise * 19.0 + h * 6.0) * 2.5, size.y - rise * (size.y - front));
+                let br = 1.0 + 2.1 * sx_hash1(h * 37.0);
+                let dist = length(p - at);
+                let ring = sx_back(br + 0.7, br, dist) * (0.25 + 0.75 * smoothstep(br * 0.4, br, dist));
+                blood += vec3<f32>(0.82, 0.20, 0.18) * ring * smoothstep(0.03, 0.3, stir) * sx_back(1.0, 0.9, rise) * smoothstep(0.0, 0.06, rise);
+            }
+        }
+        if (!brim) {
+            let skin_glow = select(vec3<f32>(0.62, 0.10, 0.09), vec3<f32>(0.24, 0.18, 0.17), is_other);
+            blood += skin_glow * exp(-sunk / 2.2) + skin_glow * 0.32 * exp(-sunk / (8.5 + 7.0 * fine));
+            let over = max(back - p.y, 0.0);
+            let air_glow = select(vec3<f32>(0.11, 0.010, 0.016), vec3<f32>(0.05, 0.008, 0.010), is_light);
+            if (!is_other) {
+                c += air_glow * exp(-over / (7.0 + small * 0.05)) * (1.0 - wet) * smoothstep(0.0, 0.04, level);
+            }
+        }
+        let across = clamp((p.y - back) / max(front - back, 0.5), 0.0, 1.0);
+        let skin = select(
+            mix(vec3<f32>(0.36, 0.020, 0.032), vec3<f32>(1.0, 0.24, 0.22), across),
+            mix(vec3<f32>(0.20, 0.14, 0.14), vec3<f32>(0.55, 0.44, 0.42), across),
+            is_other,
+        );
+        if (hot) { blood *= select(1.22, 1.14, is_light); }
+        c = mix(mix(c, skin, face), blood, wet);
+        wet = max(wet, face);
+    }
+
+    // Front glass reflections.
+    if (!is_tank && fine > 0.0) {
+        let streak = smoothstep(3.0, 7.0, p.x) * sx_back(12.0 + size.x * 0.02, 7.5, p.x) * smoothstep(5.0, 26.0, p.y) * smoothstep(5.0, 48.0, size.y - p.y);
+        c += fine * streak * mix(select(0.005, 0.025, is_light), 0.058, wet) * vec3<f32>(1.0, 0.84, 0.82);
+        c += fine * exp(-p.y / 4.5) * mix(select(0.005, 0.020, is_light), 0.048, wet) * vec3<f32>(1.0, 0.88, 0.86);
+    }
+
+    // Crisp rim border honoring Blood Sheet `rule` / `rule_strong` / `red_hi`.
+    let rim = clamp(0.5 - (d + 1.0) / (2.0 * aa), 0.0, 1.0);
+    let ring = clamp(inside - rim, 0.0, 1.0);
+    var edge = select(
+        mix(vec3<f32>(0.042, 0.036, 0.038), vec3<f32>(0.020, 0.018, 0.019), down),
+        mix(vec3<f32>(0.58, 0.51, 0.45), vec3<f32>(0.48, 0.42, 0.37), down),
+        is_light,
+    );
+    if (!is_tank && !dry && !is_other) {
+        edge = mix(edge, mix(vec3<f32>(0.96, 0.16, 0.18), vec3<f32>(0.34, 0.010, 0.026), smoothstep(0.0, 0.9, down)), wet * 0.80);
+    }
+    if (hot && !is_tank) {
+        edge = mix(edge, select(vec3<f32>(0.92, 0.78, 0.66), vec3<f32>(0.78, 0.06, 0.12), is_light), 0.78);
+    }
+    c = mix(c, edge, ring * (0.45 + 0.55 * smoothstep(4.0, 14.0, small)));
+    if (picked && !is_tank) {
+        let band = clamp(0.5 - (d + 2.2) / (2.0 * aa), 0.0, 1.0);
+        c = mix(c, select(vec3<f32>(0.82, 0.73, 0.55), vec3<f32>(0.11, 0.078, 0.082), is_light), clamp(inside - band, 0.0, 1.0));
+    }
+
+    let o = vec4<f32>(c * cover, cover);
+    let rgb = ign_dither_srgb(in.pos.xy, o);
+    return vec4<f32>(rgb, o.a);
+}
+
+@fragment
+fn halo_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+    let q = quads[in.iid];
+    let pt = in.pt;
+    var cover = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        let slot = q.flags >> 16u;
+        if (slot >= arrayLength(&clips)) { return vec4<f32>(0.0); }
+        cover = clip_coverage(clips[slot], pt, 0.25);
+        if (cover <= 0.0005) { return vec4<f32>(0.0); }
+    } else if (clipped(q.clip, pt)) {
+        return vec4<f32>(0.0);
+    }
+    let fill = f16x4(q.fill);
+    let half_size = q.rect.zw * 0.5 - vec2<f32>(28.0);
+    let d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5, half_size, 6.0, false);
+    if (d <= 0.0 || d >= 28.0) { return vec4<f32>(0.0); }
+    let fall = (exp(-d / 4.2) * 0.55 + exp(-d / 13.0) * 0.45) * sx_back(28.0, 11.0, d);
+    // Light theme uses very subtle warm halo so white parchment never washes out.
+    let hue = select(vec3<f32>(0.42, 0.016, 0.032), vec3<f32>(0.22, 0.012, 0.020), fill.y > 0.5);
+    var c = hue * fall * fill.x * cover;
+    c = max(c + vec3<f32>(ign_dither(in.pos.xy) * 0.077), vec3<f32>(0.0));
+    return vec4<f32>(c, 0.0);
+}
+"""
+
+// Minimal Metal equivalent so macOS builds keep liquid glass parity.
+priv const MSL_STATS: str = """
+constant float SX_PI2 = 6.28318530718f;
+static float sx_hash1(float n) { return fract(sin(n * 127.1f) * 43758.5453f); }
+static float sx_swell(float x, float w, float3 wave, float stir, float seed, float t) {
+    float k = SX_PI2 * 0.5f * x / max(w, 1.0f);
+    float s = wave.x * cos(k) + wave.y * cos(2.0f * k) + wave.z * cos(3.0f * k);
+    float a = SX_PI2 * t;
+    s += stir * (1.8f * sin(x * 0.043f + 3.0f * a + seed) + 1.1f * sin(x * 0.097f - 5.0f * a + seed * 2.3f));
+    return s;
+}
+fragment QuadFOut vessel_fs(
+    QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float cover = 1.0f;
+    if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }
+    else if (clip_reject(q.clip, pt)) discard_fragment();
+    float alpha = float(q.fill.w);
+    float level = float(q.fill.x) / max(alpha, 1e-4f);
+    float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), float(q.fill.z) / max(alpha, 1e-4f), float(q.second_ink.x));
+    float stir = float(q.second_ink.y);
+    uint bits = uint(float(q.second_ink.z) + 0.5f);
+    float seed = float(bits & 31u);
+    bool hot = (bits & 32u) != 0u, dry = (bits & 128u) != 0u || stir < 0.0f, is_other = (bits & 256u) != 0u, is_light = (bits & 512u) != 0u;
+    float time = float(q.border.x) - 1.0f;
+    float2 size = q.rect.zw, half_size = size * 0.5f, p = pt - q.rect.xy;
+    float d = sdf_rrect(p - half_size, half_size, min(7.0f, min(size.x, size.y) * 0.18f), true);
+    float inside = clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    cover *= inside * alpha;
+    if (cover <= 0.001f) discard_fragment();
+    float down = clamp(p.y / max(size.y, 1.0f), 0.0f, 1.0f);
+    float3 c = is_light ? mix(float3(0.99f, 0.97f, 0.95f), float3(0.90f, 0.86f, 0.82f), down) : mix(float3(0.015f, 0.012f, 0.013f), float3(0.007f, 0.005f, 0.006f), down) * (0.9f + 0.2f * sx_hash1(seed + 3.0f));
+    if (!dry && level > 0.002f) {
+        float air = size.y < 32.0f ? 0.0f : min(size.y * 0.12f, 20.0f);
+        bool brim = level > 0.985f && air == 0.0f;
+        float top = (brim ? -32.0f : (air + (size.y - air) * (1.0f - level))) + sx_swell(p.x, size.x, wave, stir, seed, time / 8.0f);
+        float wet = clamp(0.5f + (p.y - top) / (2.0f * aa), 0.0f, 1.0f);
+        float3 blood = is_other ? float3(0.16f, 0.09f, 0.10f) : mix(float3(0.86f, 0.03f, 0.07f), float3(0.14f, 0.004f, 0.014f), down);
+        if (hot) blood *= 1.2f;
+        c = mix(c, blood, wet);
+    }
+    float4 o = float4(c * cover, cover);
+    o.rgb = ign_dither_srgb(in.pos.xy, o);
+    return quad_over(o);
+}
+fragment QuadFOut halo_fs(
+    QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float2 half_size = q.rect.zw * 0.5f - 28.0f;
+    float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5f, half_size, 6.0f, false);
+    if (d <= 0.0f || d >= 28.0f) discard_fragment();
+    float fall = exp(-d / 10.0f) * smoothstep(28.0f, 11.0f, d);
+    return QuadFOut { float4(float3(0.42f, 0.016f, 0.032f) * fall * float(q.fill.x), 0.0f), float4(0.0f) };
+}
+"""
