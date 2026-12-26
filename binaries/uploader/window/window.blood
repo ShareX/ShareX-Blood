@@ -7,7 +7,7 @@ priv enum Win { Main }
 pub fn open_window(q: uploader.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
     let personal = upload.personal_folder(q.personal)
     let (config, warning) = upload.load_config(personal)
-    let s = State { config, personal, damaged: !warning.is_empty(), file: q.file.clone(), start: q.start }
+    let s = State { config, personal, damaged: !warning.is_empty(), file: q.file.clone(), start: q.start, clipboard: q.clipboard }
     s.sync_fields_from_config()
     if !warning.is_empty() { s.wrong(warning) }
     let history_db = uploader.cli.history_db_path(q.personal)
@@ -37,9 +37,49 @@ priv fn run_worker(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, hi
                 let _ = news.try_send(.Deleted { id: ask.id, key: ask.delete_key, error: err })
                 continue
             }
+            if !ask.bytes.is_empty() {
+                let fname = if ask.file_name.is_empty() { "clipboard.png" } else { ask.file_name.clone() }
+                let res = uploader.cli.run_upload(ask.config, ask.dest, ask.bytes.view_of(), fname)
+                uploader.cli.record_upload_history_to(history_db, "", fname, false, ask.dest, res)
+                let _ = news.try_send(.Uploaded { id: ask.id, dest: ask.dest, result: res })
+                continue
+            }
+            if !ask.files.is_empty() {
+                if ask.files.len() == 1u64 {
+                    let file = ask.files[0u64].clone()
+                    let name = upload.local_file_name(file)
+                    let res = match (try std.sys.Fs.read(file)) {
+                        .Ok(bytes) => uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), name)
+                        .Err(_) => upload.UploadResult { errors: ["Could not read file: $file"] }
+                    }
+                    uploader.cli.record_upload_history_to(history_db, file, name, false, ask.dest, res)
+                    let _ = news.try_send(.Uploaded { id: ask.id, dest: ask.dest, result: res })
+                    continue
+                }
+                let urls: Vec<str> = []
+                let first_del = ""
+                let err = ""
+                for file in ask.files {
+                    let name = upload.local_file_name(file)
+                    let res = match (try std.sys.Fs.read(file)) {
+                        .Ok(bytes) => uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), name)
+                        .Err(_) => upload.UploadResult { errors: ["Could not read file: $file"] }
+                    }
+                    uploader.cli.record_upload_history_to(history_db, file, name, false, ask.dest, res)
+                    if !res.is_success {
+                        err = if res.errors.is_empty() { "Upload failed." } else { std.text.join(res.errors, "; ") }
+                        break
+                    }
+                    if urls.is_empty() { first_del = res.deletion_url.clone() }
+                    urls.push(res.url.clone())
+                }
+                let _ = news.try_send(.UploadedMany { id: ask.id, dest: ask.dest, urls, deletion_url: first_del, error: err })
+                continue
+            }
             let (fname, res) = if ask.is_text {
+                let use_name = if ask.file_name.is_empty() { "paste.txt" } else { ask.file_name.clone() }
                 let bytes = std.bytes.of_str(ask.text)
-                ("paste.txt", uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), "paste.txt"))
+                (use_name.clone(), uploader.cli.run_upload(ask.config, ask.dest, bytes.view_of(), use_name))
             } else {
                 let name = upload.local_file_name(ask.file)
                 match (try std.sys.Fs.read(ask.file)) {
@@ -64,7 +104,7 @@ priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     })
 }
 
-priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     let opened = false
@@ -93,6 +133,11 @@ priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Chann
             } else {
                 s.wrong("Not uploaded: complete the Amazon S3 settings, then press Upload.")
             }
+            r.invalidate(.Main)
+        }
+        if handle != 0u64 && s.clipboard {
+            s.clipboard = false
+            s.handle(.UploadClipboard, handle, asks)
             r.invalidate(.Main)
         }
         if handle != 0u64 && s.hear(news, handle) { r.invalidate(.Main) }
@@ -165,6 +210,23 @@ priv fn State.hear(mut s: State, news: std.sync.Channel<News>, handle: u64) -> b
                     s.wrong(why)
                 }
             }
+            .UploadedMany { id, dest, urls, deletion_url, error } => if id == s.last_id {
+                s.busy = false
+                if error.is_empty() && !urls.is_empty() {
+                    s.last_url = urls[0u64].clone()
+                    s.last_delete_url = deletion_url.clone()
+                    s.last_s3_key = if dest == "AmazonS3" { upload.try_get_object_key(s.config.amazon_s3, s.last_url) ?? "" } else { "" }
+                    let place = if dest == "AmazonS3" { "Amazon S3" } else { "img.fish" }
+                    let joined = std.text.join(urls, "\n")
+                    if ui.engine.host_clipboard_write(handle, joined) {
+                        s.say("Uploaded ${urls.len()} files to $place. The links are on the clipboard.")
+                    } else {
+                        s.say("Uploaded ${urls.len()} files to $place. The links could not be copied; press Copy.")
+                    }
+                } else {
+                    s.wrong(if error.is_empty() { "Upload failed." } else { error })
+                }
+            }
             .Deleted { id, key, error } => if id == s.last_id {
                 s.busy = false
                 if error.is_empty() {
@@ -196,7 +258,7 @@ priv fn State.apply_preset(mut s: State) needs { std.sys.Fs } {
     }
 }
 
-priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Channel<Ask>) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
     match move msg {
         .Theme { mode } => { s.config.dark = mode is .Dark; s.save() }
         .SelectDest { dest } => { s.config.destination = dest; s.save() }
@@ -218,6 +280,61 @@ priv fn State.handle(mut s: State, move msg: Msg, handle: u64, asks: std.sync.Ch
             s.say("Uploading ${upload.local_file_name(s.file)}...")
             let dest = if s.is_s3() { "AmazonS3" } else { "ImgFish" }
             let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: s.file.clone(), text: "", is_text: false, delete_key: "" })
+        }
+        .UploadClipboard => {
+            if s.busy { return }
+            if s.damaged {
+                if s.error.is_empty() { s.wrong("Not uploaded: UploadersConfig.json is damaged.") }
+                return
+            }
+            if !s.can_upload_clipboard() {
+                s.wrong("Not uploaded: complete the Amazon S3 settings, then press Upload clipboard.")
+                return
+            }
+            let payload = match move uploader.cli.read_clipboard("") {
+                .Ok(.Empty) => {
+                    if handle != 0u64 {
+                        match move ui.engine.host_clipboard_read(handle) {
+                            .Some(txt) if !txt.is_empty() => uploader.cli.ClipboardPayload.Text { text: txt, file_name: "paste.txt" }
+                            _ => uploader.cli.ClipboardPayload.Empty
+                        }
+                    } else {
+                        uploader.cli.ClipboardPayload.Empty
+                    }
+                }
+                .Ok(p) => p
+                .Err((_, err)) => {
+                    s.wrong(err)
+                    return
+                }
+            }
+            let dest = if s.is_s3() { "AmazonS3" } else { "ImgFish" }
+            match move payload {
+                .Empty => s.wrong(uploader.cli.EMPTY_CLIPBOARD_MSG)
+                .Image { bytes, file_name } => {
+                    s.last_id += 1u64
+                    s.busy = true
+                    s.say("Uploading $file_name...")
+                    let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: "", bytes, file_name, text: "", is_text: false, delete_key: "" })
+                }
+                .Files { paths } => {
+                    s.file = paths[0u64].clone()
+                    s.last_id += 1u64
+                    s.busy = true
+                    if paths.len() == 1u64 {
+                        s.say("Uploading ${upload.local_file_name(paths[0u64])}...")
+                    } else {
+                        s.say("Uploading ${paths.len()} files from clipboard...")
+                    }
+                    let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: "", files: paths, text: "", is_text: false, delete_key: "" })
+                }
+                .Text { text, file_name } => {
+                    s.last_id += 1u64
+                    s.busy = true
+                    s.say("Uploading clipboard text...")
+                    let _ = asks.try_send(Ask { id: s.last_id, config: s.config.clone(), dest, file: "", file_name, text, is_text: true, delete_key: "" })
+                }
+            }
         }
         .UploadText => if s.can_upload_text() {
             s.last_id += 1u64

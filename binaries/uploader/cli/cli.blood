@@ -10,6 +10,8 @@ pub struct WindowRequest {
     pub personal: str = ""
     /// Upload `file` as soon as the window is open.
     pub start: bool = false
+    /// Upload the current clipboard payload as soon as the window is open.
+    pub clipboard: bool = false
 }
 
 pub enum Next {
@@ -17,9 +19,38 @@ pub enum Next {
     Window { ask: WindowRequest }
 }
 
-priv const HELP: str = "uploader: uploads files and text to img.fish and Amazon S3\n\nUsage:\n  uploader [FILE] [--start] [--personal-folder DIR]   Open the window; --start uploads FILE at once\n  uploader upload FILE [--dest imgfish|s3] [--json]   Upload a file\n  uploader text TEXT [--name NAME] [--dest ...]       Upload text\n  uploader delete-s3 KEY [--json]                     Delete an S3 object\n  uploader preview-s3 [--file NAME]                   Print the S3 preview URL\n  uploader --job                                      Read JSON on stdin, write JSON on stdout\n  uploader --version                                  Print the version\n"
+priv const HELP: str = "uploader: uploads files, text, and clipboard content to img.fish and Amazon S3\n\nUsage:\n  uploader [FILE] [--start] [--personal-folder DIR]       Open the window; --start uploads FILE at once\n  uploader --clipboard [--personal-folder DIR]            Open the window and upload from clipboard at once\n  uploader upload FILE [--dest imgfish|s3] [--json]       Upload a file\n  uploader clipboard [--dest imgfish|s3] [--json]         Upload image, file(s), or text from clipboard\n  uploader text TEXT [--name NAME] [--dest ...]           Upload text\n  uploader delete-s3 KEY [--json]                         Delete an S3 object\n  uploader preview-s3 [--file NAME]                       Print the S3 preview URL\n  uploader --job                                          Read JSON on stdin, write JSON on stdout\n  uploader --version                                      Print the version\n"
 
-pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
+/// Parses window launch arguments into a `WindowRequest`.
+pub fn parse_window_request(args: [str]) -> Result<WindowRequest, str> {
+    let ask = WindowRequest {}
+    let i: u64 = 0u64
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if !plain && a == "--" { plain = true }
+        else if !plain && a == "--start" { ask.start = true }
+        else if !plain && a == "--clipboard" { ask.clipboard = true }
+        else if !plain && a == "--personal-folder" {
+            if i >= args.len() || args[i].is_empty() { return .Err("--personal-folder needs a folder") }
+            ask.personal = args[i].clone()
+            i += 1u64
+        }
+        else if !plain && a.starts_with("-") { return .Err("unknown option $a") }
+        else if ask.file.is_empty() { ask.file = a }
+        else { return .Err("one file at a time") }
+    }
+    if ask.clipboard && (!ask.file.is_empty() || ask.start) {
+        return .Err("--clipboard takes no file or --start")
+    }
+    if ask.start && ask.file.is_empty() {
+        return .Err("--start needs a file")
+    }
+    .Ok(ask)
+}
+
+pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client, ui.desktop.Host } {
     let args: Vec<str> = []
     for a in raw {
         if !std.bytes.is_valid_utf8(a.view_of()) { return .Exit { code: refuse("argument is not valid UTF-8") } }
@@ -34,29 +65,15 @@ pub fn run(raw: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.
         return .Exit { code: if args.len() > 1u64 { refuse("--job takes its request on stdin") } else { run_job() } }
     }
     if first == "upload" { return .Exit { code: cmd_upload(args) } }
+    if first == "clipboard" { return .Exit { code: cmd_clipboard(args) } }
     if first == "text" { return .Exit { code: cmd_text(args) } }
     if first == "delete-s3" { return .Exit { code: cmd_delete_s3(args) } }
     if first == "preview-s3" { return .Exit { code: cmd_preview_s3(args) } }
 
-    let ask = WindowRequest {}
-    let i: u64 = 0u64
-    let plain = false
-    while i < args.len() {
-        let a = args[i].clone()
-        i += 1u64
-        if !plain && a == "--" { plain = true }
-        else if !plain && a == "--start" { ask.start = true }
-        else if !plain && a == "--personal-folder" {
-            if i >= args.len() || args[i].is_empty() { return .Exit { code: refuse("--personal-folder needs a folder") } }
-            ask.personal = args[i].clone()
-            i += 1u64
-        }
-        else if !plain && a.starts_with("-") { return .Exit { code: refuse("unknown option $a") } }
-        else if ask.file.is_empty() { ask.file = a }
-        else { return .Exit { code: refuse("one file at a time") } }
+    match parse_window_request(args.view_of()) {
+        .Ok(ask) => .Window { ask }
+        .Err(why) => .Exit { code: refuse(why) }
     }
-    if ask.start && ask.file.is_empty() { return .Exit { code: refuse("--start needs a file") } }
-    .Window { ask }
 }
 
 pub fn normalize_dest(raw: str, fallback: str) -> Result<str, str> {
@@ -97,6 +114,78 @@ priv fn cmd_upload(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let r = run_upload(cfg, chosen, data.view_of(), fname)
     record_upload_history_to(history_db_path(personal), file, fname, false, chosen, r)
     finish_upload(as_json, "UploadFile", chosen, r)
+}
+
+priv fn cmd_clipboard(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client, ui.desktop.Host } {
+    let dest = ""
+    let personal = ""
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if a == "--dest" {
+            if i >= args.len() { return refuse("--dest needs imgfish or s3") }
+            dest = args[i].clone(); i += 1u64
+        } else if a == "--personal-folder" {
+            if i >= args.len() { return refuse("--personal-folder needs a folder") }
+            personal = args[i].clone(); i += 1u64
+        } else if a == "--json" { as_json = true }
+        else { return refuse("unknown option $a") }
+    }
+    let folder = upload.personal_folder(personal)
+    let (cfg, warn) = upload.load_config(folder)
+    if !warn.is_empty() { return fail_out(as_json, EXIT_FAILED, "invalid-config", warn) }
+    let chosen = match normalize_dest(dest, cfg.destination) { .Ok(d) => d, .Err(e) => return fail_out(as_json, EXIT_USAGE, "bad-request", e) }
+    let payload = match move read_clipboard("") {
+        .Ok(p) => p
+        .Err((code, msg)) => return fail_out(as_json, EXIT_FAILED, code, msg)
+    }
+    let hist_db = history_db_path(personal)
+    match move payload {
+        .Empty => fail_out(as_json, EXIT_FAILED, "clipboard-empty", EMPTY_CLIPBOARD_MSG)
+        .Image { bytes, file_name } => {
+            let r = run_upload(cfg, chosen, bytes.view_of(), file_name)
+            record_upload_history_to(hist_db, "", file_name, false, chosen, r)
+            finish_upload(as_json, "UploadClipboard", chosen, r)
+        }
+        .Text { text, file_name } => {
+            let data = std.bytes.of_str(text)
+            let r = run_upload(cfg, chosen, data.view_of(), file_name)
+            record_upload_history_to(hist_db, "", file_name, true, chosen, r)
+            finish_upload(as_json, "UploadClipboard", chosen, r)
+        }
+        .Files { paths } => {
+            if paths.len() == 1u64 {
+                let file = paths[0u64].clone()
+                let data = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => return fail_out(as_json, EXIT_FAILED, "io-error", "Could not read file: $file") }
+                let fname = upload.local_file_name(file)
+                let r = run_upload(cfg, chosen, data.view_of(), fname)
+                record_upload_history_to(hist_db, file, fname, false, chosen, r)
+                return finish_upload(as_json, "UploadClipboard", chosen, r)
+            }
+            let urls: Vec<str> = []
+            let first_del = ""
+            let last_status: u16 = 0u16
+            for file in paths {
+                let data = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => return fail_out(as_json, EXIT_FAILED, "io-error", "Could not read file: $file") }
+                let fname = upload.local_file_name(file)
+                let r = run_upload(cfg, chosen, data.view_of(), fname)
+                record_upload_history_to(hist_db, file, fname, false, chosen, r)
+                if !r.is_success {
+                    return finish_upload(as_json, "UploadClipboard", chosen, r)
+                }
+                if urls.is_empty() { first_del = r.deletion_url.clone() }
+                last_status = r.status
+                urls.push(r.url.clone())
+            }
+            if as_json {
+                say("${multi_upload_ok_json("UploadClipboard", chosen, urls.view_of(), first_del, last_status)}\n")
+            } else {
+                say("${std.text.join(urls, "\n")}\n")
+            }
+        }
+    }
 }
 
 priv fn cmd_text(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
@@ -266,7 +355,15 @@ priv fn job_i64(obj: std.json.Value, key: str) -> Option<i64> {
     }
 }
 
-pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+priv fn multi_upload_ok_json(action: str, dest: str, urls: [str], deletion_url: str, status: u16) -> str {
+    let first_url = if urls.is_empty() { "" } else { urls[0u64].clone() }
+    let encoded_urls: Vec<str> = []
+    for u in urls { encoded_urls.push(std.json.encode(u)) }
+    let arr = "[${std.text.join(encoded_urls, ",")}]"
+    "{\"Contract\":1,\"Ok\":true,\"Action\":${std.json.encode(action)},\"Destination\":${std.json.encode(dest)},\"Url\":${std.json.encode(first_url)},\"Urls\":$arr,\"DeletionUrl\":${std.json.encode(deletion_url)},\"Status\":$status}"
+}
+
+pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, ui.desktop.Host } {
     if input.len() > MAX_JOB_BYTES {
         return (EXIT_USAGE, job_err("bad-request", "Request exceeds 64 KiB limit."))
     }
@@ -324,6 +421,61 @@ pub fn handle_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env,
         record_upload_history_to(history_db_path(personal), file, fname, false, chosen, r)
         return job_upload_reply("UploadFile", chosen, r)
     }
+    if action == "UploadClipboard" {
+        let chosen = match normalize_dest(job_str(root, "Destination"), cfg.destination) {
+            .Ok(d) => d
+            .Err(e) => return (EXIT_USAGE, job_err("bad-request", e))
+        }
+        let payload = match move read_clipboard(job_str(root, "FileName")) {
+            .Ok(p) => p
+            .Err((code, msg)) => return (EXIT_FAILED, job_err(code, msg))
+        }
+        let hist_db = history_db_path(personal)
+        return match move payload {
+            .Empty => (EXIT_FAILED, job_err("clipboard-empty", EMPTY_CLIPBOARD_MSG))
+            .Image { bytes, file_name } => {
+                let r = run_upload(cfg, chosen, bytes.view_of(), file_name)
+                record_upload_history_to(hist_db, "", file_name, false, chosen, r)
+                job_upload_reply("UploadClipboard", chosen, r)
+            }
+            .Text { text, file_name } => {
+                let data = std.bytes.of_str(text)
+                let r = run_upload(cfg, chosen, data.view_of(), file_name)
+                record_upload_history_to(hist_db, "", file_name, true, chosen, r)
+                job_upload_reply("UploadClipboard", chosen, r)
+            }
+            .Files { paths } => {
+                if paths.len() == 1u64 {
+                    let file = paths[0u64].clone()
+                    let data = std.sys.Fs.read(file) catch {
+                        std.sys.IoError { .. } => return (EXIT_FAILED, job_err("io-error", "Could not read file: $file"))
+                    }
+                    let fname = upload.local_file_name(file)
+                    let r = run_upload(cfg, chosen, data.view_of(), fname)
+                    record_upload_history_to(hist_db, file, fname, false, chosen, r)
+                    return job_upload_reply("UploadClipboard", chosen, r)
+                }
+                let urls: Vec<str> = []
+                let first_del = ""
+                let last_status: u16 = 0u16
+                for file in paths {
+                    let data = std.sys.Fs.read(file) catch {
+                        std.sys.IoError { .. } => return (EXIT_FAILED, job_err("io-error", "Could not read file: $file"))
+                    }
+                    let fname = upload.local_file_name(file)
+                    let r = run_upload(cfg, chosen, data.view_of(), fname)
+                    record_upload_history_to(hist_db, file, fname, false, chosen, r)
+                    if !r.is_success {
+                        return job_upload_reply("UploadClipboard", chosen, r)
+                    }
+                    if urls.is_empty() { first_del = r.deletion_url.clone() }
+                    last_status = r.status
+                    urls.push(r.url.clone())
+                }
+                (0u8, multi_upload_ok_json("UploadClipboard", chosen, urls.view_of(), first_del, last_status))
+            }
+        }
+    }
     if action == "UploadText" {
         let text = job_str(root, "Text")
         if text.is_empty() { return (EXIT_USAGE, job_err("bad-request", "UploadText requires Text.")) }
@@ -354,7 +506,7 @@ priv fn job_err(code: str, msg: str) -> str {
     "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${std.json.encode(code)},\"Message\":${std.json.encode(msg)}}}"
 }
 
-priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
+priv fn run_job() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client, ui.desktop.Host } {
     let b = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in(mut b) catch { _ => return fail_out(true, EXIT_FAILED, "io-error", "Could not read stdin.") }

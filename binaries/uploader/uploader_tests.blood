@@ -3,7 +3,7 @@ namespace uploader
 
 test "uploader --job ConfigStatus, UploadText, DeleteS3, and bad-contract refusals" {
     provide { std.sys.Host } {
-        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), ui.desktop.Host.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("sxb-uploader-")?
         defer { tmp.close() ?? () }
         let cfg = upload.UploadersConfig {
@@ -87,4 +87,185 @@ test "uploader window fails closed when UploadersConfig.json is damaged" {
     s.damaged = false
     assert s.can_upload_file()
     assert s.can_upload_text()
+    assert s.can_upload_clipboard()
+
+    s.damaged = true
+    assert !s.can_upload_clipboard()
+
+    s.damaged = false
+    s.config.destination = "AmazonS3"
+    assert !s.can_upload_clipboard()
+    s.config.amazon_s3 = upload.AmazonS3Settings {
+        access_key_id: "AKIA"
+        secret_access_key: "SECRET"
+        endpoint: "s3.amazonaws.com"
+        bucket: "shots-bkt"
+    }
+    assert s.can_upload_clipboard()
+}
+
+test "clipboard payload selection priority: image > files > text > empty" {
+    let d = history.ParsedDate { year: 2026, month: 12u32, day: 26u32, hour: 8u32, minute: 25u32, second: 30u32, ticks: 0u32, offset_minutes: 0 }
+    assert cli.clipboard_image_name(d, "image/png") == "clipboard-20261226-082530.png"
+    assert cli.clipboard_image_name(d, "image/jpeg") == "clipboard-20261226-082530.jpg"
+    assert cli.clipboard_image_name(d, "image/webp") == "clipboard-20261226-082530.webp"
+
+    let p_img = cli.select_clipboard_payload(move .Some([137u8, 80u8, 78u8, 71u8]), "clipboard-20261226-082530.png", move ["/tmp/a.png"], move .Some("hello"), "paste.txt")
+    match move p_img {
+        .Image { bytes, file_name } => assert bytes.len() == 4u64 && file_name == "clipboard-20261226-082530.png"
+        _ => assert false
+    }
+
+    let p_files = cli.select_clipboard_payload(move .None, "", move ["  ", "/tmp/a.png", "/tmp/b.txt"], move .Some("hello"), "paste.txt")
+    match move p_files {
+        .Files { paths } => assert paths.len() == 2u64 && paths[0u64] == "/tmp/a.png" && paths[1u64] == "/tmp/b.txt"
+        _ => assert false
+    }
+
+    let p_empty_bytes = cli.select_clipboard_payload(move .Some([]), "", move [], move .Some("hello"), "")
+    match move p_empty_bytes {
+        .Text { text, file_name } => assert text == "hello" && file_name == "paste.txt"
+        _ => assert false
+    }
+
+    let p_empty = cli.select_clipboard_payload(move .None, "", move ["   "], move .Some(""), "paste.txt")
+    assert p_empty is .Empty
+}
+
+test "uploader clipboard reader covers Linux named formats and native Windows/macOS paths" {
+    provide { std.sys.Clock.Fixed, ui.desktop.Host.Memory } {
+        // Linux: image > text/uri-list > text > empty
+        assert cli.read_clipboard_for(true, "") is .Ok(.Empty)
+
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("text/plain;charset=utf-8", std.bytes.of_str("copied note"))
+        match move cli.read_clipboard_for(true, "") {
+            .Ok(.Text { text, file_name }) => assert text == "copied note" && file_name == "paste.txt"
+            _ => assert false
+        }
+
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("text/uri-list", std.bytes.of_str("# comment\nfile:///tmp/my%20shot.png\nhttps://example.com/skip\n"))
+        match move cli.read_clipboard_for(true, "") {
+            .Ok(.Files { paths }) => assert paths.len() == 1u64 && paths[0u64] == "/tmp/my shot.png"
+            _ => assert false
+        }
+
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("image/png", [137u8, 80u8, 78u8, 71u8])
+        match move cli.read_clipboard_for(true, "") {
+            .Ok(.Image { bytes, file_name }) => assert bytes.len() == 4u64 && file_name.starts_with("clipboard-") && file_name.ends_with(".png")
+            _ => assert false
+        }
+
+        // Native (Windows/macOS): PNG > files > text format (CF_UNICODETEXT UTF-16LE)
+        ui.desktop.MemoryDesktopCtrl.reset()
+        let utf16: Vec<u8> = [72u8, 0u8, 105u8, 0u8, 0u8, 0u8]
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_format("CF_UNICODETEXT", utf16)
+        match move cli.read_clipboard_for(false, "note.txt") {
+            .Ok(.Text { text, file_name }) => assert text == "Hi" && file_name == "note.txt"
+            _ => assert false
+        }
+
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["/tmp/first.png", "/tmp/second.png"])
+        match move cli.read_clipboard_for(false, "") {
+            .Ok(.Files { paths }) => assert paths.len() == 2u64 && paths[0u64] == "/tmp/first.png"
+            _ => assert false
+        }
+
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([1u8, 2u8, 3u8]))
+        match move cli.read_clipboard_for(false, "shot.png") {
+            .Ok(.Image { bytes, file_name }) => assert bytes.len() == 3u64 && file_name == "shot.png"
+            _ => assert false
+        }
+    }
+}
+
+test "uploader window request parses --clipboard and rejects conflicts" {
+    let ok = cli.parse_window_request(["--clipboard", "--personal-folder", "/tmp/p"])
+    assert ok is .Ok(q) && q.clipboard && !q.start && q.file.is_empty() && q.personal == "/tmp/p"
+
+    let start_ok = cli.parse_window_request(["shot.png", "--start"])
+    assert start_ok is .Ok(q) && !q.clipboard && q.start && q.file == "shot.png"
+
+    assert cli.parse_window_request(["--clipboard", "shot.png"]) is .Err(_)
+    assert cli.parse_window_request(["--clipboard", "--start"]) is .Err(_)
+    assert cli.parse_window_request(["--start"]) is .Err(_)
+}
+
+test "uploader --job UploadClipboard handles empty, text, image, files, and damaged config" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), ui.desktop.Host.Memory } {
+            let tmp = std.r#test.TempDir.with_prefix("sxb-uploader-clip-")?
+            defer { tmp.close() ?? () }
+            let cfg = upload.UploadersConfig {
+                destination: "ImgFish"
+                img_fish: upload.ImgFishSettings { file_id_length: 10i64 }
+            }
+            upload.save_config(tmp.path(), cfg)?
+            let p_json = std.json.encode(tmp.path())
+            let hist_db = "${tmp.path()}/History.db"
+
+            // Empty clipboard
+            let (ce, se) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"PersonalFolder\":$p_json}")
+            assert ce == 1u8 && se.contains("clipboard-empty") && se.contains(cli.EMPTY_CLIPBOARD_MSG)
+
+            // Text clipboard
+            if std.os.target() is .Linux {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_format("text/plain;charset=utf-8", std.bytes.of_str("clip text"))
+            } else {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_format("CF_UNICODETEXT", [79u8, 0u8, 107u8, 0u8, 0u8, 0u8])
+            }
+            http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"https://img.fish/cliptext01","destroy":"https://img.fish/d/t1"}"#)
+            let (ct, st) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"PersonalFolder\":$p_json}")
+            assert ct == 0u8 && st.contains("https://img.fish/cliptext01") && st.contains("\"Action\":\"UploadClipboard\"")
+
+            // File clipboard (2 files)
+            let f1 = "${tmp.path()}/one.txt"
+            let f2 = "${tmp.path()}/two.txt"
+            std.sys.Fs.write_atomic(f1, std.bytes.of_str("one").view_of())?
+            std.sys.Fs.write_atomic(f2, std.bytes.of_str("two").view_of())?
+            if std.os.target() is .Linux {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_format("text/uri-list", std.bytes.of_str("file://$f1\nfile://$f2\n"))
+            } else {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_files([f1.clone(), f2.clone()])
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"https://img.fish/clipfile01","destroy":"https://img.fish/d/f1"}"#)
+            let (cf, sf) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"PersonalFolder\":$p_json}")
+            assert cf == 0u8 && sf.contains("\"Urls\":[\"https://img.fish/clipfile01\",\"https://img.fish/clipfile01\"]")
+
+            // Image clipboard takes priority over files & text
+            if std.os.target() is .Linux {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_format("image/png", [137u8, 80u8, 78u8, 71u8])
+            } else {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([137u8, 80u8, 78u8, 71u8]))
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/up", 200u16, r#"{"link":"https://img.fish/clipimg001","destroy":"https://img.fish/d/i1"}"#)
+            let (ci, si) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"PersonalFolder\":$p_json}")
+            assert ci == 0u8 && si.contains("https://img.fish/clipimg001")
+
+            // Verify History.db recorded text + 2 files + image = 4 rows
+            {
+                let h = history.open_readonly(hist_db)?
+                defer history.close(move h)
+                let rows = history.load_all(mut h)?
+                assert rows.len() == 4u64
+                let saw_img = false
+                let saw_txt = false
+                for row in rows {
+                    if row.url == "https://img.fish/clipimg001" && row.kind == "Image" { saw_img = true }
+                    if row.url == "https://img.fish/cliptext01" && row.kind == "Text" { saw_txt = true }
+                }
+                assert saw_img && saw_txt
+            }
+
+            // Unsupported destination rejected
+            let (cb, sb) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"Destination\":\"Imgur\",\"PersonalFolder\":$p_json}")
+            assert cb == 2u8 && sb.contains("unsupported destination")
+
+            // Damaged config fails closed
+            std.sys.Fs.write_atomic("${tmp.path()}/UploadersConfig.json", std.bytes.of_str("{ broken json").view_of())?
+            let (cd, sd) = cli.handle_job_text("{\"Contract\":1,\"Action\":\"UploadClipboard\",\"PersonalFolder\":$p_json}")
+            assert cd == 1u8 && sd.contains("invalid-config")
+        }
+    }
 }

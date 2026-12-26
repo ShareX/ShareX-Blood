@@ -1,0 +1,292 @@
+/// Cross-platform clipboard reader and payload selector for `uploader`.
+namespace uploader.cli
+
+pub const EMPTY_CLIPBOARD_MSG: str = "Clipboard has no image, file, or text to upload."
+
+priv const CLIPBOARD_IMAGE_TYPES: [str; 5] = ["image/png", "image/bmp", "image/webp", "image/jpeg", "image/gif"]
+priv const CLIPBOARD_TEXT_TYPES: [str; 8] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "CF_UNICODETEXT",
+    "public.utf8-plain-text",
+    "text/plain",
+    "TEXT",
+    "STRING",
+    "CF_TEXT",
+]
+
+/// Highest-priority payload extracted from the system clipboard.
+pub enum ClipboardPayload {
+    Image { bytes: Vec<u8>, file_name: str }
+    Files { paths: Vec<str> }
+    Text { text: str, file_name: str }
+    Empty
+}
+
+priv fn pad2_u32(v: u32) -> str {
+    let n = v.to_u64()
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+priv fn pad4_i32(v: i32) -> str {
+    let n = if v < 0 { 0u64 } else { v.to_u64() }
+    if n < 10u64 { "000$n" } else if n < 100u64 { "00$n" } else if n < 1000u64 { "0$n" } else { "$n" }
+}
+
+/// Extension matching common image MIME types (defaults to `png`).
+pub fn image_ext_for_mime(mime: str) -> str {
+    match mime {
+        "image/bmp" => "bmp"
+        "image/webp" => "webp"
+        "image/jpeg" => "jpg"
+        "image/gif" => "gif"
+        _ => "png"
+    }
+}
+
+/// Formats a timestamped clipboard image filename such as `clipboard-20261226-082530.png`.
+pub fn clipboard_image_name(d: history.ParsedDate, mime: str) -> str {
+    let ext = image_ext_for_mime(mime)
+    let y = pad4_i32(d.year)
+    let mo = pad2_u32(d.month)
+    let day = pad2_u32(d.day)
+    let h = pad2_u32(d.hour)
+    let mi = pad2_u32(d.minute)
+    let s = pad2_u32(d.second)
+    "clipboard-$y$mo$day-$h$mi$s.$ext"
+}
+
+/// Selects the clipboard payload in strict priority order:
+/// image > files > text > empty.
+pub fn select_clipboard_payload(move image: Option<Vec<u8>>, image_name: str, move files: Vec<str>, move text: Option<str>, text_name: str) -> ClipboardPayload {
+    match move image {
+        .Some(bytes) if !bytes.is_empty() => {
+            let name = if image_name.trim().is_empty() { "clipboard.png" } else { image_name.clone() }
+            return .Image { bytes, file_name: name }
+        }
+        _ => {}
+    }
+    let clean_files: Vec<str> = []
+    for p in files {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() { clean_files.push(trimmed.clone()) }
+    }
+    if !clean_files.is_empty() {
+        return .Files { paths: clean_files }
+    }
+    match move text {
+        .Some(t) if !t.is_empty() => {
+            let name = if text_name.trim().is_empty() { "paste.txt" } else { text_name.clone() }
+            return .Text { text: t, file_name: name }
+        }
+        _ => {}
+    }
+    .Empty
+}
+
+/// Reads the system clipboard for the current platform using priority:
+/// (1) image, (2) file paths, (3) text, (4) empty.
+pub fn read_clipboard(file_name_override: str) -> Result<ClipboardPayload, (str, str)> needs { std.sys.Clock, ui.desktop.Host } {
+    read_clipboard_for(std.os.target() is .Linux, file_name_override)
+}
+
+/// Platform-parameterized clipboard read (allows tests to cover both Linux named-format and
+/// Windows/macOS native PNG/file-list paths via `ui.desktop.Host.Memory`).
+pub fn read_clipboard_for(is_linux: bool, file_name_override: str) -> Result<ClipboardPayload, (str, str)> needs { std.sys.Clock, ui.desktop.Host } {
+    let custom_name = file_name_override.trim().clone()
+    let text_name = if custom_name.is_empty() { "paste.txt" } else { custom_name.clone() }
+    let now = history.now_parsed_local()
+
+    if !is_linux {
+        // Windows and macOS expose native image conversion and file lists directly.
+        let img: Option<Vec<u8>> = match move (try ui.desktop.clipboard_read_png()) {
+            .Ok(.Some(bytes)) if !bytes.is_empty() => .Some(bytes)
+            .Ok(_) => .None
+            .Err(e) => return .Err(clip_err(e))
+        }
+        let img_name = if custom_name.is_empty() { clipboard_image_name(now, "image/png") } else { custom_name.clone() }
+        if img.is_some() {
+            return .Ok(select_clipboard_payload(move img, img_name, move [], move .None, text_name))
+        }
+        let files: Vec<str> = match move (try ui.desktop.clipboard_read_files()) {
+            .Ok(list) => list.clone()
+            .Err(.Unsupported) => []
+            .Err(e) => return .Err(clip_err(e))
+        }
+        if !files.is_empty() {
+            return .Ok(select_clipboard_payload(move .None, "", move files, move .None, text_name))
+        }
+        let names: Vec<str> = match move (try ui.desktop.clipboard_formats()) {
+            .Ok(list) => list
+            .Err(.Unsupported) => return .Ok(.Empty)
+            .Err(e) => return .Err(clip_err(e))
+        }
+        let txt = read_first_text_format(names.view_of())?
+        return .Ok(select_clipboard_payload(move .None, "", move [], move txt, text_name))
+    }
+
+    // Linux: `clipboard_read_png` / `clipboard_read_files` require an open window; named formats work everywhere.
+    let names: Vec<str> = match move (try ui.desktop.clipboard_formats()) {
+        .Ok(list) => list
+        .Err(e) => return .Err(clip_err(e))
+    }
+    for wanted in CLIPBOARD_IMAGE_TYPES {
+        if !names.contains(wanted) { continue }
+        match move (try ui.desktop.clipboard_read_format(wanted, ui.desktop.MAX_CLIPBOARD_FORMAT_BYTES)) {
+            .Ok(.Some(data)) => {
+                if data.truncated {
+                    return .Err(("clipboard-too-large", "The clipboard image is larger than 64 MiB."))
+                }
+                if !data.bytes.is_empty() {
+                    let img_name = if custom_name.is_empty() { clipboard_image_name(now, wanted) } else { custom_name.clone() }
+                    return .Ok(select_clipboard_payload(move .Some(data.bytes), img_name, move [], move .None, text_name))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err(clip_err(e))
+        }
+    }
+    if names.contains("text/uri-list") {
+        match move (try ui.desktop.clipboard_read_format("text/uri-list", ui.desktop.MAX_CLIPBOARD_FORMAT_BYTES)) {
+            .Ok(.Some(data)) => {
+                let raw = decode_clipboard_text("text/uri-list", data.bytes.view_of())
+                let paths = uri_paths(raw)
+                if !paths.is_empty() {
+                    return .Ok(select_clipboard_payload(move .None, "", move paths, move .None, text_name))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err(clip_err(e))
+        }
+    }
+    let txt = read_first_text_format(names.view_of())?
+    .Ok(select_clipboard_payload(move .None, "", move [], move txt, text_name))
+}
+
+priv fn has_name(names: [str], wanted: str) -> bool {
+    for n in names {
+        if n == wanted { return true }
+    }
+    false
+}
+
+priv fn read_first_text_format(names: [str]) -> Result<Option<str>, (str, str)> needs { ui.desktop.Host } {
+    for wanted in CLIPBOARD_TEXT_TYPES {
+        if !has_name(names, wanted) { continue }
+        match move (try ui.desktop.clipboard_read_format(wanted, ui.desktop.MAX_CLIPBOARD_FORMAT_BYTES)) {
+            .Ok(.Some(data)) => {
+                if data.truncated {
+                    return .Err(("clipboard-too-large", "The clipboard text is larger than 64 MiB."))
+                }
+                let decoded = decode_clipboard_text(wanted, data.bytes.view_of())
+                if !decoded.is_empty() {
+                    return .Ok(.Some(decoded))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err(clip_err(e))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn clip_err(e: ui.desktop.Error) -> (str, str) {
+    match e {
+        .Unsupported => ("unsupported", "This desktop does not allow clipboard access.")
+        .InvalidUrl { message } | .InvalidInput { message } | .Failed { message } => {
+            ("io-error", "Clipboard error: $message")
+        }
+    }
+}
+
+priv fn without_nul(data: [u8]) -> u64 {
+    let n = data.len()
+    while n > 0u64 && data[n - 1u64] == 0u8 { n -= 1u64 }
+    n
+}
+
+priv fn decode_utf16(data: [u8], from: u64, big: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i = from
+    let high: u32 = 0u32
+    while i + 1u64 < data.len() {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let u = if big { a * 256u32 + b } else { b * 256u32 + a }
+        i += 2u64
+        if u == 0u32 { break }
+        if u >= 0xd800u32 && u < 0xdc00u32 {
+            high = u
+            continue
+        }
+        if u >= 0xdc00u32 && u < 0xe000u32 && high != 0u32 {
+            let _ = out.push_scalar(0x10000u32 + (high - 0xd800u32) * 1024u32 + (u - 0xdc00u32))
+        } else {
+            let _ = out.push_scalar(u)
+        }
+        high = 0u32
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes raw text bytes from a named clipboard format into UTF-8.
+pub fn decode_clipboard_text(native: str, data: [u8]) -> str {
+    if native == "CF_UNICODETEXT" { return decode_utf16(data, 0u64, false) }
+    if data.len() >= 2u64 && data[0u64] == 0xffu8 && data[1u64] == 0xfeu8 { return decode_utf16(data, 2u64, false) }
+    if data.len() >= 2u64 && data[0u64] == 0xfeu8 && data[1u64] == 0xffu8 { return decode_utf16(data, 2u64, true) }
+    if native == "STRING" || native == "CF_TEXT" {
+        let n = without_nul(data)
+        try { return std.text.from_utf8_slice(data[0u64..n])? } catch {
+            std.Malformed { .. } => {
+                let out = std.bytes.Bytes.with_capacity(n * 2u64)
+                for i in 0u64..n { let _ = out.push_scalar(data[i].to_u32()) }
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+    }
+    std.text.from_utf8_lossy(data[0u64..without_nul(data)])
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < s.len() {
+            if hex_value(s.byte(i + 1u64)) is .Some(hi) && hex_value(s.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts local filesystem paths from a `text/uri-list` payload.
+pub fn uri_paths(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.lines() {
+        let l = line.trim().clone()
+        if !l.starts_with("file:") { continue }
+        let rest = l[5u64..l.len()].clone()
+        if rest.starts_with("//") {
+            let after = rest[2u64..rest.len()].clone()
+            if (try after.find("/")) is .Ok(slash) {
+                out.push(percent_decode(after[slash..after.len()].clone()))
+            }
+        } else if rest.starts_with("/") {
+            out.push(percent_decode(rest))
+        }
+    }
+    out
+}
