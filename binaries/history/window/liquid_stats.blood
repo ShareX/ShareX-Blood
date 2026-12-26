@@ -8,6 +8,15 @@ priv const LIQUID_MODES: u64 = 3u64
 priv const TREEMAP_MAX_NAMED: u64 = 7u64
 /// Shared scale factor so the fullest treemap block leaves a visible meniscus below the rim.
 pub const TREEMAP_MAX_FILL: f32 = 0.88
+pub const HEATMAP_WEEKS: u64 = 26u64
+pub const HEATMAP_ROWS: u64 = 7u64
+pub const HEATMAP_GAP: f32 = 3.0
+pub const HOUR_TUBE_COUNT: u64 = 24u64
+pub const HOUR_TUBE_H: f32 = 84.0
+pub const HOUR_TUBE_GAP: f32 = 3.0
+pub const WEEKDAY_CARD_W: f32 = 256.0
+pub const WEEKDAY_TUBE_H: f32 = 66.0
+pub const WEEKDAY_TUBE_GAP: f32 = 5.0
 
 /// Text placement relative to a liquid surface inside a vessel.
 @derive(Copy, std.Eq, std.Show)
@@ -101,6 +110,15 @@ pub struct LiquidState {
         LiquidTile { key: "k_busy", label: "BUSIEST DAY", dry: true, seed: 23u32 },
     ]
     pub hover_vessel: Option<u64> = .None
+    pub tubes_hour: Vec<LiquidTile> = Vec.new()
+    pub hover_hour: Option<u64> = .None
+    pub hour_max: u64 = 0u64
+    pub hour_peak: Option<u64> = .None
+    pub tubes_day: Vec<LiquidTile> = Vec.new()
+    pub hover_weekday: Option<u64> = .None
+    pub weekday_max: u64 = 0u64
+    pub wave_progress: f32 = 1.0
+    pub hover_day: Option<u64> = .None
     pub mouse_x: f32 = -1.0
     pub mouse_y: f32 = -1.0
     pub has_mouse: bool = false
@@ -110,6 +128,124 @@ pub struct LiquidState {
 
 pub fn liquid_initial() -> LiquidState {
     LiquidState {}
+}
+
+/// Computes the responsive cell size for the 26-week heatmap grid.
+pub fn heatmap_cell_size(viewport_w: f32) -> f32 {
+    let inner_w = std.num.max(viewport_w - 28.0 - 24.0, 260.0)
+    let raw = std.f32.floor((inner_w - (HEATMAP_WEEKS - 1u64).to_f32() * HEATMAP_GAP) / HEATMAP_WEEKS.to_f32())
+    std.num.clamp(raw, 10.0, 14.0)
+}
+
+/// Computes the inner width of the 24-hour tube rack matching `draw_stats.blood`.
+pub fn hour_tubes_inner_w(viewport_w: f32) -> f32 {
+    std.num.max(viewport_w - 28.0 - 10.0 - WEEKDAY_CARD_W - 24.0, 260.0)
+}
+
+/// Computes the inner width of the 7-day weekday tube rack matching `draw_stats.blood`.
+pub fn weekday_tubes_inner_w() -> f32 {
+    WEEKDAY_CARD_W - 24.0
+}
+
+/// Hit-tests `(x, y)` inside a horizontal rack of `count` equal-width glass tubes separated by `gap`.
+pub fn tube_hit_index(count: u64, x: f32, y: f32, w: f32, h: f32, gap: f32) -> Option<u64> {
+    if count == 0u64 || w <= 0.0 || h <= 0.0 || x < 0.0 || y < 0.0 || x >= w || y >= h {
+        return .None
+    }
+    let slot = (w - (count - 1u64).to_f32() * gap) / count.to_f32()
+    if slot <= 0.0 { return .None }
+    let stride = slot + gap
+    let idx_f = std.f32.floor(x / stride)
+    let idx = idx_f.to_u64()
+    if idx >= count { return .None }
+    if x - idx_f * stride > slot { return .None }
+    .Some(idx)
+}
+
+/// Hit-tests `(x, y)` inside the 26-week heatmap grid. Returns `week * 7 + row` or `.None` on gaps.
+pub fn heatmap_hit_cell(x: f32, y: f32, cell: f32, gap: f32, weeks: u64) -> Option<u64> {
+    let stride = cell + gap
+    if x < 0.0 || y < 0.0 || cell <= 0.0 || stride <= 0.0 { return .None }
+    let col_f = std.f32.floor(x / stride)
+    let row_f = std.f32.floor(y / stride)
+    let col = col_f.to_u64()
+    let row = row_f.to_u64()
+    if col >= weeks || row >= HEATMAP_ROWS { return .None }
+    if x - col_f * stride > cell || y - row_f * stride > cell { return .None }
+    .Some(col * HEATMAP_ROWS + row)
+}
+
+/// Returns the reveal amount (0..1) for one heatmap cell during the diagonal wave-in animation.
+pub fn heatmap_cell_reveal(wave_progress: f32, week: u64, row: u64, weeks: u64) -> f32 {
+    if wave_progress >= 1.0 { return 1.0 }
+    let wf = if weeks > 1u64 { week.to_f32() / (weeks - 1u64).to_f32() } else { 0.0 }
+    let rf = row.to_f32() / 6.0
+    let start = wf * 0.68 + rf * 0.14
+    std.num.clamp((wave_progress - start) / 0.18, 0.0, 1.0)
+}
+
+/// Starts the short heatmap wave-in (or snaps straight to rest under reduced motion).
+pub fn trigger_heatmap_wave(mut ls: LiquidState) {
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+    } else {
+        ls.wave_progress = 0.0
+        ls.moving = true
+    }
+}
+
+/// Ensures the hour and weekday tube vectors exist with their fixed counts.
+priv fn ensure_tube_vectors(mut ls: LiquidState) {
+    if ls.tubes_hour.len() != HOUR_TUBE_COUNT {
+        ls.tubes_hour = Vec.new()
+        for h in 0..HOUR_TUBE_COUNT {
+            ls.tubes_hour.push(LiquidTile {
+                key: "hr_$h"
+                label: "${history.pad2(h.to_u32())}:00"
+                seed: ((h * 3u64 + 2u64) % 32u64).to_u32()
+            })
+        }
+    }
+    if ls.tubes_day.len() != 7u64 {
+        ls.tubes_day = Vec.new()
+        for w in 0..7u64 {
+            ls.tubes_day.push(LiquidTile {
+                key: "wd_$w"
+                label: history.weekday_short(w)
+                seed: ((w * 5u64 + 9u64) % 32u64).to_u32()
+            })
+        }
+    }
+}
+
+/// Clears all liquid statistics series when no database is loaded.
+pub fn liquid_clear(mut ls: LiquidState) {
+    ls.tiles = Vec.new()
+    ls.other_entries = Vec.new()
+    ls.total_count = 0u64
+    ls.hover_tile = .None
+    ls.hover_vessel = .None
+    ls.hover_hour = .None
+    ls.hover_weekday = .None
+    ls.hover_day = .None
+    ls.other_open = false
+    ls.hour_max = 0u64
+    ls.hour_peak = .None
+    ls.weekday_max = 0u64
+    ls.wave_progress = 1.0
+    for t in mut ls.tubes_hour {
+        t.count = 0u64
+        t.goal = 0.0
+        t.level = 0.0
+        t.is_leader = false
+    }
+    for t in mut ls.tubes_day {
+        t.count = 0u64
+        t.goal = 0.0
+        t.level = 0.0
+        t.is_leader = false
+    }
+    ls.moving = false
 }
 
 /// Splits `area` into one rectangle per positive descending size, each as close to square as possible
@@ -292,17 +428,32 @@ priv fn step_tile(mut t: LiquidTile, dt: f32, reduced_motion: bool) -> bool {
     moving
 }
 
-/// Advances all treemap tiles and KPI glass vessels. Sets `ls.moving = false` when settled.
+/// Advances all treemap tiles, KPI vessels, hour/weekday tubes, and the heatmap wave.
+/// Sets `ls.moving = false` when settled so the frame timer stops completely.
 pub fn liquid_step(mut ls: LiquidState, dt_raw: f32) -> bool {
     let dt = std.num.clamp(dt_raw, 0.001, 0.05)
     let any_moving = false
-    for i in 0..ls.tiles.len() {
-        let m = step_tile(mut ls.tiles[i], dt, ls.reduced_motion)
+    for t in mut ls.tiles {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
         if m { any_moving = true }
     }
     for i in 0..5u64 {
         let m = step_tile(mut ls.vessels[i], dt, ls.reduced_motion)
         if m { any_moving = true }
+    }
+    for t in mut ls.tubes_hour {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    for t in mut ls.tubes_day {
+        let m = step_tile(mut t, dt, ls.reduced_motion)
+        if m { any_moving = true }
+    }
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+    } else if ls.wave_progress < 1.0 {
+        ls.wave_progress = std.num.min(1.0, ls.wave_progress + dt * 1.65)
+        if ls.wave_progress < 1.0 { any_moving = true }
     }
     if any_moving && !ls.reduced_motion {
         ls.time = ls.time + dt
@@ -435,9 +586,10 @@ priv fn find_old_tile(old: [LiquidTile], key: str) -> Option<u64> {
     .None
 }
 
-/// Rebuilds treemap tiles from `bd` and sets KPI glass vessel goals from `st`.
-/// Reuses existing tile physics by key so switching filters/ranges/modes flows smoothly.
+/// Rebuilds treemap tiles from `bd` and sets KPI vessel and tube goals from `st`.
+/// Reuses existing physics state by key so switching filters/ranges/modes flows smoothly.
 pub fn liquid_sync(mut ls: LiquidState, move bd: TreemapBreakdown, st: view history.HistoryStats, map_w: f32, map_h: f32) {
+    ensure_tube_vectors(mut ls)
     ls.map_w = std.num.max(map_w, 120.0)
     ls.map_h = std.num.max(map_h, 120.0)
     ls.total_count = bd.total
@@ -559,7 +711,66 @@ pub fn liquid_sync(mut ls: LiquidState, move bd: TreemapBreakdown, st: view hist
     }
     ls.tiles = move next
     ls.hover_tile = .None
-    ls.moving = !ls.reduced_motion
+
+    // 3. Time-of-day glass tubes (24 hours, level = count / peak hour).
+    let max_h: u64 = 0u64
+    let peak_h: Option<u64> = .None
+    for h in 0..HOUR_TUBE_COUNT {
+        let c = history.tally_total(st.hours[h])
+        if c > max_h {
+            max_h = c
+            peak_h = .Some(h)
+        }
+    }
+    ls.hour_max = max_h
+    ls.hour_peak = peak_h
+    for h in 0..HOUR_TUBE_COUNT {
+        let c = history.tally_total(st.hours[h])
+        let g: f32 = if max_h > 0u64 { std.num.clamp(c.to_f32() / max_h.to_f32(), 0.0, 1.0) } else { 0.0 }
+        let prev_g = ls.tubes_hour[h].goal
+        ls.tubes_hour[h].count = c
+        ls.tubes_hour[h].goal = g
+        ls.tubes_hour[h].is_leader = match peak_h { .Some(ph) => ph == h && max_h > 0u64, .None => false }
+        ls.tubes_hour[h].at = ui.Rect.new(0.0, 0.0, 18.0, HOUR_TUBE_H)
+        ls.tubes_hour[h].rect = ls.tubes_hour[h].at
+        if ls.reduced_motion {
+            ls.tubes_hour[h].level = g
+            ls.tubes_hour[h].speed = 0.0
+        } else if (prev_g - g).abs() > 0.01 && g > 0.0 {
+            tile_splash(mut ls.tubes_hour[h], 9.0, HOUR_TUBE_H * 0.5, 42.0, false)
+        }
+    }
+
+    // 4. Day-of-week glass tubes (7 days, level = count / busiest weekday).
+    let max_w: u64 = 0u64
+    for w in 0..7u64 {
+        let c = history.tally_total(st.weekdays[w])
+        if c > max_w { max_w = c }
+    }
+    ls.weekday_max = max_w
+    for w in 0..7u64 {
+        let c = history.tally_total(st.weekdays[w])
+        let g: f32 = if max_w > 0u64 { std.num.clamp(c.to_f32() / max_w.to_f32(), 0.0, 1.0) } else { 0.0 }
+        let prev_g = ls.tubes_day[w].goal
+        ls.tubes_day[w].count = c
+        ls.tubes_day[w].goal = g
+        ls.tubes_day[w].is_leader = max_w > 0u64 && c == max_w
+        ls.tubes_day[w].at = ui.Rect.new(0.0, 0.0, 28.0, WEEKDAY_TUBE_H)
+        ls.tubes_day[w].rect = ls.tubes_day[w].at
+        if ls.reduced_motion {
+            ls.tubes_day[w].level = g
+            ls.tubes_day[w].speed = 0.0
+        } else if (prev_g - g).abs() > 0.01 && g > 0.0 {
+            tile_splash(mut ls.tubes_day[w], 14.0, WEEKDAY_TUBE_H * 0.5, 46.0, false)
+        }
+    }
+
+    if ls.reduced_motion {
+        ls.wave_progress = 1.0
+        ls.moving = false
+    } else {
+        ls.moving = true
+    }
 }
 
 /// Returns the formatted share percentage string (e.g. "42.3%" or "<1%").
