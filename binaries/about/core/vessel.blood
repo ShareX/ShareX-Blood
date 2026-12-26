@@ -1,0 +1,303 @@
+/// Pure animation, liquid physics, layout, and keyboard-navigation core for the revamped
+/// ShareX Blood About Window (spec: `sharex-blood-about-revamp/spec.md`).
+/// Zero I/O, zero `ui` dependency, deterministic for unit tests.
+namespace about.core
+
+pub const HERO_MIN_H: f32 = 200.0
+pub const HERO_RADIUS: f32 = 6.0
+pub const PORTHOLE_D: f32 = 152.0
+pub const LOGO_D: f32 = 128.0
+pub const WAVE_SEGMENTS: u64 = 30u64
+
+pub const INTRO_BOX_END_S: f64 = 0.45
+pub const INTRO_RISE_START_S: f64 = 0.45
+pub const INTRO_RISE_END_S: f64 = 1.60
+pub const INTRO_LOGO_START_S: f64 = 1.10
+pub const INTRO_LOGO_END_S: f64 = 1.70
+pub const INTRO_DONE_S: f64 = 2.40
+
+pub const LEVEL_TAU_S: f64 = 0.12
+pub const WAVE_DECAY_S: f64 = 0.45
+pub const WAVE_STOP_PX: f64 = 0.3
+pub const HOVER_WAVE_AMP: f64 = 7.0
+pub const HOVER_WAVE_COOLDOWN_S: f64 = 1.2
+pub const COPY_WAVE_AMP: f64 = 3.0
+pub const RESCAN_WAVE_AMP: f64 = 8.0
+pub const COPIED_FLASH_S: f64 = 1.2
+pub const MISSING_SHAKE_S: f64 = 0.45
+pub const ICON_HOVER_S: f64 = 0.9
+
+/// 0..1 cubic ease-out (`1 - (1 - t)^3`).
+pub fn ease_out_cubic(u: f64) -> f64 {
+    let t = if u <= 0.0 { 0.0 } else if u >= 1.0 { 1.0 } else { u }
+    let inv = 1.0 - t
+    1.0 - inv * inv * inv
+}
+
+/// Complete animated state for the Overview hero vessel.
+@derive(Copy)
+pub struct VesselState {
+    pub intro_active: bool = false,
+    pub intro_t: f64 = 0.0,
+    pub box_progress: f64 = 1.0,
+    pub logo_opacity: f64 = 1.0,
+    pub logo_scale: f64 = 1.0,
+    /// Displayed fill ratio `0.0..=1.0` (`installed / total`).
+    pub level: f64 = 0.0,
+    pub target_level: f64 = 0.0,
+    /// Wave oscillation amplitude in logical points (stops below `WAVE_STOP_PX`).
+    pub wave_amp: f64 = 0.0,
+    pub wave_phase: f64 = 0.0,
+    pub last_hover_wave_s: f64 = -10.0,
+    pub clock_s: f64 = 0.0,
+    /// Displayed integer count during intro pour.
+    pub shown_count: u64 = 0u64,
+    pub target_count: u64 = 0u64,
+    pub total_count: u64 = 37u64,
+}
+
+/// Initializes a `VesselState` either settled (reduced motion / already seen) or playing intro.
+pub fn vessel_init(installed: u64, total: u64, play_intro: bool) -> VesselState {
+    let target = if total == 0u64 { 0.0 } else { installed.to_f64() / total.to_f64() }
+    if !play_intro {
+        return VesselState {
+            intro_active: false,
+            intro_t: INTRO_DONE_S,
+            box_progress: 1.0,
+            logo_opacity: 1.0,
+            logo_scale: 1.0,
+            level: target,
+            target_level: target,
+            wave_amp: 0.0,
+            wave_phase: 0.0,
+            shown_count: installed,
+            target_count: installed,
+            total_count: total,
+        }
+    }
+    VesselState {
+        intro_active: true,
+        intro_t: 0.0,
+        box_progress: 0.0,
+        logo_opacity: 0.0,
+        logo_scale: 0.9,
+        level: 0.0,
+        target_level: target,
+        wave_amp: 4.5,
+        wave_phase: 0.0,
+        shown_count: 0u64,
+        target_count: installed,
+        total_count: total,
+    }
+}
+
+/// Snaps the vessel immediately to its final settled state (Escape skip, reduced motion, or hidden).
+pub fn vessel_finish(mut s: VesselState) {
+    s.intro_active = false
+    s.intro_t = INTRO_DONE_S
+    s.box_progress = 1.0
+    s.logo_opacity = 1.0
+    s.logo_scale = 1.0
+    s.level = s.target_level
+    s.wave_amp = 0.0
+    s.shown_count = s.target_count
+}
+
+/// Updates the target installed count (e.g. after Rescan), kicking an 8px wave if it changed.
+pub fn vessel_set_count(mut s: VesselState, installed: u64, total: u64, reduced_motion: bool) {
+    let target = if total == 0u64 { 0.0 } else { installed.to_f64() / total.to_f64() }
+    let changed = installed != s.target_count || total != s.total_count
+    s.target_count = installed
+    s.total_count = total
+    s.target_level = target
+    if reduced_motion {
+        vessel_finish(mut s)
+        return
+    }
+    if changed {
+        if !s.intro_active {
+            if s.wave_amp < RESCAN_WAVE_AMP { s.wave_amp = RESCAN_WAVE_AMP }
+        }
+    }
+}
+
+/// Triggers a hover wave (max once per `1.2s`).
+pub fn vessel_hover_wave(mut s: VesselState, reduced_motion: bool) {
+    if reduced_motion { return }
+    if s.clock_s - s.last_hover_wave_s < HOVER_WAVE_COOLDOWN_S { return }
+    s.last_hover_wave_s = s.clock_s
+    if s.wave_amp < HOVER_WAVE_AMP { s.wave_amp = HOVER_WAVE_AMP }
+}
+
+/// Triggers a subtle 3px wave when the user copies a version row or diagnostics.
+pub fn vessel_copy_wave(mut s: VesselState, reduced_motion: bool) {
+    if reduced_motion { return }
+    if s.wave_amp < COPY_WAVE_AMP { s.wave_amp = COPY_WAVE_AMP }
+}
+
+/// Returns true if any intro, level pour, or wave is still moving.
+pub fn vessel_moving(s: VesselState) -> bool {
+    if s.intro_active { return true }
+    let ld = s.target_level - s.level
+    let abs_ld = if ld < 0.0 { -ld } else { ld }
+    if abs_ld > 0.0015 { return true }
+    s.wave_amp >= WAVE_STOP_PX
+}
+
+/// Advances physics by `dt` seconds (clamped to 50ms) and returns true if still moving.
+pub fn vessel_advance(mut s: VesselState, dt_in: f64, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        vessel_finish(mut s)
+        return false
+    }
+    let dt = if dt_in <= 0.0 { 0.0 } else if dt_in > 0.05 { 0.05 } else { dt_in }
+    s.clock_s = s.clock_s + dt
+
+    if s.intro_active {
+        s.intro_t = s.intro_t + dt
+        s.box_progress = ease_out_cubic(s.intro_t / INTRO_BOX_END_S)
+        let rise_u = (s.intro_t - INTRO_RISE_START_S) / (INTRO_RISE_END_S - INTRO_RISE_START_S)
+        let rise = ease_out_cubic(rise_u)
+        s.level = s.target_level * rise
+        s.shown_count = (s.target_count.to_f64() * rise + 0.5).to_i64().to_u64()
+        let logo_u = (s.intro_t - INTRO_LOGO_START_S) / (INTRO_LOGO_END_S - INTRO_LOGO_START_S)
+        let lk = ease_out_cubic(logo_u)
+        s.logo_opacity = lk
+        s.logo_scale = 0.9 + 0.1 * lk
+        s.wave_phase = s.wave_phase + dt * 5.2
+        if s.intro_t >= INTRO_RISE_END_S {
+            s.level = s.target_level
+            s.shown_count = s.target_count
+        }
+        if s.intro_t >= INTRO_DONE_S {
+            vessel_finish(mut s)
+        }
+        return vessel_moving(s)
+    }
+
+    // Exponential level glide (time constant 120ms).
+    let ld = s.target_level - s.level
+    let abs_ld = if ld < 0.0 { -ld } else { ld }
+    if abs_ld > 0.0015 {
+        let k = 1.0 - std.f64.exp(-dt / LEVEL_TAU_S)
+        s.level = s.level + ld * k
+    } else {
+        s.level = s.target_level
+        s.shown_count = s.target_count
+    }
+
+    // Damped wave decay (stops cleanly below 0.3px).
+    if s.wave_amp >= WAVE_STOP_PX {
+        s.wave_phase = s.wave_phase + dt * 7.5
+        s.wave_amp = s.wave_amp * std.f64.exp(-dt / (WAVE_DECAY_S * 0.45))
+        if s.wave_amp < WAVE_STOP_PX {
+            s.wave_amp = 0.0
+        }
+    } else {
+        s.wave_amp = 0.0
+    }
+
+    vessel_moving(s)
+}
+
+/// Computes the vertical Y offset (points) of one wave at normalized X `u` in `0.0..=1.0`.
+pub fn wave_dy(phase: f64, amp: f64, u: f64, back: bool) -> f64 {
+    if amp <= 0.0 { return 0.0 }
+    let x = u * 6.283185307179586
+    let ph = if back { phase * 0.72 + 1.6 } else { phase }
+    let freq = if back { 1.35 } else { 1.75 }
+    let scale = if back { 0.7 } else { 1.0 }
+    (std.f64.sin(x * freq + ph) * 0.7 + std.f64.sin(x * (freq * 2.1) - ph * 0.8) * 0.3) * amp * scale
+}
+
+/// Returns the indices of `items` belonging to `ring`, in catalog order.
+pub fn ring_indices(items: [SuiteStatus], ring: SuiteRing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..items.len() {
+        if items[i].ring == ring {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Counts installed items within a single ring.
+pub fn ring_installed_count(items: [SuiteStatus], ring: SuiteRing) -> (u64, u64) {
+    let got: u64 = 0u64
+    let tot: u64 = 0u64
+    for i in 0u64..items.len() {
+        if items[i].ring == ring {
+            tot += 1u64
+            if items[i].installed { got += 1u64 }
+        }
+    }
+    (got, tot)
+}
+
+/// Moves focus inside the 7-column Suite Map grid (`dx`: -1/+1, `dy`: -1/+1).
+pub fn suite_grid_move(cur: u64, total: u64, dx: i64, dy: i64) -> u64 {
+    if total == 0u64 { return 0u64 }
+    let next = cur.to_i64() + dx + dy * 7
+    if next < 0 { 0u64 }
+    else if next >= total.to_i64() { total - 1u64 }
+    else { next.to_u64() }
+}
+
+/// Switches Overview / Suite / Credits tabs horizontally.
+pub fn step_tab(tab: about.cli.StartTab, dir: i64) -> about.cli.StartTab {
+    let ix: i64 = match tab { .Overview => 0, .Suite => 1, .Credits => 2 }
+    let next = (ix + dir + 3) % 3
+    match next { 0 => .Overview, 1 => .Suite, _ => .Credits }
+}
+
+/// Returns a temporary slosh fill in `0.78..=1.0` over `0..ICON_HOVER_S` so full icons visibly
+/// slosh on hover and settle back to full (spec `x-slosh-full`).
+pub fn slosh_full_level(time_s: f64) -> f64 {
+    if time_s <= 0.0 || time_s >= ICON_HOVER_S { return 1.0 }
+    let u = time_s / ICON_HOVER_S
+    1.0 - 0.22 * std.f64.sin(u * 3.141592653589793)
+}
+
+/// Maps each of the 37 ShareX Blood program IDs to its `blood-icons` slug per `icons.md`.
+pub fn icon_slug_for_program(id: str) -> str {
+    match id {
+        "sharex" => "share-2",
+        "sharex-launcher" => "rocket",
+        "sharex-trigger" => "zap",
+        "sharex-native-messaging-host" => "globe",
+        "toast" => "message-square-dot",
+        "about" => "info",
+        "capture" => "camera",
+        "screen-recorder" => "video",
+        "scrolling-capture" => "scroll-text",
+        "pin-to-screen" => "pin",
+        "image-editor" => "pencil",
+        "photo-editor" => "sliders-horizontal",
+        "image-effects" => "wand-sparkles",
+        "image-viewer" => "image",
+        "image-tools" => "images",
+        "image-comparer" => "columns-2",
+        "video-editor" => "clapperboard",
+        "video-tools" => "film",
+        "audio-editor" => "audio-waveform",
+        "gif-tools" => "image-play",
+        "background-remover" => "eraser",
+        "uploader" => "cloud-upload",
+        "remote-browser" => "server",
+        "history" => "history",
+        "ocr" => "scan-text",
+        "qr-code" => "qr-code",
+        "color-picker" => "pipette",
+        "ruler" => "ruler",
+        "mouse-highlighter" => "mouse-pointer-click",
+        "analyze-image" => "chart-column",
+        "clipboard-viewer" => "clipboard-list",
+        "folder-indexer" => "folder-tree",
+        "hash-checker" => "hash",
+        "metadata" => "tags",
+        "monitor-test" => "monitor-check",
+        "network-monitor" => "activity",
+        "window-tools" => "app-window",
+        _ => "info",
+    }
+}
