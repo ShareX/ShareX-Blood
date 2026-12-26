@@ -117,7 +117,8 @@ The rules and numbers are those of Canary: rows are compared without the left an
 - **Hyprland, Sway and other wlroots desktops:** tested on Hyprland 0.57 and Sway. Needs `wlr-virtual-pointer`, and `virtual-keyboard` for keys and scrolling to the top (Blood fork patch 17). `Copy` needs `wl-copy`.
 - **X11:** wheel and keys go through XTEST. Keys go to the window that has the focus. Not tested.
 - **GNOME and KDE on Wayland:** answered with `unsupported`. They need the remote desktop portal, which is not built yet.
-- **Windows and macOS:** not supported yet.
+- **Windows:** pointer, wheel, and keys go through Win32 `SetCursorPos` and `SendInput` (Blood fork patch 34).
+- **macOS:** not supported yet.
 - A window placed on a fraction of a screen pixel can be redrawn a little differently after each scroll. Its pictures then cannot be joined, here and in ShareX.
 
 ## Not done yet
