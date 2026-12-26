@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.3.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.0) - 2026-12-26 {#v0.3.0}
+## [ShareX 0.3.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.1) - 2026-12-26 {#v0.3.1}
 
 A major feature and Windows reliability release of **ShareX Blood**. Screen Recording and Scrolling Capture now work on Windows, Scrolling Capture adds upload and smooth zoom controls, and Uploader can now upload straight from your clipboard. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
 
@@ -24,13 +24,15 @@ A major feature and Windows reliability release of **ShareX Blood**. Screen Reco
 
 - **Windows Screen Recording and executable resources:** Fixed Windows recording start/stop IPC, real-pixel DPI scaling, FFmpeg recording duration reporting, and embedded the ShareX icon, version metadata, and manifest into every Windows executable.
 - **Windows Scrolling Capture:** Replaced the stubbed Windows input layer with native Win32 cursor, mouse-wheel, and key-scroll support (`Blood 0.0.22+sharex.7`, Patch #34).
+- **Windows Toast auto-dismiss after hover:** Fixed a bug where hovering over a Windows Toast notification and moving the cursor away left its dismiss countdown paused indefinitely (`Blood 0.0.22+sharex.8`, Patch #35 `WM_MOUSELEAVE`).
 - **Toast and History upload handoffs:** Launching Uploader from a Toast notification now keeps Uploader open after the notification closes and starts the upload immediately; History sibling launches and uploads work reliably on Windows.
 - **Cross-tool handoffs and window behavior:** Fixed detached OS file/folder/URL openers, Toast and Quick Menu Pin-to-Screen arguments, Pin-to-Screen Windows IPC mailboxes, recording After-Capture and History logging, QR Code scan window flags, sibling launches across Image Viewer, Image Editor, QR Code, Folder Indexer, and Network Monitor, and About Window resize tracking in tiling window managers.
 
 ### Changed
 
 - **Main ShareX title bar:** Moved the **About** button to the end of the title bar button group.
-- **Pinned `ShareX/blood` fork updated to `0.0.22+sharex.7` (`7ac2f904`, 34 fork patches):** Adds Windows image clipboard support (Patch #33) and native Windows scrolling input support (Patch #34).
+- **Pinned `ShareX/blood` fork updated to `0.0.22+sharex.8` (`0fd1f911`, 35 fork patches):** Adds Windows image clipboard support (Patch #33), native Windows scrolling input support (Patch #34), and Windows `WM_MOUSELEAVE` hover-leave tracking (Patch #35).
+- **Skipped `v0.3.0`:** Tag `v0.3.0` was not published due to a GitHub Actions hosted macOS runner capacity outage; all `0.3.0` changes ship here in `0.3.1`.
 
 ### Known limits & platform notes
 
@@ -38,7 +40,7 @@ A major feature and Windows reliability release of **ShareX Blood**. Screen Reco
 - **Scrolling Capture on GNOME and KDE Wayland:** Not supported yet (requires the remote desktop portal); supported on Windows and wlroots Wayland desktops (Hyprland, Sway).
 - **OCR and Background Remover models:** ONNX Runtime is included in all packages, but the OCR and background-removal model files are not bundled.
 - **What was tested:** Automated tests and builds passed locally on Linux (`x64`) and Windows (`x64`) for the new features; all six platform packages (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`) are built and verified automatically in CI, including real-hardware startup and ONNX runtime checks on `windows-arm64` and `macos-x64`.
-- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.7`) is pre-alpha, and its TLS and crypto packages have not received an independent third-party audit. Do not treat this release as production-hardened.
+- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.8`) is pre-alpha, and its TLS and crypto packages have not received an independent third-party audit. Do not treat this release as production-hardened.
 - **Upload destinations:** By project policy, only `img.fish` and Amazon S3 are built; settings for other destinations are preserved untouched.
 - **Unsigned binaries:** The Windows and macOS downloads are not signed by a trusted publisher, so your operating system may show a warning.
 
