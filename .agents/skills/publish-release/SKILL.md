@@ -117,7 +117,9 @@ Run the release steps in strict order.
        --prerelease \
        Output/*
      ```
-   - **Failure recovery:** If a CI workflow fails, inspect the failing job log, fix the root cause in code or workflow, commit and push the fix, and retry with the **next patch version** (`vX.Y.(Z+1)`). Never reuse or force-move a failed tag.
+   - **Failure recovery:** If a CI workflow fails, inspect the failing job log and do not publish the failed draft.
+     - **Transient CI runner / capacity outage** (such as GitHub Actions hosted macOS runner acquisition timeouts or capacity cancellations with zero code or packaging defects and nothing published): when the release is already approved by the maintainer, automatically retry by incrementing to the **next patch version** (`vX.Y.(Z+1)`, never reusing or force-moving a failed tag), syncing version constants and `CHANGELOG.md`, committing, tagging, pushing, and arming the release watcher again without asking for re-approval.
+     - **Code, build, or packaging failure:** Fix the root cause in code or workflow, commit and push the fix, and retry with the **next patch version** (`vX.Y.(Z+1)`). Never reuse or force-move a failed tag.
 
 7. **Step 7: Verify release assets, manifest, body, and apply channel policy**
    - Inspect the draft release with `gh release view "vX.Y.Z" --repo ShareX/ShareX-Blood --json url,isDraft,isPrerelease,name,assets,body`.
