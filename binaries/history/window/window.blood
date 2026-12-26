@@ -5,11 +5,12 @@ priv struct Runtime {
     state: State
 }
 
-pub fn run(start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+pub fn run(start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.desktop.Host, LiquidSkin } {
     let exe_dir = self_exe_dir()
     let handoffs = probe_handoffs(exe_dir)
     let st = initial_state(start, exe_dir, handoffs)
     st.share_path = make_field(default_share_path())
+    st.liquid.reduced_motion = detect_reduced_motion()
     let loaded_cfg = history.load_settings_file(st.settings_path)
     apply_loaded_settings(mut st, move loaded_cfg)
     let rt = Runtime { state: move st }
@@ -40,6 +41,7 @@ pub fn run(start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, s
             || (rt.state.tab is .History && has_missing_thumb(rt.state))
             || rt.state.stats_dirty
             || rt.state.settings_dirty
+            || (rt.state.tab is .Stats && rt.state.liquid.moving && !rt.state.liquid.reduced_motion)
         {
             r.sh.every("bg-tick", std.time.millis(16), .TickLoad)
         }
@@ -51,6 +53,13 @@ pub fn run(start: Start) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, s
                 return 1u8
             }
             opened = true
+        }
+        if !rt.state.liquid.shader_tried {
+            let h = r.window_handle(ui.app.MAIN)
+            if h != 0u64 {
+                rt.state.liquid.shader_tried = true
+                rt.state.liquid.shader_ok = register_liquid_materials(h)
+            }
         }
         if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && info.h > 0.0 {
             rt.state.viewport_w = info.w
@@ -155,6 +164,9 @@ pub fn handle_msg(mut s: State, move msg: Msg, handle: u64, mut sink: ui.Cmds<Ms
                 if changed && s.settings.remember_window_state {
                     s.settings_dirty = true
                 }
+                if changed && s.tab is .Stats && s.stats_active is .Some(_) {
+                    sync_liquid_view(mut s)
+                }
             }
         }
         .FieldFocus { key, focused } => {
@@ -206,6 +218,17 @@ pub fn handle_msg(mut s: State, move msg: Msg, handle: u64, mut sink: ui.Cmds<Ms
                 s.stats_dirty = false
                 reload_stats(mut s)
                 s.stats_loading = false
+            } else if s.tab is .Stats && s.liquid.moving {
+                let now_ns = std.perf.now_ns()
+                let dt: f32 = if s.liquid.last_ns == 0u64 {
+                    0.016
+                } else {
+                    std.num.min((now_ns - s.liquid.last_ns).to_f64() / 1.0e9, 0.05).to_f32()
+                }
+                s.liquid.last_ns = now_ns
+                if !liquid_step(mut s.liquid, dt) {
+                    s.liquid.last_ns = 0u64
+                }
             } else if s.pending_preview_path.len() > 0u64 {
                 let p = s.pending_preview_path.clone()
                 s.pending_preview_path = ""
@@ -477,8 +500,81 @@ pub fn handle_msg(mut s: State, move msg: Msg, handle: u64, mut sink: ui.Cmds<Ms
             s.modal = .None
             s.status = "Saved settings."
         }
-        .SetStatsFilter { f } => s.stats_filter = f
-        .SetStatsRange { r } => s.stats_range = r
+        .SetStatsFilter { f } => {
+            if s.stats_filter != f {
+                s.stats_filter = f
+                sync_liquid_view(mut s)
+            }
+        }
+        .SetStatsRange { r } => {
+            if s.stats_range != r {
+                s.stats_range = r
+                sync_liquid_view(mut s)
+            }
+        }
+        .SetTreemapMode { mode } => {
+            if s.liquid.mode != mode {
+                s.liquid.mode = mode
+                s.liquid.other_open = false
+                sync_liquid_view(mut s)
+            }
+        }
+        .LiquidMapHover { x, y } => {
+            let hit = liquid_hit_tile(s.liquid.tiles.view_of(), x, y)
+            let force: f32 = if s.liquid.has_mouse {
+                let dx = x - s.liquid.mouse_x
+                let dy = y - s.liquid.mouse_y
+                std.num.min(62.0, std.f32.sqrt(dx * dx + dy * dy) * 3.0)
+            } else { 32.0 }
+            s.liquid.mouse_x = x
+            s.liquid.mouse_y = y
+            s.liquid.has_mouse = true
+            s.liquid.hover_tile = hit
+            if hit is .Some(i) && i < s.liquid.tiles.len() && force > 2.0 && !s.liquid.reduced_motion {
+                let r = s.liquid.tiles[i].at
+                tile_splash(mut s.liquid.tiles[i], x - r.x, y - r.y, force, false)
+                s.liquid.moving = true
+                if s.liquid.last_ns == 0u64 { s.liquid.last_ns = std.perf.now_ns() }
+            }
+        }
+        .LiquidMapClick { x, y } => {
+            let hit = liquid_hit_tile(s.liquid.tiles.view_of(), x, y)
+            if hit is .Some(i) && i < s.liquid.tiles.len() {
+                let r = s.liquid.tiles[i].at
+                if !s.liquid.reduced_motion {
+                    tile_splash(mut s.liquid.tiles[i], x - r.x, y - r.y, 130.0, false)
+                    s.liquid.moving = true
+                    if s.liquid.last_ns == 0u64 { s.liquid.last_ns = std.perf.now_ns() }
+                }
+                if s.liquid.tiles[i].is_other {
+                    s.liquid.other_open = !s.liquid.other_open
+                }
+            }
+        }
+        .LiquidMapLeave => {
+            s.liquid.hover_tile = .None
+            s.liquid.has_mouse = false
+        }
+        .LiquidVesselHover { idx, x, y } => {
+            if idx < 5u64 {
+                let prev = s.liquid.hover_vessel
+                s.liquid.hover_vessel = .Some(idx)
+                if !s.liquid.reduced_motion && prev != .Some(idx) {
+                    tile_splash(mut s.liquid.vessels[idx], x, y, 52.0, false)
+                    s.liquid.moving = true
+                    if s.liquid.last_ns == 0u64 { s.liquid.last_ns = std.perf.now_ns() }
+                }
+            }
+        }
+        .LiquidVesselSplash { idx, x, y } => {
+            if idx < 5u64 && !s.liquid.reduced_motion {
+                tile_splash(mut s.liquid.vessels[idx], x, y, 125.0, false)
+                s.liquid.moving = true
+                if s.liquid.last_ns == 0u64 { s.liquid.last_ns = std.perf.now_ns() }
+            }
+        }
+        .LiquidVesselLeave => s.liquid.hover_vessel = .None
+        .CloseOtherDrawer => s.liquid.other_open = false
         .RefreshStats => { s.stats_loading = true; s.stats_dirty = true }
         .ShareStatsChanged { edit } => { let _ = s.share_path.apply_change(edit) }
         .ExportStatsPng => export_stats_png(mut s)
@@ -990,9 +1086,16 @@ priv fn reload_page(mut s: State) needs { std.sys.Fs } {
 
 priv fn reload_stats(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     if !history.is_regular_file(s.db_path) {
+        s.stats_items = Vec.new()
         s.stats = .None
+        s.stats_active = .None
+        s.stats_now = .None
         s.stats_text = ""
         s.stats_loaded = true
+        s.liquid.tiles = Vec.new()
+        s.liquid.other_entries = Vec.new()
+        s.liquid.total_count = 0u64
+        s.liquid.moving = false
         return
     }
     let res = try {
@@ -1002,13 +1105,55 @@ priv fn reload_stats(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     }
     match res {
         .Ok(items) => {
-            s.stats = .Some(history.calculate_stats(items.view_of(), history.now_parsed_local()))
+            let now_dt = history.now_parsed_local()
+            s.stats = .Some(history.calculate_stats(items.view_of(), now_dt))
             s.stats_text = history.output_stats(items.view_of())
+            s.stats_now = .Some(now_dt)
+            s.stats_items = move items
             s.stats_loaded = true
             s.load_error = ""
+            sync_liquid_view(mut s)
         }
         .Err(e) => s.load_error = history.error_text(e)
     }
+}
+
+priv fn sync_liquid_view(mut s: State) {
+    let .Some(now_dt) = s.stats_now else { return }
+    let filtered = filter_stats_items(s.stats_items.view_of(), s.stats_filter, s.stats_range, now_dt)
+    let active = if s.stats_filter is .All && s.stats_range is .AllYears {
+        history.calculate_stats(s.stats_items.view_of(), now_dt)
+    } else {
+        history.calculate_stats(filtered.view_of(), now_dt)
+    }
+    let bd = build_treemap_breakdown(filtered.view_of(), s.liquid.mode)
+    let map_w = std.num.max(s.viewport_w - 52.0, 260.0)
+    liquid_sync(mut s.liquid, move bd, active, map_w, TREEMAP_H)
+    s.stats_active = .Some(move active)
+    if s.liquid.moving && s.liquid.last_ns == 0u64 {
+        s.liquid.last_ns = std.perf.now_ns()
+    }
+}
+
+priv fn detect_reduced_motion() -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("SHAREX_REDUCED_MOTION") is .Some(v) {
+        let lv = history.lower_ascii(v.trim())
+        if lv == "1" || lv == "true" || lv == "yes" { return true }
+        if lv == "0" || lv == "false" || lv == "no" { return false }
+    }
+    if std.os.linux() {
+        let cmd = std.sys.command("gsettings")
+        std.sys.arg(mut cmd, "get")
+        std.sys.arg(mut cmd, "org.gnome.desktop.interface")
+        std.sys.arg(mut cmd, "enable-animations")
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(out) => {
+                if out.stdout.trim() == "false" { return true }
+            }
+            .Err(_) => ()
+        }
+    }
+    false
 }
 
 priv fn load_preview(mut s: State, path: str, handle: u64) needs { std.sys.Fs, ui.WindowHost } {
