@@ -85,6 +85,114 @@ pub fn start_upload(program: str, file: str) -> Result<std.sys.IoChild, str> nee
     start_job(program, sharex.core.upload_request(file))
 }
 
+priv fn temp_effects_path(file: str) -> str {
+    let dot: u64 = file.len()
+    let i: u64 = file.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = file.byte(i)
+        if b == '.' && i > 0u64 { dot = i; break }
+        if b == '/' || b == '\\' { break }
+    }
+    if dot < file.len() {
+        let stem = file[0u64..dot].clone()
+        let ext = file[dot..file.len()].clone()
+        "${stem}.effects-tmp$ext"
+    } else {
+        "${file}.effects-tmp.png"
+    }
+}
+
+/// Applies the preset selected in Image effects (`BloodBorder` when nothing is saved) to `file`
+/// via a sibling temp file, atomically replacing `file` only on success. Never loses the original.
+pub fn apply_image_effects(program: str, file: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if file.is_empty() || file.starts_with("-") {
+        return .Err("invalid capture path")
+    }
+    let exists = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Err("capture file does not exist")
+    }
+    let tmp = temp_effects_path(file)
+    let _ = try { std.sys.Fs.remove(tmp)? }
+    let cmd = std.sys.command(program)
+    cmd.args.push("--file")
+    cmd.args.push(file.clone())
+    cmd.args.push("--selected-preset")
+    cmd.args.push("--out")
+    cmd.args.push(tmp.clone())
+    cmd.args.push("--overwrite")
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let ok: Result<(), str> = try {
+        let out: std.sys.Output = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })?.close()?
+        match out.status {
+            .Code { code: 0u8 } => .Ok(()),
+            .Code { code } => {
+                let err = sharex.core.trim_ascii(out.stderr)
+                if err.is_empty() { .Err("image-effects exited with code $code") } else { .Err(err) }
+            },
+            _ => .Err("image-effects did not finish cleanly"),
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not run image-effects: $kind"),
+    }
+    if ok is .Err(msg) {
+        let _ = try { std.sys.Fs.remove(tmp)? }
+        return .Err(msg)
+    }
+    let valid_tmp = try {
+        let st = std.sys.Fs.stat(tmp)?
+        st.kind is .File && st.len > 0u64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !valid_tmp {
+        let _ = try { std.sys.Fs.remove(tmp)? }
+        return .Err("image-effects wrote an empty or missing file")
+    }
+    try {
+        std.sys.Fs.rename(tmp, file)?
+        .Ok(file.clone())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? }
+            .Err("could not replace capture file: $kind")
+        },
+    }
+}
+
+/// Copies the PNG bytes of `file` to the Linux clipboard via `wl-copy` or `xclip`.
+pub fn copy_image_file(file: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.windows() || std.os.macos() { return false }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => return false }
+    if bytes.is_empty() || bytes.len() > 67_108_864u64 { return false }
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if !wayland.is_empty() && copy_image_with("wl-copy", ["--type", "image/png"], bytes.view_of()) {
+        return true
+    }
+    copy_image_with("xclip", ["-selection", "clipboard", "-t", "image/png"], bytes.view_of())
+}
+
+priv fn copy_image_with(tool: str, args: [str], png: [u8]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(tool)
+    for i in 0..args.len() { cmd.args.push(args[i].clone()) }
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        if (try child.write_all(png)) is .Err(_) {
+            child.abort()
+            return false
+        }
+        child.close_stdin()
+        match child.wait()? {
+            .Code { code: 0u8 } => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn send_request(move child: std.sys.IoChild, request: [u8]) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
     let problem: str = ""
     try {
