@@ -2,6 +2,46 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## [ShareX 0.3.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.0) - 2026-12-26 {#v0.3.0}
+
+A major feature and Windows reliability release of **ShareX Blood**. Screen Recording and Scrolling Capture now work on Windows, Scrolling Capture adds upload and smooth zoom controls, and Uploader can now upload straight from your clipboard. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
+
+### Highlights
+
+- **Windows Screen Recording and Scrolling Capture:** Screen Recorder now ships bundled FFmpeg (`ffmpeg.exe` and `ffplay.exe`) on Windows with DPI-aware region capture and IPC controls, and Scrolling Capture now scrolls and stitches Windows apps natively via Blood `0.0.22+sharex.7`.
+- **Upload and zoom in Scrolling Capture:** Upload stitched captures directly from the toolbar (`Ctrl+U`) or automatically after capture (**Auto upload**), and zoom smoothly from 10% to 800% around the pointer with `Ctrl + scroll up` / `Ctrl + scroll down` or `Ctrl++` / `Ctrl+-` / `Ctrl+0`.
+- **Upload from Clipboard:** Upload images, copied files, or text directly from the system clipboard in Uploader (**Upload clipboard** button or `Ctrl+Shift+V`), from the CLI (`uploader clipboard` / `uploader --clipboard`), or via ShareX's **Clipboard Upload** workflow.
+- **Automatic FFmpeg setup and smoother handoffs:** Screen Recorder, Video Editor, Audio Editor, Video Tools, and ShareX can now set up FFmpeg automatically in the background on systems without a bundled copy, alongside broad fixes for cross-tool handoffs, History copy/upload, and Toast actions.
+
+### Added
+
+- **Scrolling Capture upload and zoom:** Added a toolbar **Upload** button (`Ctrl+U`), wired **Auto upload** to launch `uploader` right after saving, and added pointer-anchored zoom (10% to 800%, `Ctrl + scroll up` to zoom in, `Ctrl + scroll down` to zoom out, `Ctrl++` / `Ctrl+-` / `Ctrl+0`, and a clickable zoom-reset button in the status bar).
+- **Uploader clipboard support:** Added an **Upload clipboard** button (`Ctrl+Shift+V`), `--clipboard` GUI launch flag, `uploader clipboard` CLI mode, `--job` `UploadClipboard` action, and ShareX `ClipboardUpload` routing. Detects clipboard content in priority order (image, copied files, then text) and records uploads in `History.db`.
+- **History Copy Image button:** Added a **Copy Image** action directly in History, backed by fixed Windows image clipboard support (`Blood 0.0.22+sharex.6`).
+- **Automatic FFmpeg setup:** Added background FFmpeg setup (`--setup-ffmpeg`) across ShareX, Screen Recorder, Video Editor, Audio Editor, and Video Tools, and bundled `ffplay.exe` alongside `ffmpeg.exe` in Windows packages.
+
+### Fixed
+
+- **Windows Screen Recording and executable resources:** Fixed Windows recording start/stop IPC, real-pixel DPI scaling, FFmpeg recording duration reporting, and embedded the ShareX icon, version metadata, and manifest into every Windows executable.
+- **Windows Scrolling Capture:** Replaced the stubbed Windows input layer with native Win32 cursor, mouse-wheel, and key-scroll support (`Blood 0.0.22+sharex.7`, Patch #34).
+- **Toast and History upload handoffs:** Launching Uploader from a Toast notification now keeps Uploader open after the notification closes and starts the upload immediately; History sibling launches and uploads work reliably on Windows.
+- **Cross-tool handoffs and window behavior:** Fixed detached OS file/folder/URL openers, Toast and Quick Menu Pin-to-Screen arguments, Pin-to-Screen Windows IPC mailboxes, recording After-Capture and History logging, QR Code scan window flags, sibling launches across Image Viewer, Image Editor, QR Code, Folder Indexer, and Network Monitor, and About Window resize tracking in tiling window managers.
+
+### Changed
+
+- **Main ShareX title bar:** Moved the **About** button to the end of the title bar button group.
+- **Pinned `ShareX/blood` fork updated to `0.0.22+sharex.7` (`7ac2f904`, 34 fork patches):** Adds Windows image clipboard support (Patch #33) and native Windows scrolling input support (Patch #34).
+
+### Known limits & platform notes
+
+- **Not on macOS yet:** Screen capture and scrolling capture are not supported on macOS.
+- **Scrolling Capture on GNOME and KDE Wayland:** Not supported yet (requires the remote desktop portal); supported on Windows and wlroots Wayland desktops (Hyprland, Sway).
+- **OCR and Background Remover models:** ONNX Runtime is included in all packages, but the OCR and background-removal model files are not bundled.
+- **What was tested:** Automated tests and builds passed locally on Linux (`x64`) and Windows (`x64`) for the new features; all six platform packages (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`) are built and verified automatically in CI, including real-hardware startup and ONNX runtime checks on `windows-arm64` and `macos-x64`.
+- **Pre-alpha Blood toolchain:** Blood (`0.0.22+sharex.7`) is pre-alpha, and its TLS and crypto packages have not received an independent third-party audit. Do not treat this release as production-hardened.
+- **Upload destinations:** By project policy, only `img.fish` and Amazon S3 are built; settings for other destinations are preserved untouched.
+- **Unsigned binaries:** The Windows and macOS downloads are not signed by a trusted publisher, so your operating system may show a warning.
+
 ## [ShareX 0.2.3](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.2.3) - 2026-12-25 {#v0.2.3}
 
 A Windows bug-fix release of **ShareX Blood**. Tools can find and open each other again, and folder paths no longer mix `\` and `/`. All **37 standalone binaries** ship together for Windows, Linux and macOS, on `x64` and `arm64`.
