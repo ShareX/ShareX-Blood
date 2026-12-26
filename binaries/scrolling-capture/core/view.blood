@@ -1,9 +1,65 @@
-/// Which part of a long picture the window shows. All numbers are pixels of the screen, so the
-/// picture is never scaled.
+/// Which part of a long picture the window shows, at the current zoom factor.
 namespace scrolling_capture.core
 
 /// The picture goes to the graphics card in squares of at most this side, and only those in sight.
 pub const TILE: u64 = 2048u64
+
+pub const ZOOM_MIN: f32 = 0.1
+pub const ZOOM_MAX: f32 = 8.0
+pub const ZOOM_STEP: f32 = 1.25
+
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if !(zoom > 0.0) { return 1.0 }
+    std.num.clamp<f32>(zoom, ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Wheel zoom direction (matches browsers and image-viewer):
+/// scroll up (`dy > 0`) zooms IN, scroll down (`dy < 0`) zooms OUT.
+pub fn wheel_zoom_steps(dy: f32) -> f32 {
+    if dy > 0.0 { 1.0 } else if dy < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// Applies one wheel scroll event to `zoom`.
+pub fn zoom_by_wheel(zoom: f32, dy: f32) -> f32 {
+    let steps = wheel_zoom_steps(dy)
+    if steps > 0.0 {
+        clamp_zoom(zoom * ZOOM_STEP)
+    } else if steps < 0.0 {
+        clamp_zoom(zoom / ZOOM_STEP)
+    } else {
+        clamp_zoom(zoom)
+    }
+}
+
+pub fn zoom_percent(zoom: f32) -> i64 {
+    std.f32.round(clamp_zoom(zoom) * 100.0).to_i64()
+}
+
+pub fn scaled_side(size: u64, zoom: f32) -> u64 {
+    if size == 0u64 { return 0u64 }
+    std.num.max<u64>(1u64, std.f32.round(size.to_f32() * clamp_zoom(zoom)).to_u64())
+}
+
+/// Computes the new clamped `(pan_x, pan_y)` when changing zoom while keeping the image
+/// point under `(anchor_x, anchor_y)` (canvas-local screen pixels) stationary.
+pub fn zoom_pan(pic_w: u64, pic_h: u64, canvas_w: i64, canvas_h: i64, bar: i64, old_zoom: f32, new_zoom: f32, old_pan_x: i64, old_pan_y: i64, anchor_x: i64, anchor_y: i64) -> (i64, i64) {
+    if pic_w == 0u64 || pic_h == 0u64 { return (0i64, 0i64) }
+    let old_w = scaled_side(pic_w, old_zoom)
+    let old_h = scaled_side(pic_h, old_zoom)
+    let new_w = scaled_side(pic_w, new_zoom)
+    let new_h = scaled_side(pic_h, new_zoom)
+    let old_room = room_of(old_w, old_h, canvas_w, canvas_h, bar)
+    let new_room = room_of(new_w, new_h, canvas_w, canvas_h, bar)
+    let px = zoom_pan_axis(old_w, new_w, old_room.left, new_room.w, new_room.left, old_pan_x, anchor_x)
+    let py = zoom_pan_axis(old_h, new_h, old_room.top, new_room.h, new_room.top, old_pan_y, anchor_y)
+    (px, py)
+}
+
+priv fn zoom_pan_axis(old_size: u64, new_size: u64, old_lead: i64, new_room: i64, new_lead: i64, old_pan: i64, anchor: i64) -> i64 {
+    let frac = std.num.clamp<f64>((anchor - old_lead + old_pan).to_f64() / old_size.to_f64(), 0.0, 1.0)
+    let raw = std.f64.round(frac * new_size.to_f64() - (anchor - new_lead).to_f64()).to_i64()
+    std.num.clamp<i64>(raw, 0i64, pan_max(new_size, new_room))
+}
 
 /// Room for the picture, and where it lies when it is smaller than that.
 @derive(Copy, Eq, Show)
@@ -53,25 +109,32 @@ pub struct Piece {
 /// The size of a tile; the last one of a side is smaller.
 pub fn tile_side(size: u64, index: u64) -> u64 { std.num.min<u64>(TILE, size - index * TILE) }
 
-pub fn pieces(pic_w: u64, pic_h: u64, room: Room, pan_x: i64, pan_y: i64) -> Vec<Piece> {
+pub fn pieces(pic_w: u64, pic_h: u64, room: Room, pan_x: i64, pan_y: i64, zoom: f32) -> Vec<Piece> {
     let out: Vec<Piece> = Vec.new()
     if pic_w == 0u64 || pic_h == 0u64 { return out }
+    let view_w = scaled_side(pic_w, zoom)
+    let view_h = scaled_side(pic_h, zoom)
     let rows = (pic_h + TILE - 1u64) / TILE
     let cols = (pic_w + TILE - 1u64) / TILE
     for row in 0..rows {
-        let .Some((y, h, v0, v1)) = cut_side(pic_h, row, room.h, room.top, pan_y) else { continue }
+        let .Some((y, h, v0, v1)) = cut_side_scaled(pic_h, view_h, row, room.h, room.top, pan_y) else { continue }
         for col in 0..cols {
-            let .Some((x, w, u0, u1)) = cut_side(pic_w, col, room.w, room.left, pan_x) else { continue }
+            let .Some((x, w, u0, u1)) = cut_side_scaled(pic_w, view_w, col, room.w, room.left, pan_x) else { continue }
             out.push(Piece { col, row, x, y, w, h, u0, v0, u1, v1 })
         }
     }
     out
 }
 
-/// Place, length and texture range of tile `index` along one side; nothing when it is out of sight.
-priv fn cut_side(size: u64, index: u64, room: i64, lead: i64, pan: i64) -> Option<(i64, i64, f32, f32)> {
-    let len = tile_side(size, index).to_i64()
-    let start = (index * TILE).to_i64() - pan + lead
+/// Place, length and texture range of tile `index` along one scaled side; nothing when it is out of sight.
+priv fn cut_side_scaled(pic_size: u64, view_size: u64, index: u64, room: i64, lead: i64, pan: i64) -> Option<(i64, i64, f32, f32)> {
+    let t0 = index * TILE
+    let t1 = std.num.min<u64>(pic_size, t0 + TILE)
+    let edge0 = std.f64.round(t0.to_f64() * view_size.to_f64() / pic_size.to_f64()).to_i64()
+    let edge1 = std.f64.round(t1.to_f64() * view_size.to_f64() / pic_size.to_f64()).to_i64()
+    let len = edge1 - edge0
+    if len <= 0i64 { return .None }
+    let start = edge0 - pan + lead
     let from = std.num.max<i64>(0i64, start)
     let to = std.num.min<i64>(room, start + len)
     if to <= from { return .None }

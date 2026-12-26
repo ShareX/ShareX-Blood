@@ -30,6 +30,7 @@ pub fn run_window(start: bool, job: bool) -> u8 needs { std.sys.Fs, std.sys.Env,
     defer listener.close()
 
     let s = State {}
+    s.has_uploader = sibling("uploader") is .Some(_)
     load_options(mut s)
     if start {
         match move begin(s.options) {
@@ -105,7 +106,14 @@ priv fn event_loop(mut s: State, mut win: ui.Window, listener: scrolling_capture
                 s.drag = .None
                 let _ = route(mut s, mut win, mut scene, ev)
             } else if ev.kind == ui.engine.EV_SCROLL {
-                if !s.editing { wheel(mut s, ev.b.to_f32() / 16.0, (ev.mods & 2u32) != 0u32) }
+                if !s.editing {
+                    let dy = ev.b.to_f32() / 16.0
+                    if (ev.mods & 1u32) != 0u32 {
+                        zoom_wheel(mut s, dy, ptr_x, ptr_y)
+                    } else {
+                        wheel(mut s, dy, (ev.mods & 2u32) != 0u32)
+                    }
+                }
             } else {
                 let _ = route(mut s, mut win, mut scene, ev)
             }
@@ -171,6 +179,7 @@ priv fn handle(mut s: State, mut win: ui.Window, move msg: Msg) needs { std.sys.
         .Save => save(mut s)
         .SaveAs => save_as(mut s)
         .Copy => copy(mut s)
+        .Upload => upload(mut s)
         .Folder => {
             if (try ui.desktop.reveal_file(s.saved_as)) is .Err(_) { say(mut s, "The folder could not be opened", true) }
         }
@@ -178,6 +187,9 @@ priv fn handle(mut s: State, mut win: ui.Window, move msg: Msg) needs { std.sys.
             if (try ui.desktop.open_url(HELP_URL)) is .Err(_) { say(mut s, "The help page could not be opened", true) }
         }
         .Options => open_options(mut s)
+        .ZoomIn => zoom_centered(mut s, s.zoom * scrolling_capture.core.ZOOM_STEP)
+        .ZoomOut => zoom_centered(mut s, s.zoom / scrolling_capture.core.ZOOM_STEP)
+        .ZoomReset => zoom_centered(mut s, 1.0)
         .Theme { mode } => {
             s.theme = mode
             let _ = win.set_theme(blood_sheet.host_theme(mode))
@@ -257,7 +269,7 @@ priv fn put_back(mut s: State) needs { std.sys.Env, std.sys.Clock, std.os.Libc }
 }
 
 /// Shows what a capture gave. The picture before it stays when there is no new one.
-priv fn show_result(mut s: State, move result: Result<Taken, (str, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn show_result(mut s: State, move result: Result<Taken, (str, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if !s.broken { say(mut s, "", false) }
     s.redraw = true
     match move result {
@@ -267,9 +279,18 @@ priv fn show_result(mut s: State, move result: Result<Taken, (str, str)>) needs 
             s.shot = .Some(move t.shot)
             s.png = move t.png
             s.saved_as = ""
+            s.zoom = 1.0
             s.pan_x = 0i64
             s.pan_y = 0i64
-            if s.options.auto_save { save(mut s) }
+            if s.options.auto_save {
+                save(mut s)
+                if s.saved_as != "" {
+                    let uploaded = launch_uploader(s.saved_as)
+                    let (msg, bad) = scrolling_capture.core.auto_upload_status(s.saved_as, uploaded)
+                    s.has_uploader = sibling("uploader") is .Some(_)
+                    say(mut s, msg, bad)
+                }
+            }
         }
         .Err((code, message)) => {
             if code == "cancelled" {
@@ -318,6 +339,51 @@ priv fn copy(mut s: State) needs { std.sys.Env, std.sys.Process, ui.desktop.Host
     }
 }
 
+priv fn launch_uploader(file: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let args = match scrolling_capture.core.uploader_args(file) {
+        .Ok(a) => a
+        .Err(why) => return .Err(why)
+    }
+    let .Some(exe) = sibling("uploader") else {
+        return .Err(scrolling_capture.core.UPLOADER_MISSING_MSG)
+    }
+    let cmd = std.sys.command(exe)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, detached: true, reset_sigpipe: true })?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not start uploader: $kind")
+    }
+    if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error: _ }) {
+        std.sys.IoChild.abort(move kept)
+        return .Err("Could not detach uploader.")
+    }
+    .Ok(())
+}
+
+priv fn upload(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.shot is .None { return }
+    s.has_uploader = sibling("uploader") is .Some(_)
+    if !s.has_uploader {
+        say(mut s, scrolling_capture.core.UPLOADER_MISSING_MSG, true)
+        return
+    }
+    let file_ok = s.saved_as != "" && (std.sys.Fs.exists(s.saved_as) ?? false)
+    if !file_ok {
+        save(mut s)
+        if s.saved_as == "" { return }
+    }
+    match launch_uploader(s.saved_as) {
+        .Ok(_) => say(mut s, "Started upload in Uploader", false)
+        .Err(why) => {
+            s.has_uploader = sibling("uploader") is .Some(_)
+            say(mut s, why, true)
+        }
+    }
+}
+
 priv fn resized(mut s: State, ev: ui.engine.HostEvent) {
     let w = ev.a.to_f32() / 16.0
     let h = ev.b.to_f32() / 16.0
@@ -340,7 +406,7 @@ priv fn read_scale(mut s: State, win: ui.Window) needs { ui.WindowHost } {
 
 priv fn in_sight(s: State, slot: Slot) -> bool {
     let .Some(p) = s.shot else { return false }
-    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y) {
+    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y, s.zoom) {
         if piece.col == slot.col && piece.row == slot.row { return true }
     }
     false
@@ -350,7 +416,7 @@ priv fn in_sight(s: State, slot: Slot) -> bool {
 priv fn sync_tiles(mut s: State, handle: u64) needs { ui.WindowHost } {
     if handle == 0u64 { return }
     let .Some(p) = s.shot else { return }
-    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y) {
+    for piece in scrolling_capture.core.pieces(p.w, p.h, room(s), s.pan_x, s.pan_y, s.zoom) {
         let there = false
         let spare: Option<u64> = .None
         for i in 0..s.slots.len() {
@@ -377,7 +443,7 @@ priv fn place_pieces(s: State, mut win: ui.Window) {
     let (left, top, _, _) = canvas_of(s)
     let r = room(s)
     let clip = std.simd.f32x4.from_array([left, top, r.w.to_f32() / s.scale, r.h.to_f32() / s.scale])
-    let seen = scrolling_capture.core.pieces(p.w, p.h, r, s.pan_x, s.pan_y)
+    let seen = scrolling_capture.core.pieces(p.w, p.h, r, s.pan_x, s.pan_y, s.zoom)
     for i in 0..win.core.fb.images.len() {
         let im = win.core.fb.images[i]
         for slot in s.slots {
@@ -405,13 +471,14 @@ priv fn drag_from(mut s: State, x: f32, y: f32) {
     let at_y = y - top
     if at_x < 0.0 || at_y < 0.0 || at_x >= w || at_y >= h { return }
     let r = room(s)
+    let (view_w, view_h) = scaled_size(s)
     let len_x = r.w.to_f32() / s.scale
     let len_y = r.h.to_f32() / s.scale
     if r.bar_v && at_x >= len_x {
-        let (from, size) = scrolling_capture.core.thumb_of(p.h, r.h, s.pan_y, len_y)
+        let (from, size) = scrolling_capture.core.thumb_of(view_h, r.h, s.pan_y, len_y)
         s.drag = .BarV { grab: if at_y >= from && at_y < from + size { at_y - from } else { size / 2.0 } }
     } else if r.bar_h && at_y >= len_y {
-        let (from, size) = scrolling_capture.core.thumb_of(p.w, r.w, s.pan_x, len_x)
+        let (from, size) = scrolling_capture.core.thumb_of(view_w, r.w, s.pan_x, len_x)
         s.drag = .BarH { grab: if at_x >= from && at_x < from + size { at_x - from } else { size / 2.0 } }
     } else {
         s.drag = .Picture { x, y }
@@ -420,9 +487,8 @@ priv fn drag_from(mut s: State, x: f32, y: f32) {
 }
 
 priv fn drag_to(mut s: State, x: f32, y: f32) {
-    let .Some(p) = s.shot else { return }
-    let pic_w = p.w
-    let pic_h = p.h
+    if s.shot is .None { return }
+    let (view_w, view_h) = scaled_size(s)
     let (left, top, _, _) = canvas_of(s)
     let r = room(s)
     match s.drag {
@@ -432,11 +498,11 @@ priv fn drag_to(mut s: State, x: f32, y: f32) {
             pan_by(mut s, pixels(from_x - x, s.scale), pixels(from_y - y, s.scale))
         }
         .BarV { grab } => {
-            s.pan_y = scrolling_capture.core.pan_at(pic_h, r.h, y - top - grab, r.h.to_f32() / s.scale)
+            s.pan_y = scrolling_capture.core.pan_at(view_h, r.h, y - top - grab, r.h.to_f32() / s.scale)
             s.redraw = true
         }
         .BarH { grab } => {
-            s.pan_x = scrolling_capture.core.pan_at(pic_w, r.w, x - left - grab, r.w.to_f32() / s.scale)
+            s.pan_x = scrolling_capture.core.pan_at(view_w, r.w, x - left - grab, r.w.to_f32() / s.scale)
             s.redraw = true
         }
     }
@@ -446,4 +512,32 @@ priv fn drag_to(mut s: State, x: f32, y: f32) {
 priv fn wheel(mut s: State, turned: f32, sideways: bool) {
     let by = 0i64 - pixels(turned * WHEEL_SPEED, s.scale)
     if sideways { pan_by(mut s, by, 0i64) } else { pan_by(mut s, 0i64, by) }
+}
+
+priv fn zoom_to(mut s: State, target: f32, anchor_x: i64, anchor_y: i64) {
+    let .Some(p) = s.shot else { return }
+    let (_, _, cw, ch) = canvas_of(s)
+    let next = scrolling_capture.core.clamp_zoom(target)
+    if std.f32.abs(next - s.zoom) < 0.0001 { return }
+    let (nx, ny) = scrolling_capture.core.zoom_pan(p.w, p.h, pixels(cw, s.scale), pixels(ch, s.scale), pixels(BAR_W, s.scale), s.zoom, next, s.pan_x, s.pan_y, anchor_x, anchor_y)
+    s.zoom = next
+    s.pan_x = nx
+    s.pan_y = ny
+    s.redraw = true
+}
+
+priv fn zoom_centered(mut s: State, target: f32) {
+    let r = room(s)
+    zoom_to(mut s, target, r.w / 2i64, r.h / 2i64)
+}
+
+priv fn zoom_wheel(mut s: State, dy: f32, ptr_x: f32, ptr_y: f32) {
+    if s.shot is .None || scrolling_capture.core.wheel_zoom_steps(dy) == 0.0 { return }
+    let (left, top, cw, ch) = canvas_of(s)
+    let next = scrolling_capture.core.zoom_by_wheel(s.zoom, dy)
+    if ptr_x >= left && ptr_x < left + cw && ptr_y >= top && ptr_y < top + ch {
+        zoom_to(mut s, next, pixels(ptr_x - left, s.scale), pixels(ptr_y - top, s.scale))
+    } else {
+        zoom_centered(mut s, next)
+    }
 }

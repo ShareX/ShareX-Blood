@@ -48,12 +48,14 @@ Exit codes: `0` done, also with a partial picture; `1` failed or cancelled; `2` 
 | Save in the screenshots folder | `Save` | `Ctrl`+`S` |
 | Save somewhere else | `Save as` | |
 | Copy | `Copy` | `Ctrl`+`C` |
+| Upload with sibling `uploader` | `Upload` | `Ctrl`+`U` |
 | Show the saved file in its folder | `Folder` | |
 | Options | `Options` | `Enter` for OK, `Escape` for Cancel |
 | Help page | `Help` | |
-| Move the picture | drag it, or drag a scroll bar | wheel, arrows, `Page Up`, `Page Down`, `Home`, `End` |
+| Move the picture | drag it, or drag a scroll bar | wheel, `Shift`+wheel (horizontal), arrows, `Page Up`, `Page Down`, `Home`, `End` |
+| Zoom (10% to 800%, default 100%) | status bar zoom button resets to 100% | `Ctrl`+wheel up (in), `Ctrl`+wheel down (out), `Ctrl`+`+` / `Ctrl`+`=`, `Ctrl`+`-`, `Ctrl`+`0` |
 
-The picture is shown at one picture pixel per screen pixel. After a capture the window comes back; on Hyprland a floating window also returns to its old place and size.
+The picture opens at 100% (one picture pixel per screen pixel) and can be zoomed from 10% to 800% around the pointer with `Ctrl`+wheel (or around the viewport center with keyboard shortcuts). `Upload` saves the picture into the default screenshots folder if it has not been saved yet, then starts the sibling `uploader` (`uploader.exe` on Windows) detached with `<file> --start`. It is disabled when no picture is captured or when `uploader` is missing beside `scrolling-capture`. After a capture the window comes back; on Hyprland a floating window also returns to its old place and size.
 
 The capture itself is ended by the `Stop` strip, by `--stop`, or by starting the program again. The strip is never placed over the area. When there is no free place on any display, it is left out.
 
@@ -69,7 +71,7 @@ The capture itself is ended by the `Stop` strip, by `--stop`, or by starting the
 | `ScrollMethod` | `"MouseWheel"` | `MouseWheel`, `DownArrow`, `PageDown`, `ScrollMessage` |
 | `ScrollAmount` | `2` | Notches or key presses per step |
 | `AutoIgnoreBottomEdge` | `true` | Leave out a fixed bar at the bottom |
-| `AutoUpload` | `false` | Save by itself after a capture. Nothing is uploaded yet |
+| `AutoUpload` | `false` | Save by itself after a capture and start sibling `uploader <file> --start` (keeps the saved file and reports in status if `uploader` is missing) |
 | `ShowRegion` | `true` | Red frame around the area |
 | `Theme` | `"Dark"` | `Dark` or `Light`; only this program has it |
 
@@ -124,4 +126,4 @@ The rules and numbers are those of Canary: rows are compared without the left an
 ## Not done yet
 
 - `ScrollMessage` is accepted by name and refused as `unsupported`: it exists only on Windows.
-- Completion sound and upload.
+- Completion sound.
