@@ -1,0 +1,344 @@
+/// Software renderer for the About hero liquid. Draws a `Liquid` into a straight RGBA8 buffer
+/// from a signed distance field, so the surface and droplets merge like one body of liquid.
+namespace about.core
+
+pub struct LiquidCanvas {
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub rgba: Vec<u8> = [],
+    /// Signed distance to the liquid edge in pixels, negative inside.
+    priv sdf: Vec<f32> = [],
+    /// Weighted droplet colour sums: red, green, blue, weight.
+    priv tint: Vec<f32> = [],
+    priv surf: Vec<f32> = [],
+    priv norm: Vec<f32> = [],
+    priv back: Vec<f32> = [],
+    /// Per-column strength of the surface highlight, so it breaks into moving glints.
+    priv sheen: Vec<f32> = [],
+}
+
+@derive(Copy)
+priv struct Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+priv fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+priv fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+priv fn sat(x: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { x }
+}
+
+priv fn ramp(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = sat((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn to_byte(x: f32) -> u8 {
+    if x <= 0.0 { 0u8 } else if x >= 254.5 { 255u8 } else { (x + 0.5).to_u8() }
+}
+
+priv fn clamp_px(x: f32, hi: u64) -> u64 {
+    if x <= 0.0 { return 0u64 }
+    let v = x.to_i64().to_u64()
+    if v > hi { hi } else { v }
+}
+
+pub fn liquid_canvas() -> LiquidCanvas { LiquidCanvas {} }
+
+priv fn canvas_size(mut cv: LiquidCanvas, w: u64, h: u64) {
+    if cv.w == w && cv.h == h { return }
+    cv.w = w
+    cv.h = h
+    cv.rgba = Vec.filled(w * h * 4u64, 0u8)
+    cv.sdf = Vec.filled(w * h, 0.0f32)
+    cv.tint = Vec.filled(w * h * 4u64, 0.0f32)
+    cv.surf = Vec.filled(w, 0.0f32)
+    cv.norm = Vec.filled(w, 1.0f32)
+    cv.back = Vec.filled(w, 0.0f32)
+    cv.sheen = Vec.filled(w, 0.0f32)
+}
+
+/// Merges a circle into the distance field with a smooth union of width `k`.
+priv fn splat(mut cv: LiquidCanvas, cx: f32, cy: f32, r: f32, k: f32) {
+    let reach = r + k
+    let x0 = clamp_px(cx - reach, cv.w - 1u64)
+    let x1 = clamp_px(cx + reach + 1.0, cv.w - 1u64)
+    let y0 = clamp_px(cy - reach, cv.h - 1u64)
+    let y1 = clamp_px(cy + reach + 1.0, cv.h - 1u64)
+    for y in y0..=y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..=x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let c = std.f32.sqrt(dx * dx + dy * dy) - r
+            if c >= k { continue }
+            let at = y * cv.w + x
+            let d = cv.sdf[at]
+            let h = sat((k - std.f32.abs(d - c)) / k)
+            cv.sdf[at] = (if d < c { d } else { c }) - h * h * k * 0.25
+        }
+    }
+}
+
+priv fn stain(mut cv: LiquidCanvas, cx: f32, cy: f32, r: f32, col: Rgb) {
+    let x0 = clamp_px(cx - r, cv.w - 1u64)
+    let x1 = clamp_px(cx + r + 1.0, cv.w - 1u64)
+    let y0 = clamp_px(cy - r, cv.h - 1u64)
+    let y1 = clamp_px(cy + r + 1.0, cv.h - 1u64)
+    let inv = 1.0 / (r * r)
+    for y in y0..=y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..=x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let q = 1.0 - (dx * dx + dy * dy) * inv
+            if q <= 0.0 { continue }
+            let wt = q * q
+            let at = (y * cv.w + x) * 4u64
+            cv.tint[at] = cv.tint[at] + col.r * wt
+            cv.tint[at + 1u64] = cv.tint[at + 1u64] + col.g * wt
+            cv.tint[at + 2u64] = cv.tint[at + 2u64] + col.b * wt
+            cv.tint[at + 3u64] = cv.tint[at + 3u64] + wt
+        }
+    }
+}
+
+/// How much of the logo's own colour the droplets show at melt time `t`.
+pub fn melt_colour(t: f32) -> f32 {
+    let out = 1.0 - ramp(0.25, 1.35, t)
+    let back = ramp(MELT_GATHER_S + 0.25, MELT_REFORM_S, t)
+    0.45 + 0.55 * (if out > back { out } else { back })
+}
+
+/// Opacity of the whole logo image at melt time `t` (`t < 0`: not melting).
+pub fn logo_alpha(t: f32) -> f32 {
+    if t < 0.0 { return 1.0 }
+    let out = 1.0 - ramp(0.0, 0.3, t)
+    let back = ramp(MELT_REFORM_S - 0.15, MELT_END_S - 0.1, t)
+    if out > back { out } else { back }
+}
+
+/// Paints the tank at `scale` pixels per point. `logo` is square straight RGBA of `side` pixels.
+pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, logo: [u8], side: u64) {
+    let w = clamp_px(l.w * scale, 4096u64)
+    let h = clamp_px(l.h * scale, 4096u64)
+    if w < 8u64 || h < 8u64 { return }
+    canvas_size(mut cv, w, h)
+
+    let inv = 1.0 / scale
+    let base = l.h * (1.0 - l.level) * scale
+    for x in 0u64..w {
+        let px = (x.to_f32() + 0.5) * inv
+        cv.surf[x] = liquid_surface_y(l, px) * scale
+        // The far side of the tank: mirrored and slower, a little higher.
+        let mirrored = liquid_surface_y(l, l.w - px) * scale
+        let glint = std.f32.sin(px * 0.017 + l.t * 0.9) * std.f32.sin(px * 0.041 - l.t * 1.3)
+        cv.sheen[x] = 0.30 + 0.70 * sat(0.45 + glint)
+        cv.back[x] = base + (mirrored - base) * 0.7 - (11.0 + std.f32.sin(px * 0.021 + l.t * 1.4) * 5.0) * scale
+    }
+    for x in 0u64..w {
+        let a = cv.surf[if x == 0u64 { 0u64 } else { x - 1u64 }]
+        let b = cv.surf[if x + 1u64 >= w { w - 1u64 } else { x + 1u64 }]
+        let slope = (b - a) * 0.5
+        cv.norm[x] = 1.0 / std.f32.sqrt(1.0 + slope * slope)
+    }
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        for x in 0u64..w {
+            cv.sdf[y * w + x] = (cv.surf[x] - py) * cv.norm[x]
+        }
+    }
+
+    for i in 0u64..l.drops.len() {
+        let d = l.drops[i]
+        splat(mut cv, d.x * scale, d.y * scale, d.r * scale, 9.0 * scale)
+    }
+
+    let melting = l.melt_t >= 0.0
+    let colour = if melting { melt_colour(l.melt_t) } else { 0.0 }
+    if melting {
+        for i in 0u64..(w * h * 4u64) {
+            cv.tint[i] = 0.0
+        }
+        let cell = liquid_logo_side(l) / LIQ_GRID.to_f32() * scale
+        // Droplets shrink into the whole logo as it returns.
+        let shrink = 1.0 - ramp(MELT_REFORM_S, MELT_END_S - 0.15, l.melt_t)
+        if shrink > 0.0 {
+            for i in 0u64..l.bits.len() {
+                let b = l.bits[i]
+                let r = cell * (0.34 + 0.46 * b.size) * shrink
+                splat(mut cv, b.x * scale, b.y * scale, r, 5.0 * scale * shrink + 0.5)
+                stain(mut cv, b.x * scale, b.y * scale, r * 1.9 + 1.0, rgb(b.red, b.green, b.blue))
+            }
+        }
+    }
+
+    let ground = if dark { rgb(16.0, 16.0, 16.0) } else { rgb(255.0, 253.0, 251.0) }
+    let ground_low = if dark { rgb(26.0, 11.0, 14.0) } else { rgb(246.0, 236.0, 232.0) }
+    let top = if dark { rgb(190.0, 18.0, 44.0) } else { rgb(206.0, 24.0, 50.0) }
+    let deep = if dark { rgb(62.0, 4.0, 16.0) } else { rgb(112.0, 8.0, 30.0) }
+    let glow = if dark { rgb(233.0, 42.0, 62.0) } else { rgb(240.0, 58.0, 76.0) }
+    let gloss = rgb(255.0, 188.0, 192.0)
+    let far = if dark { rgb(104.0, 10.0, 30.0) } else { rgb(214.0, 112.0, 124.0) }
+    let span = std.f32.max(h.to_f32() - base, 1.0)
+
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        let air = mix(ground, ground_low, sat(py / h.to_f32()))
+        let depth = sat((py - base) / span)
+        let body = mix(top, deep, depth * (2.0 - depth))
+        for x in 0u64..w {
+            let at = y * w + x
+            let col = air
+            let bk = sat(py - cv.back[x])
+            if bk > 0.0 {
+                let fade = sat((py - cv.back[x]) / (90.0 * scale))
+                col = mix(col, mix(far, deep, fade), bk)
+                // A thin lit edge on the far surface.
+                let lit = (1.0 - ramp(0.0, 3.0 * scale, py - cv.back[x])) * 0.28
+                col = mix(col, gloss, lit * bk)
+            }
+            let d = cv.sdf[at]
+            let a = sat(0.5 - d)
+            if a > 0.0 {
+                let inner = -d / scale
+                let liq = body
+                if inner < 42.0 {
+                    let gx = cv.sdf[if x + 1u64 < w { at + 1u64 } else { at }] - cv.sdf[if x > 0u64 { at - 1u64 } else { at }]
+                    let gy = cv.sdf[if y + 1u64 < h { at + w } else { at }] - cv.sdf[if y > 0u64 { at - w } else { at }]
+                    let len = std.f32.sqrt(gx * gx + gy * gy) + 0.0001
+                    let facing = (gx * -0.42 + gy * -0.91) / len
+                    let soft = 1.0 - ramp(0.0, 42.0, inner)
+                    liq = mix(liq, glow, soft * soft * 0.6)
+                    if facing > 0.0 {
+                        let band = ramp(0.8, 3.2, inner) * (1.0 - ramp(3.4, 12.0, inner))
+                        liq = mix(liq, gloss, facing * facing * facing * band * 0.72 * cv.sheen[x])
+                    } else {
+                        let rim = 1.0 - ramp(0.0, 9.0, inner)
+                        liq = mix(liq, deep, -facing * rim * 0.6)
+                    }
+                }
+                if melting && cv.tint[at * 4u64 + 3u64] > 0.02 {
+                    let wt = cv.tint[at * 4u64 + 3u64]
+                    let own = rgb(cv.tint[at * 4u64] / wt, cv.tint[at * 4u64 + 1u64] / wt, cv.tint[at * 4u64 + 2u64] / wt)
+                    let shade = mix(own, rgb(0.0, 0.0, 0.0), 0.18 * ramp(0.0, 1.0, depth))
+                    liq = mix(liq, mix(shade, liq, 0.12), sat(wt * 2.2) * colour)
+                }
+                col = mix(col, liq, a)
+            }
+            let p = at * 4u64
+            cv.rgba[p] = to_byte(col.r)
+            cv.rgba[p + 1u64] = to_byte(col.g)
+            cv.rgba[p + 2u64] = to_byte(col.b)
+            cv.rgba[p + 3u64] = 255u8
+        }
+    }
+
+    let alpha = logo_alpha(l.melt_t)
+    if alpha > 0.0 && side > 1u64 && logo.len() >= side * side * 4u64 {
+        paint_logo(mut cv, l, scale, logo, side, alpha, top, deep, dark)
+    }
+    frame_card(mut cv, scale, dark)
+}
+
+/// The floating logo, rotated with the surface; the part below the waterline sinks into the liquid.
+priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side: u64, alpha: f32, top: Rgb, deep: Rgb, dark: bool) {
+    let size = liquid_logo_side(l) * scale
+    let cx = l.logo_x * scale
+    let cy = l.logo_y * scale
+    let ca = std.f32.cos(l.logo_angle)
+    let sa = std.f32.sin(l.logo_angle)
+    let reach = size * 0.75
+    let x0 = clamp_px(cx - reach, cv.w - 1u64)
+    let x1 = clamp_px(cx + reach, cv.w - 1u64)
+    let y0 = clamp_px(cy - reach, cv.h - 1u64)
+    let y1 = clamp_px(cy + reach, cv.h - 1u64)
+    let max_uv = (side - 1u64).to_f32() - 0.001
+    let per = side.to_f32() / size
+    let shadow_r = size * 0.5
+    for y in y0..=y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..=x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let at = y * cv.w + x
+            let p = at * 4u64
+            let under = y.to_f32() + 0.5 - cv.surf[x]
+            // Soft contact shadow lifts the mark off the liquid.
+            let sdx = dx - 3.0 * scale
+            let sdy = dy - 12.0 * scale
+            let dense: f32 = if dark { 0.30 } else { 0.12 }
+            let shade = (1.0 - ramp(shadow_r * 0.62, shadow_r * 1.12, std.f32.sqrt(sdx * sdx + sdy * sdy))) * dense * alpha
+            let col = rgb(cv.rgba[p].to_f32(), cv.rgba[p + 1u64].to_f32(), cv.rgba[p + 2u64].to_f32())
+            col = mix(col, rgb(0.0, 0.0, 0.0), shade)
+            let u = (dx * ca + dy * sa) * per + side.to_f32() * 0.5 - 0.5
+            let v = (dy * ca - dx * sa) * per + side.to_f32() * 0.5 - 0.5
+            if u >= 0.0 && v >= 0.0 && u < max_uv && v < max_uv {
+                let iu = u.to_i64().to_u64()
+                let iv = v.to_i64().to_u64()
+                let fu = u - iu.to_f32()
+                let fv = v - iv.to_f32()
+                let i00 = (iv * side + iu) * 4u64
+                let i01 = i00 + side * 4u64
+                let w00 = (1.0 - fu) * (1.0 - fv) * logo[i00 + 3u64].to_f32()
+                let w10 = fu * (1.0 - fv) * logo[i00 + 7u64].to_f32()
+                let w01 = (1.0 - fu) * fv * logo[i01 + 3u64].to_f32()
+                let w11 = fu * fv * logo[i01 + 7u64].to_f32()
+                let cov = w00 + w10 + w01 + w11
+                if cov > 0.5 {
+                    let r = (logo[i00].to_f32() * w00 + logo[i00 + 4u64].to_f32() * w10 + logo[i01].to_f32() * w01 + logo[i01 + 4u64].to_f32() * w11) / cov
+                    let g = (logo[i00 + 1u64].to_f32() * w00 + logo[i00 + 5u64].to_f32() * w10 + logo[i01 + 1u64].to_f32() * w01 + logo[i01 + 5u64].to_f32() * w11) / cov
+                    let b = (logo[i00 + 2u64].to_f32() * w00 + logo[i00 + 6u64].to_f32() * w10 + logo[i01 + 2u64].to_f32() * w01 + logo[i01 + 6u64].to_f32() * w11) / cov
+                    let ink = rgb(r, g, b)
+                    if under > 0.0 {
+                        let sink = sat(0.42 + under / (size * 0.42))
+                        ink = mix(ink, mix(top, deep, sat(under / size)), sink * 0.94)
+                    }
+                    col = mix(col, ink, sat(cov / 255.0) * alpha)
+                }
+            }
+            // Meniscus: the waterline stays glossy where it crosses the mark.
+            let line = 1.0 - ramp(0.0, 2.6 * scale, std.f32.abs(under - 1.6 * scale))
+            if line > 0.0 {
+                let near = 1.0 - ramp(size * 0.42, size * 0.6, std.f32.abs(dx))
+                col = mix(col, rgb(255.0, 188.0, 192.0), line * near * 0.5 * cv.sheen[x] * alpha)
+            }
+            cv.rgba[p] = to_byte(col.r)
+            cv.rgba[p + 1u64] = to_byte(col.g)
+            cv.rgba[p + 2u64] = to_byte(col.b)
+        }
+    }
+}
+
+/// Rounded corners and the card's 1px rule.
+priv fn frame_card(mut cv: LiquidCanvas, scale: f32, dark: bool) {
+    let rad = HERO_RADIUS * scale
+    let edge: f32 = if dark { 38.0 } else { 224.0 }
+    let w = cv.w
+    let h = cv.h
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        let band = py < rad + 2.0 || py > h.to_f32() - rad - 2.0
+        for x in 0u64..w {
+            let px = x.to_f32() + 0.5
+            let side = px < rad + 2.0 || px > w.to_f32() - rad - 2.0
+            if !band && !side { continue }
+            let qx = std.f32.max(rad - px, px - (w.to_f32() - rad))
+            let qy = std.f32.max(rad - py, py - (h.to_f32() - rad))
+            let ox = std.f32.max(qx, 0.0)
+            let oy = std.f32.max(qy, 0.0)
+            let d = std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(std.f32.max(qx, qy), 0.0) - rad
+            let p = (y * w + x) * 4u64
+            let line = sat(d + scale + 0.5)
+            if line > 0.0 {
+                cv.rgba[p] = to_byte(cv.rgba[p].to_f32() * (1.0 - line) + edge * line)
+                cv.rgba[p + 1u64] = to_byte(cv.rgba[p + 1u64].to_f32() * (1.0 - line) + edge * line)
+                cv.rgba[p + 2u64] = to_byte(cv.rgba[p + 2u64].to_f32() * (1.0 - line) + edge * line)
+            }
+            cv.rgba[p + 3u64] = to_byte(sat(0.5 - d) * 255.0)
+        }
+    }
+}

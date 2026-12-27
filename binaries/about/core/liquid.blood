@@ -1,0 +1,402 @@
+/// Pure liquid simulation for the About hero: a damped wave surface with a sloshing tank mode,
+/// ballistic droplets, a floating logo and the melt / re-form particle cycle.
+/// Units are logical points with y pointing down. No I/O, no `ui` dependency, deterministic.
+namespace about.core
+
+pub const LIQ_COLS: u64 = 129u64
+pub const LIQ_STEP_S: f32 = 1.0 / 120.0
+pub const LIQ_MAX_DROPS: u64 = 90u64
+pub const LIQ_GRID: u64 = 17u64
+pub const MELT_GATHER_S: f32 = 1.75
+pub const MELT_REFORM_S: f32 = 3.5
+pub const MELT_END_S: f32 = 4.1
+
+@derive(Copy)
+pub struct Drop {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub r: f32,
+}
+
+/// One droplet of the melted logo. `hx`/`hy` are its home, in logo sides from the logo centre.
+@derive(Copy)
+pub struct Bit {
+    pub hx: f32,
+    pub hy: f32,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub vx: f32 = 0.0,
+    pub vy: f32 = 0.0,
+    /// Radius in grid cells.
+    pub size: f32,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub loose: bool = false,
+    pub wet: bool = false,
+}
+
+pub struct Liquid {
+    pub w: f32,
+    pub h: f32,
+    /// Fill ratio of the tank at rest.
+    pub level: f32,
+    pub height: Vec<f32>,
+    pub vel: Vec<f32>,
+    /// First slosh mode of the tank: surface slope, positive raises the right wall.
+    pub tilt: f32 = 0.0,
+    pub tilt_v: f32 = 0.0,
+    pub drops: Vec<Drop> = [],
+    pub bits: Vec<Bit> = [],
+    pub logo_x: f32,
+    pub logo_y: f32,
+    pub logo_vy: f32 = 0.0,
+    pub logo_angle: f32 = 0.0,
+    pub logo_spin: f32 = 0.0,
+    /// Seconds since the melt began, negative when the logo is whole.
+    pub melt_t: f32 = -1.0,
+    pub t: f32 = 0.0,
+    pub acc: f32 = 0.0,
+    pub seed: u64 = 0x2545F4914F6CDD1Du64,
+}
+
+/// Fill ratio used for a suite count: always deep enough to float the logo.
+pub fn liquid_level_for(ratio: f32) -> f32 {
+    0.40 + 0.16 * std.f32.clamp(ratio, 0.0, 1.0)
+}
+
+pub fn liquid_new(w: f32, h: f32, level: f32) -> Liquid {
+    let l = Liquid {
+        w
+        h
+        level
+        height: Vec.filled(LIQ_COLS, 0.0f32)
+        vel: Vec.filled(LIQ_COLS, 0.0f32)
+        logo_x: w * 0.5
+        logo_y: 0.0
+    }
+    l.logo_y = liquid_rest_y(l, l.logo_x)
+    l
+}
+
+pub fn liquid_logo_side(l: Liquid) -> f32 {
+    std.f32.clamp(l.h * 0.40, 80.0, 176.0)
+}
+
+priv fn base_y(l: Liquid) -> f32 { l.h * (1.0 - l.level) }
+
+/// Surface y at `x`, smoothed with a Catmull-Rom spline so the edge has no corners.
+pub fn liquid_surface_y(l: Liquid, x: f32) -> f32 {
+    let last = LIQ_COLS - 1u64
+    let u = std.f32.clamp(x / l.w, 0.0, 1.0) * last.to_f32()
+    let i = u.to_i64().to_u64()
+    if i >= last { i = last - 1u64 }
+    let f = u - i.to_f32()
+    let p0 = l.height[if i == 0u64 { 0u64 } else { i - 1u64 }]
+    let p1 = l.height[i]
+    let p2 = l.height[i + 1u64]
+    let p3 = l.height[if i + 2u64 > last { last } else { i + 2u64 }]
+    let a = 2.0 * p1
+    let b = (p2 - p0) * f
+    let c = (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
+    let d = (3.0 * p1 - p0 - 3.0 * p2 + p3) * f * f * f
+    base_y(l) - 0.5 * (a + b + c + d) - l.tilt * (x - l.w * 0.5)
+}
+
+/// Where the floating logo's centre sits on the surface at `x`.
+pub fn liquid_rest_y(l: Liquid, x: f32) -> f32 {
+    liquid_surface_y(l, x) - liquid_logo_side(l) * 0.17
+}
+
+priv fn rand01(mut l: Liquid) -> f32 {
+    let s = l.seed
+    let s1 = s ^ (s >> 12u64)
+    let s2 = s1 ^ ((s1 & 0x7FFFFFFFFFu64) << 25u64)
+    let s3 = s2 ^ (s2 >> 27u64)
+    l.seed = s3
+    ((s3 >> 11u64) & 0xFFFFu64).to_f32() / 65535.0
+}
+
+/// Adds a smooth velocity bump to the surface (positive pushes it up).
+pub fn liquid_push(mut l: Liquid, x: f32, radius: f32, speed: f32) {
+    let dx = l.w / (LIQ_COLS - 1u64).to_f32()
+    for i in 0u64..LIQ_COLS {
+        let d = (i.to_f32() * dx - x) / radius
+        if d > -3.0 && d < 3.0 {
+            l.vel[i] = std.f32.clamp(l.vel[i] + speed * std.f32.exp(-d * d), -900.0, 900.0)
+        }
+    }
+}
+
+/// Mouse movement of (`dx`, `dy`) ending at (`x`, `y`) over `dt` seconds.
+pub fn liquid_move(mut l: Liquid, x: f32, y: f32, dx: f32, dy: f32, dt: f32) {
+    let step = if dt < 0.008 { 0.008 } else { dt }
+    let vx = std.f32.clamp(dx / step, -1800.0, 1800.0)
+    let vy = std.f32.clamp(dy / step, -1800.0, 1800.0)
+    l.tilt_v = std.f32.clamp(l.tilt_v + std.f32.clamp(dx, -80.0, 80.0) * 0.0011, -0.75, 0.75)
+    let dist = std.f32.abs(y - liquid_surface_y(l, x))
+    if dist >= 110.0 { return }
+    let near = 1.0 - dist / 110.0
+    let force = near * std.f32.clamp(std.f32.abs(vx) * 0.05 + std.f32.abs(vy) * 0.08, 0.0, 110.0)
+    let dir = if vx >= 0.0 { 1.0 } else { -1.0 }
+    liquid_push(mut l, x, 26.0, -force)
+    liquid_push(mut l, x + dir * 46.0, 26.0, force * 0.7)
+}
+
+priv fn add_drop(mut l: Liquid, d: Drop) {
+    if l.drops.len() < LIQ_MAX_DROPS { l.drops.push(d) }
+}
+
+/// True when the point is on the whole logo.
+pub fn liquid_hits_logo(l: Liquid, x: f32, y: f32) -> bool {
+    let dx = x - l.logo_x
+    let dy = y - l.logo_y
+    let r = liquid_logo_side(l) * 0.48
+    l.melt_t < 0.0 && dx * dx + dy * dy <= r * r
+}
+
+/// A click: melts the logo, throws a splash from the liquid, or drops a bead from the air.
+pub fn liquid_click(mut l: Liquid, x: f32, y: f32) {
+    if liquid_hits_logo(l, x, y) {
+        liquid_melt(mut l)
+        return
+    }
+    let sy = liquid_surface_y(l, x)
+    if y < sy - 36.0 {
+        add_drop(mut l, Drop { x, y, vx: 0.0, vy: 40.0, r: 13.0 })
+        return
+    }
+    liquid_push(mut l, x, 20.0, -520.0)
+    for i in 0u64..28u64 {
+        let side = rand01(mut l) * 2.0 - 1.0
+        let up = 250.0 + rand01(mut l) * 390.0
+        let r = if i < 7u64 { 6.5 + rand01(mut l) * 4.5 } else { 2.4 + rand01(mut l) * 3.2 }
+        add_drop(mut l, Drop { x: x + side * 14.0, y: sy - 4.0, vx: side * 210.0, vy: -up * (1.0 - std.f32.abs(side) * 0.35), r })
+    }
+}
+
+/// Splits the logo (square straight RGBA of `side` pixels) into droplets on a grid.
+pub fn liquid_load_logo(mut l: Liquid, rgba: [u8], side: u64) {
+    l.bits.clear()
+    if side == 0u64 || rgba.len() < side * side * 4u64 { return }
+    for gy in 0u64..LIQ_GRID {
+        for gx in 0u64..LIQ_GRID {
+            let px = (gx * 2u64 + 1u64) * side / (LIQ_GRID * 2u64)
+            let py = (gy * 2u64 + 1u64) * side / (LIQ_GRID * 2u64)
+            let at = (py * side + px) * 4u64
+            if rgba[at + 3u64] < 128u8 { continue }
+            // White centre of the mark stays white-ish; everything else keeps its own colour.
+            let size = 0.25 + rand01(mut l) * 0.9
+            // Jitter breaks up the sampling grid so the droplets never read as a lattice.
+            let jx = (rand01(mut l) - 0.5) * 0.7
+            let jy = (rand01(mut l) - 0.5) * 0.7
+            l.bits.push(Bit {
+                hx: (gx.to_f32() + 0.5 + jx) / LIQ_GRID.to_f32() - 0.5
+                hy: (gy.to_f32() + 0.5 + jy) / LIQ_GRID.to_f32() - 0.5
+                size
+                red: rgba[at].to_f32()
+                green: rgba[at + 1u64].to_f32()
+                blue: rgba[at + 2u64].to_f32()
+            })
+        }
+    }
+}
+
+priv fn home_of(l: Liquid, hx: f32, hy: f32) -> (f32, f32) {
+    let s = liquid_logo_side(l)
+    let ca = std.f32.cos(l.logo_angle)
+    let sa = std.f32.sin(l.logo_angle)
+    // Homes sit slightly inside the mark, so merged droplets do not swell past its outline.
+    let pull = 0.93 * s
+    (l.logo_x + (hx * ca - hy * sa) * pull, l.logo_y + (hx * sa + hy * ca) * pull)
+}
+
+pub fn liquid_melt(mut l: Liquid) {
+    if l.melt_t >= 0.0 || l.bits.len() == 0u64 { return }
+    l.melt_t = 0.0
+    for i in 0u64..l.bits.len() {
+        let b = l.bits[i]
+        let (x, y) = home_of(l, b.hx, b.hy)
+        b.x = x
+        b.y = y
+        b.vx = b.hx * 330.0 + (rand01(mut l) - 0.5) * 150.0
+        b.vy = -60.0 - rand01(mut l) * 260.0
+        b.loose = false
+        b.wet = false
+        l.bits[i] = b
+    }
+}
+
+priv fn step_bits(mut l: Liquid, dt: f32) {
+    let t = l.melt_t
+    for i in 0u64..l.bits.len() {
+        let b = l.bits[i]
+        // Lowest rows let go first and come home first.
+        let order = 0.5 - b.hy
+        if !b.loose {
+            if t < order * 0.65 {
+                let (x, y) = home_of(l, b.hx, b.hy)
+                b.x = x
+                b.y = y
+                l.bits[i] = b
+                continue
+            }
+            b.loose = true
+        }
+        if t < MELT_GATHER_S + order * 0.45 {
+            let sy = liquid_surface_y(l, b.x)
+            if !b.wet {
+                b.vy += 1100.0 * dt
+                b.vx *= 1.0 - 0.6 * dt
+                if b.y > sy + 3.0 && b.vy > 0.0 {
+                    b.wet = true
+                    liquid_push(mut l, b.x, 11.0, -std.f32.min(b.vy, 500.0) * 0.07)
+                }
+            } else {
+                // Beads ride half out of the liquid, drifting apart.
+                let depth = sy - 3.0 + b.size * b.size * 9.0
+                b.vy += ((depth - b.y) * 75.0 - b.vy * 9.0) * dt
+                b.vx *= 1.0 - 1.1 * dt
+            }
+        } else {
+            let (x, y) = home_of(l, b.hx, b.hy)
+            b.vx += ((x - b.x) * 70.0 - b.vx * 14.0) * dt
+            b.vy += ((y - b.y) * 70.0 - b.vy * 14.0) * dt
+            if b.wet && b.y < liquid_surface_y(l, b.x) - 2.0 {
+                b.wet = false
+                liquid_push(mut l, b.x, 12.0, 22.0)
+            }
+        }
+        b.x = std.f32.clamp(b.x + b.vx * dt, 4.0, l.w - 4.0)
+        b.y = std.f32.clamp(b.y + b.vy * dt, 4.0, l.h - 4.0)
+        l.bits[i] = b
+    }
+}
+
+priv fn step_drops(mut l: Liquid, dt: f32) {
+    let i: u64 = 0u64
+    while i < l.drops.len() {
+        let d = l.drops[i]
+        d.vy += 1350.0 * dt
+        d.x += d.vx * dt
+        d.y += d.vy * dt
+        if d.x < d.r {
+            d.x = d.r
+            d.vx = std.f32.abs(d.vx) * 0.4
+        }
+        if d.x > l.w - d.r {
+            d.x = l.w - d.r
+            d.vx = -std.f32.abs(d.vx) * 0.4
+        }
+        if d.vy > 0.0 && d.y > liquid_surface_y(l, d.x) + d.r * 0.6 {
+            liquid_push(mut l, d.x, 7.0 + d.r, -std.f32.min(d.vy, 650.0) * d.r * 0.028)
+            if d.r > 10.0 {
+                for _ in 0u64..7u64 {
+                    let side = rand01(mut l) * 2.0 - 1.0
+                    let up = 140.0 + rand01(mut l) * 200.0
+                    let r = 2.0 + rand01(mut l) * 2.4
+                    add_drop(mut l, Drop { x: d.x + side * 8.0, y: liquid_surface_y(l, d.x) - 5.0, vx: side * 130.0, vy: -up, r })
+                }
+            }
+            l.drops[i] = l.drops[l.drops.len() - 1u64]
+            l.drops.truncate(l.drops.len() - 1u64)
+            continue
+        }
+        l.drops[i] = d
+        i += 1u64
+    }
+}
+
+priv fn step_surface(mut l: Liquid, dt: f32) {
+    let last = LIQ_COLS - 1u64
+    let dx = l.w / last.to_f32()
+    let k = std.f32.min((330.0 / dx) * (330.0 / dx), 5200.0)
+    let prev_h = l.height[0]
+    for i in 0u64..LIQ_COLS {
+        let here = l.height[i]
+        let right = if i == last { here } else { l.height[i + 1u64] }
+        let left = if i == 0u64 { here } else { prev_h }
+        // Two slow swells keep the resting surface alive.
+        let fi = i.to_f32()
+        let swell = std.f32.sin(l.t * 2.3 + fi * 0.085) * 26.0 + std.f32.sin(l.t * 3.1 - fi * 0.13) * 18.0
+        let acc = k * (left + right - 2.0 * here) - 12.0 * here - 1.5 * l.vel[i] + swell
+        l.vel[i] = l.vel[i] + acc * dt
+        prev_h = here
+    }
+    // Viscosity: neighbouring velocities pull together, which removes saw-tooth edges.
+    let prev_v = l.vel[0]
+    for i in 0u64..LIQ_COLS {
+        let here = l.vel[i]
+        let right = if i == last { here } else { l.vel[i + 1u64] }
+        let left = if i == 0u64 { here } else { prev_v }
+        l.vel[i] = here + 0.09 * (left + right - 2.0 * here)
+        prev_v = here
+    }
+    let mean: f32 = 0.0
+    for i in 0u64..LIQ_COLS {
+        l.height[i] = std.f32.clamp(l.height[i] + l.vel[i] * dt, -l.h * 0.22, l.h * 0.22)
+        mean += l.height[i]
+    }
+    mean = mean / LIQ_COLS.to_f32()
+    for i in 0u64..LIQ_COLS {
+        l.height[i] = l.height[i] - mean
+    }
+    l.tilt_v += (-31.0 * l.tilt - 1.5 * l.tilt_v) * dt
+    l.tilt = std.f32.clamp(l.tilt + l.tilt_v * dt, -0.13, 0.13)
+}
+
+priv fn step_logo(mut l: Liquid, dt: f32) {
+    let s = liquid_logo_side(l)
+    let target_x = l.w * 0.5 - l.tilt * 420.0
+    l.logo_x += (target_x - l.logo_x) * std.f32.min(2.4 * dt, 1.0)
+    let target_y = liquid_rest_y(l, l.logo_x) + std.f32.sin(l.t * 1.9) * 2.6
+    l.logo_vy += ((target_y - l.logo_y) * 95.0 - l.logo_vy * 8.0) * dt
+    l.logo_y += l.logo_vy * dt
+    let slope = (liquid_surface_y(l, l.logo_x + s * 0.45) - liquid_surface_y(l, l.logo_x - s * 0.45)) / (s * 0.9)
+    let target_a = std.f32.clamp(std.f32.atan(slope) * 1.15 + std.f32.sin(l.t * 1.3) * 0.025, -0.45, 0.45)
+    l.logo_spin += ((target_a - l.logo_angle) * 60.0 - l.logo_spin * 7.0) * dt
+    l.logo_angle += l.logo_spin * dt
+}
+
+/// One fixed simulation step.
+pub fn liquid_tick(mut l: Liquid) {
+    let dt = LIQ_STEP_S
+    l.t += dt
+    step_surface(mut l, dt)
+    step_logo(mut l, dt)
+    step_drops(mut l, dt)
+    if l.melt_t >= 0.0 {
+        l.melt_t += dt
+        step_bits(mut l, dt)
+        if l.melt_t >= MELT_END_S { l.melt_t = -1.0 }
+    }
+}
+
+/// Advances by real time `dt`, in fixed steps (at most 8 per call so a stall cannot snowball).
+pub fn liquid_advance(mut l: Liquid, dt: f32) {
+    l.acc += std.f32.clamp(dt, 0.0, 8.0 * LIQ_STEP_S)
+    while l.acc >= LIQ_STEP_S {
+        liquid_tick(mut l)
+        l.acc -= LIQ_STEP_S
+    }
+}
+
+/// The finished still for reduced motion: calm surface, whole upright logo, nothing in flight.
+pub fn liquid_settle(mut l: Liquid) {
+    for i in 0u64..LIQ_COLS {
+        let u = i.to_f32() / (LIQ_COLS - 1u64).to_f32()
+        l.height[i] = std.f32.sin(u * std.f32.TAU * 1.5) * 3.0
+        l.vel[i] = 0.0
+    }
+    l.tilt = 0.0
+    l.tilt_v = 0.0
+    l.drops.clear()
+    l.melt_t = -1.0
+    l.logo_x = l.w * 0.5
+    l.logo_y = liquid_rest_y(l, l.logo_x)
+    l.logo_vy = 0.0
+    l.logo_angle = 0.0
+    l.logo_spin = 0.0
+}
