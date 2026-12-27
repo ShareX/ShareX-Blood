@@ -2,6 +2,12 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- **About window Living Heart:** Replaced the calm vessel hero with a beating ShareX Blood logo feeding curved veins to all 37 suite tools, filled glowing installed nodes vs empty missing outlines, hover return-beam inspector, logo-click shockwave and splash, and a skippable 2-second blood entrance (honouring `--reduced-motion` and pausing when unfocused or off Overview).
+
 ## [ShareX 0.3.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.1) - 2026-12-26
 
 A major feature and Windows reliability release of **ShareX Blood**. Screen Recording and Scrolling Capture now work on Windows, Scrolling Capture adds upload and smooth zoom controls, and Uploader can now upload straight from your clipboard. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
