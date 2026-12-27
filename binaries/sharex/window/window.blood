@@ -36,7 +36,9 @@ priv const TRAY_TOGGLE_UPLOAD: u32 = 31u32
 priv const TRAY_OPEN_SS: u32 = 40u32
 priv const TRAY_OPEN_MAIN: u32 = 41u32
 priv const TRAY_ABOUT: u32 = 42u32
+priv const TRAY_RESTART_UPDATE: u32 = 43u32
 priv const TRAY_EXIT: u32 = 99u32
+priv const UPDATE_TICK_NS: i64 = 5_000_000_000i64
 
 /// What `main` hands over.
 pub struct Start {
@@ -90,6 +92,8 @@ pub struct Runtime {
     priv uploads: Vec<InFlightUpload> = []
     /// Recordings that run now; each tells where its file is when it ends.
     priv recordings: Vec<InFlightRecording> = []
+    /// Background `sharex --update-worker` process (non-blocking).
+    pub update_worker: Vec<std.sys.IoChild> = []
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
     /// The setup of FFmpeg, when this computer has none.
@@ -214,14 +218,27 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
     state.screenshots_folder.set(options.screenshots_folder.clone())
     state.slot_root_input.set(options.slot_root.clone())
     state.update_feed_input.set(options.update_feed_dir.clone())
+    state.proxy_url.set(options.proxy_url.clone())
+    state.auto_check_update = options.auto_check_update
+    state.disable_update_check = options.disable_update_check
+    state.update_channel = options.update_channel.clone()
+    let upd_st = updater.load_status(folder)
+    state.update_status_obj = upd_st
     state.wf_filter_input.set("*.*")
     state.status = options.problem.clone()
     sync_selected_fields(mut state)
-    if options.slot_root.len() > 0u64 {
-        if sharex.host.load_ab_slots(options.slot_root) is .Ok(ab) {
+    let eff_root = effective_slot_root(options.slot_root, state.program)
+    if eff_root.len() > 0u64 {
+        if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
+            if ab.pending is .Some(p) {
+                state.update_restart_ready = true
+                state.update_pending_version = p.version.clone()
+            }
             state.ab_state = ab
         }
     }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    state.update_next_check_s = now_s + updater.AUTO_CHECK_STARTUP_DELAY_S
     let rt: Runtime = Runtime {
         ffmpeg_setup: ffmpeg.SetupChild.none()
         state, folder, channel, listener, hypr, events, visible: !background,
@@ -231,34 +248,76 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
     rt
 }
 
+priv fn effective_slot_root(configured: str, exe_path: str) -> str needs { std.sys.Env, std.os.Libc } {
+    let env_root = std.sys.Env.var(slots.SLOT_ROOT_ENV) ?? ""
+    if env_root.len() > 0u64 { return env_root }
+    if configured.len() > 0u64 { return configured.clone() }
+    match slots.default_slot_root(instance.launcher_path() ?? exe_path) {
+        .Some(r) => r,
+        .None => "",
+    }
+}
+
+/// Only the matching primary app confirms a pending A/B boot once the window opens cleanly.
+priv fn confirm_boot_health(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") != "1" { return }
+    let root = std.sys.Env.var(slots.SLOT_ROOT_ENV) ?? ""
+    let pslot_str = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
+    let pver = std.sys.Env.var(slots.PENDING_VERSION_ENV) ?? ""
+    let pseq_str = std.sys.Env.var(slots.PENDING_SEQ_ENV) ?? ""
+    if root.is_empty() || pslot_str.is_empty() || pver.is_empty() || pseq_str.is_empty() { return }
+    let pslot: slots.Slot = if pslot_str == "slot_a" { .A } else if pslot_str == "slot_b" { .B } else { return }
+    let pseq_opt: Option<u64> = try std.num.parse_u64(pseq_str)
+    let .Some(pseq) = pseq_opt else { return }
+    let store = slots.SlotStore.new(root)
+    match try store.confirm_healthy(pslot, pver, pseq) {
+        .Ok(.Some(old_slot)) => {
+            log_msg(mut rt, "INFO", "Confirmed healthy boot for v$pver in $pslot_str (seq $pseq, rollback kept in ${old_slot.directory()})")
+            rt.state.update_restart_ready = false
+            rt.state.update_pending_version = ""
+        },
+        .Ok(.None) => {},
+        .Err(e) => log_msg(mut rt, "WARN", "Could not confirm boot health: ${e.message()}"),
+    }
+}
+
 // ---- Tray icon (Patch 26) ----
 
 pub fn tray_menu_items(s: State) -> Vec<ui.TrayItem> {
-    [
-        ui.TrayItem { id: TRAY_REGION, label: "Capture Region" },
-        ui.TrayItem { id: TRAY_FULLSCREEN, label: "Capture Fullscreen" },
-        ui.TrayItem { id: TRAY_WINDOW, label: "Capture Active Window" },
-        ui.TrayItem { id: TRAY_RECORD, label: "Screen Recorder" },
-        ui.TrayItem { id: 0u32, label: "", separator: true },
-        ui.TrayItem { id: TRAY_HISTORY, label: "History" },
-        ui.TrayItem { id: TRAY_STATISTICS, label: "Statistics" },
-        ui.TrayItem { id: TRAY_IMAGE_EDITOR, label: "Image Editor" },
-        ui.TrayItem { id: TRAY_UPLOADER, label: "Uploader (img.fish / S3)" },
-        ui.TrayItem { id: TRAY_OCR, label: "OCR" },
-        ui.TrayItem { id: TRAY_COLOR_PICKER, label: "Color Picker" },
-        ui.TrayItem { id: TRAY_TOOLS, label: "All Tools..." },
-        ui.TrayItem { id: 0u32, label: "", separator: true },
-        ui.TrayItem { id: TRAY_QUICK_MENU, label: "Quick Task Menu" },
-        ui.TrayItem { id: TRAY_ACTIONS_BAR, label: "Actions Toolbar", checked: s.actions_toolbar_visible },
-        ui.TrayItem { id: TRAY_TOGGLE_KEYS, label: "Hotkeys Enabled", checked: !s.disabled },
-        ui.TrayItem { id: TRAY_TOGGLE_UPLOAD, label: "Auto-Upload (img.fish / S3)", checked: s.after_capture_upload },
-        ui.TrayItem { id: 0u32, label: "", separator: true },
-        ui.TrayItem { id: TRAY_OPEN_SS, label: "Open Screenshots Folder" },
-        ui.TrayItem { id: TRAY_OPEN_MAIN, label: "Open ShareX" },
-        ui.TrayItem { id: TRAY_ABOUT, label: "About ShareX..." },
-        ui.TrayItem { id: 0u32, label: "", separator: true },
-        ui.TrayItem { id: TRAY_EXIT, label: "Exit ShareX" },
-    ]
+    let items: Vec<ui.TrayItem> = []
+    if s.update_restart_ready {
+        let lbl = if s.update_pending_version.len() > 0u64 {
+            "Restart to update (${s.update_pending_version})"
+        } else {
+            "Restart to update"
+        }
+        items.push(ui.TrayItem { id: TRAY_RESTART_UPDATE, label: lbl })
+        items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    }
+    items.push(ui.TrayItem { id: TRAY_REGION, label: "Capture Region" })
+    items.push(ui.TrayItem { id: TRAY_FULLSCREEN, label: "Capture Fullscreen" })
+    items.push(ui.TrayItem { id: TRAY_WINDOW, label: "Capture Active Window" })
+    items.push(ui.TrayItem { id: TRAY_RECORD, label: "Screen Recorder" })
+    items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    items.push(ui.TrayItem { id: TRAY_HISTORY, label: "History" })
+    items.push(ui.TrayItem { id: TRAY_STATISTICS, label: "Statistics" })
+    items.push(ui.TrayItem { id: TRAY_IMAGE_EDITOR, label: "Image Editor" })
+    items.push(ui.TrayItem { id: TRAY_UPLOADER, label: "Uploader (img.fish / S3)" })
+    items.push(ui.TrayItem { id: TRAY_OCR, label: "OCR" })
+    items.push(ui.TrayItem { id: TRAY_COLOR_PICKER, label: "Color Picker" })
+    items.push(ui.TrayItem { id: TRAY_TOOLS, label: "All Tools..." })
+    items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    items.push(ui.TrayItem { id: TRAY_QUICK_MENU, label: "Quick Task Menu" })
+    items.push(ui.TrayItem { id: TRAY_ACTIONS_BAR, label: "Actions Toolbar", checked: s.actions_toolbar_visible })
+    items.push(ui.TrayItem { id: TRAY_TOGGLE_KEYS, label: "Hotkeys Enabled", checked: !s.disabled })
+    items.push(ui.TrayItem { id: TRAY_TOGGLE_UPLOAD, label: "Auto-Upload (img.fish / S3)", checked: s.after_capture_upload })
+    items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    items.push(ui.TrayItem { id: TRAY_OPEN_SS, label: "Open Screenshots Folder" })
+    items.push(ui.TrayItem { id: TRAY_OPEN_MAIN, label: "Open ShareX" })
+    items.push(ui.TrayItem { id: TRAY_ABOUT, label: "About ShareX..." })
+    items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    items.push(ui.TrayItem { id: TRAY_EXIT, label: "Exit ShareX" })
+    items
 }
 
 priv fn open_tray(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.TrayHost } {
@@ -395,6 +454,7 @@ priv fn handle_tray_menu(mut rt: Runtime, id: u32) needs { std.sys.Fs, std.sys.E
             rt.visible = true
             rt.raise_pending = true
         },
+        TRAY_RESTART_UPDATE => restart_to_update(mut rt),
         TRAY_ABOUT => open_about_window(mut rt),
         TRAY_EXIT => rt.quit = true,
         _ => {},
@@ -478,6 +538,10 @@ priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
         watch_folders: rt.state.watch_folders.clone()
         slot_root: rt.state.slot_root_input.value.clone()
         update_feed_dir: rt.state.update_feed_input.value.clone()
+        auto_check_update: rt.state.auto_check_update
+        disable_update_check: rt.state.disable_update_check
+        update_channel: rt.state.update_channel.clone()
+        proxy_url: rt.state.proxy_url.value.clone()
         screenshots_folder: rt.state.screenshots_folder.value.clone()
         raw: rt.options_raw.clone()
         problem: rt.options_problem.clone()
@@ -617,7 +681,7 @@ priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.s
     log_msg(mut rt, "INFO", "ShareX Blood shutting down")
     close_tray(mut rt)
     unbind_all(mut rt)
-    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, recordings, children, ffmpeg_setup, ffmpeg_loads: _, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
+    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, recordings, update_worker, children, ffmpeg_setup, ffmpeg_loads: _, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
@@ -629,6 +693,7 @@ priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.s
         let InFlightRecording { child, entry: _ } = move rec
         sharex.host.let_go(move child)
     }
+    detach_all(move update_worker)
     detach_all(move children)
     ffmpeg_setup.stop()
 }
@@ -728,7 +793,7 @@ priv fn open_about_window(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, st
         return
     }
     let theme_arg = if rt.state.theme is .Dark { "dark" } else { "light" }
-    let args: Vec<str> = ["--theme", theme_arg]
+    let args: Vec<str> = ["--theme", theme_arg, "--settings-folder", rt.folder.clone()]
     if rt.state.tools_folder.value.len() > 0u64 {
         args.push("--tools-folder")
         args.push(rt.state.tools_folder.value.clone())
@@ -816,7 +881,7 @@ priv fn run_job(mut rt: Runtime, job: str, entry: Option<sharex.core.Entry>) nee
     }
 }
 
-priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.NotifyHost } {
+priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.NotifyHost } {
     poll_ffmpeg_setup(mut rt)
     let old: Vec<std.sys.IoChild> = std.mem.replace(mut rt.children, [])
     for child in move old {
@@ -846,6 +911,93 @@ priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, 
         } else {
             rt.uploads.push(InFlightUpload { child: move child, file, policy })
         }
+    }
+    let uw: Vec<std.sys.IoChild> = std.mem.replace(mut rt.update_worker, [])
+    for child in move uw {
+        if ended(mut child) {
+            sharex.host.let_go(move child)
+            finish_update_worker(mut rt)
+        } else {
+            rt.update_worker.push(move child)
+        }
+    }
+}
+
+priv fn start_update_worker(mut rt: Runtime, force_retry: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if rt.update_worker.len() > 0u64 { return }
+    let args: Vec<str> = ["--folder", rt.folder.clone(), "--update-worker"]
+    if force_retry { args.push("--force-retry") }
+    match sharex.host.spawn_tool(rt.state.program, args.view_of()) {
+        .Ok(child) => {
+            rt.update_worker.push(move child)
+            rt.state.update_checking = true
+            log_msg(mut rt, "INFO", "Started background update check (force_retry=$force_retry)")
+        },
+        .Err(e) => {
+            rt.state.update_checking = false
+            rt.state.update_status_obj.message = "Could not start update worker: $e"
+            rt.state.update_status_obj.can_retry = true
+            log_msg(mut rt, "WARN", "Could not start update worker: $e")
+        },
+    }
+}
+
+priv fn finish_update_worker(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.TrayHost } {
+    rt.state.update_checking = false
+    let now_s = now_epoch_s()
+    let st = updater.load_status(rt.folder)
+    if st.kind == .RateLimited && st.rate_limit_until_s > now_s {
+        rt.state.update_next_check_s = st.rate_limit_until_s
+    } else {
+        rt.state.update_next_check_s = now_s + updater.AUTO_CHECK_INTERVAL_S
+    }
+    let was_ready = rt.state.update_restart_ready
+    if st.restart_ready && st.target_version.len() > 0u64 {
+        rt.state.update_restart_ready = true
+        rt.state.update_pending_version = st.target_version.clone()
+    } else {
+        let eff_root = effective_slot_root(rt.state.slot_root_input.value, rt.state.program)
+        if eff_root.len() > 0u64 {
+            if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
+                if ab.pending is .Some(p) {
+                    rt.state.update_restart_ready = true
+                    rt.state.update_pending_version = p.version.clone()
+                }
+                rt.state.ab_state = ab
+            }
+        }
+    }
+    rt.state.update_status_obj = st
+    if rt.state.update_restart_ready != was_ready {
+        sync_tray(mut rt)
+    }
+    log_msg(mut rt, "INFO", "Update check finished: ${rt.state.update_status_obj.kind.as_str()} — ${rt.state.update_status_obj.message}")
+}
+
+priv fn restart_to_update(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost } {
+    let .Some(launcher) = instance.launcher_path() else {
+        show_toast(mut rt, ToastSpec {
+            title: "Restart to update"
+            body: "No sharex-launcher found; close and reopen ShareX to finish updating."
+            is_error: false
+        })
+        return
+    }
+    let pid = std.sys.Process.pid()
+    let args: Vec<str> = ["-restart-after", "$pid"]
+    match sharex.host.spawn_tool(launcher, args.view_of()) {
+        .Ok(child) => {
+            sharex.host.let_go(move child)
+            log_msg(mut rt, "INFO", "Relaunching via $launcher -restart-after $pid to apply update")
+            rt.quit = true
+        },
+        .Err(e) => {
+            show_toast(mut rt, ToastSpec {
+                title: "Restart to update failed"
+                body: e
+                is_error: true
+            })
+        },
     }
 }
 
@@ -1444,6 +1596,9 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
             match sharex.host.clear_pending_slot(sr) {
                 .Ok(next) => {
                     rt.state.ab_state = next
+                    rt.state.update_restart_ready = false
+                    rt.state.update_pending_version = ""
+                    sync_tray(mut rt)
                     rt.state.update_status = "Cleared pending slot; active slot stays ${rt.state.ab_state.active}."
                     rt.state.status = rt.state.update_status.clone()
                     log_msg(mut rt, "INFO", rt.state.update_status.clone())
@@ -1452,6 +1607,42 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
                     rt.state.update_status = "Clear pending failed: $e"
                     rt.state.status = rt.state.update_status.clone()
                 },
+            }
+        },
+        .UpdateCheckNow => start_update_worker(mut rt, false),
+        .UpdateRetry => start_update_worker(mut rt, true),
+        .RestartToUpdate => restart_to_update(mut rt),
+        .ToggleAutoCheckUpdate => {
+            rt.state.auto_check_update = !rt.state.auto_check_update
+            let _ = save_state(mut rt)
+            if rt.state.auto_check_update && !rt.state.disable_update_check {
+                rt.state.update_next_check_s = now_epoch_s() + updater.AUTO_CHECK_STARTUP_DELAY_S
+            }
+        },
+        .ToggleDisableUpdateCheck => {
+            rt.state.disable_update_check = !rt.state.disable_update_check
+            let _ = save_state(mut rt)
+        },
+        .SetUpdateChannel { channel } => {
+            rt.state.update_channel = channel
+            let _ = save_state(mut rt)
+            if rt.state.auto_check_update && !rt.state.disable_update_check {
+                start_update_worker(mut rt, false)
+            }
+        },
+        .ProxyUrlChanged { change } => { let _ = rt.state.proxy_url.apply_change(change) },
+        .ProxyUrlSave => {
+            if save_state(mut rt) { rt.state.status = "Update proxy saved." }
+        },
+        .UpdateOpenRelease => {
+            if rt.state.update_status_obj.release_url.len() > 0u64 {
+                let _ = keep(mut rt, sharex.host.open_url(rt.state.update_status_obj.release_url))
+            }
+        },
+        .UpdateTick => {
+            let now_s = now_epoch_s()
+            if rt.state.auto_check_update && !rt.state.disable_update_check && !rt.state.update_checking && rt.state.update_next_check_s > 0i64 && now_s >= rt.state.update_next_check_s {
+                start_update_worker(mut rt, false)
             }
         },
         other => {
@@ -1480,8 +1671,11 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         .None => sh.every("requests", std.time.Duration { ns: REQUEST_NS }, .Request),
     }
     if rt.events is .Some(fd) { sh.fd(fd.borrow().raw_fd(), .Desktop) }
-    if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.recordings.len() > 0u64 || rt.children.len() > 0u64 || rt.ffmpeg_setup.running() {
+    if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.recordings.len() > 0u64 || rt.update_worker.len() > 0u64 || rt.children.len() > 0u64 || rt.ffmpeg_setup.running() {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
+    }
+    if rt.state.auto_check_update && !rt.state.disable_update_check {
+        sh.every("update_tick", std.time.Duration { ns: UPDATE_TICK_NS }, .UpdateTick)
     }
     if rt.tray is .Some(_) || rt.portal_keys is .Some(_) || rt.state.toast.visible {
         sh.every("tray", std.time.Duration { ns: TRAY_POLL_NS }, .TrayPoll)
@@ -1546,6 +1740,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 return 1u8
             }
             opened = true
+            confirm_boot_health(mut rt)
             // Probe whether the native Linux window is X11 (Patch 29) before initial hotkey rebind
             // so X11 sessions never open a stray Wayland GlobalShortcuts portal session.
             let h = r.window_handle(ui.app.MAIN)
