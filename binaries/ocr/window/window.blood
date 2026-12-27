@@ -5,6 +5,8 @@ namespace ocr.window
 priv enum Win { Main, Cover { index: u32 } }
 
 priv const PICK_HINT: str = "Drag to select the text to read. Esc or right click cancels."
+/// The shortest time between two frames of the scan.
+priv const FRAME_NS: u64 = 12000000u64
 
 pub fn State.theme(s: State) -> blood_sheet.ThemeMode { if s.settings.dark { .Dark } else { .Light } }
 
@@ -20,6 +22,7 @@ pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys
     let (settings, warning) = ocr.engine.load_settings(personal)
     let s = State { settings, personal, damaged: !warning.is_empty(), want_pick: q.pick }
     if !warning.is_empty() { s.wrong(warning) }
+    s.scan.reduced = reduced_motion()
     s.show_service()
     s.settle()
     // Read before the worker starts: the environment is not for two threads.
@@ -38,6 +41,34 @@ pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys
     news.release()
     if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     code
+}
+
+/// Whether the user asked for less motion: `SHAREX_REDUCED_MOTION`, or else GNOME's animation switch.
+priv fn reduced_motion() -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("SHAREX_REDUCED_MOTION") is .Some(v) {
+        let word = v.trim()
+        if word == "1" || word == "true" || word == "yes" { return true }
+        if word == "0" || word == "false" || word == "no" { return false }
+    }
+    if !std.os.linux() { return false }
+    let ask = std.sys.command("gsettings")
+    std.sys.arg(mut ask, "get")
+    std.sys.arg(mut ask, "org.gnome.desktop.interface")
+    std.sys.arg(mut ask, "enable-animations")
+    match (try std.sys.Process.run_status(ask)) {
+        .Ok(out) => out.stdout.trim() == "false"
+        .Err(_) => false
+    }
+}
+
+/// Moves the scan on by the time that passed. True when it has to be drawn again.
+priv fn State.tick(mut s: State, now: u64) -> bool {
+    if !s.scan.moving() { s.scan_ns = 0u64; return false }
+    if s.scan_ns == 0u64 { s.scan_ns = now; return true }
+    let gone = now.saturating_sub(s.scan_ns)
+    if gone < FRAME_NS { return false }
+    s.scan_ns = now
+    s.scan.advance((gone.to_f64() / 1000000000.0).to_f32())
 }
 
 /// One window for a personal folder.
@@ -121,8 +152,9 @@ priv fn run_loop(mut s: State, asks: std.sync.Channel<Ask>, news: std.sync.Chann
         }
         let handle = r.window_handle(.Main)
         if handle != 0u64 && s.hear(handle, news) { r.invalidate(.Main) }
+        if s.tick(std.perf.now_ns()) { r.invalidate(.Main) }
         s.settle()
-        r.set_idle_wait_ms(if s.busy { 15u64 } else { 200u64 })
+        r.set_idle_wait_ms(if s.busy || s.scan.moving() { 14u64 } else { 200u64 })
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -189,10 +221,13 @@ priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> b
                 s.image_h = h
                 s.file = s.asked_file.clone()
                 s.found = .None
+                s.scan.start()
+                s.scan_ns = 0u64
             }
             .Read { id, found } => if id == s.last {
                 s.busy = false
                 s.found = .Some(found)
+                s.scan.finish()
                 s.reformat()
                 if s.settings.auto_copy && s.has_text() { s.copy_out(handle, s.editor.value.clone()) } else { s.say("") }
             }
@@ -200,6 +235,7 @@ priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> b
                 s.busy = false
                 s.found = .None
                 s.editor.set("")
+                s.scan.fail()
                 s.wrong(why)
             }
         }
@@ -211,6 +247,7 @@ priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> b
 priv fn State.start(mut s: State, asks: std.sync.Channel<Ask>, file: str, move picture: image.Image) {
     s.last += 1u64
     s.busy = true
+    s.scan.stop()
     s.asked_file = "$file"
     s.say("")
     let _ = asks.try_send(Ask { id: s.last, file: "$file", picture })
