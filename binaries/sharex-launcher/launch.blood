@@ -56,59 +56,120 @@ pub fn parse_tool_args(raw_args: [std.bytes.Bytes]) -> Option<Result<(str, Vec<s
     .Some(.Ok((id, forwarded)))
 }
 
+/// True only when an explicit regular `Portable` marker file exists inside `root`.
+/// Unlike `is_portable_folder` (which returns true for any co-located Windows launcher including
+/// installer layouts), this strictly distinguishes portable ZIPs before allowing non-private ACLs.
+priv fn has_portable_marker(root: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(slots.path_join(root, PORTABLE_MARKER))?
+    } catch {
+        slots.Error.Io { .. } | slots.Error.Digest { .. } | slots.Error.State { .. } => .None,
+    }
+    match meta {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
 /// Runs an allowlisted sibling tool from the active slot (read-only slot lookup; never alters
 /// `slots.json`, `running.lock`, or `restart.lock`). Falls back to `<root>/app/<tool>` or
-/// `<root>/bin/<tool>` when slots are not yet set up or ACLs prevent slot mode.
+/// `<root>/bin/<tool>` with relaxed ACLs ONLY when an explicit `Portable` marker is present.
 pub fn launch_tool(root: str, launcher: str, tool_id: str, tool_args: [std.bytes.Bytes]) -> Result<i32, slots.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, slots.WinSecurity } {
     if !is_allowed_tool_id(tool_id) {
         return .Err(slots.state_err("unknown or disallowed tool '$tool_id'"))
     }
     let exe_file = if std.os.windows() { "$tool_id.exe" } else { tool_id.clone() }
     let store = slots.SlotStore.new(root)
-    let state_res: Result<slots.SlotState, slots.Error> = try {
-        .Ok(store.load()?)
+    let state_path = slots.path_join(root, slots.STATE_FILE)
+    let explicit_portable = has_portable_marker(root)
+    let root_err: Option<slots.Error> = try {
+        store.check_root()?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let root_ok = match root_err {
+        .None => true,
+        .Some(err) => {
+            if !explicit_portable {
+                return .Err(err)
+            }
+            false
+        },
+    }
+    let state_exists_res: Result<Option<std.sys.Stat>, slots.Error> = try {
+        .Ok(slots.symlink_metadata_or_none(state_path)?)
     } catch {
         e => .Err(e),
     }
-    let (slot_opt, tool_exe, require_acl): (Option<slots.Slot>, str, bool) = match state_res {
-        .Ok(state) => {
-            let pick_res: Result<(Option<slots.Slot>, str, bool), slots.Error> = try {
+    let (slot_opt, tool_rel, require_acl): (Option<slots.Slot>, str, bool) = if !root_ok {
+        // Explicit portable fallback only when `Portable` marker file exists in `root`.
+        let app_rel = "$SHIPPED_APP/$exe_file"
+        let bin_rel = "bin/$exe_file"
+        let in_app = slots.path_join(root, app_rel)
+        let in_bin = slots.path_join(root, bin_rel)
+        let chosen_rel = if (try slots.symlink_metadata_or_none(in_app)) is .Ok(.Some(st)) && st.kind is .File {
+            app_rel
+        } else if (try slots.symlink_metadata_or_none(in_bin)) is .Ok(.Some(st)) && st.kind is .File {
+            bin_rel
+        } else {
+            return .Err(slots.state_err("tool '$tool_id' was not found in the app or bin folder"))
+        }
+        (.None, chosen_rel, false)
+    } else {
+        let state_present = match move state_exists_res {
+            .Ok(.Some(_)) => true,
+            .Ok(.None) => false,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let pick_res: Result<(Option<slots.Slot>, str, bool), slots.Error> = try {
+            if state_present {
+                // Existing slots.json on a valid private root: fail closed if corrupt/unreadable.
+                let state = store.load()?
                 let main_exe = store.resolve_executable(state.active, state.active_exe_rel_path)?
                 let main_dir = slots.path_parent(main_exe) ?? store.slot_dir(state.active)
                 let cand = slots.path_join(main_dir, exe_file)
+                let rel_cand = match slots.strip_prefix_path(cand, root) {
+                    .Some(r) => (if std.os.windows() { r.replace("\\", "/") } else { r }),
+                    .None => return .Err(slots.state_err("active slot tool path escaped slot root")),
+                }
                 if slots.symlink_metadata_or_none(cand)? is .Some(st) && st.kind is .File {
-                    .Ok((.Some(state.active), cand, true))
+                    .Ok((.Some(state.active), rel_cand, true))
                 } else {
-                    let in_bin = slots.path_join(slots.path_join(root, "bin"), exe_file)
+                    let bin_rel = "bin/$exe_file"
+                    let in_bin = slots.path_join(root, bin_rel)
                     if slots.symlink_metadata_or_none(in_bin)? is .Some(st2) && st2.kind is .File {
-                        .Ok((.Some(state.active), in_bin, true))
+                        .Ok((.Some(state.active), bin_rel, true))
                     } else {
                         .Err(slots.state_err("tool '$tool_id' was not found in the active slot or bin folder"))
                     }
                 }
-            } catch {
-                e => .Err(e),
-            }
-            match pick_res {
-                .Ok(t) => t,
-                .Err(e) => return .Err(e),
-            }
-        },
-        .Err(_) => {
-            let in_app = slots.path_join(slots.path_join(root, SHIPPED_APP), exe_file)
-            let in_bin = slots.path_join(slots.path_join(root, "bin"), exe_file)
-            let chosen = if (try slots.symlink_metadata_or_none(in_app)) is .Ok(.Some(st)) && st.kind is .File {
-                in_app
-            } else if (try slots.symlink_metadata_or_none(in_bin)) is .Ok(.Some(st)) && st.kind is .File {
-                in_bin
             } else {
-                return .Err(slots.state_err("tool '$tool_id' was not found in the active slot or app folder"))
+                // Valid private root before first launch (no slots.json yet): run from app/ (or bin/) strictly.
+                let app_rel = "$SHIPPED_APP/$exe_file"
+                let bin_rel = "bin/$exe_file"
+                let in_app = slots.path_join(root, app_rel)
+                let in_bin = slots.path_join(root, bin_rel)
+                if slots.symlink_metadata_or_none(in_app)? is .Some(st) && st.kind is .File {
+                    .Ok((.None, app_rel, true))
+                } else if slots.symlink_metadata_or_none(in_bin)? is .Some(st2) && st2.kind is .File {
+                    .Ok((.None, bin_rel, true))
+                } else {
+                    .Err(slots.state_err("tool '$tool_id' was not found in the app or bin folder"))
+                }
             }
-            (.None, chosen, false)
-        },
+        } catch {
+            e => .Err(e),
+        }
+        match pick_res {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e.clone()),
+        }
     }
     let run_res: Result<i32, slots.Error> = try {
-        slots.assert_no_symlink_components(tool_exe)?
+        let valid_rel = slots.validate_exe_rel_path(tool_rel)?
+        slots.assert_no_symlink_under(root, valid_rel)?
+        let tool_exe = slots.path_join(root, valid_rel)
         slots.check_signed_like_launcher(launcher, tool_exe)?
         let cwd = working_folder(tool_exe, root)
         let env = child_environment(launcher, root, slot_opt)

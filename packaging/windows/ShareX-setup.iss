@@ -35,7 +35,8 @@
 [Setup]
 AppCopyright=Copyright (c) 2007-2026 ShareX Team
 AppId={#MyAppId}
-AppMutex={#MyAppMutex}
+; AppMutex is omitted so Inno does not abort at startup before PrepareToInstall can close a running
+; instance cleanly; PrepareToInstall and InitializeUninstall check {#MyAppMutex} explicitly.
 AppName={#MyAppName}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -239,53 +240,77 @@ begin
   StringChangeEx(Result, #$201B, #$201B + #$201B, True);
 end;
 
-function HasRunningAppUnderDir(const AppDir: string): Boolean;
+function CheckRunningAppUnderDir(const AppDir: string): Integer;
 var
   ErrorCode: Integer;
   Esc: string;
 begin
-  Result := False;
+  // Returns: 0 = none running, 42 = running, anything else = enumeration failed.
+  Result := 0;
   if not DirExists(AppDir) then
     Exit;
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
-  if Exec(
+  if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "$d=''' + Esc + '''; $p=Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) }; if ($p) { exit 42 } else { exit 0 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ErrorCode
   ) then
-    Result := (ErrorCode = 42);
+  begin
+    Result := -1;
+    Exit;
+  end;
+  Result := ErrorCode;
 end;
 
-procedure StopAppUnderDir(const AppDir: string);
+function StopAppUnderDir(const AppDir: string): Boolean;
 var
   ErrorCode: Integer;
   Esc: string;
 begin
+  Result := False;
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
-  Exec(
+  if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "$d=''' + Esc + '''; $p=Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) }; foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) }; if ($p) { $p | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ErrorCode
-  );
+  ) then
+    Exit;
+  Result := (ErrorCode = 0);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppDir: string;
+  State: Integer;
 begin
   Result := '';
   AppDir := ExpandConstant('{app}');
-  if CheckForMutexes('{#MyAppMutex}') or HasRunningAppUnderDir(AppDir) then
+  State := CheckRunningAppUnderDir(AppDir);
+  if (State <> 0) and (State <> 42) then
+  begin
+    Result := 'Could not verify whether {#MyAppName} is running. Close it and run setup again.';
+    Exit;
+  end;
+  if CheckForMutexes('{#MyAppMutex}') or (State = 42) then
   begin
     if WizardSilent or (MsgBox('Setup has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it and continue?', mbConfirmation, MB_YESNO) = IDYES) then
     begin
-      StopAppUnderDir(AppDir);
+      if not StopAppUnderDir(AppDir) then
+      begin
+        Result := '{#MyAppName} is still running and could not be closed automatically. Close it and run setup again.';
+        Exit;
+      end;
+      if CheckForMutexes('{#MyAppMutex}') or (CheckRunningAppUnderDir(AppDir) <> 0) then
+      begin
+        Result := '{#MyAppName} is still running. Close it and run setup again.';
+        Exit;
+      end;
     end
     else
     begin
@@ -294,13 +319,82 @@ begin
   end;
 end;
 
-function InitializeUninstall(): Boolean;
+procedure MigrateExistingShortcuts();
+var
+  AppDir: string;
+  LauncherExe: string;
+  OldUploaderExe: string;
+  SendToLnk: string;
+  RegKey: string;
+  RegVal: string;
+  NewCmd: string;
+  OldCmd: string;
+  WshShell: Variant;
+  Shortcut: Variant;
 begin
-  if CheckForMutexes('{#MyAppMutex}') or HasRunningAppUnderDir(ExpandConstant('{app}')) then
+  // On /UPDATE upgrades, task-gated [Icons]/[Registry] entries are skipped; migrate ONLY
+  // entries that the user already opted into so they point at the active slot launcher.
+  AppDir := ExpandConstant('{app}');
+  LauncherExe := AppDir + '\{#MyAppFileName}';
+  OldUploaderExe := AppDir + '\bin\uploader.exe';
+
+  SendToLnk := ExpandConstant('{usersendto}\{#MyAppName}.lnk');
+  if FileExists(SendToLnk) then
+  begin
+    try
+      WshShell := CreateOleObject('WScript.Shell');
+      Shortcut := WshShell.CreateShortcut(SendToLnk);
+      if CompareText(Shortcut.TargetPath, OldUploaderExe) = 0 then
+      begin
+        Shortcut.TargetPath := LauncherExe;
+        Shortcut.Arguments := '--tool uploader --start';
+        Shortcut.WorkingDirectory := AppDir;
+        Shortcut.IconLocation := OldUploaderExe + ',0';
+        Shortcut.Save;
+      end;
+    except
+    end;
+  end;
+
+  RegKey := 'Software\Classes\*\shell\{#MyAppName}\command';
+  OldCmd := '"' + OldUploaderExe + '" "%1" --start';
+  NewCmd := '"' + LauncherExe + '" --tool uploader "%1" --start';
+  if RegQueryStringValue(HKA, RegKey, '', RegVal) then
+  begin
+    if CompareText(RegVal, OldCmd) = 0 then
+      RegWriteStringValue(HKA, RegKey, '', NewCmd);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    MigrateExistingShortcuts();
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  AppDir: string;
+  State: Integer;
+begin
+  AppDir := ExpandConstant('{app}');
+  State := CheckRunningAppUnderDir(AppDir);
+  if (State <> 0) and (State <> 42) then
+  begin
+    MsgBox('Uninstall could not verify whether {#MyAppName} is running. Close it and try again.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  if CheckForMutexes('{#MyAppMutex}') or (State = 42) then
   begin
     if MsgBox('Uninstall has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it?', mbError, MB_YESNO) = IDYES then
     begin
-      StopAppUnderDir(ExpandConstant('{app}'));
+      if (not StopAppUnderDir(AppDir)) or CheckForMutexes('{#MyAppMutex}') or (CheckRunningAppUnderDir(AppDir) <> 0) then
+      begin
+        MsgBox('{#MyAppName} is still running and could not be closed automatically. Close it and try again.', mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
     end
     else
     begin

@@ -877,6 +877,20 @@ static char *win_resolve_redirect(const char *cur_url, const char *loc, int cur_
     return NULL;
 }
 
+static DWORD win_choose_proxy_scheme(DWORD supported) {
+    if (supported & WINHTTP_AUTH_SCHEME_NEGOTIATE) return WINHTTP_AUTH_SCHEME_NEGOTIATE;
+    if (supported & WINHTTP_AUTH_SCHEME_NTLM) return WINHTTP_AUTH_SCHEME_NTLM;
+    if (supported & WINHTTP_AUTH_SCHEME_DIGEST) return WINHTTP_AUTH_SCHEME_DIGEST;
+    if (supported & WINHTTP_AUTH_SCHEME_BASIC) return WINHTTP_AUTH_SCHEME_BASIC;
+    return 0;
+}
+
+static void win_zero_and_free(void *p, size_t n) {
+    if (!p) return;
+    if (n > 0) SecureZeroMemory(p, n);
+    free(p);
+}
+
 static uint32_t win_http_transfer(
     const uint8_t *url_p, uint64_t url_n,
     const uint8_t *dest_p, uint64_t dest_n,
@@ -962,13 +976,38 @@ static uint32_t win_http_transfer(
 
     uint32_t clamped_s = timeout_s == 0 ? 30u : (timeout_s > 600u ? 600u : timeout_s);
     int recv_ms = (int)(clamped_s * 1000u);
+    ULONGLONG deadline_ms = GetTickCount64() + (ULONGLONG)clamped_s * 1000ULL;
     WinHttpSetTimeouts(hSession, 15000, 15000, 30000, recv_ms);
 
     DWORD tls_protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-    tls_protos |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    DWORD tls_with_13 = tls_protos | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_with_13, sizeof(tls_with_13))) {
+        if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_protos, sizeof(tls_protos))) {
+            WinHttpCloseHandle(hSession);
+            if (wproxy_user) win_zero_and_free(wproxy_user, wcslen(wproxy_user) * sizeof(wchar_t));
+            if (wproxy_pass) win_zero_and_free(wproxy_pass, wcslen(wproxy_pass) * sizeof(wchar_t));
+            free(wdest);
+            free(cur_url); free(proxy);
+            win_zero_and_free(proxy_auth, strlen(proxy_auth));
+            free(ua); free(dest);
+            set_err(err_buf, err_cap, "failed to enforce TLS 1.2+ protocol policy");
+            return 4u;
+        }
+    }
+#else
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_protos, sizeof(tls_protos))) {
+        WinHttpCloseHandle(hSession);
+        if (wproxy_user) win_zero_and_free(wproxy_user, wcslen(wproxy_user) * sizeof(wchar_t));
+        if (wproxy_pass) win_zero_and_free(wproxy_pass, wcslen(wproxy_pass) * sizeof(wchar_t));
+        free(wdest);
+        free(cur_url); free(proxy);
+        win_zero_and_free(proxy_auth, strlen(proxy_auth));
+        free(ua); free(dest);
+        set_err(err_buf, err_cap, "failed to enforce TLS 1.2+ protocol policy");
+        return 4u;
+    }
 #endif
-    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_protos, sizeof(tls_protos));
 
     uint32_t rc = 0u;
     long status_out = 0;
@@ -979,6 +1018,11 @@ static uint32_t win_http_transfer(
     int file_created = 0;
 
     for (int hop = 0; hop < 6; hop++) {
+        if (GetTickCount64() > deadline_ms) {
+            set_err(err_buf, err_cap, "HTTPS request timed out");
+            rc = 4u;
+            break;
+        }
         if (!url_allowed(cur_url, allow_loopback)) {
             set_err(err_buf, err_cap, "refused non-HTTPS redirect");
             rc = 2u;
@@ -1074,34 +1118,66 @@ static uint32_t win_http_transfer(
 
         // Disable automatic redirects so every hop is re-validated against HTTPS policy.
         DWORD disable_redir = WINHTTP_DISABLE_REDIRECTS;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_redir, sizeof(disable_redir));
-
-        if (wproxy_user && wproxy_pass) {
-            WinHttpSetOption(hReq, WINHTTP_OPTION_PROXY_USERNAME, wproxy_user, (DWORD)wcslen(wproxy_user));
-            WinHttpSetOption(hReq, WINHTTP_OPTION_PROXY_PASSWORD, wproxy_pass, (DWORD)wcslen(wproxy_pass));
-        }
-
-        const wchar_t *hdrs = L"Accept: application/vnd.github+json, application/octet-stream, */*\r\n";
-        BOOL ok = WinHttpSendRequest(hReq, hdrs, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                  WinHttpReceiveResponse(hReq, NULL);
-        if (!ok) {
+        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_redir, sizeof(disable_redir))) {
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConnect);
             free(cur_host_u8);
-            set_err(err_buf, err_cap, "HTTPS request failed");
+            set_err(err_buf, err_cap, "failed to disable automatic HTTP redirects");
             rc = 4u;
             break;
         }
 
-        DWORD status = 0;
-        DWORD status_sz = sizeof(status);
-        if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX)) {
+        // Never auto-forward Windows/NTLM credentials to arbitrary hosts or redirects.
+        DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon))) {
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConnect);
             free(cur_host_u8);
-            set_err(err_buf, err_cap, "failed to read HTTP status");
+            set_err(err_buf, err_cap, "failed to enforce strict autologon policy");
             rc = 4u;
+            break;
+        }
+
+        const wchar_t *hdrs = L"Accept: application/vnd.github+json, application/octet-stream, */*\r\n";
+        DWORD status = 0;
+        int proxy_retried = 0;
+        int req_failed = 0;
+        for (;;) {
+            BOOL ok = WinHttpSendRequest(hReq, hdrs, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                      WinHttpReceiveResponse(hReq, NULL);
+            if (!ok) {
+                set_err(err_buf, err_cap, "HTTPS request failed");
+                rc = 4u;
+                req_failed = 1;
+                break;
+            }
+            DWORD status_sz = sizeof(status);
+            if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX)) {
+                set_err(err_buf, err_cap, "failed to read HTTP status");
+                rc = 4u;
+                req_failed = 1;
+                break;
+            }
+            if (status == 407 && !proxy_retried && wproxy_user && wproxy_pass) {
+                DWORD supported = 0, first = 0, target = 0;
+                if (WinHttpQueryAuthSchemes(hReq, &supported, &first, &target) &&
+                    (target & WINHTTP_AUTH_TARGET_PROXY)) {
+                    DWORD scheme = win_choose_proxy_scheme(supported);
+                    if (scheme != 0 &&
+                        WinHttpSetCredentials(hReq, WINHTTP_AUTH_TARGET_PROXY, scheme,
+                                              wproxy_user, wproxy_pass, NULL)) {
+                        proxy_retried = 1;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if (req_failed) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConnect);
+            free(cur_host_u8);
             break;
         }
 
@@ -1179,6 +1255,11 @@ static uint32_t win_http_transfer(
 
         uint8_t buf[65536];
         for (;;) {
+            if (GetTickCount64() > deadline_ms) {
+                set_err(err_buf, err_cap, "HTTPS download timed out");
+                rc = 4u;
+                break;
+            }
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(hReq, &avail)) {
                 set_err(err_buf, err_cap, "network read error");
@@ -1239,8 +1320,12 @@ static uint32_t win_http_transfer(
     }
 
     WinHttpCloseHandle(hSession);
-    free(wproxy_user); free(wproxy_pass); free(wdest);
-    free(cur_url); free(proxy); free(proxy_auth); free(ua); free(dest);
+    if (wproxy_user) win_zero_and_free(wproxy_user, wcslen(wproxy_user) * sizeof(wchar_t));
+    if (wproxy_pass) win_zero_and_free(wproxy_pass, wcslen(wproxy_pass) * sizeof(wchar_t));
+    free(wdest);
+    free(cur_url); free(proxy);
+    win_zero_and_free(proxy_auth, strlen(proxy_auth));
+    free(ua); free(dest);
 
     if (rc == 0u) {
         pack_meta48(meta48, status_out, &hs, total_written);
