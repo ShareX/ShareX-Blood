@@ -229,11 +229,10 @@ pub fn create_dir_all_with_mode(path: str, mode: u32) needs { std.sys.Fs } fails
 
 /// Rejects `path` itself when it is a symlink (or reparse point on Windows).
 /// System-owned ancestors above the slot root are intentionally not rejected (matches Canary).
-pub fn assert_no_symlink_components(path: str) needs { std.sys.Fs } fails { Error } {
+pub fn assert_no_symlink_components(path: str) needs { std.sys.Fs, WinSecurity } fails { Error } {
     if std.os.windows() {
-        // Blood v0.0.22 does not expose FILE_ATTRIBUTE_REPARSE_POINT for junction detection.
-        // Fail closed rather than silently trusting a potential junction.
-        fail state_err("cannot check reparse points on Windows in this Blood version: $path")
+        win_check_no_reparse(path)?
+        return
     }
     match symlink_metadata_or_none(path)? {
         .None => {},
@@ -246,7 +245,7 @@ pub fn assert_no_symlink_components(path: str) needs { std.sys.Fs } fails { Erro
 }
 
 /// Rejects `root` itself and every component of `relative` below `root` when any is a symlink.
-pub fn assert_no_symlink_under(root: str, relative: str) needs { std.sys.Fs } fails { Error } {
+pub fn assert_no_symlink_under(root: str, relative: str) needs { std.sys.Fs, WinSecurity } fails { Error } {
     assert_no_symlink_components(root)?
     if relative.is_empty() {
         return
@@ -265,9 +264,10 @@ pub fn assert_no_symlink_under(root: str, relative: str) needs { std.sys.Fs } fa
 
 /// Whether `path` may be written by other users (`S_IWOTH` on POSIX).
 /// Fails closed on Windows because Blood v0.0.22 has no DACL/SID inspection API.
-pub fn is_world_writable(path: str) -> bool needs { std.os.Libc } fails { Error } {
+pub fn is_world_writable(path: str) -> bool needs { std.os.Libc, WinSecurity } fails { Error } {
     if std.os.windows() {
-        fail state_err("cannot inspect Windows ACLs for $path in this Blood version")
+        win_check_path_safe(path)?
+        return false
     }
     let st: std.sys.CStat = try {
         std.os.lstat(path)?
@@ -279,9 +279,10 @@ pub fn is_world_writable(path: str) -> bool needs { std.os.Libc } fails { Error 
 
 /// Whether `path` belongs to the effective user running the launcher (`stat_uid == geteuid`).
 /// Fails closed on Windows because Blood v0.0.22 has no token SID/owner inspection API.
-pub fn is_owned_by_user(path: str) -> bool needs { std.os.Libc } fails { Error } {
+pub fn is_owned_by_user(path: str) -> bool needs { std.os.Libc, WinSecurity } fails { Error } {
     if std.os.windows() {
-        fail state_err("cannot inspect Windows owner SID for $path in this Blood version")
+        win_check_path_safe(path)?
+        return true
     }
     let euid: u32 = match std.os.current_euid() {
         .Some(u) => u,
@@ -389,11 +390,44 @@ pub fn release_state_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
 
 /// Verifies Authenticode publisher continuity on Windows.
 /// On POSIX systems there is no Authenticode signature, so this is a no-op.
-/// On Windows, Blood v0.0.22 lacks `WinVerifyTrust` and `pin_file`, so this fails closed.
-pub fn check_signed_like_launcher(_launcher: str, program: str) needs {} fails { Error } {
+/// On Windows, `run_verified_child` performs the atomic pin + SHA-256 + Authenticode + `CreateProcessW`
+/// check via `win_pin_check_and_spawn` right at launch time.
+pub fn check_signed_like_launcher(_launcher: str, _program: str) needs {} fails { Error } {
+}
+
+/// Runs `program` after verification. On Windows, uses `win_pin_check_and_spawn` with strict
+/// private-ACL checks so the file stays pinned from SHA-256 and Authenticode checks through
+/// `CreateProcessW`; on POSIX calls `run_child`.
+pub fn run_verified_child(
+    launcher: str,
+    program: str,
+    expected_sha256: Digest,
+    raw_args: [std.bytes.Bytes],
+    working_dir: str,
+    move env: std.sys.EnvMap,
+) -> i32 needs { std.sys.Process, WinSecurity } fails { Error } {
     if std.os.windows() {
-        fail state_err("cannot verify Authenticode signature or pin $program on Windows in this Blood version")
+        return win_pin_check_and_spawn(launcher, program, expected_sha256, working_dir, raw_args, env, true)?
     }
+    run_child(program, raw_args, working_dir, move env)?
+}
+
+/// Runs a portable `program` when update slots are disabled (`launch_without_slots`), matching
+/// ShareX Canary: still pins the file, rejects reparse points across the path chain, checks
+/// SHA-256 and Authenticode same-publisher continuity, and skips only the private-ACL check
+/// so portable zips run from standard NTFS folders with inherited write ACEs.
+pub fn run_portable_verified_child(
+    launcher: str,
+    program: str,
+    expected_sha256: Digest,
+    raw_args: [std.bytes.Bytes],
+    working_dir: str,
+    move env: std.sys.EnvMap,
+) -> i32 needs { std.sys.Process, WinSecurity } fails { Error } {
+    if std.os.windows() {
+        return win_pin_check_and_spawn(launcher, program, expected_sha256, working_dir, raw_args, env, false)?
+    }
+    run_child(program, raw_args, working_dir, move env)?
 }
 
 /// Runs `program` with raw argument bytes unchanged, inherited stdio, `working_dir`, and `env`.

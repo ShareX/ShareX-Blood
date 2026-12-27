@@ -1,0 +1,252 @@
+/// Windows native security helpers and pure Authenticode publisher continuity rule
+/// matching ShareX Canary (`crates/sharex-launcher/src/sys/mod.rs`).
+namespace slots
+
+@derive(std.Eq, std.Show)
+pub struct AuthenticodeSigner {
+    pub subject: str
+    pub issuer: str
+}
+
+/// Checks Authenticode continuity between the installed launcher and target program.
+/// Matches ShareX Canary's rule:
+/// - Unsigned launcher accepts unsigned or validly signed program (developer/unsigned build).
+/// - Signed launcher accepts ONLY a validly signed program with the same `(subject, issuer)`.
+pub fn require_same_signer(
+    program: str,
+    launcher_signer: Option<AuthenticodeSigner>,
+    program_signer: Option<AuthenticodeSigner>,
+) -> Result<(), Error> {
+    let .Some(expected) = launcher_signer else {
+        return .Ok(())
+    }
+    let .Some(actual) = program_signer else {
+        return .Err(state_err("\"$program\" is not signed like the launcher"))
+    }
+    if actual.subject != expected.subject || actual.issuer != expected.issuer {
+        return .Err(state_err("\"$program\" is not signed by the same publisher like the launcher"))
+    }
+    .Ok(())
+}
+
+pub shareable extern service WinSecurity {
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn restrict_dll_search() = "sharex_win_restrict_dll_search";
+
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn attach_parent_console() = "sharex_win_attach_parent_console";
+
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn check_path_safe(path: [u8], err: [u8], require_private_acl: u32) -> u32 = "sharex_win_check_path_safe";
+
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn pin_check_and_spawn(
+        launcher: [u8],
+        exe: [u8],
+        sha64: [u8],
+        cwd: [u8],
+        cmdline: [u8],
+        env: [u8],
+        out_exit4: [u8],
+        err: [u8],
+        require_private_acl: u32,
+    ) -> u32 = "sharex_win_pin_check_and_spawn";
+}
+
+priv fn cstr_to_msg(buf: [u8], fallback: str) -> str {
+    let end = 0u64
+    while end < buf.len && buf[end] != 0u8 {
+        end += 1u64
+    }
+    if end == 0u64 { return fallback.clone() }
+    match try std.text.from_utf8_slice(buf[0u64..end]) {
+        .Ok(s) => s,
+        .Err(_) => fallback.clone(),
+    }
+}
+
+/// Restricts Windows DLL search order to `System32` (no-op on POSIX).
+pub fn win_restrict_dll_search() needs { WinSecurity } {
+    WinSecurity.restrict_dll_search()
+}
+
+/// Attaches to the parent console when launched from a Windows terminal (no-op on POSIX).
+pub fn win_attach_parent_console() needs { WinSecurity } {
+    WinSecurity.attach_parent_console()
+}
+
+/// Validates a path chain on Windows (no reparse points, trusted owner, no world/other write ACEs).
+pub fn win_check_path_safe(path: str) needs { WinSecurity } fails { Error } {
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let rc = WinSecurity.check_path_safe(std.bytes.of_str(path).view_of(), err.view_of(), 1u32)
+    if rc != 0u32 {
+        fail state_err(cstr_to_msg(err.view_of(), "unsafe Windows path: $path"))
+    }
+}
+
+/// Validates that `path` and every ancestor back to drive root are free of Windows reparse points
+/// or junctions, without enforcing private-ACL rules (used by `assert_no_symlink_components` so
+/// portable fallback matches ShareX Canary).
+pub fn win_check_no_reparse(path: str) needs { WinSecurity } fails { Error } {
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let rc = WinSecurity.check_path_safe(std.bytes.of_str(path).view_of(), err.view_of(), 0u32)
+    if rc != 0u32 {
+        fail state_err(cstr_to_msg(err.view_of(), "unsafe Windows path: $path"))
+    }
+}
+
+priv fn bytes_contain_nul(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn compare_bytes_ci(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        let ca = ascii_upper(a[i])
+        let cb = ascii_upper(b[i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+/// Quotes one argument following Microsoft's `CommandLineToArgvW` rules.
+/// Quotes empty arguments, quotes, and any ASCII whitespace/control character (`<= 0x20` or `0x7f`).
+pub fn windows_quote_arg(arg: [u8], mut out: std.bytes.Bytes) {
+    let needs_quote = arg.len == 0u64
+    if !needs_quote {
+        for i in 0u64..arg.len {
+            let b = arg[i]
+            if b <= 0x20u8 || b == 0x7fu8 || b == '"' {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote {
+        out.push_bytes(arg)
+        return
+    }
+    out.push_byte('"')
+    let backslashes = 0u64
+    for i in 0u64..arg.len {
+        let b = arg[i]
+        if b == '\\' {
+            backslashes += 1u64
+        } else if b == '"' {
+            for _ in 0u64..(backslashes * 2u64 + 1u64) {
+                out.push_byte('\\')
+            }
+            out.push_byte('"')
+            backslashes = 0u64
+        } else {
+            for _ in 0u64..backslashes {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+            backslashes = 0u64
+        }
+    }
+    for _ in 0u64..(backslashes * 2u64) {
+        out.push_byte('\\')
+    }
+    out.push_byte('"')
+}
+
+/// Builds a Windows command line starting with `exe` followed by `raw_args`.
+/// Rejects embedded NUL bytes so arguments cannot be silently truncated.
+pub fn windows_cmdline(exe: str, raw_args: [std.bytes.Bytes]) -> std.bytes.Bytes fails { Error } {
+    let exe_b = std.bytes.of_str(exe)
+    if bytes_contain_nul(exe_b.view_of()) {
+        fail state_err("embedded NUL byte in executable path")
+    }
+    let out = std.bytes.Bytes.new()
+    windows_quote_arg(exe_b.view_of(), mut out)
+    for i in 0u64..raw_args.len {
+        let a = raw_args[i].view_of()
+        if bytes_contain_nul(a) {
+            fail state_err("embedded NUL byte in command-line argument")
+        }
+        out.push_byte(' ')
+        windows_quote_arg(a, mut out)
+    }
+    out
+}
+
+/// Encodes `env` as a case-insensitively sorted, double-NUL terminated UTF-8 `KEY=VALUE\0...\0\0` block.
+/// Empty environments encode as two NUL bytes (`\0\0`) as required by `CREATE_UNICODE_ENVIRONMENT`.
+pub fn env_block_utf8(env: std.sys.EnvMap) -> std.bytes.Bytes fails { Error } {
+    let entries = env.entries_bytes()
+    let order: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        let k = entries[i].key.view_of()
+        let v = entries[i].value.view_of()
+        if bytes_contain_nul(k) || bytes_contain_nul(v) {
+            fail state_err("embedded NUL byte in environment variable")
+        }
+        order.push(i)
+    }
+    order.sort_by { a, b => compare_bytes_ci(entries[a].key.view_of(), entries[b].key.view_of()) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..order.len() {
+        let idx = order[i]
+        out.push_bytes(entries[idx].key.view_of())
+        out.push_byte('=')
+        out.push_bytes(entries[idx].value.view_of())
+        out.push_byte(0u8)
+    }
+    if order.len() == 0u64 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8)
+    out
+}
+
+/// Atomically checks path chain (and ACL/DLL dir when `require_private_acl` is true), pins `exe`
+/// with `FILE_SHARE_READ`, verifies `expected_sha256`, enforces the Canary Authenticode rule
+/// against `launcher`, spawns with `CreateProcessW` while pinned, waits for exit, and releases the pin.
+pub fn win_pin_check_and_spawn(
+    launcher: str,
+    exe: str,
+    expected_sha256: Digest,
+    cwd: str,
+    raw_args: [std.bytes.Bytes],
+    env: std.sys.EnvMap,
+    require_private_acl: bool,
+) -> i32 needs { WinSecurity } fails { Error } {
+    let cmdline = windows_cmdline(exe, raw_args)?
+    let env_blk = env_block_utf8(env)?
+    let out_exit = Vec.filled<u8>(4u64, 0u8)
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let sha_hex = expected_sha256.to_hex()
+    let rc = WinSecurity.pin_check_and_spawn(
+        std.bytes.of_str(launcher).view_of(),
+        std.bytes.of_str(exe).view_of(),
+        std.bytes.of_str(sha_hex).view_of(),
+        std.bytes.of_str(cwd).view_of(),
+        cmdline.view_of(),
+        env_blk.view_of(),
+        out_exit.view_of(),
+        err.view_of(),
+        if require_private_acl { 1u32 } else { 0u32 },
+    )
+    if rc != 0u32 {
+        let msg = cstr_to_msg(err.view_of(), "Windows launcher refused to start $exe")
+        if rc == 4u32 {
+            fail Error.Digest { message: msg }
+        }
+        fail state_err(msg)
+    }
+    let code_u32 = out_exit[0u64].to_u32()
+        | (out_exit[1u64].to_u32() << 8u32)
+        | (out_exit[2u64].to_u32() << 16u32)
+        | (out_exit[3u64].to_u32() << 24u32)
+    code_u32.to_i32()
+}

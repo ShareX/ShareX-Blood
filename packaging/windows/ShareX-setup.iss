@@ -75,10 +75,15 @@ Name: "CreateSendToIcon"; Description: "Create a send to shortcut"; GroupDescrip
 Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; GroupDescription: "Other tasks:"; Check: not IsUpdating
 
 [Files]
-; Main window app sits at the install root right beside the Tools shortcuts folder.
-Source: "{#MyAppReleaseDirectory}\sharex.exe"; DestDir: {app}; Flags: ignoreversion
+; Stable launcher sits at the install root as sharex.exe so 0.4.0 desktop, Start Menu, startup,
+; and uninstall icon paths continue to work unchanged across upgrades.
+Source: "{#MyAppReleaseDirectory}\sharex-launcher.exe"; DestDir: {app}; DestName: "sharex.exe"; Flags: ignoreversion
+; Self-contained app payload adopted into slot_b\app\ (or slot_a\app\) on first launcher start.
+Source: "{#MyAppReleaseDirectory}\*.exe"; DestDir: {app}\app; Excludes: "sharex-launcher.exe"; Flags: ignoreversion
+Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\app; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}\app; Flags: ignoreversion
 ; Explicit entries for the other 34 standalone ShareX Blood executables under bin\ so a missing binary fails the build
-; while keeping the install root clean and keeping sibling tool-to-tool handoffs and DLLs together.
+; while keeping existing Tools\, SendTo, and Explorer context menu shortcuts working unchanged on upgrade from 0.4.0.
 Source: "{#MyAppReleaseDirectory}\about.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\analyze-image.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\audio-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
@@ -199,7 +204,17 @@ Name: "{group}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\bin\video-too
 Name: "{group}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}\bin"
 
 [Run]
-Filename: "{app}\{#MyAppFileName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall; Check: not IsNoRun
+Filename: "{app}\{#MyAppFileName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser; Check: not IsNoRun
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\slot_a"
+Type: filesandordirs; Name: "{app}\slot_b"
+Type: files; Name: "{app}\slots.json"
+Type: files; Name: "{app}\.slots.json.new-*"
+Type: files; Name: "{app}\running.slot"
+Type: files; Name: "{app}\running.lock"
+Type: files; Name: "{app}\restart.lock"
+Type: files; Name: "{app}\state.lock"
 
 [Registry]
 ; uploader.exe accepts a single file argument (`uploader [FILE] --start`); Directory\shell is omitted until FolderUpload CLI lands.
@@ -212,17 +227,17 @@ Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}"; Flags: dontcreatek
 function InitializeUninstall(): Boolean;
 var
   ErrorCode: Integer;
-  AppExe: string;
+  AppDir: string;
 begin
   if CheckForMutexes('{#MyAppMutex}') then
   begin
     if MsgBox('Uninstall has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it?', mbError, MB_YESNO) = IDYES then
     begin
-      AppExe := ExpandConstant('{app}\{#MyAppFileName}');
-      StringChangeEx(AppExe, '''', '''''', True);
+      AppDir := AddBackslash(ExpandConstant('{app}'));
+      StringChangeEx(AppDir, '''', '''''', True);
       Exec(
         ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -NonInteractive -Command "Get-Process sharex -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + AppExe + ''' } | Stop-Process -Force"',
+        '-NoProfile -NonInteractive -Command "Get-Process sharex -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + AppDir + ''', [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force"',
         '',
         SW_HIDE,
         ewWaitUntilTerminated,

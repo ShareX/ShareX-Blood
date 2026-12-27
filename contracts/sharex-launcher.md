@@ -172,16 +172,25 @@ Golden fixtures in `fixtures/sharex-launcher/` were captured directly from Canar
   (same implementation used by `binaries/hash-checker`).
 - **Owner and world-writable checks on Linux use `std.os.Libc`:** `std.sys.Stat` lacks `uid`, so
   `pkg/slots` calls `std.os.lstat` and `std.os.current_euid()` directly on POSIX.
-- **Windows security checks refuse (fail closed) instead of passing silently:** Blood v0.0.22 does
-  not expose:
-  - `SetDefaultDllDirectories` / `/DEPENDENTLOADFLAG:0x800` DLL search path restriction
+- **Windows native security bridge (`pkg/slots/win_security.c`):** Implements
+  - `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` DLL search path restriction
   - `AttachConsole(ATTACH_PARENT_PROCESS)` parent console attachment
-  - `WinVerifyTrust` / `CertNameToStrW` Authenticode signature and same-publisher verification
-  - `CreateFileW` with `FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT` executable pinning
-  - Windows DACL (`GetNamedSecurityInfoW`) / token SID / `FILE_ATTRIBUTE_REPARSE_POINT` junction checks
-  - On Windows, `check_signed_like_launcher` returns an explicit refusal error rather than running
-    an unverified binary, and `check_root` fails closed because owner/ACL checks are unavailable.
-- **No Windows or macOS build/runtime test** was performed on this Linux host.
+  - Parent-chain reparse-point, owner SID, and DACL write-permission checks
+  - DLL/load-directory safety checks
+  - Single atomic `CreateFileW(FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT)` executable pin +
+    BCrypt SHA-256 verification + Canary Authenticode publisher-continuity check
+    (`WinVerifyTrust` / `CertNameToStrW`: unsigned launcher accepts unsigned or validly signed
+    program; signed launcher requires validly signed program with matching `(subject, issuer)`) +
+    `CreateProcessW` launch while pinned
+  - On non-Windows hosts, the C bridge compiles as explicit fail-closed stubs.
+- **Windows installer and portable layout:** Installer ships `sharex-launcher.exe` as root
+  `{app}\sharex.exe` (keeping 0.4.0 desktop, Start Menu, startup, and uninstall icon paths valid),
+  places the self-contained app payload under `{app}\app\` (adopted into `slot_b\app\` on first
+  start), and keeps `{app}\bin\` for existing `Tools\`, `SendTo`, and Explorer context menu
+  shortcuts. Portable ships `sharex-launcher.exe` as root `sharex.exe` beside `Portable` and the
+  full payload under `app\`.
+- **No Windows or macOS build/runtime test** was performed on this Linux host (no
+  `x86_64-w64-mingw32-gcc` or `iscc` installed).
 - **Resource/icon metadata:** `binaries/sharex-launcher/app.rc` embeds `ShareX.ico` via
   `ShareX.rc` for Windows builds (per `docs/releases.md`). On Linux, `.desktop` packaging is not
   yet built in this repo.
