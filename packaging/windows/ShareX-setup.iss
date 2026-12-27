@@ -119,6 +119,7 @@ Source: "{#MyAppReleaseDirectory}\ffmpeg.exe"; DestDir: {app}\bin; Flags: ignore
 Source: "{#MyAppReleaseDirectory}\ffplay.exe"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MyAppIconSource}"; DestDir: {app}; Flags: ignoreversion
+Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppRootDirectory}\LICENSE.txt"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\Licenses\*"; DestDir: {app}\Licenses; Flags: ignoreversion skipifsourcedoesntexist recursesubdirs createallsubdirs
 
