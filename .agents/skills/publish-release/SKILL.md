@@ -24,7 +24,7 @@ Run the release steps in strict order.
    - Check `docs/assets/ShareX_Logo.png` and `docs/assets/ShareX.ico`. If the PNG is newer than the `.ico`, rebuild `docs/assets/ShareX.ico` from it first. Never copy icons from ShareX Canary or reuse stale `.res` files.
 
 2. **Step 2: Update root `CHANGELOG.md` (via `changelog` skill)**
-   - Follow `.agents/skills/changelog/SKILL.md` to draft and insert a human-friendly `## [ShareX X.Y.Z](https://github.com/ShareX/ShareX-Blood/releases/tag/vX.Y.Z) - YYYY-MM-DD {#vX.Y.Z}` section into root `CHANGELOG.md`.
+   - Follow `.agents/skills/changelog/SKILL.md` to draft and insert a human-friendly `## [ShareX X.Y.Z](https://github.com/ShareX/ShareX-Blood/releases/tag/vX.Y.Z) - YYYY-MM-DD` section into root `CHANGELOG.md`.
    - Write user-facing highlights, added/fixed items, and a plain **Known limits & platform notes** section listing which OS/architecture combinations were built and tested versus omitted (tested-platform rule in `docs/releases.md`).
    - Keep `CHANGELOG.md` inside `ShareX/ShareX-Blood`; do not write ShareX Blood entries to `sharex.github.io/changelog.md` or link to `getsharex.com/changelog`.
    - `release-packager manifest --changelog CHANGELOG.md --body-out RELEASE_BODY.md` automatically incorporates this section into the GitHub Release description.
