@@ -22,6 +22,11 @@ user opens a web service with the text.
 
 Without them the program answers with `models-missing`.
 
+While the window reads, a blood scan runs over the picture; when the text arrives a last pass of about
+0.3 s uncovers its boxes. The text, the copy buttons and saving never wait for it, and nothing is drawn
+again once it has ended. With `SHAREX_REDUCED_MOTION=1` (or, on Linux, GNOME animations switched off)
+the scan is a still picture; `SHAREX_REDUCED_MOTION=0` keeps the motion.
+
 ## Canary features
 
 Reference: `ShareX/ShareX-Canary` commit `09326ec4872f3ad53250a39ade933405d2e6ea6a`, `crates/sharex-ocr` and
