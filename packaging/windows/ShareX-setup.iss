@@ -85,6 +85,7 @@ Source: "{#MyAppReleaseDirectory}\sharex-launcher.exe"; DestDir: {app}; DestName
 ; Self-contained app payload adopted into slot_b\app\ (or slot_a\app\) on first launcher start.
 Source: "{#MyAppReleaseDirectory}\*.exe"; DestDir: {app}\app; Excludes: "sharex-launcher.exe"; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\app; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\Models\*"; DestDir: {app}\app\Models; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}\app; Flags: ignoreversion
 ; Explicit entries for the other 34 standalone ShareX Blood executables under bin\ so a missing binary fails the build
 ; while keeping existing Tools\, SendTo, and Explorer context menu shortcuts working unchanged on upgrade from 0.4.0.
@@ -127,6 +128,7 @@ Source: "{#MyAppReleaseDirectory}\window-tools.exe"; DestDir: {app}\bin; Flags: 
 Source: "{#MyAppReleaseDirectory}\ffmpeg.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\ffplay.exe"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\Models\*"; DestDir: {app}\bin\Models; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyAppIconSource}"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppRootDirectory}\LICENSE.txt"; DestDir: {app}; Flags: ignoreversion

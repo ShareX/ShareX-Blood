@@ -189,16 +189,17 @@ test "parse_args handles all subcommands and rejects invalid flags" {
         _ => assert false
     }
     assert parse_args(["verify", "--dir", "dist", "--version", "0.1.0", "--os", "macos", "--arch", "ia32"]) is .Err(_)
-    assert parse_args(["stage-linux", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o"]) is .Ok(.StageLinux { .. })
-    match parse_args(["stage-macos", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o", "--skip-dmg", "--no-sign"]) {
+    assert parse_args(["stage-linux", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o", "--ocr-models", "m"]) is .Ok(.StageLinux { .. })
+    match parse_args(["stage-macos", "--dir", "b", "--version", "0.1.0", "--arch", "x64", "--out", "o", "--ocr-models", "m", "--skip-dmg", "--no-sign"]) {
         .Ok(.StageMacos { args }) => {
             assert args.arch == "x64"
+            assert args.ocr_models == "m"
             assert args.skip_dmg
             assert args.no_sign
         }
         _ => assert false
     }
-    assert parse_args(["stage-windows", "--dir", "b", "--version", "0.1.0", "--arch", "arm64", "--out", "o", "--skip-setup"]) is .Ok(.StageWindows { .. })
+    assert parse_args(["stage-windows", "--dir", "b", "--version", "0.1.0", "--arch", "arm64", "--out", "o", "--ocr-models", "m", "--skip-setup"]) is .Ok(.StageWindows { .. })
     assert parse_args(["manifest", "--dir", "o", "--version", "0.1.0", "--seq", "1", "--channel", "prerelease", "--out", "m.json"]) is .Ok(.Manifest { .. })
     assert parse_args(["verify", "--dir", "dist", "--version", "v0.1.0"]) is .Err(_)
     assert parse_args(["bogus"]) is .Err(_)
@@ -237,6 +238,28 @@ test "stage_macos_app writes valid ShareX.icns and rendered Info.plist" {
         let _ = try std.sys.Fs.make_dir_all(bins_lic)
         let _ = try std.sys.Fs.write(std.path.join(bins, "libonnxruntime.dylib"), std.bytes.of_str("onnx"))
         let _ = try std.sys.Fs.write(std.path.join(bins_lic, "ONNX-Runtime-LICENSE.txt"), std.bytes.of_str("MIT"))
+        let paddle_dir = std.path.join(repo, "binaries/ocr")
+        let _ = try std.sys.Fs.make_dir_all(paddle_dir)
+        let _ = try std.sys.Fs.write(std.path.join(paddle_dir, "PaddleOCR-LICENSE.txt"), std.bytes.of_str("Apache-2.0"))
+
+        match stage_macos_app(StageMacosArgs {
+            dir: bins.clone()
+            version: "0.1.0"
+            arch: "x64"
+            out_dir: out.clone()
+            repo_root: repo.clone()
+        }, out.clone()) {
+            .Ok(_) => assert false
+            .Err(m) => assert m.contains("missing required OCR model file")
+        }
+
+        let bins_models = std.path.join(bins, "Models")
+        for rel in ocr_model_files() {
+            let p = std.path.join(bins_models, rel)
+            let parent = try { std.path.parent(p)? } catch { _ => { assert false; return } }
+            let _ = try std.sys.Fs.make_dir_all(parent)
+            let _ = try std.sys.Fs.write(p, std.bytes.of_str("model:$rel"))
+        }
 
         let app_res = stage_macos_app(StageMacosArgs {
             dir: bins
@@ -253,6 +276,12 @@ test "stage_macos_app writes valid ShareX.icns and rendered Info.plist" {
         std.test.assert_eq("macos_onnx", lib, "onnx")
         let lic = try { std.sys.Fs.read_text(std.path.join(app_dir, "Contents/Resources/Licenses/ONNX-Runtime-LICENSE.txt"))? } catch { _ => { assert false; return } }
         std.test.assert_eq("macos_onnx_license", lic, "MIT")
+        let paddle_lic = try { std.sys.Fs.read_text(std.path.join(app_dir, "Contents/Resources/Licenses/PaddleOCR-LICENSE.txt"))? } catch { _ => { assert false; return } }
+        std.test.assert_eq("macos_paddle_license", paddle_lic, "Apache-2.0")
+        for rel in ocr_model_files() {
+            let got = try { std.sys.Fs.read_text(std.path.join(app_dir, "Contents/Resources/Models/$rel"))? } catch { _ => { assert false; return } }
+            std.test.assert_eq("macos_ocr_model", got, "model:$rel")
+        }
         let icns = try { std.sys.Fs.read(std.path.join(app_dir, "Contents/Resources/ShareX.icns"))? } catch { _ => { assert false; return } }
         assert icns.len() == 26u64
         assert icns[0u64] == 'i' && icns[1u64] == 'c' && icns[2u64] == 'n' && icns[3u64] == 's'
@@ -281,6 +310,13 @@ test "stage_macos_app and copy_logo_asset fail when ShareX_Logo.png is missing" 
             let _ = try std.sys.Fs.write(std.path.join(bins, tool), std.bytes.of_str("stub"))
         }
         let _ = try std.sys.Fs.write(std.path.join(bins, "libonnxruntime.dylib"), std.bytes.of_str("onnx"))
+        let bins_models = std.path.join(bins, "Models")
+        for rel in ocr_model_files() {
+            let p = std.path.join(bins_models, rel)
+            let parent = try { std.path.parent(p)? } catch { _ => { assert false; return } }
+            let _ = try std.sys.Fs.make_dir_all(parent)
+            let _ = try std.sys.Fs.write(p, std.bytes.of_str("model:$rel"))
+        }
 
         match copy_logo_asset(repo, std.path.join(out, "sharex.png")) {
             .Ok(_) => assert false
@@ -327,7 +363,23 @@ test "stage_windows_portable ships launcher as root sharex.exe and payload under
         }
 
         let _ = try std.sys.Fs.write(std.path.join(stage, "sharex.png"), std.bytes.of_str("png"))
+        // Missing OCR models must fail staging so OCR cannot ship broken.
+        match stage_windows_portable(stage, port, repo) {
+            .Ok(_) => assert false
+            .Err(m) => assert m.contains("missing required OCR model file")
+        }
+        let stage_models = std.path.join(stage, "Models")
+        for rel in ocr_model_files() {
+            let p = std.path.join(stage_models, rel)
+            let parent = try { std.path.parent(p)? } catch { _ => { assert false; return } }
+            let _ = try std.sys.Fs.make_dir_all(parent)
+            let _ = try std.sys.Fs.write(p, std.bytes.of_str("model:$rel"))
+        }
         assert stage_windows_portable(stage, port, repo) is .Ok(_)
+        for rel in ocr_model_files() {
+            let got = try { std.sys.Fs.read_text(std.path.join(port, "app/Models/$rel"))? } catch { _ => { assert false; return } }
+            std.test.assert_eq("portable_ocr_model", got, "model:$rel")
+        }
         let root_png = try { std.sys.Fs.read_text(std.path.join(port, "sharex.png"))? } catch { _ => { assert false; return } }
         std.test.assert_eq("portable_root_png", root_png, "png")
         let app_png = try { std.sys.Fs.read_text(std.path.join(port, "app/sharex.png"))? } catch { _ => { assert false; return } }
@@ -404,9 +456,11 @@ test "the deb and rpm template ships the logo beside the programs" {
     }
 }
 
-test "the Windows setup script ships sharex.png to the app root with ignoreversion" {
+test "the Windows setup script ships sharex.png and OCR models with ignoreversion" {
     provide { std.sys.SystemFs } {
         let iss = try { std.sys.Fs.read_text("packaging/windows/ShareX-setup.iss")? } catch { _ => { assert false; return } }
         assert iss.contains("Source: \"{#MyAppReleaseDirectory}\\sharex.png\"; DestDir: {app}; Flags: ignoreversion")
+        assert iss.contains("Source: \"{#MyAppReleaseDirectory}\\Models\\*\"; DestDir: {app}\\app\\Models; Flags: ignoreversion recursesubdirs createallsubdirs")
+        assert iss.contains("Source: \"{#MyAppReleaseDirectory}\\Models\\*\"; DestDir: {app}\\bin\\Models; Flags: ignoreversion recursesubdirs createallsubdirs")
     }
 }

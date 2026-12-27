@@ -15,6 +15,14 @@ All notable changes to ShareX Blood are documented in this file.
 - **Release asset names:** Starting with the next release, all packaged downloads use the `ShareX-Blood-<version>-<os>-<arch>` prefix instead of `ShareX-<version>-...` so they cannot be confused with other ShareX editions. The release manifest stays `sharex-release.json`, and installed app names, folders, and executables are unchanged.
 - **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
 
+### Fixed
+
+- **OCR models included out of the box:** All release packages now include the PaddleOCR `PP-OCRv6_small` detection and recognition models (plus the Apache-2.0 license notice in `Licenses/PaddleOCR-LICENSE.txt`), fetched from `ShareX/ShareX-Canary` (`v0.7.0`) and SHA-256 verified during packaging. Packaging fails if any model file is missing, and CI checks `ocr read` against the packaged app.
+
+### Known limits & platform notes
+
+- **Background Remover models:** ONNX Runtime and the OCR models are included in all packages, but Background Remover model files are still not included.
+
 ## [ShareX 0.4.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.1) - 2026-12-27
 
 Fixed the missing ShareX logo in the About window on Windows and macOS. The affected packages showed a plain ring instead.
