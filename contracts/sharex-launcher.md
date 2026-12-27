@@ -10,12 +10,13 @@ new version fails twice. It stays separate from `sharex` so `sharex` can be repl
 | Started with | What it does |
 |---|---|
 | `--sharex-launcher-info` (sole argument) | **New.** Prints the launcher version and read-only JSON status of the resolved slot root and slots, then exits `0`. Creates no folders, takes no locks, writes no state, and starts no program. |
-| Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots and passes every argument byte through unchanged. |
+| Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots. Consumes `-restart-after` (and an optional numeric PID operand) and passes all remaining argument bytes through unchanged. |
 
 **Why window and `--job` modes do not apply:** In ShareX Canary, `sharex-launcher` has no window
-and owns no flags except those inspected without swallowing them (`-restart-after` triggers lock
-waiting and is still forwarded to ShareX). `--version`, `--job`, and every other flag belong to
-`sharex` itself, so the launcher must pass them straight through unchanged.
+and owns no flags except `-restart-after` (which waits on locks before launching ShareX). Because
+`sharex` rejects unknown flags, the launcher consumes `-restart-after` (and an optional numeric PID
+operand) before spawning `sharex`. `--version`, `--job`, and every other flag belong to `sharex`
+itself, so the launcher passes them straight through unchanged.
 
 ## `--sharex-launcher-info` output (new)
 
@@ -26,7 +27,7 @@ Read-only UTF-8 JSON on stdout, no byte order mark:
   "contract": 1,
   "version": "0.1.0",
   "launcher_path": "/home/user/.local/bin/sharex",
-  "slot_root": "/home/user/.local/share/sharex/updater",
+  "slot_root": "/home/user/.local/share/sharex-blood/updater",
   "portable": false,
   "state_exists": true,
   "state_error": null,
@@ -69,7 +70,8 @@ Checked in this exact order:
 2. **`slot-root` file beside the launcher:** If `<launcher_dir>/slot-root` exists and is readable,
    trailing `\n` characters are trimmed; if the path is absolute, it is used.
 3. **Linux `~/.local` installs:** On Linux, if the launcher path starts with `$HOME/.local`, the
-   root is `($XDG_DATA_HOME if non-empty else $HOME/.local/share)/sharex/updater`.
+   root is `($XDG_DATA_HOME if non-empty else $HOME/.local/share)/sharex-blood/updater`. Legacy
+   shared `sharex/updater` folders are never adopted or cleared.
 4. **Launcher's own folder:** Parent directory of the launcher (or `.` when it has none).
 
 ## State file (`slots.json`)
@@ -101,7 +103,10 @@ directory. On failure, the temporary file is removed.
 ## Locking and lifecycle
 
 - `running.lock` and `restart.lock` live in the slot root (`O_RDWR | O_CREAT`, no truncate,
-  close-on-exec).
+  close-on-exec) for process lifetime coordination.
+- `state.lock` is a separate short-lived exclusive lock held around `slots.json` load, tuple
+  recheck, and atomic save by all writers (launcher, local-feed staging, online updater worker,
+  and primary app health confirmation).
 - If any argument matches `restart-after` after stripping leading `-` or `/` characters (ASCII
   case-insensitive), the launcher waits for an exclusive lock on `restart.lock`, then waits for an
   exclusive lock on `running.lock`, releases `restart.lock`, and owns the state for this run.
@@ -131,9 +136,14 @@ directory. On failure, the temporary file is removed.
      - `SHAREX_SLOT_ROOT`: slot root (empty when running without slots)
      - `SHAREX_ACTIVE_SLOT`: `slot_a` / `slot_b` (empty when running without slots)
      - `SHAREX_LAUNCHER_NO_UPDATES`: `""` (or `"1"` when running without slots)
+     - `SHAREX_PRIMARY_BOOT`: `"1"` on the primary launcher process (empty on `launch_beside` / fallback)
+     - `SHAREX_PENDING_SLOT`, `SHAREX_PENDING_VERSION`, `SHAREX_PENDING_SEQ`: set when booting a
+       `pending` slot so the matching primary app can confirm health after its window opens cleanly
      - `PATH`: entries starting with `slot_root` removed (left unchanged if none matched)
-  9. If child exited `0`, reload `slots.json` from disk and call `mark_healthy` only if
-     `pending` still matches the `(slot, version)` that was started.
+  9. Only the matching primary app calls `SlotStore.confirm_healthy(slot, version, seq)` under
+     `state.lock` after reaching readiness. The launcher does not blindly promote on exit `0`; a
+     pending version that crashes or exits before confirming health retains its incremented
+     `attempts` count and rolls back after `max_attempts` (`2`).
 
 ## Portable mode
 

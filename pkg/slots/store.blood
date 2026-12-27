@@ -79,8 +79,8 @@ pub fn SlotStore.check_root(store: SlotStore) needs { std.sys.Fs, std.os.Libc } 
     }
 }
 
-/// Reads `slots.json`. A root without `slots.json` returns `SlotState.default()`.
-pub fn SlotStore.load(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.Libc } fails { Error } {
+/// Reads `slots.json` without acquiring `state.lock` (caller holds `state.lock` when modifying state).
+pub fn SlotStore.load_unlocked(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.Libc } fails { Error } {
     store.check_root()?
     let path: str = path_join(store.root, STATE_FILE)
     let meta: Option<std.sys.Stat> = symlink_metadata_or_none(path)?
@@ -105,8 +105,13 @@ pub fn SlotStore.load(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.
     decode_state(bytes.view_of())?
 }
 
-/// Atomically writes `slots.json` via a unique private temp file (`0600`), `fsync`, `rename`, and `sync_dir`.
-pub fn SlotStore.save(store: SlotStore, state: SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+/// Reads `slots.json`. A root without `slots.json` returns `SlotState.default()`.
+pub fn SlotStore.load(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    store.load_unlocked()?
+}
+
+/// Atomically writes `slots.json` without acquiring `state.lock` (caller must hold `state.lock`).
+pub fn SlotStore.save_unlocked(store: SlotStore, state: SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
     store.check_root()?
     let text: str = encode_state(state)
     let path: str = path_join(store.root, STATE_FILE)
@@ -144,6 +149,14 @@ pub fn SlotStore.save(store: SlotStore, state: SlotState) needs { std.sys.Fs, st
     }
 }
 
+/// Atomically writes `slots.json` under the short `state.lock`.
+pub fn SlotStore.save(store: SlotStore, state: SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    store.save_unlocked(state)?
+}
+
 /// Stages a new version into `slot` (must not be the active slot) with default top-level executable path.
 pub fn SlotStore.stage_complete(
     store: SlotStore,
@@ -157,6 +170,7 @@ pub fn SlotStore.stage_complete(
 }
 
 /// Stages a new version into `slot` (must not be the active slot) with optional `exe_rel_path`.
+/// Acquires `state.lock`, reloads `slots.json`, rechecks active slot, and commits atomically.
 pub fn SlotStore.stage_complete_with_path(
     store: SlotStore,
     mut state: SlotState,
@@ -166,14 +180,18 @@ pub fn SlotStore.stage_complete_with_path(
     exe_sha256: Digest,
     exe_rel_path: Option<str>,
 ) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
-    if slot == state.active {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    if slot == cur.active {
         fail state_err("the active slot ${slot.as_code()} may not hold the new payload")
     }
     let clean_rel: Option<str> = match exe_rel_path {
         .Some(rel) => .Some(validate_exe_rel_path(rel)?),
         .None => .None,
     }
-    state.pending = .Some(PendingSlot {
+    cur.pending = .Some(PendingSlot {
         slot,
         version: version.clone(),
         seq,
@@ -182,28 +200,92 @@ pub fn SlotStore.stage_complete_with_path(
         exe_sha256,
         exe_rel_path: clean_rel,
     })
-    store.save(state)?
+    store.save_unlocked(cur)?
+    state = cur
 }
 
-/// Begins a boot: tries `pending` if it has attempts remaining, incrementing and saving `attempts`
-/// before launch. If `pending.attempts >= pending.max_attempts`, adds its version to `failed_versions`,
-/// clears `pending`, saves state, and returns `None` so the active slot runs instead.
-pub fn SlotStore.begin_boot(store: SlotStore, mut state: SlotState) -> Option<BootPlan> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
-    let pending: PendingSlot = match state.pending {
+/// Commits a newly staged update into `slots.json` under `state.lock`, rechecking the
+/// `(active, running_slot, pending, last_seq, failed_versions)` tuple before atomic write.
+pub fn SlotStore.commit_pending(
+    store: SlotStore,
+    expected_active: Slot,
+    running_slot: str,
+    slot: Slot,
+    version: str,
+    seq: u64,
+    exe_sha256: Digest,
+    exe_rel_path: Option<str>,
+) -> SlotState needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    if cur.active != expected_active {
+        fail state_err("active slot changed during staging (expected ${expected_active.as_code()}, found ${cur.active.as_code()})")
+    }
+    if cur.pending is .Some(_) {
+        fail state_err("a pending update is already staged; clear pending first")
+    }
+    if slot == cur.active {
+        fail state_err("the active slot ${slot.as_code()} may not hold the new payload")
+    }
+    if running_slot.len() > 0u64 && slot.directory() == running_slot {
+        fail state_err("refusing to overwrite currently running active slot $running_slot")
+    }
+    if seq <= cur.last_seq {
+        fail state_err("manifest seq $seq is not newer than last_seq ${cur.last_seq}")
+    }
+    if cur.is_failed_version(version) {
+        fail state_err("version $version is on the failed skiplist")
+    }
+    let clean_rel: Option<str> = match exe_rel_path {
+        .Some(rel) => .Some(validate_exe_rel_path(rel)?),
+        .None => .None,
+    }
+    cur.pending = .Some(PendingSlot {
+        slot,
+        version: version.clone(),
+        seq,
+        attempts: 0u32,
+        max_attempts: MAX_ATTEMPTS,
+        exe_sha256,
+        exe_rel_path: clean_rel,
+    })
+    store.save_unlocked(cur)?
+    cur
+}
+
+/// Clears any pending staged update under `state.lock`.
+pub fn SlotStore.clear_pending_locked(store: SlotStore) -> SlotState needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    cur.pending = .None
+    store.save_unlocked(cur)?
+    cur
+}
+
+priv fn begin_boot_locked(store: SlotStore, move cur: SlotState, mut state: SlotState) -> Option<BootPlan> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    let pending: PendingSlot = match cur.pending {
         .Some(p) => PendingSlot.clone_val(p),
-        .None => return .None,
+        .None => {
+            state = cur
+            return .None
+        },
     }
     if pending.attempts >= pending.max_attempts {
-        if !state.is_failed_version(pending.version) {
-            state.failed_versions.push(pending.version.clone())
+        if !cur.is_failed_version(pending.version) {
+            cur.failed_versions.push(pending.version.clone())
         }
-        state.pending = .None
-        store.save(state)?
+        cur.pending = .None
+        store.save_unlocked(cur)?
+        state = cur
         return .None
     }
     let exe_path: str = store.executable_path(pending.slot, pending.exe_rel_path)?
     let next_attempts: u32 = pending.attempts + 1u32
-    state.pending = .Some(PendingSlot {
+    cur.pending = .Some(PendingSlot {
         slot: pending.slot,
         version: pending.version.clone(),
         seq: pending.seq,
@@ -215,7 +297,8 @@ pub fn SlotStore.begin_boot(store: SlotStore, mut state: SlotState) -> Option<Bo
             .None => .None,
         },
     })
-    store.save(state)?
+    store.save_unlocked(cur)?
+    state = cur
     .Some(BootPlan {
         slot: pending.slot,
         version: pending.version,
@@ -225,30 +308,91 @@ pub fn SlotStore.begin_boot(store: SlotStore, mut state: SlotState) -> Option<Bo
     })
 }
 
-/// Promotes the pending slot to active after a healthy exit (`code == 0`).
+/// Begins a boot under `state.lock`: tries `pending` if it has attempts remaining, incrementing and
+/// saving `attempts` before launch. If `pending.attempts >= pending.max_attempts`, adds its version
+/// to `failed_versions`, clears `pending`, saves state, and returns `None` so the active slot runs.
+pub fn SlotStore.begin_boot(store: SlotStore, mut state: SlotState) -> Option<BootPlan> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    begin_boot_locked(store, move cur, mut state)?
+}
+
+/// Begins a boot AND records the chosen slot in `running_file` under a single `state.lock` hold,
+/// so a concurrent updater worker cannot race between `begin_boot` and reserving `running.slot`.
+pub fn SlotStore.begin_boot_reserved(store: SlotStore, mut state: SlotState, running_file: str) -> Option<BootPlan> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    let plan: Option<BootPlan> = begin_boot_locked(store, move cur, mut state)?
+    let chosen: Slot = match plan {
+        .Some(p) => p.slot,
+        .None => state.active,
+    }
+    let rpath: str = path_join(store.root, running_file)
+    try {
+        std.sys.Fs.write(rpath, std.bytes.of_str(chosen.directory()))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("noting the running slot: ${kind.message()}"),
+    }
+    plan
+}
+
+/// Confirms a pending slot is healthy under `state.lock`, only when the on-disk `pending` entry
+/// matches the exact `(slot, version, seq)` tuple reported by the matching primary app.
+/// Preserves the previous active slot for rollback until this promotion commits.
+pub fn SlotStore.confirm_healthy(store: SlotStore, slot: Slot, version: str, seq: u64) -> Option<Slot> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    let pending: PendingSlot = match cur.pending {
+        .Some(p) => PendingSlot.clone_val(p),
+        .None => return .None,
+    }
+    if pending.slot != slot || pending.version != version || pending.seq != seq {
+        return .None
+    }
+    let old: Slot = cur.active
+    cur.active = pending.slot
+    cur.active_version = pending.version
+    cur.active_sha256 = .Some(pending.exe_sha256)
+    cur.active_exe_rel_path = pending.exe_rel_path
+    if pending.seq > cur.last_seq {
+        cur.last_seq = pending.seq
+    }
+    cur.pending = .None
+    store.save_unlocked(cur)?
+    .Some(old)
+}
+
+/// Promotes the pending slot to active under `state.lock`.
 /// Returns the previous active slot to be cleaned up on a later start.
 pub fn SlotStore.mark_healthy(store: SlotStore, mut state: SlotState) -> Option<Slot> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
     let pending: PendingSlot = match state.pending {
         .Some(p) => PendingSlot.clone_val(p),
         .None => return .None,
     }
-    let old: Slot = state.active
-    state.active = pending.slot
-    state.active_version = pending.version
-    state.active_sha256 = .Some(pending.exe_sha256)
-    state.active_exe_rel_path = pending.exe_rel_path
-    if pending.seq > state.last_seq {
-        state.last_seq = pending.seq
+    let old: Option<Slot> = store.confirm_healthy(pending.slot, pending.version, pending.seq)?
+    if old is .Some(_) {
+        state = store.load_unlocked()?
     }
-    state.pending = .None
-    store.save(state)?
-    .Some(old)
+    old
 }
 
-/// Records the active slot executable digest on a first non-portable start.
+/// Records the active slot executable digest on a first non-portable start under `state.lock`.
 pub fn SlotStore.remember_active_digest(store: SlotStore, mut state: SlotState, digest: Digest) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
-    state.active_sha256 = .Some(digest)
-    store.save(state)?
+    store.check_root()?
+    let lock: std.os.Fd = acquire_state_lock(store.root)?
+    defer release_state_lock(move lock)
+    let cur: SlotState = store.load_unlocked()?
+    if cur.active_sha256 is .None {
+        cur.active_sha256 = .Some(digest)
+        store.save_unlocked(cur)?
+    }
+    state = cur
 }
 
 /// Verifies the executable of `slot` at the default top-level path against `expected`.

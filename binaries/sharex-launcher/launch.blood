@@ -122,6 +122,43 @@ pub fn is_restart_after(raw_args: [std.bytes.Bytes]) -> bool {
     false
 }
 
+/// Removes `-restart-after` (and its PID argument) before forwarding args to `sharex`.
+pub fn strip_restart_after(raw_args: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let target: [u8] = std.bytes.of_str("restart-after").view_of()
+    let out: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let arg: [u8] = raw_args[i].view_of()
+        let start: u64 = loop (j: u64 = 0u64) {
+            if j < arg.len && (arg[j] == '-' || arg[j] == '/') {
+                continue(j + 1u64)
+            }
+            break j
+        }
+        if ascii_eq_ignore_case(arg[start..arg.len], target) {
+            i += 1u64
+            // Also consume optional numeric PID operand after `-restart-after`.
+            if i < raw_args.len() && is_ascii_digits(raw_args[i].view_of()) {
+                i += 1u64
+            }
+            continue
+        }
+        let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(arg.len)
+        cp.push_bytes(arg)
+        out.push(move cp)
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_ascii_digits(b: [u8]) -> bool {
+    if b.len == 0u64 { return false }
+    for i in 0u64..b.len {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
 priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     if a.len != b.len {
         return false
@@ -247,9 +284,15 @@ priv fn launch_primary(
         }
     }
 
-    let plan: Option<slots.BootPlan> = store.begin_boot(mut state)?
-    let (slot, version, expected_opt, exe_rel_path): (slots.Slot, str, Option<slots.Digest>, Option<str>) = match plan {
-        .Some(p) => (p.slot, p.version, .Some(p.exe_sha256), p.exe_rel_path),
+    let plan: Option<slots.BootPlan> = store.begin_boot_reserved(mut state, RUNNING_SLOT)?
+    let (slot, version, expected_opt, exe_rel_path, pending_seq_opt): (slots.Slot, str, Option<slots.Digest>, Option<str>, Option<u64>) = match plan {
+        .Some(p) => {
+            let pseq: Option<u64> = match state.pending {
+                .Some(ps) => .Some(ps.seq),
+                .None => .None,
+            }
+            (p.slot, p.version, .Some(p.exe_sha256), p.exe_rel_path, pseq)
+        },
         .None => (
             state.active,
             state.active_version.clone(),
@@ -258,6 +301,7 @@ priv fn launch_primary(
                 .Some(s) => .Some(s.clone()),
                 .None => .None,
             },
+            .None,
         ),
     }
 
@@ -277,36 +321,36 @@ priv fn launch_primary(
     let executable: str = store.verify_executable_at(slot, exe_rel_path, expected)?
     slots.check_signed_like_launcher(launcher, executable)?
 
-    // Tidy the old inactive slot only after the active/pending executable passed verification.
-    if state.pending is .None {
-        let tidy_res = try { store.collect_slot(state.active.other())? }
-        match tidy_res {
-            .Ok(_) => {},
-            .Err(_) => {},
-        }
-    }
-
-    write_running_slot(root, slot.directory())?
-
-    let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
+    // Do not eagerly collect the inactive slot here: staging clears its target slot under state.lock,
+    // and collecting after begin_boot unlocks could delete a freshly staged pending update.
+    let env: std.sys.EnvMap = child_environment_primary(launcher, root, .Some(slot), pending_seq_opt, version)
     let slot_dir: str = store.slot_dir(slot)
     let cwd: str = working_folder(executable, slot_dir)
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let child_res: Result<i32, slots.Error> = try { .Ok(slots.run_child(executable, child_args.view_of(), cwd, move env)?) } catch { e => .Err(e) }
 
-    let healthy: bool = code == 0i32
-    if healthy {
+    let clr_lock = try { slots.acquire_state_lock(root)? }
+    if move clr_lock is .Ok(cfd) {
+        let _ = try std.sys.Fs.remove(slots.path_join(root, RUNNING_SLOT))
+        slots.release_state_lock(move cfd)
+    }
+
+    let code: i32 = match child_res {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+
+    // Only the matching primary app confirms health after reaching readiness (via confirm_healthy under state.lock).
+    // Report healthy=true here only when the primary app actually promoted this pending boot (or no pending was active).
+    let healthy: bool = if pending_seq_opt is .Some(pseq) {
         let current: slots.SlotState = store.load()?
-        let still_pending_same: bool = match current.pending {
-            .Some(p) => p.slot == slot && p.version == version,
+        let still_pending: bool = match current.pending {
+            .Some(p) => p.slot == slot && p.version == version && p.seq == pseq,
             .None => false,
         }
-        if still_pending_same {
-            let mark_res = try { store.mark_healthy(mut current)? }
-            match mark_res {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-        }
+        code == 0i32 && !still_pending && current.active == slot && current.active_version == version
+    } else {
+        code == 0i32
     }
 
     Launch {
@@ -315,15 +359,6 @@ priv fn launch_primary(
         exe_path: executable,
         healthy,
         code,
-    }
-}
-
-priv fn write_running_slot(root: str, dir_name: str) needs { std.sys.Fs } fails { slots.Error } {
-    let path: str = slots.path_join(root, RUNNING_SLOT)
-    try {
-        std.sys.Fs.write(path, std.bytes.of_str(dir_name))?
-    } catch {
-        std.sys.IoError { kind, .. } => fail slots.io_err("noting the running slot: ${kind.message()}"),
     }
 }
 
@@ -377,7 +412,8 @@ priv fn launch_without_slots(
     slots.check_signed_like_launcher(launcher, executable)?
     let cwd: str = working_folder(executable, root)
     let env: std.sys.EnvMap = child_environment(launcher, root, .None)
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let code: i32 = slots.run_child(executable, child_args.view_of(), cwd, move env)?
     Launch {
         slot,
         version: slots.SlotState.default().active_version,
@@ -567,7 +603,8 @@ priv fn launch_beside(
     slots.check_signed_like_launcher(launcher, executable)?
     let cwd: str = working_folder(executable, root)
     let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let code: i32 = slots.run_child(executable, child_args.view_of(), cwd, move env)?
     Launch {
         slot,
         version,
@@ -575,6 +612,32 @@ priv fn launch_beside(
         healthy: code == 0i32,
         code,
     }
+}
+
+/// Builds the child environment for the primary launcher boot, passing pending health-confirmation
+/// metadata only when booting a pending slot.
+priv fn child_environment_primary(
+    launcher: str,
+    root: str,
+    slot: Option<slots.Slot>,
+    pending_seq: Option<u64>,
+    version: str,
+) -> std.sys.EnvMap needs { std.sys.Env } {
+    let env: std.sys.EnvMap = child_environment(launcher, root, slot)
+    env = env_set_str(move env, slots.PRIMARY_BOOT_ENV, "1")
+    match (slot, pending_seq) {
+        (.Some(s), .Some(seq)) => {
+            env = env_set_str(move env, slots.PENDING_SLOT_ENV, s.directory())
+            env = env_set_str(move env, slots.PENDING_VERSION_ENV, version)
+            env = env_set_str(move env, slots.PENDING_SEQ_ENV, "$seq")
+        },
+        _ => {
+            env = env_set_str(move env, slots.PENDING_SLOT_ENV, "")
+            env = env_set_str(move env, slots.PENDING_VERSION_ENV, "")
+            env = env_set_str(move env, slots.PENDING_SEQ_ENV, "")
+        },
+    }
+    env
 }
 
 /// Builds the child environment, always setting all four launcher variables and stripping slot
@@ -594,6 +657,10 @@ priv fn child_environment(launcher: str, root: str, slot: Option<slots.Slot>) ->
     env = env_set_str(move env, slots.SLOT_ROOT_ENV, slot_root_val)
     env = env_set_str(move env, slots.ACTIVE_SLOT_ENV, active_slot_val)
     env = env_set_str(move env, slots.NO_UPDATES_ENV, no_updates_val)
+    env = env_set_str(move env, slots.PRIMARY_BOOT_ENV, "")
+    env = env_set_str(move env, slots.PENDING_SLOT_ENV, "")
+    env = env_set_str(move env, slots.PENDING_VERSION_ENV, "")
+    env = env_set_str(move env, slots.PENDING_SEQ_ENV, "")
 
     if std.sys.Env.var_bytes("PATH") is .Some(raw_path) {
         if path_without_the_slots(root, raw_path.view_of()) is .Some(filtered) {

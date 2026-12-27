@@ -1,7 +1,7 @@
 /// Command line modes. Everything here works without graphics.
 namespace sharex.cli
 
-const HELP: str = "sharex: ShareX Blood, the main program (hotkeys)\n\nUsage:\n  sharex                 Start and show the window (a second start shows it)\n  sharex --background    Start with the window hidden\n  sharex --hotkey ID     Run the hotkey ID in the running program (used by key bindings)\n  sharex --job           Read one JSON request on stdin, answer on stdout\n  sharex --version       Print 'sharex 0.4.1 contract 1'\n  sharex -h, --help      Show this help\n\nOptions:\n  --folder PATH          Use another settings folder\n\nExit codes: 0 done, 1 failed, 2 bad arguments.\n"
+const HELP: str = "sharex: ShareX Blood, the main program (hotkeys)\n\nUsage:\n  sharex                 Start and show the window (a second start shows it)\n  sharex --background    Start with the window hidden\n  sharex --hotkey ID     Run the hotkey ID in the running program (used by key bindings)\n  sharex --job           Read one JSON request on stdin, answer on stdout\n  sharex --update-worker Check and stage an A/B update in the background\n  sharex --version       Print 'sharex 0.4.1 contract 1'\n  sharex -h, --help      Show this help\n\nOptions:\n  --folder PATH          Use another settings folder\n  --force-retry          Bypass GitHub rate-limit cooldown in --update-worker\n\nExit codes: 0 done, 1 failed, 2 bad arguments.\n"
 
 priv const START_TRIES: u32 = 20u32
 priv const START_WAIT_NS: i64 = 50_000_000i64
@@ -16,6 +16,7 @@ pub enum Mode {
     Start { background: bool }
     Hotkey { id: str }
     Job
+    UpdateWorker { force_retry: bool }
     Help
     Version
 }
@@ -31,6 +32,7 @@ pub fn parse_line(args: [str]) -> Result<Line, str> {
     let folder: str = ""
     let i: u64 = 0u64
     let seen: bool = false
+    let force_retry: bool = false
     while i < args.len() {
         let arg: str = args[i].clone()
         let next: Option<str> = if i + 1u64 < args.len() { .Some(args[i + 1u64].clone()) } else { .None }
@@ -38,6 +40,11 @@ pub fn parse_line(args: [str]) -> Result<Line, str> {
             folder = next ?? return .Err("--folder needs a path")
             if !instance.is_absolute_path(folder) { return .Err("--folder needs a full path") }
             i += 2u64
+            continue
+        }
+        if arg == "--force-retry" {
+            force_retry = true
+            i += 1u64
             continue
         }
         if seen { return .Err("too many arguments") }
@@ -51,6 +58,8 @@ pub fn parse_line(args: [str]) -> Result<Line, str> {
             i += 1u64
         } else if arg == "--job" {
             mode = .Job
+        } else if arg == "--update-worker" {
+            mode = .UpdateWorker { force_retry: false }
         } else if arg == "--help" || arg == "-h" {
             mode = .Help
         } else if arg == "--version" || arg == "-V" {
@@ -60,10 +69,15 @@ pub fn parse_line(args: [str]) -> Result<Line, str> {
         }
         i += 1u64
     }
+    if mode is .UpdateWorker { .. } {
+        mode = .UpdateWorker { force_retry }
+    } else if force_retry {
+        return .Err("--force-retry requires --update-worker")
+    }
     .Ok(Line { mode, folder })
 }
 
-pub fn run(argv: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+pub fn run(argv: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, updater.Native } {
     let args: Vec<str> = []
     for i in 0..argv.len() {
         args.push(std.bytes.to_str(argv[i].view_of()) ?? return complain("an argument is not UTF-8", 2u8))
@@ -85,9 +99,43 @@ pub fn run(argv: [std.bytes.Bytes]) -> Next needs { std.sys.Fs, std.sys.Env, std
     match line.mode {
         .Hotkey { id } => hand_over(folder, ["--hotkey", id.clone()]),
         .Job => .Exit { code: job(folder) },
+        .UpdateWorker { force_retry } => .Exit { code: run_update_worker(folder, force_retry) },
         .Start { background } => start(folder, background),
         _ => .Exit { code: 0u8 },
     }
+}
+
+pub fn run_update_worker(folder: str, force_retry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, updater.Native } {
+    let options = sharex.host.load_options(folder)
+    let exe_path = sharex.host.own_path() ?? "sharex"
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let required: Vec<str> = if std.os.linux() {
+        ["libwgpu_native.so", "libonnxruntime.so", "sharex-launcher"]
+    } else {
+        []
+    }
+    let cfg = updater.UpdateConfig {
+        settings_folder: folder.clone(),
+        slot_root: options.slot_root.clone(),
+        exe_path,
+        current_version: sharex.VERSION,
+        channel: options.update_channel.clone(),
+        auto_check: options.auto_check_update,
+        disabled: options.disable_update_check && !force_retry,
+        proxy_url: options.proxy_url.clone(),
+        api_base: updater.API_BASE,
+        release_base: updater.RELEASE_BASE,
+        repo: updater.REPO,
+        allow_loopback_http: false,
+        want_os: updater.host_os(),
+        want_arch: updater.host_arch(),
+        want_kind: "slot",
+        required_files: required,
+        force_retry,
+    }
+    let st = updater.check_and_stage(cfg, now_s)
+    let _ = write_out("${updater.encode_status(st)}\n")
+    if st.kind == .Failed { 1u8 } else { 0u8 }
 }
 
 priv fn say(text: str) -> Next needs { std.sys.Stdio } {

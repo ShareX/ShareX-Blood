@@ -184,7 +184,16 @@ ExitShareX are sent to the running program. Failures are
 - **Debug Log:** Ring-buffered viewer (filter, copy, clear, open log file) appending timestamped
   single-line entries (stripping CR/LF and URL query strings) to `Logs/ShareX-Log-YYYY-MM.txt`
   inside the settings folder.
-- **Background A/B update UI (local feed only):** Inspects `slots.json` (`contracts/sharex-launcher.md`),
+- **Online A/B updater (`contracts/sharex-updater.md`):** On Linux user installs, checks GitHub
+  Releases of `ShareX/ShareX-Blood` 15 seconds after start, every 5 hours, and on demand via
+  `sharex --update-worker` (also accessible through `--job` `CheckUpdate` and `UpdateStatus`).
+  Honors `AutoCheckUpdate`, `DisableUpdateCheck`, `UpdateChannel`, `UpdateProxyUrl`, and GitHub
+  rate limits, downloads over maintained HTTPS (`libcurl`), validates schema-1 manifest, size, and
+  SHA-256, unpacks safely via bounded `libarchive`, commits `slots.json` under `state.lock`, and
+  surfaces **Restart to update** in the main title bar and top of the tray menu with no modal
+  popups. About displays live update status with **Check** / **Retry** and **Release**. The
+  primary app confirms boot health once its window opens cleanly.
+- **Background A/B update UI (local feed):** Also retains local-folder `slots.json` inspection,
   checks a local release folder's `sharex-release.json`, enforces `lstat` non-symlink checks, a
   256 MiB payload size cap, pending-slot and `SHAREX_ACTIVE_SLOT` guards, verifies payload SHA-256,
   stages into the inactive `slot_a`/`slot_b` with mode `0755` on POSIX without touching the active
@@ -203,6 +212,7 @@ ExitShareX are sent to the running program. Failures are
 
 ## Not here yet
 
-- Remote HTTP download / Authenticode signing verification in the A/B update UI (local-folder A/B
-  staging and SHA-256 verification are implemented; remote release downloads await signed release
-  infrastructure).
+- Windows A/B launcher/installer rollout (pending Windows 0.4.0 upgrade test), Linux AppImage
+  self-swap, macOS `.app` bundle self-swap, and release manifest signing (deferred while awaiting
+  Microsoft approval for ShareX Team signing; Linux online A/B updater matches ShareX Canary's
+  trust model).

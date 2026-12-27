@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-19 pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libpng-dev unzip
+          sudo apt-get install -y -qq clang-19 pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libharfbuzz-dev libfreetype-dev libfontconfig1-dev libpng-dev libcurl4-openssl-dev libarchive-dev unzip
 
           mkdir -p "$RUNNER_TEMP/wgpu"
           curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-${WGPU_ASSET}-release.zip" -o "$RUNNER_TEMP/wgpu/wgpu.zip"
@@ -494,6 +494,9 @@ jobs:
 
   release:
     name: Assemble manifest and draft release
+    concurrency:
+      group: release-sequence
+      cancel-in-progress: false
     needs: [prepare, linux, windows, macos, windows-arm64-smoke, macos-x64-smoke]
     if: >-
       always() &&
@@ -541,8 +544,31 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          others="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.tag_name != env.RELEASE_TAG) | .id' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
-          seq=$((others + 1))
+          # Durable monotonic release sequence (serialized via concurrency group above):
+          # Use UTC Unix milliseconds as the floor (above all earlier v0.1.0..v0.4.0 manifests,
+          # below JS MAX_SAFE_INTEGER and u64::MAX) so out-of-order runs and deleted releases
+          # never reuse an earlier sequence.
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.tag_name != env.RELEASE_TAG) | .tag_name')"
+          now_ms="$(date -u +%s%3N)"
+          max_seq=0
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/sharex-release.json"
+            http_code="$(curl -sS -L -o /tmp/prev-manifest.json -w '%{http_code}' "$url")"
+            if [[ "$http_code" == "200" ]]; then
+              mseq="$(python3 -c 'import json; print(int(json.load(open("/tmp/prev-manifest.json"))["seq"]))')"
+              if (( mseq > max_seq )); then max_seq="$mseq"; fi
+            elif [[ "$http_code" != "404" ]]; then
+              echo "error: failed to fetch manifest for $tag (HTTP $http_code)" >&2
+              exit 1
+            fi
+          done <<< "$tags"
+          rm -f /tmp/prev-manifest.json
+          if (( max_seq >= now_ms )); then
+            seq=$((max_seq + 1))
+          else
+            seq="$now_ms"
+          fi
           "$RUNNER_TEMP/release-packager" manifest \
             --dir Output \
             --version "$VERSION" \
