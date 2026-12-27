@@ -539,9 +539,11 @@ static int valid_handle(HANDLE h) {
     return h != NULL && h != INVALID_HANDLE_VALUE;
 }
 
-// Single native operation: open+pin exe first with FILE_SHARE_READ, validate ACL on pinned handle,
-// validate parent chain & DLL dir while pinned, verify SHA-256 while pinned, enforce Canary
-// Authenticode publisher continuity rule, spawn child while pinned, wait for exit code, release pin.
+// Single native operation: open+pin exe first with FILE_SHARE_READ, validate ACL on pinned handle
+// (when require_private_acl != 0; skipped only in portable launch_without_slots fallback matching
+// ShareX Canary), validate parent chain (& DLL dir when require_private_acl != 0) while pinned,
+// verify SHA-256 while pinned, enforce Canary Authenticode publisher continuity rule, spawn child
+// while pinned, wait for exit code, release pin.
 // Returns 0 on launch+wait success (exit code in out_exit4), nonzero on security/launch failure.
 uint32_t sharex_win_pin_check_and_spawn(
     const uint8_t *launcher_p, uint64_t launcher_n,
@@ -551,7 +553,8 @@ uint32_t sharex_win_pin_check_and_spawn(
     const uint8_t *cmdline_p, uint64_t cmdline_n,
     const uint8_t *env_p, uint64_t env_n,
     uint8_t *out_exit4, uint64_t exit_cap,
-    uint8_t *err, uint64_t err_cap
+    uint8_t *err, uint64_t err_cap,
+    uint32_t require_private_acl
 ) {
     if (!out_exit4 || exit_cap < 4 || !sha64_p || sha64_n != 64 || !launcher_p || !exe_p || !cmdline_p) {
         set_err(err, err_cap, "invalid arguments to pin_check_and_spawn");
@@ -600,9 +603,12 @@ uint32_t sharex_win_pin_check_and_spawn(
         set_err(err, err_cap, "pinned target is a directory or reparse point");
         return 3u;
     }
-    if (check_acl_handle(pinned, user_sid, err, err_cap) != 0 ||
-        check_chain_wide(exe, user_sid, 1, err, err_cap) != 0 ||
-        check_dll_dir_wide(exe, user_sid, err, err_cap) != 0) {
+    int acl_rc = require_private_acl
+        ? (check_acl_handle(pinned, user_sid, err, err_cap) != 0 ||
+           check_chain_wide(exe, user_sid, 1, err, err_cap) != 0 ||
+           check_dll_dir_wide(exe, user_sid, err, err_cap) != 0)
+        : (check_chain_wide(exe, user_sid, 1, err, err_cap) != 0);
+    if (acl_rc) {
         CloseHandle(pinned);
         free(launcher); free(exe); free(cwd); free(cmdline); free(env); free(user_sid);
         return 3u;
@@ -749,11 +755,13 @@ uint32_t sharex_win_pin_check_and_spawn(
     const uint8_t *cmdline_p, uint64_t cmdline_n,
     const uint8_t *env_p, uint64_t env_n,
     uint8_t *out_exit4, uint64_t exit_cap,
-    uint8_t *err, uint64_t err_cap
+    uint8_t *err, uint64_t err_cap,
+    uint32_t require_private_acl
 ) {
     (void)launcher_p; (void)launcher_n; (void)exe_p; (void)exe_n;
     (void)sha64_p; (void)sha64_n; (void)cwd_p; (void)cwd_n;
     (void)cmdline_p; (void)cmdline_n; (void)env_p; (void)env_n;
+    (void)require_private_acl;
     if (out_exit4 && exit_cap >= 4) memset(out_exit4, 0, 4);
     set_err_stub(err, err_cap, "Windows pin/check/spawn is only supported on Windows");
     return 1u;
