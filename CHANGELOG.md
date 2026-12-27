@@ -2,6 +2,12 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- **About window rotating hero effects:** Ships all three hero effects together — **Living Heart** (beating logo, 37 curved veins, smooth entrance), **Real Liquid** (interactive fluid tank with floating meltable logo), and **Blood Takeover** (smooth 2D SDF pour/hold/drain reveal with Replay) — picking one at random on each open without repeating the last (`$XDG_DATA_HOME/sharex-blood/about/last-effect`, safe on missing or unreadable state), adding `--effect heart|liquid|takeover`, allocating only the chosen effect, pausing when unfocused or off Overview, and honouring `--reduced-motion`.
+
 ## [ShareX 0.3.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.1) - 2026-12-26
 
 A major feature and Windows reliability release of **ShareX Blood**. Screen Recording and Scrolling Capture now work on Windows, Scrolling Capture adds upload and smooth zoom controls, and Uploader can now upload straight from your clipboard. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
