@@ -16,7 +16,6 @@ priv const TAU_F32: f32 = 6.2831853
 priv const HALO_SIDE: u64 = 192u64
 priv const ENTRANCE_W: u64 = 512u64
 priv const ENTRANCE_H: u64 = 320u64
-priv const LIQUID_FRAME_NS: u64 = 15_000_000u64
 
 @derive(Copy, Eq)
 pub enum AboutMsg {
@@ -121,16 +120,8 @@ priv struct AboutState {
     // Effect-specific state: strictly ONLY the active effect allocates buffers/textures.
     heart: Option<about.core.HeartState> = .None
     nodes: Vec<about.core.HeartNode> = []
-    liquid: Option<about.core.Liquid> = .None
-    liquid_cv: Option<about.core.LiquidCanvas> = .None
+    liquid_hero: Option<about.core.LiquidHero> = .None
     liquid_tex: ui.ImageId = ui.ImageId.none()
-    liquid_logo_px: Vec<u8> = []
-    liquid_logo_side: u64 = 0u64
-    mouse_x: f32 = 0.0
-    mouse_y: f32 = 0.0
-    fed_x: f32 = -1.0
-    fed_y: f32 = 0.0
-    liquid_ns: u64 = 0u64
     takeover: Option<about.core.TakeoverState> = .None
     overlay_buf: Vec<u8> = []
     overlay_tex: ui.ImageId = ui.ImageId.none()
@@ -453,59 +444,36 @@ priv fn hit_test_hero_live(st: AboutState, px: f32, py: f32, hw: f32, hh: f32) -
 }
 
 priv fn pointer_on_tank(mut st: AboutState, px: f32, py: f32, down: bool) {
-    let taken = std.mem.replace(mut st.liquid, .None)
-    let .Some(liq) = move taken else { return }
+    let taken = std.mem.replace(mut st.liquid_hero, .None)
+    let .Some(hero) = move taken else { return }
     let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
     let x = px - hx
     let y = py - hy
-    if x < 0.0 || x > hw || y < 0.0 || y > hh {
-        st.fed_x = -1.0
-        st.liquid = .Some(move liq)
-        return
-    }
-    st.mouse_x = x
-    st.mouse_y = y
-    if st.fed_x < 0.0 {
-        st.fed_x = x
-        st.fed_y = y
-    }
     let on_overlay = y > hh - 90.0 && (x < 330.0 || x > hw - 190.0)
-    if down && !on_overlay {
-        about.core.liquid_click(mut liq, x, y)
-    }
-    st.liquid = .Some(move liq)
+    about.core.liquid_hero_pointer(mut hero, x, y, down && !on_overlay)
+    st.liquid_hero = .Some(move hero)
 }
 
-priv fn paint_tank(mut st: AboutState, mut win: ui.Window, dt: f32) needs { ui.WindowHost } {
-    let taken_l = std.mem.replace(mut st.liquid, .None)
-    let .Some(liq) = move taken_l else { return }
-    let taken_c = std.mem.replace(mut st.liquid_cv, .None)
-    let .Some(cv) = move taken_c else {
-        st.liquid = .Some(move liq)
-        return
-    }
+priv fn clear_tank_pointer(mut st: AboutState) {
+    let taken = std.mem.replace(mut st.liquid_hero, .None)
+    let .Some(hero) = move taken else { return }
+    about.core.liquid_hero_pointer(mut hero, -1.0, -1.0, false)
+    st.liquid_hero = .Some(move hero)
+}
+
+priv fn paint_tank(mut st: AboutState, mut win: ui.Window, now: u64, moving: bool) needs { ui.WindowHost } {
+    let taken = std.mem.replace(mut st.liquid_hero, .None)
+    let .Some(hero) = move taken else { return }
     let (_, _, w, h) = hero_rect(st.vw, st.vh)
-    liq.w = w
-    liq.h = h
-    liq.level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
-    if st.reduced_motion {
-        about.core.liquid_settle(mut liq)
-    } else if dt > 0.0 {
-        if st.fed_x >= 0.0 && (st.mouse_x != st.fed_x || st.mouse_y != st.fed_y) {
-            about.core.liquid_move(mut liq, st.mouse_x, st.mouse_y, st.mouse_x - st.fed_x, st.mouse_y - st.fed_y, dt)
-            st.fed_x = st.mouse_x
-            st.fed_y = st.mouse_y
-        }
-        about.core.liquid_advance(mut liq, dt)
-    }
+    let level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
     let px = win.pixel_size()
     let scale = std.f32.clamp(px.w.to_f32() / st.vw, 1.0, 2.0)
-    about.core.liquid_paint(mut cv, liq, st.dark, scale, st.liquid_logo_px.view_of(), st.liquid_logo_side)
-    if cv.w > 0u64 {
-        st.liquid_tex = win.replace_image(st.liquid_tex, cv.rgba.view_of(), cv.w, cv.h)
+    let motion: about.core.LiquidMotion = if st.reduced_motion { .Still } else if moving { .Live } else { .Held }
+    about.core.liquid_hero_frame(mut hero, now, w, h, level, scale, st.dark, motion)
+    if hero.cv.w > 0u64 {
+        st.liquid_tex = win.replace_image(st.liquid_tex, hero.cv.rgba.view_of(), hero.cv.w, hero.cv.h)
     }
-    st.liquid = .Some(move liq)
-    st.liquid_cv = .Some(move cv)
+    st.liquid_hero = .Some(move hero)
 }
 
 pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
@@ -540,14 +508,11 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
 
     let (lw, lh, lpx) = app_assets.logo_rgba_from(exe_path, launcher_path_env())
     let logo_tex = ui.ImageId.none()
-    let liquid_logo_px: Vec<u8> = []
-    let liquid_logo_side: u64 = 0u64
     let (_, _, init_hw, init_hh) = hero_rect(w_pt, h_pt)
 
     let heart: Option<about.core.HeartState> = .None
     let nodes: Vec<about.core.HeartNode> = []
-    let liquid: Option<about.core.Liquid> = .None
-    let liquid_cv: Option<about.core.LiquidCanvas> = .None
+    let liquid_hero: Option<about.core.LiquidHero> = .None
     let takeover: Option<about.core.TakeoverState> = .None
     let overlay_buf: Vec<u8> = Vec.new()
 
@@ -563,15 +528,11 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         }
         .Liquid => {
             let side = if lw == lh { lw.to_u64() } else { 0u64 }
-            let liq = about.core.liquid_new(init_hw, init_hh, about.core.liquid_level_for(effect_ratio(suite.view_of())))
-            about.core.liquid_load_logo(mut liq, lpx.view_of(), side)
+            let hero = about.core.liquid_hero(init_hw, init_hh, about.core.liquid_level_for(effect_ratio(suite.view_of())), move lpx, side, now0)
             if opts.reduced_motion {
-                about.core.liquid_settle(mut liq)
+                about.core.liquid_settle(mut hero.sim)
             }
-            liquid = .Some(move liq)
-            liquid_cv = .Some(about.core.liquid_canvas())
-            liquid_logo_px = move lpx
-            liquid_logo_side = side
+            liquid_hero = .Some(move hero)
         }
         .Takeover => {
             logo_tex = win.upload_image(lpx.view_of(), lw.to_u64(), lh.to_u64())
@@ -602,11 +563,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         suite
         heart
         nodes
-        liquid
-        liquid_cv
-        liquid_logo_px
-        liquid_logo_side
-        liquid_ns: now0
+        liquid_hero
         takeover
         overlay_buf
         logo_tex
@@ -622,7 +579,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
     let scene = ui.Scene.new<AboutMsg>(w_pt, h_pt)
     if !opts.headless_out.is_empty() {
         if st.effect == .Liquid && st.tab == .Overview {
-            paint_tank(mut st, mut win, 0.0)
+            paint_tank(mut st, mut win, now0, false)
         }
         present_about(st, mut win, mut scene, true)
         let ok = win.screenshot(opts.headless_out)
@@ -677,12 +634,19 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                 }
             }
             .Liquid => {
-                let since = now - st.liquid_ns
-                if st.tab == .Overview && (st.redraw || (hero_live && since >= LIQUID_FRAME_NS)) {
-                    let step = if hero_live { std.f32.min(since.to_f64().to_f32() / 1_000_000_000.0, 0.066) } else { 0.0 }
-                    paint_tank(mut st, mut win, step)
-                    st.liquid_ns = now
-                    st.redraw = true
+                if st.tab == .Overview {
+                    let due = false
+                    if hero_live {
+                        let taken = std.mem.replace(mut st.liquid_hero, .None)
+                        if move taken is .Some(hero) {
+                            due = about.core.liquid_hero_wait_ns(hero, now) == 0u64
+                            st.liquid_hero = .Some(move hero)
+                        }
+                    }
+                    if st.redraw || due {
+                        paint_tank(mut st, mut win, now, hero_live)
+                        st.redraw = true
+                    }
                 }
                 if hero_live { animating = true }
             }
@@ -728,8 +692,11 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
 
         let wait_ms: u64 = if animating { 16u64 } else { 250u64 }
         if st.effect == .Liquid && hero_live {
-            let spent = std.sys.Clock.now() - st.liquid_ns
-            wait_ms = if spent >= LIQUID_FRAME_NS { 1u64 } else { (LIQUID_FRAME_NS - spent) / 1_000_000u64 + 1u64 }
+            let taken = std.mem.replace(mut st.liquid_hero, .None)
+            if move taken is .Some(hero) {
+                wait_ms = about.core.liquid_hero_wait_ns(hero, std.sys.Clock.now()) / 1_000_000u64 + 1u64
+                st.liquid_hero = .Some(move hero)
+            }
         }
         if !animating && st.copied_row != 255u8 && st.copied_until_ns > now {
             let rem = (st.copied_until_ns - now) / 1_000_000u64 + 1u64
@@ -751,7 +718,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                 st.window_focused = false
                 about.core.skip_gesture_clear(mut st.skip_gesture)
                 st.pressed_heart_hit = .None
-                st.fed_x = -1.0
+                clear_tank_pointer(mut st)
                 settle_suite_effects(mut st, mut win)
                 st.redraw = true
                 let _ = route_about_ev(mut st, mut win, mut scene, ev)
@@ -760,7 +727,6 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
             if ev.kind == ui.engine.EV_FOCUS {
                 st.window_focused = true
                 st.last_frame_ns = std.sys.Clock.now()
-                st.liquid_ns = st.last_frame_ns
                 st.redraw = true
                 continue
             }
@@ -936,7 +902,7 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             }
             settle_suite_effects(mut st, mut win)
             st.pressed_heart_hit = .None
-            st.fed_x = -1.0
+            clear_tank_pointer(mut st)
             st.tab = tab
             st.grid_focused = false
             st.redraw = true
@@ -947,7 +913,7 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             }
             settle_suite_effects(mut st, mut win)
             st.pressed_heart_hit = .None
-            st.fed_x = -1.0
+            clear_tank_pointer(mut st)
             st.tab = .Suite
             st.grid_focused = true
             st.redraw = true
@@ -1029,11 +995,11 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
                 about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, h.clock_s, st.reduced_motion)
                 st.heart = .Some(h)
             }
-            if st.liquid is .Some(_) {
-                let taken = std.mem.replace(mut st.liquid, .None)
-                if move taken is .Some(liq) {
-                    liq.level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
-                    st.liquid = .Some(move liq)
+            if st.liquid_hero is .Some(_) {
+                let taken = std.mem.replace(mut st.liquid_hero, .None)
+                if move taken is .Some(hero) {
+                    hero.sim.level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
+                    st.liquid_hero = .Some(move hero)
                 }
             }
             rebuild_all_icons(mut st, mut win)

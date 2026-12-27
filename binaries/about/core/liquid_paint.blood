@@ -10,6 +10,11 @@ pub struct LiquidCanvas {
     priv sdf: Vec<f32> = [],
     /// Which parts of the re-forming logo are there, on a `MASK` x `MASK` grid over the mark.
     priv mask: Vec<f32> = [],
+    /// Rows that held anything moving last frame, and what the still rows were painted with.
+    priv top_row: u64 = 0u64,
+    priv end_row: u64 = 0u64,
+    priv painted_dark: bool = false,
+    priv painted_base: f32 = -1.0,
     priv surf: Vec<f32> = [],
     priv norm: Vec<f32> = [],
     priv back: Vec<f32> = [],
@@ -60,6 +65,7 @@ priv fn canvas_size(mut cv: LiquidCanvas, w: u64, h: u64) {
     cv.rgba = Vec.filled(w * h * 4u64, 0u8)
     cv.sdf = Vec.filled(w * h, 0.0f32)
     cv.mask = Vec.filled(MASK * MASK, 0.0f32)
+    cv.painted_base = -1.0
     cv.surf = Vec.filled(w, 0.0f32)
     cv.norm = Vec.filled(w, 1.0f32)
     cv.back = Vec.filled(w, 0.0f32)
@@ -187,7 +193,42 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
         let slope = (b - a) * 0.5
         cv.norm[x] = 1.0 / std.f32.sqrt(1.0 + slope * slope)
     }
-    for y in 0u64..h {
+    // Only the rows with something moving are repainted: air above them and deep liquid below
+    // them are flat colours that are already in the buffer.
+    let high = cv.surf[0]
+    let low = cv.surf[0]
+    for x in 0u64..w {
+        high = std.f32.min(high, std.f32.min(cv.surf[x] - 10.0 * scale, cv.back[x]))
+        low = std.f32.max(low, cv.surf[x] + 44.0 * scale)
+    }
+    for i in 0u64..l.drops.len() {
+        let d = l.drops[i]
+        high = std.f32.min(high, (d.y - d.r - 10.0) * scale)
+        low = std.f32.max(low, (d.y + d.r + 10.0) * scale)
+    }
+    let melting = l.melt_t >= 0.0
+    if melting {
+        for i in 0u64..l.bits.len() {
+            high = std.f32.min(high, (l.bits[i].y - 14.0) * scale)
+            low = std.f32.max(low, (l.bits[i].y + 14.0) * scale)
+        }
+    }
+    let reach = liquid_logo_side(l) * 0.75
+    high = std.f32.min(high, (l.logo_y - reach) * scale)
+    low = std.f32.max(low, (l.logo_y + reach) * scale)
+    let first = clamp_px(high - 2.0, h)
+    let end = clamp_px(low + 3.0, h)
+    let full = cv.painted_dark != dark || cv.painted_base != base
+    let y_from = if full { 0u64 } else if first < cv.top_row { first } else { cv.top_row }
+    let y_to = if full { h } else if end > cv.end_row { end } else { cv.end_row }
+    cv.top_row = first
+    cv.end_row = end
+    cv.painted_dark = dark
+    cv.painted_base = base
+
+    let sdf_from = if y_from == 0u64 { 0u64 } else { y_from - 1u64 }
+    let sdf_to = if y_to >= h { h } else { y_to + 1u64 }
+    for y in sdf_from..sdf_to {
         let py = y.to_f32() + 0.5
         for x in 0u64..w {
             cv.sdf[y * w + x] = (cv.surf[x] - py) * cv.norm[x]
@@ -198,7 +239,6 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
         let d = l.drops[i]
         splat(mut cv, d.x * scale, d.y * scale, d.r * scale, 9.0 * scale)
     }
-    let melting = l.melt_t >= 0.0
 
     let ground = if dark { rgb(16.0, 16.0, 16.0) } else { rgb(255.0, 253.0, 251.0) }
     let ground_low = if dark { rgb(26.0, 11.0, 14.0) } else { rgb(246.0, 236.0, 232.0) }
@@ -209,13 +249,27 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
     let far = if dark { rgb(104.0, 10.0, 30.0) } else { rgb(214.0, 112.0, 124.0) }
     let span = std.f32.max(h.to_f32() - base, 1.0)
 
-    for y in 0u64..h {
+    for y in y_from..y_to {
         let py = y.to_f32() + 0.5
         let air = mix(ground, ground_low, sat(py / h.to_f32()))
         let depth = sat((py - base) / span)
         let body = mix(top, deep, depth * (2.0 - depth))
+        // Most of the tank is plain air or plain deep liquid: one colour a row.
+        let (air_r, air_g, air_b) = (to_byte(air.r), to_byte(air.g), to_byte(air.b))
+        let (body_r, body_g, body_b) = (to_byte(body.r), to_byte(body.g), to_byte(body.b))
+        let plain_under = -42.0 * scale
         for x in 0u64..w {
             let at = y * w + x
+            let d = cv.sdf[at]
+            let plain_air = d >= 0.5 && py <= cv.back[x]
+            if plain_air || d <= plain_under {
+                let p = at * 4u64
+                cv.rgba[p] = if plain_air { air_r } else { body_r }
+                cv.rgba[p + 1u64] = if plain_air { air_g } else { body_g }
+                cv.rgba[p + 2u64] = if plain_air { air_b } else { body_b }
+                cv.rgba[p + 3u64] = 255u8
+                continue
+            }
             let col = air
             let bk = sat(py - cv.back[x])
             if bk > 0.0 {
@@ -225,7 +279,6 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
                 let lit = (1.0 - ramp(0.0, 3.0 * scale, py - cv.back[x])) * 0.28
                 col = mix(col, gloss, lit * bk)
             }
-            let d = cv.sdf[at]
             let a = sat(0.5 - d)
             if a > 0.0 {
                 let inner = -d / scale
@@ -273,7 +326,7 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
     if amount > 0.0 && side > 1u64 && logo.len() >= side * side * 4u64 {
         paint_logo(mut cv, l, scale, logo, side, amount, top, deep, dark)
     }
-    frame_card(mut cv, scale, dark)
+    frame_card(mut cv, scale, dark, y_from, y_to)
 }
 
 /// The floating logo, rotated with the surface; the part below the waterline sinks into the liquid.
@@ -291,6 +344,7 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
     let max_uv = (side - 1u64).to_f32() - 0.001
     let per = side.to_f32() / size
     let shadow_r = size * 0.5
+    let shadow_out = shadow_r * 1.12 * shadow_r * 1.12
     let melting = l.melt_t >= 0.0
     for y in y0..=y1 {
         let dy = y.to_f32() + 0.5 - cy
@@ -303,12 +357,16 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
             let sdx = dx - 3.0 * scale
             let sdy = dy - 12.0 * scale
             let dense: f32 = if dark { 0.30 } else { 0.12 }
-            let shade = (1.0 - ramp(shadow_r * 0.62, shadow_r * 1.12, std.f32.sqrt(sdx * sdx + sdy * sdy))) * dense * alpha
-            let col = rgb(cv.rgba[p].to_f32(), cv.rgba[p + 1u64].to_f32(), cv.rgba[p + 2u64].to_f32())
-            col = mix(col, rgb(0.0, 0.0, 0.0), shade)
+            let far = sdx * sdx + sdy * sdy
+            let shade: f32 = if far >= shadow_out { 0.0 } else { (1.0 - ramp(shadow_r * 0.62, shadow_r * 1.12, std.f32.sqrt(far))) * dense * alpha }
             let u = (dx * ca + dy * sa) * per + side.to_f32() * 0.5 - 0.5
             let v = (dy * ca - dx * sa) * per + side.to_f32() * 0.5 - 0.5
-            if u >= 0.0 && v >= 0.0 && u < max_uv && v < max_uv {
+            let inside = u >= 0.0 && v >= 0.0 && u < max_uv && v < max_uv
+            let line = 1.0 - ramp(0.0, 2.6 * scale, std.f32.abs(under - 1.6 * scale))
+            if !inside && shade <= 0.0 && line <= 0.0 { continue }
+            let col = rgb(cv.rgba[p].to_f32(), cv.rgba[p + 1u64].to_f32(), cv.rgba[p + 2u64].to_f32())
+            col = mix(col, rgb(0.0, 0.0, 0.0), shade)
+            if inside {
                 let iu = u.to_i64().to_u64()
                 let iv = v.to_i64().to_u64()
                 let fu = u - iu.to_f32()
@@ -347,7 +405,6 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
                 }
             }
             // Meniscus: the waterline stays glossy where it crosses the mark.
-            let line = 1.0 - ramp(0.0, 2.6 * scale, std.f32.abs(under - 1.6 * scale))
             if line > 0.0 {
                 let near = 1.0 - ramp(size * 0.42, size * 0.6, std.f32.abs(dx))
                 col = mix(col, rgb(255.0, 188.0, 192.0), line * near * 0.5 * cv.sheen[x] * alpha)
@@ -359,19 +416,20 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
     }
 }
 
-/// Rounded corners and the card's 1px rule.
-priv fn frame_card(mut cv: LiquidCanvas, scale: f32, dark: bool) {
+/// Rounded corners and the card's 1px rule, for the freshly painted rows.
+priv fn frame_card(mut cv: LiquidCanvas, scale: f32, dark: bool, y_from: u64, y_to: u64) {
     let rad = HERO_RADIUS * scale
     let edge: f32 = if dark { 38.0 } else { 224.0 }
     let w = cv.w
     let h = cv.h
-    for y in 0u64..h {
+    let corner = (rad + 3.0).to_i64().to_u64()
+    for y in y_from..y_to {
         let py = y.to_f32() + 0.5
         let band = py < rad + 2.0 || py > h.to_f32() - rad - 2.0
         for x in 0u64..w {
+            // Away from the top and bottom only the two edges need the rule.
+            if !band && x >= corner && x + corner < w { continue }
             let px = x.to_f32() + 0.5
-            let side = px < rad + 2.0 || px > w.to_f32() - rad - 2.0
-            if !band && !side { continue }
             let qx = std.f32.max(rad - px, px - (w.to_f32() - rad))
             let qy = std.f32.max(rad - py, py - (h.to_f32() - rad))
             let ox = std.f32.max(qx, 0.0)
