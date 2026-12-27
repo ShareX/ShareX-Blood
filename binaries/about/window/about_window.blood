@@ -121,9 +121,8 @@ priv struct AboutState {
     update_can_retry: bool = false
     update_release_url: str = ""
     update_checking: bool = false
-    update_prev_status: str = ""
+    pending_check_force: Option<bool> = .None
     update_poll_ns: u64 = 0u64
-    update_deadline_ns: u64 = 0u64
     reduced_motion: bool = false
     window_focused: bool = true
     suite: Vec<about.core.SuiteStatus> = Vec.new()
@@ -712,6 +711,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     }
 
+    let check_child: Option<std.sys.IoChild> = .None
     while !st.close_requested && win.is_open() {
         let now = std.sys.Clock.now()
         let dt = (now - st.last_frame_ns).to_f64() / 1_000_000_000.0
@@ -804,23 +804,84 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
             st.status_msg = ""
             st.redraw = true
         }
+        if st.pending_check_force is .Some(force) {
+            st.pending_check_force = .None
+            if check_child is .None {
+                match find_sharex_exe(st.exe_path, st.tools_folder) {
+                    .None => {
+                        set_status(mut st, "Could not find sharex binary to check for updates", now)
+                    },
+                    .Some(sx) => {
+                        let args: Vec<str> = ["--update-worker"]
+                        if !st.settings_folder.is_empty() {
+                            args.push("--folder")
+                            args.push(st.settings_folder.clone())
+                        }
+                        if force { args.push("--force-retry") }
+                        let cmd = std.sys.Command {
+                            program: sx,
+                            args,
+                            cwd: "",
+                            stdout: .Null,
+                            stderr: .Null,
+                            timeout_ns: 0u64,
+                        }
+                        let sopts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+                        let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, sopts)?) } catch { e => .Err(e) }
+                        match move spawn_res {
+                            .Ok(ch) => {
+                                if move std.mem.replace(mut check_child, .Some(move ch)) is .Some(old) {
+                                    detach_child(move old)
+                                }
+                                st.update_checking = true
+                                st.update_poll_ns = now + 100_000_000u64
+                                st.update_label = "Checking..."
+                                set_status(mut st, "Checking for updates in the background...", now)
+                            },
+                            .Err(std.sys.IoError { kind, .. }) => {
+                                st.update_checking = false
+                                st.update_label = "Check failed (${kind.message()})"
+                                st.update_can_retry = true
+                                set_status(mut st, st.update_label.clone(), now)
+                            },
+                        }
+                    },
+                }
+            }
+        }
         if st.update_checking && now >= st.update_poll_ns {
-            st.update_poll_ns = now + 500_000_000u64
-            let sep = if std.os.windows() { "\\" } else { "/" }
-            let raw_opt: Option<str> = try std.sys.Fs.read_text("${st.settings_folder}${sep}update-status.json")
-            let raw_now: str = raw_opt ?? ""
-            if raw_now != st.update_prev_status && !raw_now.is_empty() {
+            st.update_poll_ns = now + 100_000_000u64
+            let finished = false
+            let taken = std.mem.replace(mut check_child, .None)
+            match move taken {
+                .Some(ch) => {
+                    let tw: Option<std.sys.Exit> = match try ch.try_wait() {
+                        .Ok(x) => x,
+                        .Err(_) => .None,
+                    }
+                    match tw {
+                        .Some(_) => {
+                            let _ = try ch.close_exit()
+                            finished = true
+                        },
+                        .None => {
+                            if move std.mem.replace(mut check_child, .Some(move ch)) is .Some(old) {
+                                detach_child(move old)
+                            }
+                        },
+                    }
+                },
+                .None => {
+                    st.update_checking = false
+                },
+            }
+            if finished {
                 st.update_checking = false
                 let (ul, ur, uu) = read_update_row(st.settings_folder)
                 st.update_label = ul
                 st.update_can_retry = ur
                 st.update_release_url = uu
                 set_status(mut st, "Updates: ${st.update_label}", now)
-            } else if now >= st.update_deadline_ns {
-                st.update_checking = false
-                st.update_label = "Check timed out"
-                st.update_can_retry = true
-                set_status(mut st, "Updates: Check timed out", now)
             }
         }
 
@@ -982,6 +1043,9 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         }
     }
 
+    if move check_child is .Some(ch) {
+        detach_child(move ch)
+    }
     win.close()
     0u8
 }
@@ -1150,45 +1214,8 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             set_status(mut st, "Rescanned suite: $count of ${st.suite.len()} installed", now)
         }
         .CheckUpdates { force } => {
-            if st.update_checking { return }
-            let .Some(sx) = find_sharex_exe(st.exe_path, st.tools_folder) else {
-                set_status(mut st, "Could not find sharex binary to check for updates", now)
-                return
-            }
-            let args: Vec<str> = ["--update-worker"]
-            if !st.settings_folder.is_empty() {
-                args.push("--folder")
-                args.push(st.settings_folder.clone())
-            }
-            if force { args.push("--force-retry") }
-            let cmd = std.sys.Command {
-                program: sx,
-                args,
-                cwd: "",
-                stdout: .Null,
-                stderr: .Null,
-                timeout_ns: 0u64,
-            }
-            let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
-            let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
-            match move spawn_res {
-                .Ok(child) => {
-                    let sep = if std.os.windows() { "\\" } else { "/" }
-                    let prev_opt: Option<str> = try std.sys.Fs.read_text("${st.settings_folder}${sep}update-status.json")
-                    st.update_prev_status = prev_opt ?? ""
-                    detach_child(move child)
-                    st.update_checking = true
-                    st.update_poll_ns = now + 500_000_000u64
-                    st.update_deadline_ns = now + 330_000_000_000u64
-                    st.update_label = "Checking..."
-                    set_status(mut st, "Checking for updates in the background...", now)
-                },
-                .Err(std.sys.IoError { kind, .. }) => {
-                    st.update_label = "Check failed (${kind.message()})"
-                    st.update_can_retry = true
-                    set_status(mut st, st.update_label.clone(), now)
-                },
-            }
+            if st.update_checking || st.pending_check_force is .Some(_) { return }
+            st.pending_check_force = .Some(force)
         }
         .OpenUpdateRelease => {
             if !st.update_release_url.is_empty() {
@@ -1471,7 +1498,7 @@ priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, 
         draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
         v.rect("vr3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.row("vr_upd", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
-            v.text_box("vk_upd", "Updates", .Fixed { pt: if compact { 76.0 } else { 118.0 } }, .Hug, vkey_st)
+            v.text_box("vk_upd", "Updates", .Fixed { pt: 118.0 }, .Hug, vkey_st)
             let upd_text = if compact { st.update_label.replace(" — restart ShareX", " — restart") } else { st.update_label.clone() }
             v.text("vv_upd", upd_text, vval_st)
             v.space()
