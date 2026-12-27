@@ -122,6 +122,43 @@ pub fn is_restart_after(raw_args: [std.bytes.Bytes]) -> bool {
     false
 }
 
+/// Removes `-restart-after` (and its PID argument) before forwarding args to `sharex`.
+pub fn strip_restart_after(raw_args: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let target: [u8] = std.bytes.of_str("restart-after").view_of()
+    let out: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let arg: [u8] = raw_args[i].view_of()
+        let start: u64 = loop (j: u64 = 0u64) {
+            if j < arg.len && (arg[j] == '-' || arg[j] == '/') {
+                continue(j + 1u64)
+            }
+            break j
+        }
+        if ascii_eq_ignore_case(arg[start..arg.len], target) {
+            i += 1u64
+            // Also consume optional numeric PID operand after `-restart-after`.
+            if i < raw_args.len() && is_ascii_digits(raw_args[i].view_of()) {
+                i += 1u64
+            }
+            continue
+        }
+        let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(arg.len)
+        cp.push_bytes(arg)
+        out.push(move cp)
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_ascii_digits(b: [u8]) -> bool {
+    if b.len == 0u64 { return false }
+    for i in 0u64..b.len {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
 priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     if a.len != b.len {
         return false
@@ -293,12 +330,36 @@ priv fn launch_primary(
         }
     }
 
-    write_running_slot(root, slot.directory())?
+    // Reserve running.slot under state.lock before releasing the lock or spawning,
+    // so concurrent updater workers see the authoritative running slot.
+    let rs_lock = slots.acquire_state_lock(root)?
+    let rs_err: Option<slots.Error> = try {
+        write_running_slot(root, slot.directory())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    slots.release_state_lock(move rs_lock)
+    if rs_err is .Some(e) {
+        fail e
+    }
 
     let env: std.sys.EnvMap = child_environment_primary(launcher, root, .Some(slot), pending_seq_opt, version)
     let slot_dir: str = store.slot_dir(slot)
     let cwd: str = working_folder(executable, slot_dir)
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let child_res: Result<i32, slots.Error> = try { .Ok(slots.run_child(executable, child_args.view_of(), cwd, move env)?) } catch { e => .Err(e) }
+
+    let clr_lock = try { slots.acquire_state_lock(root)? }
+    if move clr_lock is .Ok(cfd) {
+        let _ = try std.sys.Fs.remove(slots.path_join(root, RUNNING_SLOT))
+        slots.release_state_lock(move cfd)
+    }
+
+    let code: i32 = match child_res {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
 
     // Only the matching primary app confirms health after reaching readiness (via confirm_healthy under state.lock).
     // Report healthy=true here only when the primary app actually promoted this pending boot (or no pending was active).
@@ -381,7 +442,8 @@ priv fn launch_without_slots(
     slots.check_signed_like_launcher(launcher, executable)?
     let cwd: str = working_folder(executable, root)
     let env: std.sys.EnvMap = child_environment(launcher, root, .None)
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let code: i32 = slots.run_child(executable, child_args.view_of(), cwd, move env)?
     Launch {
         slot,
         version: slots.SlotState.default().active_version,
@@ -571,7 +633,8 @@ priv fn launch_beside(
     slots.check_signed_like_launcher(launcher, executable)?
     let cwd: str = working_folder(executable, root)
     let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
-    let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
+    let child_args = strip_restart_after(raw_args)
+    let code: i32 = slots.run_child(executable, child_args.view_of(), cwd, move env)?
     Launch {
         slot,
         version,

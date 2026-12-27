@@ -10,12 +10,13 @@ new version fails twice. It stays separate from `sharex` so `sharex` can be repl
 | Started with | What it does |
 |---|---|
 | `--sharex-launcher-info` (sole argument) | **New.** Prints the launcher version and read-only JSON status of the resolved slot root and slots, then exits `0`. Creates no folders, takes no locks, writes no state, and starts no program. |
-| Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots and passes every argument byte through unchanged. |
+| Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots. Consumes `-restart-after` (and an optional numeric PID operand) and passes all remaining argument bytes through unchanged. |
 
 **Why window and `--job` modes do not apply:** In ShareX Canary, `sharex-launcher` has no window
-and owns no flags except those inspected without swallowing them (`-restart-after` triggers lock
-waiting and is still forwarded to ShareX). `--version`, `--job`, and every other flag belong to
-`sharex` itself, so the launcher must pass them straight through unchanged.
+and owns no flags except `-restart-after` (which waits on locks before launching ShareX). Because
+`sharex` rejects unknown flags, the launcher consumes `-restart-after` (and an optional numeric PID
+operand) before spawning `sharex`. `--version`, `--job`, and every other flag belong to `sharex`
+itself, so the launcher passes them straight through unchanged.
 
 ## `--sharex-launcher-info` output (new)
 
