@@ -204,7 +204,17 @@ Name: "{group}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\bin\video-too
 Name: "{group}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}\bin"
 
 [Run]
-Filename: "{app}\{#MyAppFileName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall; Check: not IsNoRun
+Filename: "{app}\{#MyAppFileName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser; Check: not IsNoRun
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\slot_a"
+Type: filesandordirs; Name: "{app}\slot_b"
+Type: files; Name: "{app}\slots.json"
+Type: files; Name: "{app}\.slots.json.new-*"
+Type: files; Name: "{app}\running.slot"
+Type: files; Name: "{app}\running.lock"
+Type: files; Name: "{app}\restart.lock"
+Type: files; Name: "{app}\state.lock"
 
 [Registry]
 ; uploader.exe accepts a single file argument (`uploader [FILE] --start`); Directory\shell is omitted until FolderUpload CLI lands.
@@ -217,17 +227,17 @@ Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}"; Flags: dontcreatek
 function InitializeUninstall(): Boolean;
 var
   ErrorCode: Integer;
-  AppExe: string;
+  AppDir: string;
 begin
   if CheckForMutexes('{#MyAppMutex}') then
   begin
     if MsgBox('Uninstall has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it?', mbError, MB_YESNO) = IDYES then
     begin
-      AppExe := ExpandConstant('{app}\{#MyAppFileName}');
-      StringChangeEx(AppExe, '''', '''''', True);
+      AppDir := AddBackslash(ExpandConstant('{app}'));
+      StringChangeEx(AppDir, '''', '''''', True);
       Exec(
         ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -NonInteractive -Command "Get-Process sharex -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + AppExe + ''' } | Stop-Process -Force"',
+        '-NoProfile -NonInteractive -Command "Get-Process sharex -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + AppDir + ''', [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force"',
         '',
         SW_HIDE,
         ewWaitUntilTerminated,
