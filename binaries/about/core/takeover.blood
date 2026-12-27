@@ -1,0 +1,410 @@
+/// Pure timing, continuous 2D Euclidean SDF drip-curtain renderer, and sequential reveal curves
+/// for the ShareX Blood "Blood takeover" About effect.
+/// Zero I/O, zero `ui` dependency, deterministic for unit tests.
+/// Uses `clamp01`, `smoothstep`, `ease_out_cubic`, and `ease_in_quad` from `vessel.blood`.
+namespace about.core
+
+pub const TAKEOVER_POUR_END_S: f64 = 1.65
+pub const TAKEOVER_HOLD_END_S: f64 = 2.15
+pub const TAKEOVER_DRAIN_END_S: f64 = 3.65
+
+pub const TAKEOVER_LOGO_START_S: f64 = 2.70
+pub const TAKEOVER_LOGO_END_S: f64 = 3.30
+pub const TAKEOVER_VER_START_S: f64 = 3.20
+pub const TAKEOVER_VER_END_S: f64 = 3.75
+pub const TAKEOVER_CREDITS_START_S: f64 = 3.65
+pub const TAKEOVER_CREDITS_END_S: f64 = 4.30
+
+pub const TAKEOVER_SKIP_FADE_START_S: f64 = 4.00
+pub const TAKEOVER_SKIP_FADE_END_S: f64 = 4.42
+pub const TAKEOVER_TOTAL_S: f64 = 4.60
+
+/// Texture size for the blood curtain overlay (smoothly upscaled onto the window).
+pub const TAKEOVER_TEX_W: u64 = 512u64
+pub const TAKEOVER_TEX_H: u64 = 320u64
+
+pub const DRIP_COUNT: u64 = 12u64
+
+/// Smooth polynomial minimum (`k > 0`) for C1-smooth concave fillets with zero horns.
+priv fn smin_takeover(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0 {
+        return if a < b { a } else { b }
+    }
+    let h = clamp01(0.5 + 0.5 * (b - a) / k)
+    b * (1.0 - h) + a * h - k * h * (1.0 - h)
+}
+
+priv fn ease_in_out_cubic(u: f64) -> f64 {
+    let t = clamp01(u)
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - std.f64.pow(-2.0 * t + 2.0, 3.0) * 0.5 }
+}
+
+priv fn takeover_ramp(t_s: f64, start_s: f64, end_s: f64) -> f64 {
+    ease_out_cubic((t_s - start_s) / (end_s - start_s))
+}
+
+/// Complete playback state for the Blood takeover opening.
+@derive(Copy)
+pub struct TakeoverState {
+    pub active: bool = false
+    pub t_s: f64 = 0.0
+    pub logo_opacity: f64 = 1.0
+    pub logo_scale: f64 = 1.0
+    pub version_opacity: f64 = 1.0
+    pub version_shift_y: f64 = 0.0
+    pub credits_opacity: f64 = 1.0
+    pub credits_shift_y: f64 = 0.0
+    pub skip_opacity: f64 = 0.0
+}
+
+/// Arms the takeover opening only on the Overview tab when reduced motion is off.
+pub fn takeover_init(on_overview: bool, reduced_motion: bool) -> TakeoverState {
+    if !on_overview || reduced_motion {
+        return takeover_settled()
+    }
+    let s = TakeoverState {
+        active: true,
+        t_s: 0.0,
+        logo_opacity: 0.0,
+        logo_scale: 0.90,
+        version_opacity: 0.0,
+        version_shift_y: 12.0,
+        credits_opacity: 0.0,
+        credits_shift_y: 14.0,
+        skip_opacity: 1.0,
+    }
+    sync_takeover_curves(mut s)
+    s
+}
+
+/// Settled resting state (zero overlay, zero animation, zero CPU, all content visible).
+pub fn takeover_settled() -> TakeoverState {
+    TakeoverState {
+        active: false,
+        t_s: TAKEOVER_TOTAL_S,
+        logo_opacity: 1.0,
+        logo_scale: 1.0,
+        version_opacity: 1.0,
+        version_shift_y: 0.0,
+        credits_opacity: 1.0,
+        credits_shift_y: 0.0,
+        skip_opacity: 0.0,
+    }
+}
+
+/// Immediately snaps the takeover to the calm finished state.
+pub fn takeover_skip(mut s: TakeoverState) {
+    s = takeover_settled()
+}
+
+/// Restarts the full opening from `t = 0` (when reduced motion is off).
+pub fn takeover_replay(mut s: TakeoverState, reduced_motion: bool) {
+    if reduced_motion {
+        s = takeover_settled()
+        return
+    }
+    s = takeover_init(true, false)
+}
+
+/// Advances the opening clock by `dt_in` seconds (clamped to 50 ms) and returns `true` if active.
+pub fn takeover_advance(mut s: TakeoverState, dt_in: f64, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        s = takeover_settled()
+        return false
+    }
+    if !s.active {
+        return false
+    }
+    let dt = if dt_in <= 0.0 { 0.0 } else if dt_in > 0.05 { 0.05 } else { dt_in }
+    s.t_s = s.t_s + dt
+    if s.t_s >= TAKEOVER_TOTAL_S {
+        s = takeover_settled()
+        return false
+    }
+    sync_takeover_curves(mut s)
+    true
+}
+
+/// Sets playback time directly (used by unit tests and deterministic curve inspection).
+pub fn takeover_at(t_s: f64) -> TakeoverState {
+    if t_s >= TAKEOVER_TOTAL_S {
+        return takeover_settled()
+    }
+    let s = TakeoverState {
+        active: true,
+        t_s: if t_s < 0.0 { 0.0 } else { t_s },
+    }
+    sync_takeover_curves(mut s)
+    s
+}
+
+priv fn sync_takeover_curves(mut s: TakeoverState) {
+    let t = s.t_s
+    let lk = takeover_ramp(t, TAKEOVER_LOGO_START_S, TAKEOVER_LOGO_END_S)
+    let vk = takeover_ramp(t, TAKEOVER_VER_START_S, TAKEOVER_VER_END_S)
+    let ck = takeover_ramp(t, TAKEOVER_CREDITS_START_S, TAKEOVER_CREDITS_END_S)
+    let sk_fade = smoothstep(TAKEOVER_SKIP_FADE_START_S, TAKEOVER_SKIP_FADE_END_S, t)
+    s.logo_opacity = lk
+    s.logo_scale = 0.90 + 0.10 * lk
+    s.version_opacity = vk
+    s.version_shift_y = 12.0 * (1.0 - vk)
+    s.credits_opacity = ck
+    s.credits_shift_y = 14.0 * (1.0 - ck)
+    s.skip_opacity = 1.0 - sk_fade
+}
+
+/// Asymmetric parameters for 12 varied blood drips: clustered thin fast rivulets,
+/// broad slow heavy lobes, and uneven gaps (zero picket-fence regularity).
+@derive(Copy)
+priv struct DripSpec {
+    cx: f64
+    delay: f64
+    speed: f64
+    radius: f64
+    join_k: f64
+    trail_lag: f64
+}
+
+priv fn drip_spec(i: u64) -> DripSpec {
+    match i {
+        0u64 => DripSpec { cx: 0.035, delay: 0.24, speed: 0.90, radius: 0.052, join_k: 0.072, trail_lag: 0.19 },
+        1u64 => DripSpec { cx: 0.118, delay: 0.02, speed: 1.46, radius: 0.024, join_k: 0.052, trail_lag: 0.08 },
+        2u64 => DripSpec { cx: 0.172, delay: 0.32, speed: 0.78, radius: 0.036, join_k: 0.060, trail_lag: 0.14 },
+        3u64 => DripSpec { cx: 0.295, delay: 0.12, speed: 1.18, radius: 0.058, join_k: 0.078, trail_lag: 0.22 },
+        4u64 => DripSpec { cx: 0.382, delay: 0.00, speed: 1.54, radius: 0.019, join_k: 0.048, trail_lag: 0.06 },
+        5u64 => DripSpec { cx: 0.435, delay: 0.28, speed: 0.94, radius: 0.042, join_k: 0.066, trail_lag: 0.16 },
+        6u64 => DripSpec { cx: 0.562, delay: 0.05, speed: 1.38, radius: 0.030, join_k: 0.058, trail_lag: 0.11 },
+        7u64 => DripSpec { cx: 0.618, delay: 0.38, speed: 0.76, radius: 0.054, join_k: 0.074, trail_lag: 0.20 },
+        8u64 => DripSpec { cx: 0.688, delay: 0.16, speed: 1.24, radius: 0.022, join_k: 0.050, trail_lag: 0.07 },
+        9u64 => DripSpec { cx: 0.818, delay: 0.03, speed: 1.42, radius: 0.044, join_k: 0.068, trail_lag: 0.13 },
+        10u64 => DripSpec { cx: 0.892, delay: 0.30, speed: 0.86, radius: 0.028, join_k: 0.056, trail_lag: 0.15 },
+        _ => DripSpec { cx: 0.968, delay: 0.14, speed: 1.12, radius: 0.050, join_k: 0.072, trail_lag: 0.18 },
+    }
+}
+
+/// Pure 2D Euclidean signed distance to a vertical capsule from `(cx, y0)` to `(cx, y1)` of radius `r`.
+priv fn sd_vert_capsule(px: f64, py: f64, cx: f64, y0: f64, y1: f64, r: f64) -> f64 {
+    let cl_y = if py < y0 { y0 } else if py > y1 { y1 } else { py }
+    let dx = px - cx
+    let dy = py - cl_y
+    std.f64.sqrt(dx * dx + dy * dy) - r
+}
+
+/// Evaluates the pure continuous 2D Euclidean SDF of the pouring curtain (`< 0` inside blood).
+/// Zero heightfield slope division and zero hybrid seams — smooth rounded fillets everywhere.
+priv fn pour_sdf(px: f64, py: f64, sheet_base: f64, pour_u: f64, t_s: f64, aspect: f64) -> f64 {
+    let pi2 = 6.283185307179586
+    let wave =
+        std.f64.sin((px / aspect) * pi2 * 1.8 + 0.4) * 0.018 +
+        std.f64.sin((px / aspect) * pi2 * 3.7 - 1.2) * 0.009
+    let d_sheet = py - (sheet_base + wave * (1.0 - smoothstep(0.76, 1.0, pour_u)))
+    if pour_u >= 0.98 { return d_sheet }
+    let d = d_sheet
+    let seal_grow = 1.0 + 0.45 * smoothstep(0.55, 1.0, pour_u)
+    for i in 0u64..DRIP_COUNT {
+        let sp = drip_spec(i)
+        let cx = sp.cx * aspect
+        let r_bulb = sp.radius * (0.72 + 0.42 * pour_u) * seal_grow
+        let reach = r_bulb + sp.join_k + 0.02
+        let dx = px - cx
+        if dx < -reach || dx > reach { continue }
+        let du = (t_s - sp.delay) / ((TAKEOVER_POUR_END_S - sp.delay) * 0.86)
+        if du <= 0.01 { continue }
+        let prog = ease_in_quad(clamp01(du)) * sp.speed
+        let tip = prog * 1.18 + 0.03
+        if tip <= sheet_base - 0.04 { continue }
+        let y_end = tip - r_bulb
+        let r_stem = r_bulb * 0.64
+        let sd_cap = sd_vert_capsule(px, py, cx, -0.06, y_end, r_stem)
+        let dy_b = py - y_end
+        let sd_bulb = std.f64.sqrt(dx * dx + dy_b * dy_b) - r_bulb
+        let sd_drip = smin_takeover(sd_cap, sd_bulb, r_bulb * 0.82)
+        d = smin_takeover(d, sd_drip, sp.join_k)
+    }
+    d
+}
+
+/// Evaluates the pure continuous 2D Euclidean SDF of the draining curtain (`< 0` inside blood).
+/// Clinging upward-rounded scallops detach gently as the curtain clears top-to-bottom.
+priv fn drain_sdf(px: f64, py: f64, base_top: f64, drain_u: f64, aspect: f64) -> f64 {
+    let pi2 = 6.283185307179586
+    let u = px / aspect
+    let wave =
+        std.f64.sin(u * pi2 * 1.7 - 0.6) * 0.032 +
+        std.f64.sin(u * pi2 * 4.1 + 1.3) * 0.014
+    let edge_cling = (std.f64.pow(clamp01(1.0 - u * 3.4), 2.0) + std.f64.pow(clamp01((u - 0.72) * 3.4), 2.0)) * 0.068
+    let fade_wave = 1.0 - smoothstep(0.80, 1.0, drain_u)
+    let d = (base_top + (wave - edge_cling) * fade_wave) - py
+    if drain_u <= 0.01 || drain_u >= 0.96 { return d }
+    let env = smoothstep(0.0, 0.22, drain_u) * (1.0 - smoothstep(0.72, 0.96, drain_u))
+    for i in 0u64..DRIP_COUNT {
+        let sp = drip_spec(i)
+        let cx = sp.cx * aspect
+        let r = sp.radius * 0.85 * (0.65 + 0.35 * env)
+        let reach = r + sp.join_k + 0.02
+        let dx = px - cx
+        if dx < -reach || dx > reach { continue }
+        let trail_y = base_top - sp.trail_lag * env
+        let sd_tab = sd_vert_capsule(px, py, cx, trail_y + r, 1.15, r)
+        d = smin_takeover(d, sd_tab, sp.join_k * 0.92)
+    }
+    d
+}
+
+/// Evaluates the signed distance directly at normalized coordinates `(u, v)` (`< 0` inside blood).
+pub fn takeover_signed_dist(u: f64, v: f64, t_s: f64, aspect: f64) -> f64 {
+    if t_s <= 0.0 || t_s >= TAKEOVER_DRAIN_END_S { return 1.0 }
+    let px = u * aspect
+    if t_s <= TAKEOVER_POUR_END_S {
+        let pour_u = clamp01(t_s / TAKEOVER_POUR_END_S)
+        let sheet_base = std.f64.pow(pour_u, 1.82) * 1.18 - 0.04
+        let seal = smoothstep(0.82, 1.0, pour_u)
+        let sb = sheet_base * (1.0 - seal) + 1.24 * seal
+        return pour_sdf(px, v, sb, pour_u, t_s, aspect)
+    }
+    if t_s <= TAKEOVER_HOLD_END_S {
+        return -1.0
+    }
+    let drain_u = clamp01((t_s - TAKEOVER_HOLD_END_S) / (TAKEOVER_DRAIN_END_S - TAKEOVER_HOLD_END_S))
+    let base_top = ease_in_out_cubic(drain_u) * 1.28 - 0.14
+    drain_sdf(px, v, base_top, drain_u, aspect)
+}
+
+/// Renders one frame of the Blood takeover curtain into an RGBA8 pixel buffer (`w * h * 4`).
+/// Pure Euclidean 2D SDF gives silky smooth edges, rounded joins, zero horns, and a soft
+/// wet rim that melts seamlessly into the blood body with zero hard inner outline.
+pub fn render_takeover_rgba(mut out: Vec<u8>, w: u64, h: u64, t_s: f64, dark: bool) {
+    let need = w * h * 4u64
+    if out.len() != need {
+        out = Vec.filled(need, 0u8)
+    }
+    if t_s <= 0.0 || t_s >= TAKEOVER_DRAIN_END_S {
+        for idx in 0u64..need {
+            out[idx] = 0u8
+        }
+        return
+    }
+
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let aspect = wf / hf
+    let pouring = t_s <= TAKEOVER_POUR_END_S
+    let draining = t_s > TAKEOVER_HOLD_END_S
+    let pour_u = clamp01(t_s / TAKEOVER_POUR_END_S)
+    let drain_u = if draining { clamp01((t_s - TAKEOVER_HOLD_END_S) / (TAKEOVER_DRAIN_END_S - TAKEOVER_HOLD_END_S)) } else { 0.0 }
+
+    let base_r: f64 = if dark { 112.0 } else { 138.0 }
+    let base_g: f64 = if dark { 8.0 } else { 11.0 }
+    let base_b: f64 = if dark { 24.0 } else { 30.0 }
+    let deep_r: f64 = if dark { 48.0 } else { 66.0 }
+    let deep_g: f64 = if dark { 3.0 } else { 5.0 }
+    let deep_b: f64 = if dark { 11.0 } else { 15.0 }
+    let rim_r: f64 = if dark { 236.0 } else { 250.0 }
+    let rim_g: f64 = if dark { 64.0 } else { 88.0 }
+    let rim_b: f64 = if dark { 88.0 } else { 110.0 }
+
+    let sheen_y = 0.25 + 0.50 * clamp01(t_s / TAKEOVER_HOLD_END_S)
+    let hold_pulse = if !pouring && !draining {
+        0.5 + 0.5 * std.f64.sin(((t_s - TAKEOVER_POUR_END_S) / (TAKEOVER_HOLD_END_S - TAKEOVER_POUR_END_S)) * 3.141592653589793)
+    } else {
+        0.0
+    }
+
+    let seal = smoothstep(0.82, 1.0, pour_u)
+    let sheet_base = (std.f64.pow(pour_u, 1.82) * 1.18 - 0.04) * (1.0 - seal) + 1.24 * seal
+    let base_top = ease_in_out_cubic(drain_u) * 1.28 - 0.14
+    let aa = 1.6 / hf
+    let rim_w = 0.036
+    let pi2 = 6.283185307179586
+
+    for y in 0u64..h {
+        let v = (y.to_f64() + 0.5) / hf
+        let sheen_band = std.f64.exp(-((v - sheen_y) * (v - sheen_y)) * 14.0)
+        for x in 0u64..w {
+            let u = (x.to_f64() + 0.5) / wf
+            let px = u * aspect
+            let at = (y * w + x) * 4u64
+
+            let sd: f64 = if !pouring && !draining {
+                -1.0
+            } else if pouring {
+                if v < sheet_base - 0.08 {
+                    -1.0
+                } else {
+                    pour_sdf(px, v, sheet_base, pour_u, t_s, aspect)
+                }
+            } else {
+                if v > base_top + 0.08 {
+                    -1.0
+                } else {
+                    drain_sdf(px, v, base_top, drain_u, aspect)
+                }
+            }
+
+            if sd > aa {
+                out[at] = 0u8
+                out[at + 1u64] = 0u8
+                out[at + 2u64] = 0u8
+                out[at + 3u64] = 0u8
+                continue
+            }
+
+            let alpha = 1.0 - smoothstep(-aa, aa, sd)
+            let edge_vig = std.f64.pow(if u < 0.5 { 1.0 - u * 2.0 } else { (u - 0.5) * 2.0 }, 2.2)
+            let streak = 0.5 + 0.5 * std.f64.sin(u * pi2 * 4.5 + 0.4) * std.f64.sin(u * pi2 * 9.5 - 0.9)
+            let depth = clamp01(v * 0.80 + edge_vig * 0.34)
+            let cr = base_r * (1.0 - depth) + deep_r * depth
+            let cg = base_g * (1.0 - depth) + deep_g * depth
+            let cb = base_b * (1.0 - depth) + deep_b * depth
+
+            let gloss = streak * 0.05 + sheen_band * (0.10 + 0.07 * hold_pulse)
+            cr = cr + (rim_r - cr) * gloss
+            cg = cg + (rim_g - cg) * gloss
+            cb = cb + (rim_b - cb) * gloss
+
+            // Soft feathered wet meniscus glow strictly inside the blood body (zero hard inner line).
+            let d_in = -sd
+            if (pouring || draining) && d_in > 0.0 && d_in < rim_w {
+                let f = d_in / rim_w
+                let rise = smoothstep(0.0, 0.24, f)
+                let fall = 1.0 - smoothstep(0.24, 1.0, f)
+                let k = rise * fall * fall * (if draining { 0.32 } else { 0.38 })
+                cr = cr + (rim_r - cr) * k
+                cg = cg + (rim_g - cg) * k
+                cb = cb + (rim_b - cb) * k
+            }
+
+            out[at] = (clamp01(cr / 255.0) * 255.0 + 0.5).to_u8()
+            out[at + 1u64] = (clamp01(cg / 255.0) * 255.0 + 0.5).to_u8()
+            out[at + 2u64] = (clamp01(cb / 255.0) * 255.0 + 0.5).to_u8()
+            out[at + 3u64] = (clamp01(alpha) * 255.0 + 0.5).to_u8()
+        }
+    }
+}
+
+/// Renders a smooth radial crimson halo (`side x side` RGBA8) for the calm takeover resting logo.
+pub fn render_logo_halo_rgba(side: u64, dark: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(side * side * 4u64, 0u8)
+    let sf = side.to_f64()
+    let r_col: f64 = if dark { 220.0 } else { 200.0 }
+    let g_col: f64 = if dark { 31.0 } else { 30.0 }
+    let b_col: f64 = if dark { 58.0 } else { 58.0 }
+    let peak_a: f64 = if dark { 0.24 } else { 0.14 }
+    for y in 0u64..side {
+        let dy = ((y.to_f64() + 0.5) / sf) * 2.0 - 1.0
+        for x in 0u64..side {
+            let dx = ((x.to_f64() + 0.5) / sf) * 2.0 - 1.0
+            let d2 = dx * dx + dy * dy
+            let d = std.f64.sqrt(d2)
+            if d >= 1.0 { continue }
+            let falloff = std.f64.exp(-d2 * 5.2) * (1.0 - smoothstep(0.65, 1.0, d))
+            let a = clamp01(peak_a * falloff)
+            let at = (y * side + x) * 4u64
+            out[at] = r_col.to_u8()
+            out[at + 1u64] = g_col.to_u8()
+            out[at + 2u64] = b_col.to_u8()
+            out[at + 3u64] = (a * 255.0 + 0.5).to_u8()
+        }
+    }
+    out
+}
