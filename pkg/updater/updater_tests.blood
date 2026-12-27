@@ -271,3 +271,91 @@ test "native tar.gz extraction accepts safe archive and rejects traversal, symli
         assert rc == 2u32
     }
 }
+
+test "pure-Blood ZIP extraction prefers app/exe over root launcher and rejects unsafe entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root = make_tmp("zip")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. Valid Windows portable layout ZIP: root sharex.exe (launcher) + app/sharex.exe + app/sharex.png.
+        let good = slots.path_join(root, "portable.zip")
+        let good_dst = slots.path_join(root, "good-dst")
+        slots.create_dir_all_with_mode(good_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile\nwith zipfile.ZipFile('$good', 'w', zipfile.ZIP_DEFLATED) as zf:\n  zf.writestr('sharex.exe', b'LAUNCHER')\n  zf.writestr('app/sharex.exe', b'APP')\n  zf.writestr('app/sharex.png', b'PNG')\n") is .Ok(_)
+        let files = match extract_zip_safe(good, good_dst, 1_048_576u64, 1_048_576u64, 16u32) {
+            .Ok(f) => f,
+            .Err(e) => fail slots.state_err(e),
+        }
+        assert files.len() == 3u64
+        // CRITICAL: must pick app/sharex.exe, NOT root sharex.exe launcher!
+        assert locate_staged_executable(files.view_of(), "sharex.exe") == .Some("app/sharex.exe")
+        assert check_required_files_beside(files.view_of(), "app/sharex.exe", ["sharex.png"]) is .Ok(_)
+        assert std.sys.Fs.read_text(slots.path_join(good_dst, "app/sharex.exe"))? == "APP"
+
+        // 2. Path traversal rejected.
+        let trav = slots.path_join(root, "trav.zip")
+        let trav_dst = slots.path_join(root, "trav-dst")
+        slots.create_dir_all_with_mode(trav_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile\nwith zipfile.ZipFile('$trav', 'w') as zf:\n  zf.writestr('../escape', b'x')\n") is .Ok(_)
+        assert extract_zip_safe(trav, trav_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 3. Backslash and drive letter rejected.
+        assert validate_zip_entry_path("app\\evil.exe", false) is .Err(_)
+        assert validate_zip_entry_path("C:/evil.exe", false) is .Err(_)
+        assert validate_zip_entry_path("/abs/evil.exe", false) is .Err(_)
+
+        // 4. Unix symlink rejected.
+        let sym = slots.path_join(root, "sym.zip")
+        let sym_dst = slots.path_join(root, "sym-dst")
+        slots.create_dir_all_with_mode(sym_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile, stat\nwith zipfile.ZipFile('$sym', 'w') as zf:\n  zi=zipfile.ZipInfo('app/link')\n  zi.create_system=3\n  zi.external_attr=(stat.S_IFLNK|0o777)<<16\n  zf.writestr(zi, '/etc/passwd')\n") is .Ok(_)
+        assert extract_zip_safe(sym, sym_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 5. Windows reparse point attribute (0x0400) rejected.
+        let rep = slots.path_join(root, "rep.zip")
+        let rep_dst = slots.path_join(root, "rep-dst")
+        slots.create_dir_all_with_mode(rep_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile\nwith zipfile.ZipFile('$rep', 'w') as zf:\n  zi=zipfile.ZipInfo('app/junc')\n  zi.create_system=0\n  zi.external_attr=0x0410\n  zf.writestr(zi, b'')\n") is .Ok(_)
+        assert extract_zip_safe(rep, rep_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 6. Case-insensitive duplicate rejected.
+        let dup = slots.path_join(root, "dup.zip")
+        let dup_dst = slots.path_join(root, "dup-dst")
+        slots.create_dir_all_with_mode(dup_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile\nwith zipfile.ZipFile('$dup', 'w') as zf:\n  zf.writestr('app/Foo.dll', b'a')\n  zf.writestr('app/foo.dll', b'b')\n") is .Ok(_)
+        assert extract_zip_safe(dup, dup_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 7. Byte cap enforced.
+        let bomb = slots.path_join(root, "bomb.zip")
+        let bomb_dst = slots.path_join(root, "bomb-dst")
+        slots.create_dir_all_with_mode(bomb_dst, slots.PRIVATE_DIR)?
+        assert run_py("import zipfile\nwith zipfile.ZipFile('$bomb', 'w', zipfile.ZIP_DEFLATED) as zf:\n  zf.writestr('app/big', b'A'*131072)\n") is .Ok(_)
+        assert extract_zip_safe(bomb, bomb_dst, 65536u64, 1_048_576u64, 16u32) is .Err(_)
+    }
+}
+
+test "detect_install_mode enables A/B slots on Windows only with launcher and slot root" {
+    let ab = detect_install_mode(InstallContext {
+        os_name: "windows",
+        exe_path: "C:\\Users\\u\\AppData\\Local\\Programs\\ShareX Blood\\slot_b\\app\\sharex.exe",
+        slot_root: "C:\\Users\\u\\AppData\\Local\\Programs\\ShareX Blood",
+        launcher_path: "C:\\Users\\u\\AppData\\Local\\Programs\\ShareX Blood\\sharex.exe",
+    })
+    assert ab is .AbSlot { .. }
+
+    let no_upd = detect_install_mode(InstallContext {
+        os_name: "windows",
+        exe_path: "D:\\portable\\app\\sharex.exe",
+        slot_root: "D:\\portable",
+        launcher_path: "D:\\portable\\sharex.exe",
+        launcher_without_slots: true,
+    })
+    assert no_upd is .NotifyOnly { .. }
+
+    let no_launcher = detect_install_mode(InstallContext {
+        os_name: "windows",
+        exe_path: "C:\\Program Files\\ShareX Blood\\sharex.exe",
+        slot_root: "C:\\Program Files\\ShareX Blood",
+    })
+    assert no_launcher is .NotifyOnly { .. }
+}

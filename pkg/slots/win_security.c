@@ -732,6 +732,20 @@ uint32_t sharex_win_pin_check_and_spawn(
     memcpy(out_exit4, &c32, 4);
     return 0u;
 }
+
+static HANDLE g_app_mutex = NULL;
+
+uint32_t sharex_win_hold_app_mutex(const uint8_t *name_p, uint64_t name_n) {
+    if (g_app_mutex != NULL) return 0u;
+    if (!name_p || name_n == 0 || name_n > 240) return 2u;
+    wchar_t *wname = utf8_to_wide(name_p, name_n);
+    if (!wname) return 2u;
+    HANDLE h = CreateMutexW(NULL, FALSE, wname);
+    free(wname);
+    if (!h) return 1u;
+    g_app_mutex = h;
+    return 0u;
+}
 #else
 static void set_err_stub(uint8_t *buf, uint64_t cap, const char *msg) {
     if (!buf || cap == 0) return;
@@ -743,6 +757,10 @@ static void set_err_stub(uint8_t *buf, uint64_t cap, const char *msg) {
 
 void sharex_win_restrict_dll_search(void) {}
 void sharex_win_attach_parent_console(void) {}
+uint32_t sharex_win_hold_app_mutex(const uint8_t *name_p, uint64_t name_n) {
+    (void)name_p; (void)name_n;
+    return 0u;
+}
 
 uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap, uint32_t require_private_acl) {
     (void)path_p; (void)path_n; (void)require_private_acl;

@@ -8,6 +8,122 @@ pub const RUNNING_SLOT: str = "running.slot"
 pub const SHIPPED_APP: str = "app"
 pub const PORTABLE_MARKER: str = "Portable"
 pub const INFO_FLAG: str = "--sharex-launcher-info"
+pub const TOOL_FLAG: str = "--tool"
+
+/// Explicit allowlist of sibling ShareX Blood executables runnable via `--tool <id>`.
+pub fn is_allowed_tool_id(id: str) -> bool {
+    match id {
+        "about" | "analyze-image" | "audio-editor" | "background-remover"
+        | "capture" | "clipboard-viewer" | "color-picker" | "folder-indexer"
+        | "gif-tools" | "hash-checker" | "history" | "image-comparer"
+        | "image-editor" | "image-effects" | "image-tools" | "image-viewer"
+        | "metadata" | "monitor-test" | "mouse-highlighter" | "network-monitor"
+        | "ocr" | "photo-editor" | "pin-to-screen" | "qr-code"
+        | "remote-browser" | "ruler" | "screen-recorder" | "scrolling-capture"
+        | "sharex-native-messaging-host" | "sharex-trigger" | "toast"
+        | "uploader" | "video-editor" | "video-tools" | "window-tools" => true,
+        _ => false,
+    }
+}
+
+/// Parses `--tool <id> [args...]` when `args[0]` is `--tool`.
+/// Returns `.Some((tool_id, forwarded_args))` when `--tool` is present (caller validates `tool_id`),
+/// or `.None` when arguments belong to `sharex`.
+pub fn parse_tool_args(raw_args: [std.bytes.Bytes]) -> Option<Result<(str, Vec<std.bytes.Bytes>), str>> {
+    if raw_args.len() == 0u64 {
+        return .None
+    }
+    if !std.bytes.eq(raw_args[0u64].view_of(), std.bytes.of_str(TOOL_FLAG).view_of()) {
+        return .None
+    }
+    if raw_args.len() < 2u64 {
+        return .Some(.Err("--tool requires a tool name"))
+    }
+    let id = match try std.text.from_utf8_slice(raw_args[1u64].view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Some(.Err("tool name is not valid UTF-8")),
+    }
+    if !is_allowed_tool_id(id) {
+        return .Some(.Err("unknown or disallowed tool '$id'"))
+    }
+    let forwarded: Vec<std.bytes.Bytes> = []
+    for i in 2u64..raw_args.len() {
+        let a = raw_args[i].view_of()
+        let cp = std.bytes.Bytes.with_capacity(a.len)
+        cp.push_bytes(a)
+        forwarded.push(move cp)
+    }
+    .Some(.Ok((id, forwarded)))
+}
+
+/// Runs an allowlisted sibling tool from the active slot (read-only slot lookup; never alters
+/// `slots.json`, `running.lock`, or `restart.lock`). Falls back to `<root>/app/<tool>` or
+/// `<root>/bin/<tool>` when slots are not yet set up or ACLs prevent slot mode.
+pub fn launch_tool(root: str, launcher: str, tool_id: str, tool_args: [std.bytes.Bytes]) -> Result<i32, slots.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, slots.WinSecurity } {
+    if !is_allowed_tool_id(tool_id) {
+        return .Err(slots.state_err("unknown or disallowed tool '$tool_id'"))
+    }
+    let exe_file = if std.os.windows() { "$tool_id.exe" } else { tool_id.clone() }
+    let store = slots.SlotStore.new(root)
+    let state_res: Result<slots.SlotState, slots.Error> = try {
+        .Ok(store.load()?)
+    } catch {
+        e => .Err(e),
+    }
+    let (slot_opt, tool_exe, require_acl): (Option<slots.Slot>, str, bool) = match state_res {
+        .Ok(state) => {
+            let pick_res: Result<(Option<slots.Slot>, str, bool), slots.Error> = try {
+                let main_exe = store.resolve_executable(state.active, state.active_exe_rel_path)?
+                let main_dir = slots.path_parent(main_exe) ?? store.slot_dir(state.active)
+                let cand = slots.path_join(main_dir, exe_file)
+                if slots.symlink_metadata_or_none(cand)? is .Some(st) && st.kind is .File {
+                    .Ok((.Some(state.active), cand, true))
+                } else {
+                    let in_bin = slots.path_join(slots.path_join(root, "bin"), exe_file)
+                    if slots.symlink_metadata_or_none(in_bin)? is .Some(st2) && st2.kind is .File {
+                        .Ok((.Some(state.active), in_bin, true))
+                    } else {
+                        .Err(slots.state_err("tool '$tool_id' was not found in the active slot or bin folder"))
+                    }
+                }
+            } catch {
+                e => .Err(e),
+            }
+            match pick_res {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+        },
+        .Err(_) => {
+            let in_app = slots.path_join(slots.path_join(root, SHIPPED_APP), exe_file)
+            let in_bin = slots.path_join(slots.path_join(root, "bin"), exe_file)
+            let chosen = if (try slots.symlink_metadata_or_none(in_app)) is .Ok(.Some(st)) && st.kind is .File {
+                in_app
+            } else if (try slots.symlink_metadata_or_none(in_bin)) is .Ok(.Some(st)) && st.kind is .File {
+                in_bin
+            } else {
+                return .Err(slots.state_err("tool '$tool_id' was not found in the active slot or app folder"))
+            }
+            (.None, chosen, false)
+        },
+    }
+    let run_res: Result<i32, slots.Error> = try {
+        slots.assert_no_symlink_components(tool_exe)?
+        slots.check_signed_like_launcher(launcher, tool_exe)?
+        let cwd = working_folder(tool_exe, root)
+        let env = child_environment(launcher, root, slot_opt)
+        let digest = slots.digest_of_file(tool_exe)?
+        let code = if require_acl {
+            slots.run_verified_child(launcher, tool_exe, digest, tool_args, cwd, move env)?
+        } else {
+            slots.run_portable_verified_child(launcher, tool_exe, digest, tool_args, cwd, move env)?
+        }
+        .Ok(code)
+    } catch {
+        e => .Err(e),
+    }
+    run_res
+}
 
 pub struct Launch {
     pub slot: slots.Slot
@@ -365,6 +481,12 @@ priv fn launch_primary(
 /// Moves `<root>/app` of a freshly unzipped portable ShareX into the inactive slot and makes it active.
 /// Saves state BEFORE moving `app` so an interrupted start can always recover.
 pub fn adopt_shipped_app(store: slots.SlotStore, mut state: slots.SlotState) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, slots.WinSecurity } fails { slots.Error } {
+    adopt_shipped_app_with_version(store, mut state, VERSION)?
+}
+
+/// Same as [[adopt_shipped_app]], recording `app_version` (when non-empty) in `slots.json`
+/// instead of `"0.0.0"` so initial installs reflect their real version.
+pub fn adopt_shipped_app_with_version(store: slots.SlotStore, mut state: slots.SlotState, app_version: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, slots.WinSecurity } fails { slots.Error } {
     let exe_name: str = slots.slot_executable_name()
     // Canonical forward-slash path for `slots.json` (`validate_exe_rel_path` rejects `\`).
     let relative: str = "${SHIPPED_APP}/${exe_name}"
@@ -392,7 +514,7 @@ pub fn adopt_shipped_app(store: slots.SlotStore, mut state: slots.SlotState) nee
     slots.create_dir_all_with_mode(folder, slots.PRIVATE_DIR)?
 
     state.active = slot
-    state.active_version = slots.SlotState.default().active_version
+    state.active_version = if !app_version.is_empty() { app_version.clone() } else { slots.SlotState.default().active_version }
     state.active_sha256 = .Some(digest)
     state.active_exe_rel_path = .Some(relative.clone())
     state.pending = .None

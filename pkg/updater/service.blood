@@ -200,15 +200,15 @@ priv fn is_safe_executable(path: str) -> bool needs { std.sys.Fs, std.os.Libc } 
     (mode & 0o6002u16) == 0u16 && (mode & 0o0100u16) != 0u16
 }
 
-/// Finds the relative executable path inside `extracted` (`sharex`, `app/sharex`, or `<dir>/app/sharex`).
+/// Finds the relative executable path inside `extracted` (`app/<exe>`, `<exe>`, or `<dir>/app/<exe>`).
+/// Checks `app/<exe>` first because Windows portable ZIPs place `sharex-launcher.exe` at the root as `<exe>`.
 pub fn locate_staged_executable(extracted: [str], exe_name: str) -> Option<str> {
-    // Prefer exact top-level exe, then app/<exe>, then <single-dir>/app/<exe>.
-    for p in extracted {
-        if p == exe_name { return .Some(p.clone()) }
-    }
     let app_exe = "app/$exe_name"
     for p in extracted {
         if p == app_exe { return .Some(p.clone()) }
+    }
+    for p in extracted {
+        if p == exe_name { return .Some(p.clone()) }
     }
     let suffix = "/app/$exe_name"
     for p in extracted {
@@ -268,9 +268,9 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         return st
     }
 
-    // On non-Linux targets (Windows/macOS), avoid invoking the unsupported native transport stub:
+    // On unsupported targets (macOS), avoid invoking the unsupported native transport stub:
     // return a clean notify-only link to GitHub Releases instead of an error.
-    if !std.os.linux() {
+    if !std.os.linux() && !std.os.windows() {
         let st = UpdateStatus {
             kind: .Available,
             current_version: cfg.current_version.clone(),
@@ -515,7 +515,9 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     // Download artifact to a private temp file inside slot_root (bounded size).
     let pid = std.sys.Process.pid()
     let stamp = slots.unix_nanos()
-    let tmp_arch = slots.path_join(slot_root, ".download-$pid-$stamp.tar.gz")
+    let is_zip = art.file.ends_with(".zip")
+    let arch_ext = if is_zip { ".zip" } else { ".tar.gz" }
+    let tmp_arch = slots.path_join(slot_root, ".download-$pid-$stamp$arch_ext")
     let tmp_stage = slots.path_join(slot_root, ".stage-$pid-$stamp")
     defer {
         let _ = try std.sys.Fs.remove(tmp_arch)
@@ -623,13 +625,26 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         return st
     }
 
-    let extracted = match extract_tar_gz_safe(
-        tmp_arch,
-        tmp_stage,
-        cfg.max_extract_total_bytes,
-        cfg.max_extract_entry_bytes,
-        cfg.max_extract_entries,
-    ) {
+    let ext_res: Result<Vec<str>, str> = if is_zip {
+        extract_zip_safe(
+            tmp_arch,
+            tmp_stage,
+            cfg.max_extract_total_bytes,
+            cfg.max_extract_entry_bytes,
+            cfg.max_extract_entries,
+        )
+    } else if art.file.ends_with(".tar.gz") {
+        extract_tar_gz_safe(
+            tmp_arch,
+            tmp_stage,
+            cfg.max_extract_total_bytes,
+            cfg.max_extract_entry_bytes,
+            cfg.max_extract_entries,
+        )
+    } else {
+        .Err("unsupported archive format '${art.file}'")
+    }
+    let extracted = match ext_res {
         .Ok(files) => files,
         .Err(e) => {
             let st = UpdateStatus {

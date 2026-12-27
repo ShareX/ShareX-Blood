@@ -10,6 +10,7 @@ new version fails twice. It stays separate from `sharex` so `sharex` can be repl
 | Started with | What it does |
 |---|---|
 | `--sharex-launcher-info` (sole argument) | **New.** Prints the launcher version and read-only JSON status of the resolved slot root and slots, then exits `0`. Creates no folders, takes no locks, writes no state, and starts no program. |
+| `--tool <id> [args...]` | **New.** Launches an allowlisted sibling ShareX Blood binary (`capture`, `uploader`, `about`, etc., excluding `sharex` and `sharex-launcher`) from the active slot with read-only slot lookup so Windows `Tools\` shortcuts, `SendTo`, and context-menu entries stay on the active slot after updates. Leaves `slots.json`, `running.lock`, and `restart.lock` untouched. Passes remaining bytes through unchanged. |
 | Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots. Consumes `-restart-after` (and an optional numeric PID operand) and passes all remaining argument bytes through unchanged. |
 
 **Why window and `--job` modes do not apply:** In ShareX Canary, `sharex-launcher` has no window
