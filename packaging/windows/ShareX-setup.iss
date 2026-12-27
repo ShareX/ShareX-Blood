@@ -75,10 +75,15 @@ Name: "CreateSendToIcon"; Description: "Create a send to shortcut"; GroupDescrip
 Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; GroupDescription: "Other tasks:"; Check: not IsUpdating
 
 [Files]
-; Main window app sits at the install root right beside the Tools shortcuts folder.
-Source: "{#MyAppReleaseDirectory}\sharex.exe"; DestDir: {app}; Flags: ignoreversion
+; Stable launcher sits at the install root as sharex.exe so 0.4.0 desktop, Start Menu, startup,
+; and uninstall icon paths continue to work unchanged across upgrades.
+Source: "{#MyAppReleaseDirectory}\sharex-launcher.exe"; DestDir: {app}; DestName: "sharex.exe"; Flags: ignoreversion
+; Self-contained app payload adopted into slot_b\app\ (or slot_a\app\) on first launcher start.
+Source: "{#MyAppReleaseDirectory}\*.exe"; DestDir: {app}\app; Excludes: "sharex-launcher.exe"; Flags: ignoreversion
+Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\app; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}\app; Flags: ignoreversion
 ; Explicit entries for the other 34 standalone ShareX Blood executables under bin\ so a missing binary fails the build
-; while keeping the install root clean and keeping sibling tool-to-tool handoffs and DLLs together.
+; while keeping existing Tools\, SendTo, and Explorer context menu shortcuts working unchanged on upgrade from 0.4.0.
 Source: "{#MyAppReleaseDirectory}\about.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\analyze-image.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\audio-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
