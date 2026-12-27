@@ -4,6 +4,15 @@ All notable changes to ShareX Blood are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- **Online A/B updater on Linux:** ShareX Blood now checks GitHub Releases 15 seconds after startup, every 5 hours, and on demand from **Settings** or **About**. On Linux user installs it downloads the update over HTTPS in the background, checks its size and SHA-256 checksum, unpacks it safely into the inactive A/B slot, and shows **Restart to update** in the title bar and top of the tray menu with no popups. System packages (`.deb`, `.rpm`, Flatpak, Snap) only show a release link. If a new version fails twice before opening cleanly, ShareX automatically returns to the previous version.
+- **Update controls and status:** Added auto-check, disable, channel (`Stable` / `Pre-release`), proxy, and **Retry** controls in **Settings**, plus an **Updates** row with **Check** / **Retry** and **Release** in **About**. Respects GitHub's rate-limit cooldown.
+
+### Changed
+
+- **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
+
 ### Fixed
 
 - **About logo on Windows and macOS:** Windows installers, Windows portable zips, and macOS app bundles now ship `sharex.png` (next to `sharex.exe` on Windows and inside `Contents/Resources/` on macOS), and packaging fails if the logo is missing on any platform.
