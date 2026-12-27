@@ -8,14 +8,16 @@ pub struct LiquidCanvas {
     pub rgba: Vec<u8> = [],
     /// Signed distance to the liquid edge in pixels, negative inside.
     priv sdf: Vec<f32> = [],
-    /// Weighted droplet colour sums: red, green, blue, weight.
-    priv tint: Vec<f32> = [],
+    /// Which parts of the re-forming logo are there, on a `MASK` x `MASK` grid over the mark.
+    priv mask: Vec<f32> = [],
     priv surf: Vec<f32> = [],
     priv norm: Vec<f32> = [],
     priv back: Vec<f32> = [],
     /// Per-column strength of the surface highlight, so it breaks into moving glints.
     priv sheen: Vec<f32> = [],
 }
+
+priv const MASK: u64 = 56u64
 
 @derive(Copy)
 priv struct Rgb {
@@ -57,7 +59,7 @@ priv fn canvas_size(mut cv: LiquidCanvas, w: u64, h: u64) {
     cv.h = h
     cv.rgba = Vec.filled(w * h * 4u64, 0u8)
     cv.sdf = Vec.filled(w * h, 0.0f32)
-    cv.tint = Vec.filled(w * h * 4u64, 0.0f32)
+    cv.mask = Vec.filled(MASK * MASK, 0.0f32)
     cv.surf = Vec.filled(w, 0.0f32)
     cv.norm = Vec.filled(w, 1.0f32)
     cv.back = Vec.filled(w, 0.0f32)
@@ -85,41 +87,80 @@ priv fn splat(mut cv: LiquidCanvas, cx: f32, cy: f32, r: f32, k: f32) {
     }
 }
 
-priv fn stain(mut cv: LiquidCanvas, cx: f32, cy: f32, r: f32, col: Rgb) {
-    let x0 = clamp_px(cx - r, cv.w - 1u64)
-    let x1 = clamp_px(cx + r + 1.0, cv.w - 1u64)
-    let y0 = clamp_px(cy - r, cv.h - 1u64)
-    let y1 = clamp_px(cy + r + 1.0, cv.h - 1u64)
-    let inv = 1.0 / (r * r)
-    for y in y0..=y1 {
-        let dy = y.to_f32() + 0.5 - cy
-        for x in x0..=x1 {
-            let dx = x.to_f32() + 0.5 - cx
-            let q = 1.0 - (dx * dx + dy * dy) * inv
-            if q <= 0.0 { continue }
-            let wt = q * q
-            let at = (y * cv.w + x) * 4u64
-            cv.tint[at] = cv.tint[at] + col.r * wt
-            cv.tint[at + 1u64] = cv.tint[at + 1u64] + col.g * wt
-            cv.tint[at + 2u64] = cv.tint[at + 2u64] + col.b * wt
-            cv.tint[at + 3u64] = cv.tint[at + 3u64] + wt
+/// How much of the logo is showing: whole, gone, or the share the droplets have rebuilt.
+pub fn liquid_logo_amount(l: Liquid) -> f32 {
+    if l.melt_t < 0.0 || l.bits.len() == 0u64 { return 1.0 }
+    let sum: f32 = 0.0
+    for i in 0u64..l.bits.len() {
+        sum += l.bits[i].grow
+    }
+    std.f32.max(sum / l.bits.len().to_f32(), whole_at(l.melt_t))
+}
+
+/// The last droplets hand over to the whole mark.
+priv fn whole_at(t: f32) -> f32 { ramp(MELT_REFORM_S - 0.25, MELT_REFORM_S, t) }
+
+/// Round patches around the homes of the droplets that are (still or again) part of the logo.
+priv fn build_mask(mut cv: LiquidCanvas, l: Liquid) {
+    let whole = whole_at(l.melt_t)
+    for i in 0u64..(MASK * MASK) {
+        cv.mask[i] = whole
+    }
+    let cells = MASK.to_f32()
+    let full = 1.8 / LIQ_GRID.to_f32() * cells
+    for i in 0u64..l.bits.len() {
+        let b = l.bits[i]
+        if b.grow <= 0.02 { continue }
+        let r = full * b.grow
+        let cx = (b.hx + 0.5) * cells
+        let cy = (b.hy + 0.5) * cells
+        for y in clamp_px(cy - r, MASK - 1u64)..=clamp_px(cy + r + 1.0, MASK - 1u64) {
+            let dy = y.to_f32() + 0.5 - cy
+            for x in clamp_px(cx - r, MASK - 1u64)..=clamp_px(cx + r + 1.0, MASK - 1u64) {
+                let dx = x.to_f32() + 0.5 - cx
+                let c = sat(r - std.f32.sqrt(dx * dx + dy * dy) + 0.5)
+                let at = y * MASK + x
+                if c > cv.mask[at] { cv.mask[at] = c }
+            }
         }
     }
 }
 
-/// How much of the logo's own colour the droplets show at melt time `t`.
-pub fn melt_colour(t: f32) -> f32 {
-    let out = 1.0 - ramp(0.25, 1.35, t)
-    let back = ramp(MELT_GATHER_S + 0.25, MELT_REFORM_S, t)
-    0.45 + 0.55 * (if out > back { out } else { back })
-}
-
-/// Opacity of the whole logo image at melt time `t` (`t < 0`: not melting).
-pub fn logo_alpha(t: f32) -> f32 {
-    if t < 0.0 { return 1.0 }
-    let out = 1.0 - ramp(0.0, 0.3, t)
-    let back = ramp(MELT_REFORM_S - 0.15, MELT_END_S - 0.1, t)
-    if out > back { out } else { back }
+/// One melted droplet: a round bead with its own colour, a shaded rim and a highlight.
+/// Under the surface it takes on some of the liquid's colour but keeps a pale edge.
+priv fn paint_bead(mut cv: LiquidCanvas, cx: f32, cy: f32, r: f32, own: Rgb, liquid: Rgb) {
+    let x0 = clamp_px(cx - r - 1.0, cv.w - 1u64)
+    let x1 = clamp_px(cx + r + 1.0, cv.w - 1u64)
+    let y0 = clamp_px(cy - r - 1.0, cv.h - 1u64)
+    let y1 = clamp_px(cy + r + 1.0, cv.h - 1u64)
+    let under = sat((cy - cv.surf[clamp_px(cx, cv.w - 1u64)]) / (r * 2.0))
+    let body = mix(own, liquid, under * 0.3)
+    let inv = 1.0 / r
+    for y in y0..=y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..=x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let a = sat(r - dist + 0.5)
+            if a <= 0.0 { continue }
+            let nx = dx * inv
+            let ny = dy * inv
+            let edge = sat(dist * inv)
+            let lower = sat(nx * 0.42 + ny * 0.91)
+            let col = mix(body, rgb(40.0, 0.0, 8.0), edge * edge * (0.25 + 0.3 * lower))
+            // Pale upper rim separates a red drop from the red liquid.
+            let rim = ramp(0.6, 0.95, edge) * sat(-(nx * 0.42 + ny * 0.91))
+            col = mix(col, rgb(255.0, 188.0, 192.0), rim * (0.3 + 0.4 * under))
+            let hx = nx + 0.34
+            let hy = ny + 0.40
+            let spot = 1.0 - ramp(0.10, 0.34, std.f32.sqrt(hx * hx + hy * hy))
+            col = mix(col, rgb(255.0, 244.0, 244.0), spot * 0.85)
+            let p = (y * cv.w + x) * 4u64
+            cv.rgba[p] = to_byte(cv.rgba[p].to_f32() + (col.r - cv.rgba[p].to_f32()) * a)
+            cv.rgba[p + 1u64] = to_byte(cv.rgba[p + 1u64].to_f32() + (col.g - cv.rgba[p + 1u64].to_f32()) * a)
+            cv.rgba[p + 2u64] = to_byte(cv.rgba[p + 2u64].to_f32() + (col.b - cv.rgba[p + 2u64].to_f32()) * a)
+        }
+    }
 }
 
 /// Paints the tank at `scale` pixels per point. `logo` is square straight RGBA of `side` pixels.
@@ -157,25 +198,7 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
         let d = l.drops[i]
         splat(mut cv, d.x * scale, d.y * scale, d.r * scale, 9.0 * scale)
     }
-
     let melting = l.melt_t >= 0.0
-    let colour = if melting { melt_colour(l.melt_t) } else { 0.0 }
-    if melting {
-        for i in 0u64..(w * h * 4u64) {
-            cv.tint[i] = 0.0
-        }
-        let cell = liquid_logo_side(l) / LIQ_GRID.to_f32() * scale
-        // Droplets shrink into the whole logo as it returns.
-        let shrink = 1.0 - ramp(MELT_REFORM_S, MELT_END_S - 0.15, l.melt_t)
-        if shrink > 0.0 {
-            for i in 0u64..l.bits.len() {
-                let b = l.bits[i]
-                let r = cell * (0.34 + 0.46 * b.size) * shrink
-                splat(mut cv, b.x * scale, b.y * scale, r, 5.0 * scale * shrink + 0.5)
-                stain(mut cv, b.x * scale, b.y * scale, r * 1.9 + 1.0, rgb(b.red, b.green, b.blue))
-            }
-        }
-    }
 
     let ground = if dark { rgb(16.0, 16.0, 16.0) } else { rgb(255.0, 253.0, 251.0) }
     let ground_low = if dark { rgb(26.0, 11.0, 14.0) } else { rgb(246.0, 236.0, 232.0) }
@@ -222,12 +245,6 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
                         liq = mix(liq, deep, -facing * rim * 0.6)
                     }
                 }
-                if melting && cv.tint[at * 4u64 + 3u64] > 0.02 {
-                    let wt = cv.tint[at * 4u64 + 3u64]
-                    let own = rgb(cv.tint[at * 4u64] / wt, cv.tint[at * 4u64 + 1u64] / wt, cv.tint[at * 4u64 + 2u64] / wt)
-                    let shade = mix(own, rgb(0.0, 0.0, 0.0), 0.18 * ramp(0.0, 1.0, depth))
-                    liq = mix(liq, mix(shade, liq, 0.12), sat(wt * 2.2) * colour)
-                }
                 col = mix(col, liq, a)
             }
             let p = at * 4u64
@@ -238,9 +255,23 @@ pub fn liquid_paint(mut cv: LiquidCanvas, l: Liquid, dark: bool, scale: f32, log
         }
     }
 
-    let alpha = logo_alpha(l.melt_t)
-    if alpha > 0.0 && side > 1u64 && logo.len() >= side * side * 4u64 {
-        paint_logo(mut cv, l, scale, logo, side, alpha, top, deep, dark)
+    if melting {
+        build_mask(mut cv, l)
+        // Droplets shrink into the patches of logo they rebuild.
+        let cell = liquid_logo_side(l) / LIQ_GRID.to_f32() * scale
+        let left = 1.0 - whole_at(l.melt_t)
+        for i in 0u64..l.bits.len() {
+            let b = l.bits[i]
+            let r = cell * (0.22 + 0.42 * b.size) * (1.0 - b.grow) * left
+            if r < 0.8 { continue }
+            let depth = sat((b.y * scale - base) / span)
+            paint_bead(mut cv, b.x * scale, b.y * scale, r, rgb(b.red, b.green, b.blue), mix(top, deep, depth))
+        }
+    }
+
+    let amount = liquid_logo_amount(l)
+    if amount > 0.0 && side > 1u64 && logo.len() >= side * side * 4u64 {
+        paint_logo(mut cv, l, scale, logo, side, amount, top, deep, dark)
     }
     frame_card(mut cv, scale, dark)
 }
@@ -260,6 +291,7 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
     let max_uv = (side - 1u64).to_f32() - 0.001
     let per = side.to_f32() / size
     let shadow_r = size * 0.5
+    let melting = l.melt_t >= 0.0
     for y in y0..=y1 {
         let dy = y.to_f32() + 0.5 - cy
         for x in x0..=x1 {
@@ -288,7 +320,21 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
                 let w01 = (1.0 - fu) * fv * logo[i01 + 3u64].to_f32()
                 let w11 = fu * fv * logo[i01 + 7u64].to_f32()
                 let cov = w00 + w10 + w01 + w11
-                if cov > 0.5 {
+                let there: f32 = 1.0
+                if melting {
+                    // A hard-edged cut of the mask keeps the re-forming mark sharp.
+                    let mx = std.f32.clamp(u / side.to_f32() * MASK.to_f32() - 0.5, 0.0, (MASK - 1u64).to_f32() - 0.001)
+                    let my = std.f32.clamp(v / side.to_f32() * MASK.to_f32() - 0.5, 0.0, (MASK - 1u64).to_f32() - 0.001)
+                    let ix = mx.to_i64().to_u64()
+                    let iy = my.to_i64().to_u64()
+                    let ax = mx - ix.to_f32()
+                    let ay = my - iy.to_f32()
+                    let at0 = iy * MASK + ix
+                    let upper = cv.mask[at0] + (cv.mask[at0 + 1u64] - cv.mask[at0]) * ax
+                    let lower = cv.mask[at0 + MASK] + (cv.mask[at0 + MASK + 1u64] - cv.mask[at0 + MASK]) * ax
+                    there = ramp(0.3, 0.7, upper + (lower - upper) * ay)
+                }
+                if cov > 0.5 && there > 0.0 {
                     let r = (logo[i00].to_f32() * w00 + logo[i00 + 4u64].to_f32() * w10 + logo[i01].to_f32() * w01 + logo[i01 + 4u64].to_f32() * w11) / cov
                     let g = (logo[i00 + 1u64].to_f32() * w00 + logo[i00 + 5u64].to_f32() * w10 + logo[i01 + 1u64].to_f32() * w01 + logo[i01 + 5u64].to_f32() * w11) / cov
                     let b = (logo[i00 + 2u64].to_f32() * w00 + logo[i00 + 6u64].to_f32() * w10 + logo[i01 + 2u64].to_f32() * w01 + logo[i01 + 6u64].to_f32() * w11) / cov
@@ -297,7 +343,7 @@ priv fn paint_logo(mut cv: LiquidCanvas, l: Liquid, scale: f32, logo: [u8], side
                         let sink = sat(0.42 + under / (size * 0.42))
                         ink = mix(ink, mix(top, deep, sat(under / size)), sink * 0.94)
                     }
-                    col = mix(col, ink, sat(cov / 255.0) * alpha)
+                    col = mix(col, ink, sat(cov / 255.0) * there)
                 }
             }
             // Meniscus: the waterline stays glossy where it crosses the mark.
