@@ -371,12 +371,15 @@ static int check_dll_dir_wide(const wchar_t *exe_path, const wchar_t *user_sid, 
     return rc;
 }
 
-uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap) {
+uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap, uint32_t require_private_acl) {
     wchar_t *wpath = utf8_to_wide(path_p, path_n);
     if (!wpath) { set_err(err, err_cap, "invalid UTF-8 path"); return 1u; }
-    wchar_t *user_sid = current_user_sid_str();
-    if (!user_sid) { free(wpath); set_err(err, err_cap, "cannot determine Windows user SID"); return 1u; }
-    int rc = check_chain_wide(wpath, user_sid, 0, err, err_cap);
+    wchar_t *user_sid = NULL;
+    if (require_private_acl) {
+        user_sid = current_user_sid_str();
+        if (!user_sid) { free(wpath); set_err(err, err_cap, "cannot determine Windows user SID"); return 1u; }
+    }
+    int rc = check_chain_wide(wpath, user_sid, require_private_acl ? 0 : 1, err, err_cap);
     free(user_sid);
     free(wpath);
     return (uint32_t)rc;
@@ -741,8 +744,8 @@ static void set_err_stub(uint8_t *buf, uint64_t cap, const char *msg) {
 void sharex_win_restrict_dll_search(void) {}
 void sharex_win_attach_parent_console(void) {}
 
-uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap) {
-    (void)path_p; (void)path_n;
+uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap, uint32_t require_private_acl) {
+    (void)path_p; (void)path_n; (void)require_private_acl;
     set_err_stub(err, err_cap, "Windows security check is only supported on Windows");
     return 1u;
 }
