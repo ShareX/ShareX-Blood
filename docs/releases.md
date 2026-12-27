@@ -20,7 +20,7 @@ ShareX Blood ships as a **combined release only** containing all 37 standalone B
 
 - `<version>` is a semantic version without a leading `v` (for example `0.1.0`).
 - `<arch>` is `x64` or `arm64`.
-- All releases remain pre-releases on GitHub while Blood is pre-alpha (`0.x` or prerelease suffix).
+- Plain versions (`0.4.0`) are full releases, marked latest on GitHub. Only versions with a suffix (`-alpha`, `-beta`, `-rc`) are pre-releases. Approved by Mike on 27 December 2026.
 - Windows setup installers are built with Inno Setup 6 using `packaging/windows/ShareX-setup.iss`, with fresh `MyAppId` and `MyAppMutex` GUIDs so ShareX Blood installs side by side with C# ShareX and ShareX Canary without colliding. Setup uses `DefaultDirName={autopf}\{#MyAppName}` with `PrivilegesRequired=lowest` and `PrivilegesRequiredOverridesAllowed=dialog commandline`, so it defaults to per-user `%LOCALAPPDATA%\Programs\ShareX Blood` without UAC while letting users pick all-users `Program Files` from the mode dialog or `/ALLUSERS`. The installed folder places `sharex.exe` at the root right beside a `Tools\` folder of shortcuts to all 31 user-facing GUI tools (mirrored under Start Menu `ShareX Blood\Tools\`), while keeping the other 34 executables and optional DLLs tidy under `bin\` so sibling tool handoffs continue to work.
 - Linux `.deb` and `.rpm` packages install under `/usr/lib/sharex-blood/app/` with `/usr/bin/sharex-blood` and `/usr/bin/sharex-blood-trigger` symlinks, and put `sharex.png` beside the programs as well as in the icon theme (`packaging/linux/nfpm.yaml.in`).
 

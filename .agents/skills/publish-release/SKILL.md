@@ -84,7 +84,7 @@ Run the release steps in strict order.
        --dir Output \
        --version X.Y.Z \
        --seq <N> \
-       --channel prerelease \
+       --channel stable \
        --out Output/sharex-release.json \
        --changelog CHANGELOG.md \
        --body-out RELEASE_BODY.md
@@ -114,7 +114,6 @@ Run the release steps in strict order.
        --title "ShareX X.Y.Z" \
        --notes-file RELEASE_BODY.md \
        --draft \
-       --prerelease \
        Output/*
      ```
    - **Failure recovery:** If a CI workflow fails, inspect the failing job log and do not publish the failed draft.
@@ -129,11 +128,11 @@ Run the release steps in strict order.
      - `sharex-release.json` is attached and its `artifacts` list, sizes, and lowercase SHA-256 hashes match the uploaded files.
      - Release body embeds the `CHANGELOG.md` section for `X.Y.Z` followed by `### Checksums (SHA-256)` and never links to `https://getsharex.com/changelog`.
    - **Channel policy:**
-     - All `0.x` releases and any tag with a pre-release suffix (`-alpha`, `-beta`, `-rc`) MUST stay **Pre-release** while Blood is pre-alpha:
+     - Plain versions, including `0.x`, publish as full releases marked latest:
        ```sh
-       gh release edit "vX.Y.Z" --repo ShareX/ShareX-Blood --draft=false --prerelease --latest=false
+       gh release edit "vX.Y.Z" --repo ShareX/ShareX-Blood --draft=false --prerelease=false --latest
        ```
-     - Stable `>= 1.0.0` (only once Blood 1.0 and audited TLS ship) publishes as latest (`--draft=false --prerelease=false --latest`).
+     - Tags with a pre-release suffix (`-alpha`, `-beta`, `-rc`) publish as **Pre-release** (`--draft=false --prerelease --latest=false`).
    - Report the final version, commit hash, tag push status, workflow run URL (if used), release URL, verified asset list, and release channel.
 
 ## Guardrails

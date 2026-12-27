@@ -5,7 +5,7 @@ ShareX Blood combined release assets follow the exact `ShareX-<version>-<os>-<ar
 - **Repository:** `ShareX/ShareX-Blood`
 - **Tag:** `vX.Y.Z` (plain semantic version tag, e.g. `v0.1.0`; no per-tool tags)
 - **GitHub Release Title:** `ShareX X.Y.Z` (e.g. `ShareX 0.1.0`)
-- **Channel (while Blood is pre-alpha / `0.x`):** `prerelease` (`--prerelease --latest=false`)
+- **Channel:** `stable` (`--prerelease=false --latest`) for plain versions, including `0.x`; `prerelease` (`--prerelease --latest=false`) for `-alpha`, `-beta`, and `-rc` suffixes
 
 ## Combined Release Asset Matrix
 
@@ -139,7 +139,7 @@ blood --db .blood/store-release-packager build release_packager.main -o /tmp/rel
   --dir Output \
   --version X.Y.Z \
   --seq 1 \
-  --channel prerelease \
+  --channel stable \
   --out Output/sharex-release.json \
   --changelog CHANGELOG.md \
   --body-out RELEASE_BODY.md
@@ -150,15 +150,14 @@ git push origin main
 git tag -a "vX.Y.Z" -m "Release vX.Y.Z"
 git push origin "vX.Y.Z"
 
-# 6. Create draft release (if uploading verified local artifacts) and publish as pre-release
+# 6. Create draft release (if uploading verified local artifacts) and publish as a full release
 gh release create "vX.Y.Z" \
   --repo ShareX/ShareX-Blood \
   --title "ShareX X.Y.Z" \
   --notes-file RELEASE_BODY.md \
   --draft \
-  --prerelease \
   Output/*
 
 gh release view "vX.Y.Z" --repo ShareX/ShareX-Blood --json url,isDraft,isPrerelease,name,assets,body
-gh release edit "vX.Y.Z" --repo ShareX/ShareX-Blood --draft=false --prerelease --latest=false
+gh release edit "vX.Y.Z" --repo ShareX/ShareX-Blood --draft=false --prerelease=false --latest
 ```
