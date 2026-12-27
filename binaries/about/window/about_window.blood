@@ -27,6 +27,8 @@ pub enum AboutMsg {
     CopyRow { row: u8 }
     CopyAllInfo
     RescanSuite
+    CheckUpdates { force: bool }
+    OpenUpdateRelease
     OpenLink { which: u32 }
     LaunchIndex { index: u64 }
 }
@@ -114,6 +116,10 @@ priv struct AboutState {
     mono_face: u8 = ui.FACE_MONO
     exe_path: str = ""
     tools_folder: str = ""
+    settings_folder: str = ""
+    update_label: str = "Not checked yet"
+    update_can_retry: bool = false
+    update_release_url: str = ""
     reduced_motion: bool = false
     window_focused: bool = true
     suite: Vec<about.core.SuiteStatus> = Vec.new()
@@ -156,7 +162,7 @@ priv fn hero_rect(vw: f32, vh: f32) -> (f32, f32, f32, f32) {
     if inner_w < 0.0 { inner_w = 0.0 }
     let x0 = (vw - inner_w) * 0.5
     let y0 = blood_sheet.TITLE_H + 1.0 + 12.0
-    let hero_h = vh - 288.0
+    let hero_h = vh - 324.0
     if hero_h < about.core.HERO_MIN_H { hero_h = about.core.HERO_MIN_H }
     (x0, y0, inner_w, hero_h)
 }
@@ -503,6 +509,68 @@ priv fn paint_tank(mut st: AboutState, mut win: ui.Window, now: u64, moving: boo
     st.liquid_hero = .Some(move hero)
 }
 
+priv fn default_settings_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if !local.is_empty() { return "$local\\sharex-blood\\sharex" }
+        return ""
+    }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data.is_empty() && data.starts_with("/") {
+        return "$data/sharex-blood/sharex"
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() && home.starts_with("/") {
+        return "$home/.local/share/sharex-blood/sharex"
+    }
+    ""
+}
+
+priv fn read_update_row(settings_dir: str) -> (str, bool, str) needs { std.sys.Fs } {
+    if settings_dir.is_empty() { return ("Check from ShareX Settings", false, "") }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let path = "$settings_dir${sep}update-status.json"
+    let opt_text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = opt_text else { return ("Not checked yet", false, "") }
+    let v: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(x) => x,
+        .Err(_) => return ("Status unreadable", true, ""),
+    }
+    if !v.is_object() { return ("Status unreadable", true, "") }
+    let kind = match v.get_view("kind") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let msg = match v.get_view("message") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let target = match v.get_view("target_version") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let rel_url = match v.get_view("release_url") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let can_retry = match v.get_view("can_retry") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let label = match kind {
+        "up_to_date" => "Up to date"
+        "staged" => if target.is_empty() { "Update ready — restart ShareX" } else { "v$target ready — restart ShareX" }
+        "available" => if target.is_empty() { "Update available" } else { "v$target available" }
+        "rate_limited" => if msg.is_empty() { "Rate limited" } else { msg }
+        "failed" => if msg.is_empty() { "Check failed" } else { msg }
+        "disabled" => "Disabled"
+        _ => "Not checked yet"
+    }
+    (label, can_retry || kind == "rate_limited" || kind == "failed", rel_url)
+}
+
+priv fn find_sharex_exe(about_exe: str, tools_folder: str) -> Option<str> needs { std.sys.Fs } {
+    if !tools_folder.is_empty() {
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let name = if std.os.windows() { "sharex.exe" } else { "sharex" }
+        let cand = "$tools_folder$sep$name"
+        if (try std.sys.Fs.exists(cand)) is .Ok(true) { return .Some(cand) }
+    }
+    if !about_exe.is_empty() {
+        let name = if std.os.windows() { "sharex.exe" } else { "sharex" }
+        if (try std.path.parent(about_exe)) is .Ok(parent) {
+            let cand = std.path.join(parent, name)
+            if (try std.sys.Fs.exists(cand)) is .Ok(true) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
 pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let exe_path = own_exe_path()
     let suite = scan_suite(exe_path, opts.tools_folder)
@@ -577,6 +645,9 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         icon_tex.push(ui.ImageId.none())
     }
 
+    let settings_folder = if !opts.settings_folder.is_empty() { opts.settings_folder.clone() } else { default_settings_dir() }
+    let (update_label, update_can_retry, update_release_url) = read_update_row(settings_folder)
+
     let st = AboutState {
         dark: opts.dark
         tab: opts.tab
@@ -586,6 +657,10 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         mono_face
         exe_path
         tools_folder: opts.tools_folder.clone()
+        settings_folder
+        update_label
+        update_can_retry
+        update_release_url
         reduced_motion: opts.reduced_motion
         suite
         heart
@@ -1013,6 +1088,10 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             }
         }
         .RescanSuite => {
+            let (ul, ur, uu) = read_update_row(st.settings_folder)
+            st.update_label = ul
+            st.update_can_retry = ur
+            st.update_release_url = uu
             st.pressed_heart_hit = .None
             st.suite = scan_suite(st.exe_path, st.tools_folder)
             let count = about.core.count_installed(st.suite.view_of())
@@ -1032,6 +1111,40 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             }
             rebuild_all_icons(mut st, mut win)
             set_status(mut st, "Rescanned suite: $count of ${st.suite.len()} installed", now)
+        }
+        .CheckUpdates { force } => {
+            let .Some(sx) = find_sharex_exe(st.exe_path, st.tools_folder) else {
+                set_status(mut st, "Could not find sharex binary to check for updates", now)
+                return
+            }
+            let args: Vec<str> = ["--update-worker"]
+            if !st.settings_folder.is_empty() {
+                args.push("--folder")
+                args.push(st.settings_folder.clone())
+            }
+            if force { args.push("--force-retry") }
+            let cmd = std.sys.Command {
+                program: sx,
+                args,
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 60_000_000_000u64,
+            }
+            let _run: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            let (ul, ur, uu) = read_update_row(st.settings_folder)
+            st.update_label = ul
+            st.update_can_retry = ur
+            st.update_release_url = uu
+            set_status(mut st, "Updates: ${st.update_label}", now)
+        }
+        .OpenUpdateRelease => {
+            if !st.update_release_url.is_empty() {
+                match open_url(st.update_release_url) {
+                    .Ok(()) => set_status(mut st, "Opened release page", now)
+                    .Err(e) => set_status(mut st, e, now)
+                }
+            }
         }
         .OpenLink { which } => {
             let url = match which {
@@ -1304,6 +1417,16 @@ priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, 
         draw_version_row(mut v, 1u8, "Blood language", about.core.BLOOD_TOOLCHAIN, st.copied_row == 1u8, vkey_st, vval_st, cp_st, cp_ok_st)
         v.rect("vr2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
+        v.rect("vr3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("vr_upd", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
+            v.text_box("vk_upd", "Updates", .Fixed { pt: 118.0 }, .Hug, vkey_st)
+            v.text("vv_upd", st.update_label, vval_st)
+            v.space()
+            if !st.update_release_url.is_empty() {
+                v.button_styled("vu_open", "Release", cp_st, .OpenUpdateRelease)
+            }
+            v.button_styled("vu_chk", if st.update_can_retry { "Retry" } else { "Check" }, cp_st, .CheckUpdates { force: st.update_can_retry })
+        })
     })
 
     // Shared links row (28pt)
@@ -1610,7 +1733,7 @@ priv fn draw_version_row(
     cp_st: ui.StyleId,
     cp_ok_st: ui.StyleId,
 ) {
-    v.row("vr_$row", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
+    v.row("vr_$row", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
         v.text_box("vk_$row", label, .Fixed { pt: 118.0 }, .Hug, key_st)
         v.text("vv_$row", value, val_st)
         v.space()
