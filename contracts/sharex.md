@@ -150,7 +150,8 @@ ExitShareX are sent to the running program. Failures are
   Color Picker, All Tools..., Quick Task Menu, Actions Toolbar, Hotkeys toggle, Auto-Upload toggle,
   Open Screenshots Folder, Open ShareX, and Exit ShareX.
 - **Tray icon art:** Linux sends the ShareX Blood logo (`sharex.png` next to the program, else
-  `docs/assets/ShareX_Logo.png`) scaled to 64x64 by `pkg/app_assets`; a plain four-colour ring stands
+  `docs/assets/ShareX_Logo.png`) scaled to 64x64 by `pkg/app_assets`. From an update slot it is read
+  from the portable folder or from beside `sharex-launcher`. A plain four-colour ring stands
   in when the file is missing or unreadable. Windows passes no pixels and shows icon 1 of
   `sharex.exe` (`docs/assets/ShareX.ico`). The tray host has no macOS implementation; `ShareX.app`
   carries `ShareX.icns`, encoded from the same logo.
