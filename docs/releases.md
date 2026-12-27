@@ -10,12 +10,12 @@ ShareX Blood ships as a **combined release only** containing all 37 standalone B
 |---|---|---|
 | Tag | `v<version>` | `v0.1.0` |
 | Title | `ShareX <version>` | `ShareX 0.1.0` |
-| Windows installer | `ShareX-<version>-windows-<arch>-setup.exe` | `ShareX-0.1.0-windows-x64-setup.exe` |
-| Windows portable | `ShareX-<version>-windows-<arch>-portable.zip` | `ShareX-0.1.0-windows-arm64-portable.zip` |
-| Linux archive | `ShareX-<version>-linux-<arch>.tar.gz` | `ShareX-0.1.0-linux-x64.tar.gz` |
-| Linux packages | `ShareX-<version>-linux-<arch>.{deb,rpm,AppImage}` | `ShareX-0.1.0-linux-x64.deb` |
-| macOS archive | `ShareX-<version>-macos-<arch>.zip` | `ShareX-0.1.0-macos-arm64.zip`, `ShareX-0.1.0-macos-x64.zip` |
-| macOS disk image | `ShareX-<version>-macos-<arch>.dmg` | `ShareX-0.1.0-macos-arm64.dmg`, `ShareX-0.1.0-macos-x64.dmg` |
+| Windows installer | `ShareX-Blood-<version>-windows-<arch>-setup.exe` | `ShareX-Blood-0.1.0-windows-x64-setup.exe` |
+| Windows portable | `ShareX-Blood-<version>-windows-<arch>-portable.zip` | `ShareX-Blood-0.1.0-windows-arm64-portable.zip` |
+| Linux archive | `ShareX-Blood-<version>-linux-<arch>.tar.gz` | `ShareX-Blood-0.1.0-linux-x64.tar.gz` |
+| Linux packages | `ShareX-Blood-<version>-linux-<arch>.{deb,rpm,AppImage}` | `ShareX-Blood-0.1.0-linux-x64.deb` |
+| macOS archive | `ShareX-Blood-<version>-macos-<arch>.zip` | `ShareX-Blood-0.1.0-macos-arm64.zip`, `ShareX-Blood-0.1.0-macos-x64.zip` |
+| macOS disk image | `ShareX-Blood-<version>-macos-<arch>.dmg` | `ShareX-Blood-0.1.0-macos-arm64.dmg`, `ShareX-Blood-0.1.0-macos-x64.dmg` |
 | Release manifest | `sharex-release.json` | `sharex-release.json` |
 
 - `<version>` is a semantic version without a leading `v` (for example `0.1.0`).
@@ -45,7 +45,7 @@ Packaging, verification, manifest generation, and release body formatting live i
 - FFmpeg in the Windows packages, for Screen Recorder, Video Editor, Video Tools and Audio Editor. `.github/actions/ffmpeg` downloads the build that ShareX Canary ships and checks its SHA-256. Staging stops when `ffmpeg.exe` is missing. `ffplay.exe`, for sound playback, goes with it. Linux and macOS use the FFmpeg of the system; when there is none, ShareX downloads its own copy (`contracts/ffmpeg.md`).
 - `LICENSE.txt` and `Licenses/` third-party notices.
 - On Linux: `sharex-launcher` beside `app/`, `sharex.png` copied fresh from `docs/assets/ShareX_Logo.png`, rendered `sharex.desktop` (`packaging/linux/sharex.desktop.in`, `StartupWMClass=sharex`, `Icon=sharex`), and a short `README.txt`.
-- On macOS: `ShareX.app` bundle targeting macOS 15.0+ (`LSMinimumSystemVersion` `15.0`, matching Blood's `arm64-apple-macosx15.0` and `x86_64-apple-macosx15.0` floor) with `Contents/Info.plist` rendered from `packaging/macos/Info.plist.in` and `Contents/Resources/ShareX.icns` encoded from `docs/assets/ShareX_Logo.png`. On macOS hosts, `stage-macos` ad-hoc signs `Contents/MacOS/` binaries and `ShareX.app` (unless `--no-sign`), creates `ShareX-<version>-macos-<arch>.dmg` via `hdiutil` with an `Applications` symlink (unless `--skip-dmg`), and packs `ShareX-<version>-macos-<arch>.zip` via `ditto`. Both `macos-arm64` and `macos-x64` (Intel) ship in the combined release matrix; `libonnxruntime.dylib` is in `Contents/MacOS/` and its licences in `Contents/Resources/Licenses/`.
+- On macOS: `ShareX.app` bundle targeting macOS 15.0+ (`LSMinimumSystemVersion` `15.0`, matching Blood's `arm64-apple-macosx15.0` and `x86_64-apple-macosx15.0` floor) with `Contents/Info.plist` rendered from `packaging/macos/Info.plist.in` and `Contents/Resources/ShareX.icns` encoded from `docs/assets/ShareX_Logo.png`. On macOS hosts, `stage-macos` ad-hoc signs `Contents/MacOS/` binaries and `ShareX.app` (unless `--no-sign`), creates `ShareX-Blood-<version>-macos-<arch>.dmg` via `hdiutil` with an `Applications` symlink (unless `--skip-dmg`), and packs `ShareX-Blood-<version>-macos-<arch>.zip` via `ditto`. Both `macos-arm64` and `macos-x64` (Intel) ship in the combined release matrix; `libonnxruntime.dylib` is in `Contents/MacOS/` and its licences in `Contents/Resources/Licenses/`.
 - On Windows portable builds: root `sharex.exe` (the real main window executable; `sharex-launcher.exe` stays under `bin/` until Windows Authenticode verification exists), `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `ShareX.ico`, `LICENSE.txt`, `Licenses/`, and an empty `Portable` marker file, with the remaining 32 executables and optional DLLs under `bin/`.
 - `sharex-release.json` listing `schema: 1`, `product: "sharex-blood"`, `repo: "ShareX/ShareX-Blood"`, `seq`, `version`, `channel`, and each artifact's size and lowercase SHA-256 checksum.
 

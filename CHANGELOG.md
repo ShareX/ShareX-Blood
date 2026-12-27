@@ -11,6 +11,7 @@ All notable changes to ShareX Blood are documented in this file.
 
 ### Changed
 
+- **Release asset names:** Starting with the next release, all packaged downloads use the `ShareX-Blood-<version>-<os>-<arch>` prefix instead of `ShareX-<version>-...` so they cannot be confused with other ShareX editions. The release manifest stays `sharex-release.json`, and installed app names, folders, and executables are unchanged.
 - **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
 
 ## [ShareX 0.4.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.1) - 2026-12-27
