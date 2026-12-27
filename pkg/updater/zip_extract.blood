@@ -1,0 +1,282 @@
+/// Safe bounded ZIP extraction using pure-Blood `pkg/zip` (`caps: []`, zero unsafe).
+/// Enforces strict path validation (no traversal, drive letters, backslashes, control chars,
+/// or case-insensitive duplicates), rejects Unix symlinks/special files and Windows reparse
+/// points, verifies CRC-32 and uncompressed sizes, and refuses to follow symlinks or overwrite
+/// existing files in `dest_dir`.
+namespace updater
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_windows_reserved_device_name(seg: str) -> bool {
+    let dot = seg.len()
+    for i in 0u64..seg.len() {
+        if seg.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    let stem = ascii_lower_str(seg[0u64..dot].clone())
+    match stem {
+        "con" | "prn" | "aux" | "nul"
+        | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+        | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+        | "conin$" | "conout$" | "clock$" => true,
+        _ => false,
+    }
+}
+
+/// Validates and normalizes a ZIP entry path.
+/// Returns `.Ok(.Some(rel))` for normal entries, `.Ok(.None)` for a benign root `.` directory,
+/// or `.Err(reason)` for any unsafe path (including Windows ADS streams, trailing dots/spaces,
+/// and reserved DOS device names).
+pub fn validate_zip_entry_path(raw: str, is_dir: bool) -> Result<Option<str>, str> {
+    if raw.is_empty() {
+        return .Err("archive contains empty path")
+    }
+    let b0 = raw.byte(0u64)
+    if b0 == '/' || b0 == '\\' {
+        return .Err("archive contains absolute path")
+    }
+    if raw.len() >= 2u64 && is_ascii_alpha(b0) && raw.byte(1u64) == ':' {
+        return .Err("archive contains drive-qualified path")
+    }
+    let p = if raw.starts_with("./") { raw[2u64..raw.len()] } else { raw }
+    if p.is_empty() || p == "." {
+        return if is_dir { .Ok(.None) } else { .Err("archive contains invalid file path '.'") }
+    }
+    let end = p.len()
+    while end > 0u64 && p.byte(end - 1u64) == '/' {
+        if !is_dir {
+            return .Err("archive file entry ends with '/'")
+        }
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return if is_dir { .Ok(.None) } else { .Err("archive contains empty file path") }
+    }
+    let clean = p[0u64..end]
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= clean.len() {
+        let ch: u8 = if i < clean.len() { clean.byte(i) } else { '/' }
+        if ch == '\\' {
+            return .Err("archive path contains backslash")
+        }
+        if ch == ':' {
+            return .Err("archive path contains forbidden colon or stream syntax")
+        }
+        if i < clean.len() && (ch < 32u8 || ch == 127u8) {
+            return .Err("archive path contains control character")
+        }
+        if ch == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return .Err("archive path contains empty segment")
+            }
+            let seg = clean[seg_start..i]
+            if seg == "." || seg == ".." {
+                return .Err("archive contains traversal path")
+            }
+            let last = seg.byte(seg_len - 1u64)
+            if last == '.' || last == ' ' {
+                return .Err("archive path segment ends with dot or space")
+            }
+            if is_windows_reserved_device_name(seg.clone()) {
+                return .Err("archive path contains reserved Windows device name")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(.Some(clean.clone()))
+}
+
+/// Checks central-directory creator/attribute fields for Unix symlinks/special files and
+/// Windows reparse points. Returns `true` when the entry represents a directory.
+priv fn check_zip_entry_attrs(e: zip.Entry) -> Result<bool, str> {
+    // Reject Windows FILE_ATTRIBUTE_REPARSE_POINT (0x0400).
+    if (e.external_attrs & 0x0400u32) != 0u32 {
+        return .Err("archive contains forbidden reparse point entry")
+    }
+    let creator_os = e.version_made_by >> 8u16
+    let is_dos_dir = (e.external_attrs & 0x0010u32) != 0u32
+    let is_unix_dir = false
+    if creator_os == 3u16 {
+        let ftype = (e.external_attrs >> 16u32) & 0o170000u32
+        if ftype == 0o120000u32 {
+            return .Err("archive contains forbidden symlink")
+        }
+        if ftype == 0o040000u32 {
+            is_unix_dir = true
+        } else if ftype != 0u32 && ftype != 0o100000u32 {
+            return .Err("archive contains forbidden non-regular entry")
+        }
+    }
+    .Ok(e.path.ends_with("/") || is_dos_dir || is_unix_dir)
+}
+
+priv fn ensure_safe_zip_dirs(root: str, rel_dir: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, slots.WinSecurity } {
+    if rel_dir.is_empty() { return .Ok(()) }
+    let parts = rel_dir.split("/")
+    let cur = root.clone()
+    for part in parts {
+        if part.is_empty() { continue }
+        cur = slots.path_join(cur, part)
+        let meta = match try slots.symlink_metadata_or_none(cur) {
+            .Ok(m) => m,
+            .Err(e) => return .Err("checking dir '$cur': ${e.message()}"),
+        }
+        match meta {
+            .Some(st) => {
+                if !(st.kind is .Dir) {
+                    return .Err("archive directory collides with non-directory '$cur'")
+                }
+            },
+            .None => {
+                if (try std.sys.Fs.create_dir(cur)) is .Err(std.sys.IoError { kind, .. }) {
+                    return .Err("creating dir '$cur': ${kind.message()}")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_zip_file_excl(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let how = std.sys.OpenHow.CreateNew
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, slots.DATA_FILE) {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind, .. }) => return .Err("creating '$path': ${kind.message()}"),
+    }
+    let write_res = try { std.sys.Fs.write_all(fd, data)? }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok(_) => .Ok(()),
+        .Err(std.sys.IoError { kind, .. }) => .Err("writing '$path': ${kind.message()}"),
+    }
+}
+
+/// Safely extracts a `.zip` archive into an existing real directory `dest_dir`.
+/// Returns the list of extracted relative forward-slash regular file paths.
+pub fn extract_zip_safe(
+    archive_path: str,
+    dest_dir: str,
+    max_total_bytes: u64,
+    max_entry_bytes: u64,
+    max_entries: u32,
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.os.Libc, slots.WinSecurity } {
+    let dst_meta = match try slots.symlink_metadata_or_none(dest_dir) {
+        .Ok(.Some(s)) => s,
+        _ => return .Err("destination must be a real directory"),
+    }
+    if !(dst_meta.kind is .Dir) {
+        return .Err("destination must be a real directory")
+    }
+    if (try slots.assert_no_symlink_components(dest_dir)) is .Err(e) {
+        return .Err("unsafe destination: ${e.message()}")
+    }
+
+    let arch_stat = match try std.sys.Fs.stat(archive_path) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind, .. }) => return .Err("stat archive: ${kind.message()}"),
+    }
+    if !(arch_stat.kind is .File) {
+        return .Err("archive must be a regular file")
+    }
+    if arch_stat.len > MAX_ARTIFACT_BYTES {
+        return .Err("archive exceeds maximum download size")
+    }
+
+    let raw = match try std.sys.Fs.read(archive_path) {
+        .Ok(b) => b,
+        .Err(std.sys.IoError { kind, .. }) => return .Err("reading archive: ${kind.message()}"),
+    }
+
+    let opts = zip.Options {
+        max_entries: if max_entries > 0u32 { max_entries.to_u64() } else { zip.DEFAULT_MAX_ENTRIES }
+        max_archive_bytes: MAX_ARTIFACT_BYTES
+        max_entry_bytes
+        max_inflated_bytes: max_total_bytes
+        max_inflate_bytes: max_entry_bytes
+    }
+
+    let archive = match try zip.Archive.from_bytes_with(raw.view_of(), opts) {
+        .Ok(a) => a,
+        .Err(e) => return .Err("invalid or unsafe ZIP archive: ${std.text.show(e)}"),
+    }
+
+    let entries = archive.entries()
+    if max_entries > 0u32 && entries.len() > max_entries.to_u64() {
+        return .Err("archive has too many entries")
+    }
+
+    let seen: Set<str> = Set.new()
+    let extracted: Vec<str> = []
+    let total_bytes: u64 = 0u64
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let is_dir = check_zip_entry_attrs(e)?
+        let opt_rel = validate_zip_entry_path(e.path, is_dir)?
+        let .Some(rel) = opt_rel else { continue }
+
+        let key = ascii_lower_str(rel)
+        if !seen.insert(move key) {
+            return .Err("archive contains duplicate path '$rel'")
+        }
+
+        if is_dir {
+            ensure_safe_zip_dirs(dest_dir, rel)?
+            continue
+        }
+
+        if e.uncompressed_size > max_entry_bytes {
+            return .Err("archive entry '$rel' exceeded per-entry size limit")
+        }
+        if e.uncompressed_size > max_total_bytes || total_bytes > max_total_bytes - e.uncompressed_size {
+            return .Err("archive total exceeded size limit")
+        }
+
+        let parent_rel = match try std.path.parent(rel) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+        if !parent_rel.is_empty() {
+            ensure_safe_zip_dirs(dest_dir, parent_rel)?
+        }
+
+        let data = match try archive.bytes_at(i, opts) {
+            .Ok(d) => d,
+            .Err(err) => return .Err("corrupt ZIP entry '$rel': ${std.text.show(err)}"),
+        }
+        let dlen = data.len()
+        if dlen > max_entry_bytes || dlen > max_total_bytes || total_bytes > max_total_bytes - dlen {
+            return .Err("archive extracted bytes exceeded size limit")
+        }
+        total_bytes += dlen
+
+        let full = slots.path_join(dest_dir, rel)
+        let exists_meta = match try slots.symlink_metadata_or_none(full) {
+            .Ok(m) => m,
+            .Err(err) => return .Err("checking '$full': ${err.message()}"),
+        }
+        if exists_meta is .Some(_) {
+            return .Err("archive target already exists: '$rel'")
+        }
+        write_zip_file_excl(full, data.view_of())?
+        extracted.push(rel)
+    }
+
+    .Ok(extracted)
+}

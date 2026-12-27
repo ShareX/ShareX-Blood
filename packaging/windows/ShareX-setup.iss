@@ -35,7 +35,8 @@
 [Setup]
 AppCopyright=Copyright (c) 2007-2026 ShareX Team
 AppId={#MyAppId}
-AppMutex={#MyAppMutex}
+; AppMutex is omitted so Inno does not abort at startup before PrepareToInstall can close a running
+; instance cleanly; PrepareToInstall and InitializeUninstall check {#MyAppMutex} explicitly.
 AppName={#MyAppName}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -52,9 +53,12 @@ OutputBaseFilename={#MyPackagePrefix}-{#MyAppVersion}-windows-{#Platform}-setup
 OutputDir={#MyAppOutputDirectory}
 ; Installs for the current user by default (%LOCALAPPDATA%\Programs\ShareX Blood);
 ; the mode dialog (or /ALLUSERS) installs for all users with elevation (Program Files).
-; {autopf}, {autodesktop}, {group}, and HKA follow that mode automatically.
+; DefaultDirName uses %LOCALAPPDATA%\Programs\ShareX Blood unless /ALLUSERS is chosen.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
+; RestartManager lists XtaCache on Windows ARM64 emulation and exits 5 on running 0.4.0 builds
+; (which lacked AppMutex); PrepareToInstall below cleanly stops processes under {app}\ instead.
+CloseApplications=no
 SolidCompression=yes
 UsedUserAreasWarning=no
 UninstallDisplayIcon={app}\{#MyAppFileName}
@@ -132,76 +136,77 @@ Source: "{#MyAppReleaseDirectory}\Licenses\*"; DestDir: {app}\Licenses; Flags: i
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppFileName}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppFileName}"; WorkingDir: "{app}"; Tasks: CreateDesktopIcon
-Name: "{usersendto}\{#MyAppName}"; Filename: "{app}\bin\uploader.exe"; Parameters: "--start"; WorkingDir: "{app}\bin"; Tasks: CreateSendToIcon
+Name: "{usersendto}\{#MyAppName}"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool uploader --start"; IconFilename: "{app}\bin\uploader.exe"; WorkingDir: "{app}"; Tasks: CreateSendToIcon
 Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppFileName}"; WorkingDir: "{app}"; Parameters: "--background"; Tasks: CreateStartupIcon
 ; Tools folder right next to sharex.exe with shortcuts clearly labeled ShareX Blood.
-Name: "{app}\Tools\ShareX Blood - About"; Filename: "{app}\bin\about.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Analyze Image"; Filename: "{app}\bin\analyze-image.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Audio Editor"; Filename: "{app}\bin\audio-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Background Remover"; Filename: "{app}\bin\background-remover.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Capture"; Filename: "{app}\bin\capture.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Clipboard Viewer"; Filename: "{app}\bin\clipboard-viewer.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Color Picker"; Filename: "{app}\bin\color-picker.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Folder Indexer"; Filename: "{app}\bin\folder-indexer.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - GIF Tools"; Filename: "{app}\bin\gif-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Hash Checker"; Filename: "{app}\bin\hash-checker.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - History"; Filename: "{app}\bin\history.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Image Comparer"; Filename: "{app}\bin\image-comparer.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Image Editor"; Filename: "{app}\bin\image-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Image Effects"; Filename: "{app}\bin\image-effects.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Image Tools"; Filename: "{app}\bin\image-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Image Viewer"; Filename: "{app}\bin\image-viewer.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Metadata"; Filename: "{app}\bin\metadata.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\bin\monitor-test.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - OCR"; Filename: "{app}\bin\ocr.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - QR Code"; Filename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Ruler"; Filename: "{app}\bin\ruler.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Screen Recorder"; Filename: "{app}\bin\screen-recorder.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Scrolling Capture"; Filename: "{app}\bin\scrolling-capture.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Toast Window"; Filename: "{app}\bin\toast.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Uploader"; Filename: "{app}\bin\uploader.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Video Editor"; Filename: "{app}\bin\video-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\bin\video-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{app}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}\bin"
+; Routed through sharex.exe --tool <id> so shortcuts always run the active A/B slot version.
+Name: "{app}\Tools\ShareX Blood - About"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool about"; IconFilename: "{app}\bin\about.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Analyze Image"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool analyze-image"; IconFilename: "{app}\bin\analyze-image.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Audio Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool audio-editor"; IconFilename: "{app}\bin\audio-editor.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Background Remover"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool background-remover"; IconFilename: "{app}\bin\background-remover.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Capture"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool capture"; IconFilename: "{app}\bin\capture.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Clipboard Viewer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool clipboard-viewer"; IconFilename: "{app}\bin\clipboard-viewer.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Color Picker"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool color-picker"; IconFilename: "{app}\bin\color-picker.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Folder Indexer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool folder-indexer"; IconFilename: "{app}\bin\folder-indexer.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - GIF Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool gif-tools"; IconFilename: "{app}\bin\gif-tools.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Hash Checker"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool hash-checker"; IconFilename: "{app}\bin\hash-checker.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - History"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool history"; IconFilename: "{app}\bin\history.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Image Comparer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-comparer"; IconFilename: "{app}\bin\image-comparer.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Image Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-editor"; IconFilename: "{app}\bin\image-editor.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Image Effects"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-effects"; IconFilename: "{app}\bin\image-effects.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Image Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-tools"; IconFilename: "{app}\bin\image-tools.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Image Viewer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-viewer"; IconFilename: "{app}\bin\image-viewer.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Metadata"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool metadata"; IconFilename: "{app}\bin\metadata.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool monitor-test"; IconFilename: "{app}\bin\monitor-test.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Ruler"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ruler"; IconFilename: "{app}\bin\ruler.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Screen Recorder"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool screen-recorder"; IconFilename: "{app}\bin\screen-recorder.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Scrolling Capture"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool scrolling-capture"; IconFilename: "{app}\bin\scrolling-capture.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Toast Window"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool toast"; IconFilename: "{app}\bin\toast.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Uploader"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool uploader"; IconFilename: "{app}\bin\uploader.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Video Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool video-editor"; IconFilename: "{app}\bin\video-editor.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool video-tools"; IconFilename: "{app}\bin\video-tools.exe"; WorkingDir: "{app}"
+Name: "{app}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool window-tools"; IconFilename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}"
 ; Matching Start Menu Tools folder for the same 33 standalone tools.
-Name: "{group}\Tools\ShareX Blood - About"; Filename: "{app}\bin\about.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Analyze Image"; Filename: "{app}\bin\analyze-image.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Audio Editor"; Filename: "{app}\bin\audio-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Background Remover"; Filename: "{app}\bin\background-remover.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Capture"; Filename: "{app}\bin\capture.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Clipboard Viewer"; Filename: "{app}\bin\clipboard-viewer.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Color Picker"; Filename: "{app}\bin\color-picker.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Folder Indexer"; Filename: "{app}\bin\folder-indexer.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - GIF Tools"; Filename: "{app}\bin\gif-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Hash Checker"; Filename: "{app}\bin\hash-checker.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - History"; Filename: "{app}\bin\history.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Image Comparer"; Filename: "{app}\bin\image-comparer.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Image Editor"; Filename: "{app}\bin\image-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Image Effects"; Filename: "{app}\bin\image-effects.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Image Tools"; Filename: "{app}\bin\image-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Image Viewer"; Filename: "{app}\bin\image-viewer.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Metadata"; Filename: "{app}\bin\metadata.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\bin\monitor-test.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - OCR"; Filename: "{app}\bin\ocr.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - QR Code"; Filename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Ruler"; Filename: "{app}\bin\ruler.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Screen Recorder"; Filename: "{app}\bin\screen-recorder.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Scrolling Capture"; Filename: "{app}\bin\scrolling-capture.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Toast Window"; Filename: "{app}\bin\toast.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Uploader"; Filename: "{app}\bin\uploader.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Video Editor"; Filename: "{app}\bin\video-editor.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\bin\video-tools.exe"; WorkingDir: "{app}\bin"
-Name: "{group}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}\bin"
+Name: "{group}\Tools\ShareX Blood - About"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool about"; IconFilename: "{app}\bin\about.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Analyze Image"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool analyze-image"; IconFilename: "{app}\bin\analyze-image.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Audio Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool audio-editor"; IconFilename: "{app}\bin\audio-editor.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Background Remover"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool background-remover"; IconFilename: "{app}\bin\background-remover.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Capture"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool capture"; IconFilename: "{app}\bin\capture.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Clipboard Viewer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool clipboard-viewer"; IconFilename: "{app}\bin\clipboard-viewer.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Color Picker"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool color-picker"; IconFilename: "{app}\bin\color-picker.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Folder Indexer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool folder-indexer"; IconFilename: "{app}\bin\folder-indexer.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - GIF Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool gif-tools"; IconFilename: "{app}\bin\gif-tools.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Hash Checker"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool hash-checker"; IconFilename: "{app}\bin\hash-checker.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - History"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool history"; IconFilename: "{app}\bin\history.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Image Comparer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-comparer"; IconFilename: "{app}\bin\image-comparer.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Image Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-editor"; IconFilename: "{app}\bin\image-editor.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Image Effects"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-effects"; IconFilename: "{app}\bin\image-effects.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Image Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-tools"; IconFilename: "{app}\bin\image-tools.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Image Viewer"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool image-viewer"; IconFilename: "{app}\bin\image-viewer.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Metadata"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool metadata"; IconFilename: "{app}\bin\metadata.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool monitor-test"; IconFilename: "{app}\bin\monitor-test.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Ruler"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ruler"; IconFilename: "{app}\bin\ruler.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Screen Recorder"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool screen-recorder"; IconFilename: "{app}\bin\screen-recorder.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Scrolling Capture"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool scrolling-capture"; IconFilename: "{app}\bin\scrolling-capture.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Toast Window"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool toast"; IconFilename: "{app}\bin\toast.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Uploader"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool uploader"; IconFilename: "{app}\bin\uploader.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Video Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool video-editor"; IconFilename: "{app}\bin\video-editor.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Video Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool video-tools"; IconFilename: "{app}\bin\video-tools.exe"; WorkingDir: "{app}"
+Name: "{group}\Tools\ShareX Blood - Window Tools"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool window-tools"; IconFilename: "{app}\bin\window-tools.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\{#MyAppFileName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser; Check: not IsNoRun
@@ -220,29 +225,176 @@ Type: files; Name: "{app}\state.lock"
 ; uploader.exe accepts a single file argument (`uploader [FILE] --start`); Directory\shell is omitted until FolderUpload CLI lands.
 Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}"; ValueType: string; ValueData: "Upload with {#MyAppName}"; Tasks: CreateContextMenuButton
 Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppFileName}"",0"; Tasks: CreateContextMenuButton
-Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}\command"; ValueType: string; ValueData: """{app}\bin\uploader.exe"" ""%1"" --start"; Tasks: CreateContextMenuButton
+Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}\command"; ValueType: string; ValueData: """{app}\{#MyAppFileName}"" --tool uploader ""%1"" --start"; Tasks: CreateContextMenuButton
 Root: "HKA"; Subkey: "Software\Classes\*\shell\{#MyAppName}"; Flags: dontcreatekey uninsdeletekey
 
 [Code]
-function InitializeUninstall(): Boolean;
+function EscapePsSingleQuoted(const value: string): string;
+begin
+  Result := value;
+  // Double ASCII single quotes and Unicode curly apostrophes so PowerShell 5.1 never breaks string bounds.
+  StringChangeEx(Result, '''', '''''', True);
+  StringChangeEx(Result, #$2018, #$2018 + #$2018, True);
+  StringChangeEx(Result, #$2019, #$2019 + #$2019, True);
+  StringChangeEx(Result, #$201A, #$201A + #$201A, True);
+  StringChangeEx(Result, #$201B, #$201B + #$201B, True);
+end;
+
+function CheckRunningAppUnderDir(const AppDir: string): Integer;
 var
   ErrorCode: Integer;
-  AppDir: string;
+  Esc: string;
 begin
-  if CheckForMutexes('{#MyAppMutex}') then
+  // Returns: 0 = none running, 42 = running, anything else = enumeration failed.
+  Result := 0;
+  if not DirExists(AppDir) then
+    Exit;
+  Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
+  if not Exec(
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ErrorCode
+  ) then
+  begin
+    Result := -1;
+    Exit;
+  end;
+  Result := ErrorCode;
+end;
+
+function StopAppUnderDir(const AppDir: string): Boolean;
+var
+  ErrorCode: Integer;
+  Esc: string;
+begin
+  Result := False;
+  Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
+  if not Exec(
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ErrorCode
+  ) then
+    Exit;
+  Result := (ErrorCode = 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir: string;
+  State: Integer;
+begin
+  Result := '';
+  AppDir := ExpandConstant('{app}');
+  State := CheckRunningAppUnderDir(AppDir);
+  if (State <> 0) and (State <> 42) then
+  begin
+    Result := 'Could not verify whether {#MyAppName} is running. Close it and run setup again.';
+    Exit;
+  end;
+  if CheckForMutexes('{#MyAppMutex}') or (State = 42) then
+  begin
+    if WizardSilent or (MsgBox('Setup has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it and continue?', mbConfirmation, MB_YESNO) = IDYES) then
+    begin
+      if not StopAppUnderDir(AppDir) then
+      begin
+        Result := '{#MyAppName} is still running and could not be closed automatically. Close it and run setup again.';
+        Exit;
+      end;
+      if CheckForMutexes('{#MyAppMutex}') or (CheckRunningAppUnderDir(AppDir) <> 0) then
+      begin
+        Result := '{#MyAppName} is still running. Close it and run setup again.';
+        Exit;
+      end;
+    end
+    else
+    begin
+      Result := '{#MyAppName} is currently running. Close it and run setup again.';
+    end;
+  end;
+end;
+
+procedure MigrateExistingShortcuts();
+var
+  AppDir: string;
+  LauncherExe: string;
+  OldUploaderExe: string;
+  SendToLnk: string;
+  RegKey: string;
+  RegVal: string;
+  NewCmd: string;
+  OldCmd: string;
+  WshShell: Variant;
+  Shortcut: Variant;
+begin
+  // On /UPDATE upgrades, task-gated [Icons]/[Registry] entries are skipped; migrate ONLY
+  // entries that the user already opted into so they point at the active slot launcher.
+  AppDir := ExpandConstant('{app}');
+  LauncherExe := AppDir + '\{#MyAppFileName}';
+  OldUploaderExe := AppDir + '\bin\uploader.exe';
+
+  SendToLnk := ExpandConstant('{usersendto}\{#MyAppName}.lnk');
+  if FileExists(SendToLnk) then
+  begin
+    try
+      WshShell := CreateOleObject('WScript.Shell');
+      Shortcut := WshShell.CreateShortcut(SendToLnk);
+      if CompareText(Shortcut.TargetPath, OldUploaderExe) = 0 then
+      begin
+        Shortcut.TargetPath := LauncherExe;
+        Shortcut.Arguments := '--tool uploader --start';
+        Shortcut.WorkingDirectory := AppDir;
+        Shortcut.IconLocation := OldUploaderExe + ',0';
+        Shortcut.Save;
+      end;
+    except
+    end;
+  end;
+
+  RegKey := 'Software\Classes\*\shell\{#MyAppName}\command';
+  OldCmd := '"' + OldUploaderExe + '" "%1" --start';
+  NewCmd := '"' + LauncherExe + '" --tool uploader "%1" --start';
+  if RegQueryStringValue(HKA, RegKey, '', RegVal) then
+  begin
+    if CompareText(RegVal, OldCmd) = 0 then
+      RegWriteStringValue(HKA, RegKey, '', NewCmd);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    MigrateExistingShortcuts();
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  AppDir: string;
+  State: Integer;
+begin
+  AppDir := ExpandConstant('{app}');
+  State := CheckRunningAppUnderDir(AppDir);
+  if (State <> 0) and (State <> 42) then
+  begin
+    MsgBox('Uninstall could not verify whether {#MyAppName} is running. Close it and try again.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  if CheckForMutexes('{#MyAppMutex}') or (State = 42) then
   begin
     if MsgBox('Uninstall has detected that {#MyAppName} is currently running.' + #13#10#13#10 + 'Would you like to close it?', mbError, MB_YESNO) = IDYES then
     begin
-      AppDir := AddBackslash(ExpandConstant('{app}'));
-      StringChangeEx(AppDir, '''', '''''', True);
-      Exec(
-        ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -NonInteractive -Command "Get-Process sharex -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + AppDir + ''', [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force"',
-        '',
-        SW_HIDE,
-        ewWaitUntilTerminated,
-        ErrorCode
-      );
+      if (not StopAppUnderDir(AppDir)) or CheckForMutexes('{#MyAppMutex}') or (CheckRunningAppUnderDir(AppDir) <> 0) then
+      begin
+        MsgBox('{#MyAppName} is still running and could not be closed automatically. Close it and try again.', mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
     end
     else
     begin
