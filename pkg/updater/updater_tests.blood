@@ -30,6 +30,18 @@ test "version parsing guards overflow and orders prereleases before release" {
     assert is_newer_str("0.5.0", "0.4.0")
     assert is_newer_str("0.4.0", "0.4.0-alpha.1")
     assert is_newer_str("0.4.0-alpha.2", "0.4.0-alpha.1")
+    // Full SemVer 2.0.0 prerelease ordering chain.
+    assert is_newer_str("1.0.0-alpha.1", "1.0.0-alpha")
+    assert is_newer_str("1.0.0-alpha.beta", "1.0.0-alpha.1")
+    assert is_newer_str("1.0.0-beta", "1.0.0-alpha.beta")
+    assert is_newer_str("1.0.0-beta.2", "1.0.0-beta")
+    assert is_newer_str("1.0.0-beta.11", "1.0.0-beta.2")
+    assert is_newer_str("1.0.0-rc.1", "1.0.0-beta.11")
+    assert is_newer_str("1.0.0", "1.0.0-rc.1")
+    assert !is_newer_str("0.4.0-alpha.02", "0.4.0-alpha.2")
+    assert !is_newer_str("0.4.0-alpha.2", "0.4.0-alpha.02")
+    assert is_newer_str("0.4.0-alpha.1000000000000000000000000000", "0.4.0-alpha.999999999999999999999999999")
+    assert parse_version("0.4.0-alpha..1", false) is .None
     assert !is_newer_str("0.4.0", "0.4.0")
     assert !is_newer_str("0.3.9", "0.4.0")
 }
@@ -49,9 +61,15 @@ test "verify_manifest_trust accepts valid manifest and rejects downgrade, stale 
     // Failed skiplist
     let skip = sample_manifest("0.4.9", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
     assert verify_manifest_trust(std.bytes.of_str(skip).view_of(), base_check(now_s)) is .Err(_)
-    // Prerelease on stable channel
+    // Prerelease on stable channel (by channel field OR prerelease version suffix)
     let pre = sample_manifest("0.5.0", 5u64, "prerelease", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
     assert verify_manifest_trust(std.bytes.of_str(pre).view_of(), base_check(now_s)) is .Err(_)
+    let pre_ver = sample_manifest("0.5.0-alpha.1", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(pre_ver).view_of(), base_check(now_s)) is .Err(_)
+    // Release tag / manifest version mismatch rejected
+    let tag_chk = base_check(now_s)
+    tag_chk.expected_version = "0.5.1"
+    assert verify_manifest_trust(std.bytes.of_str(ok).view_of(), tag_chk) is .Err(_)
     // Future skew > 24h
     let fut = sample_manifest("0.5.0", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-29T05:00:00Z")
     assert verify_manifest_trust(std.bytes.of_str(fut).view_of(), base_check(now_s)) is .Err(_)
@@ -76,18 +94,33 @@ test "install mode detection handles system packages, Flatpak, Snap, AppImage, a
     assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", snap: true, home: "/home/u" }) is .NotifyOnly { .. }
     assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", appimage: "/home/u/ShareX.AppImage", home: "/home/u" }) is .NotifyOnly { .. }
     assert detect_install_mode(InstallContext { os_name: "macos", exe_path: "/Applications/ShareX.app/Contents/MacOS/sharex" }) is .NotifyOnly { .. }
-    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", launcher_without_slots: true, home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", launcher_without_slots: true, launcher_path: "/home/u/.local/bin/sharex-launcher", home: "/home/u" }) is .NotifyOnly { .. }
+    // Missing or relative launcher path refuses slot mode.
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex-blood/app/sharex", home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex-blood/app/sharex", launcher_path: "sharex-launcher", home: "/home/u" }) is .NotifyOnly { .. }
 
     let ab = detect_install_mode(InstallContext {
         os_name: "linux",
         exe_path: "/home/u/.local/lib/sharex-blood/app/sharex",
+        launcher_path: "/home/u/.local/bin/sharex-launcher",
         home: "/home/u",
     })
     assert ab is .AbSlot { root: "/home/u/.local/share/sharex-blood/updater" }
+
+    // Relative XDG_DATA_HOME is ignored in favor of ~/.local/share.
+    let rel_xdg = detect_install_mode(InstallContext {
+        os_name: "linux",
+        exe_path: "/home/u/.local/lib/sharex-blood/app/sharex",
+        launcher_path: "/home/u/.local/bin/sharex-launcher",
+        home: "/home/u",
+        xdg_data_home: "relative/share",
+    })
+    assert rel_xdg is .AbSlot { root: "/home/u/.local/share/sharex-blood/updater" }
 }
 
 test "GitHub releases selection, URL construction, note sanitization, and rate limits" {
-    let json = "[{\"tag_name\":\"v0.6.0\",\"draft\":true,\"prerelease\":false,\"body\":\"d\"},{\"tag_name\":\"v0.5.0-alpha.1\",\"draft\":false,\"prerelease\":true,\"body\":\"p\"},{\"tag_name\":\"v0.4.5\",\"draft\":false,\"prerelease\":false,\"body\":\"ok\\r\\n\\u202Eevil\"}]"
+    // v0.5.0-alpha.1 has prerelease=false in GitHub JSON, yet must still be rejected on stable channel.
+    let json = "[{\"tag_name\":\"v0.6.0\",\"draft\":true,\"prerelease\":false,\"body\":\"d\"},{\"tag_name\":\"v0.5.0-alpha.1\",\"draft\":false,\"prerelease\":false,\"body\":\"p\"},{\"tag_name\":\"v0.4.5\",\"draft\":false,\"prerelease\":false,\"body\":\"ok\\r\\n\\u202Eevil\"}]"
     let rels = match parse_releases_json(std.bytes.of_str(json).view_of()) {
         .Ok(r) => r,
         .Err(e) => fail slots.state_err(e),
@@ -184,8 +217,8 @@ test "native tar.gz extraction accepts safe archive and rejects traversal, symli
         }
         assert files.len() == 2u64
         assert locate_staged_executable(files.view_of(), "sharex") == .Some("app/sharex")
-        assert check_required_files(files.view_of(), ["app/sharex", "app/data.txt"]) is .Ok(_)
-        assert check_required_files(files.view_of(), ["app/missing.so"]) is .Err(_)
+        assert check_required_files_beside(files.view_of(), "app/sharex", ["data.txt"]) is .Ok(_)
+        assert check_required_files_beside(files.view_of(), "app/sharex", ["missing.so"]) is .Err(_)
         let exe_st = std.os.lstat(slots.path_join(good_dst, "app/sharex"))?
         assert (std.sys.stat_mode(exe_st) & 0o7777u16) == 0o755u16
         let data_st = std.os.lstat(slots.path_join(good_dst, "app/data.txt"))?
@@ -225,5 +258,16 @@ test "native tar.gz extraction accepts safe archive and rejects traversal, symli
         slots.create_dir_all_with_mode(bomb_dst, slots.PRIVATE_DIR)?
         assert run_py("import tarfile, io\nwith tarfile.open('$bomb', 'w:gz') as tf:\n  b=b'A'*131072; i=tarfile.TarInfo('app/big'); i.size=len(b); tf.addfile(i, io.BytesIO(b))\n") is .Ok(_)
         assert extract_tar_gz_safe(bomb, bomb_dst, 65536u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 7. Embedded NUL byte in URL rejected before transfer.
+        let nul_url: Vec<u8> = std.bytes.of_str("https://example.com/")
+        nul_url.push(0u8)
+        nul_url.push('x')
+        let meta = Vec.filled<u8>(48u64, 0u8)
+        let out = Vec.filled<u8>(64u64, 0u8)
+        let err = Vec.filled<u8>(512u64, 0u8)
+        let empty: [u8] = []
+        let rc = Native.http_get(nul_url.view_of(), empty, empty, std.bytes.of_str("ua").view_of(), 5u32, 64u64, 0u32, meta.view_of(), out.view_of(), err.view_of())
+        assert rc == 2u32
     }
 }

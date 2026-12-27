@@ -15,8 +15,8 @@ created or shipped while waiting for Microsoft approval for ShareX Team signing)
 
 - Maintained HTTPS (`libcurl` on Linux) against the fixed `ShareX/ShareX-Blood` GitHub release
   endpoints (`CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2`, HTTPS-only redirects, max 5).
-- Loopback HTTP (`http://127.0.0.1` / `http://localhost`) is refused everywhere except the
-  explicit `--update-worker --test-feed-url` local test harness flag.
+- Loopback HTTP (`http://127.0.0.1` / `http://localhost`) is refused in the shipped `sharex`
+  binary; it exists only inside `updater.UpdateConfig` for isolated local test harnesses.
 - All manifest trust checks live in one function (`updater.verify_manifest_trust` in
   `pkg/updater/manifest.blood`) so manifest signing can be added later in a single place.
 - Exact download byte size and SHA-256 verification against `sharex-release.json`.
@@ -50,8 +50,10 @@ Required fields:
 - `artifacts`: non-empty array of `{ id, kind, os, arch, file, size, sha256 }` with unique IDs,
   plain filenames, bounded sizes (`<= 512 MiB`), and 64 lowercase hex SHA-256 digests.
 
-Durable sequence rule: `.github/workflows/release.yml` sets `seq` to
-`max(max_previous_manifest_seq, previous_release_count) + 1`, never relying on release count alone.
+Durable sequence rule: `.github/workflows/release.yml` serializes production sequence
+assignment with a `release-sequence` concurrency group and sets `seq` to
+`max(max_previous_manifest_seq, 100 + GITHUB_RUN_NUMBER) + 1`, failing on non-404 manifest fetch
+errors so deleting or redrafting releases never reuses an earlier sequence.
 
 ## Safe download, unpacking, and slot locking
 
@@ -66,8 +68,13 @@ Durable sequence rule: `.github/workflows/release.yml` sets `seq` to
   setgid, sticky, or world-write).
 - All `slots.json` writers (`sharex-launcher`, local-feed staging, `--update-worker`, and primary
   health confirmation) serialize through a short-lived `state.lock`, completely separate from the
-  lifetime `running.lock`. Under `state.lock`, writers reload `slots.json` and recheck
-  `(active, running_slot, pending, last_seq, failed_versions)` before atomic write.
+  lifetime `running.lock`. `sharex-launcher` reserves and clears `running.slot` under `state.lock`,
+  and updater workers check both `running.slot` and `SHAREX_ACTIVE_SLOT` under `state.lock` before
+  staging. If `slots.json` commit fails after moving the staged folder, the worker cleans up its
+  own rename before releasing `state.lock`.
+- On Linux, `--update-worker` validates required runtime files (`libwgpu_native.so`,
+  `libonnxruntime.so`) beside the staged `sharex` executable and `sharex-launcher` beside its
+  parent directory.
 - Default Linux updater folder: `($XDG_DATA_HOME or ~/.local/share)/sharex-blood/updater`.
   Explicitly configured Blood roots (`SHAREX_SLOT_ROOT`, `slot-root`, `UpdateSlotRoot`) are kept;
   the legacy shared `sharex/updater` directory is never adopted or cleared.

@@ -30,6 +30,7 @@ static void set_err(uint8_t *out, uint64_t cap, const char *msg) {
 
 static char *dup_cstr(const uint8_t *p, uint64_t n) {
     if (n > (uint64_t)1024 * 1024) return NULL;
+    if (n > 0 && memchr(p, 0, (size_t)n) != NULL) return NULL;
     char *s = (char *)malloc((size_t)n + 1);
     if (!s) return NULL;
     if (n > 0) memcpy(s, p, (size_t)n);
@@ -160,32 +161,31 @@ static size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return n;
 }
 
-static void configure_common(CURL *curl, const char *url, const char *proxy, const char *proxy_auth,
-                             const char *ua, uint32_t timeout_s, int allow_loopback, HeaderState *hs) {
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, (ua && ua[0]) ? ua : "ShareX-Blood-Updater/1");
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)(timeout_s > 0 ? timeout_s : 30));
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    if (allow_loopback && is_loopback_http_url(url)) {
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    } else {
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
-        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    }
+static int configure_common(CURL *curl, const char *url, const char *proxy, const char *proxy_auth,
+                            const char *ua, uint32_t timeout_s, int allow_loopback, HeaderState *hs) {
+    const char *protos = (allow_loopback && is_loopback_http_url(url)) ? "http,https" : "https";
+    if (curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_USERAGENT, (ua && ua[0]) ? ua : "ShareX-Blood-Updater/1") != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)(timeout_s > 0 ? timeout_s : 30)) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_PROXY_SSL_VERIFYPEER, 1L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_PROXY_SSL_VERIFYHOST, 2L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, protos) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, protos) != CURLE_OK) return 0;
     if (proxy && proxy[0]) {
-        curl_easy_setopt(curl, CURLOPT_PROXY, proxy);
+        if (curl_easy_setopt(curl, CURLOPT_PROXY, proxy) != CURLE_OK) return 0;
         if (proxy_auth && proxy_auth[0]) {
-            curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, proxy_auth);
+            if (curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, proxy_auth) != CURLE_OK) return 0;
         }
     }
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, hs);
+    if (curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb) != CURLE_OK) return 0;
+    if (curl_easy_setopt(curl, CURLOPT_HEADERDATA, hs) != CURLE_OK) return 0;
+    return 1;
 }
 
 // Writes [status_u32_le, has_ra_u8, ra_i64_le, has_rem_u8, rem_i64_le, has_rst_u8, rst_i64_le, body_len_u64_le]
@@ -268,7 +268,12 @@ uint32_t sharex_upd_http_get(
     HeaderState hs;
     memset(&hs, 0, sizeof(hs));
     MemSink ms = { out_buf, out_cap, 0, max_bytes, 0 };
-    configure_common(curl, url, proxy, proxy_auth, ua, timeout_s, (int)allow_loopback, &hs);
+    if (!configure_common(curl, url, proxy, proxy_auth, ua, timeout_s, (int)allow_loopback, &hs)) {
+        curl_easy_cleanup(curl);
+        free(url); free(proxy); free(proxy_auth); free(ua);
+        set_err(err_buf, err_cap, "could not apply TLS/protocol security options");
+        return 4u;
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mem_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ms);
 
@@ -344,7 +349,14 @@ uint32_t sharex_upd_http_download(
     HeaderState hs;
     memset(&hs, 0, sizeof(hs));
     FileSink fs = { fd, 0, max_bytes, 0, 0 };
-    configure_common(curl, url, proxy, proxy_auth, ua, timeout_s, (int)allow_loopback, &hs);
+    if (!configure_common(curl, url, proxy, proxy_auth, ua, timeout_s, (int)allow_loopback, &hs)) {
+        curl_easy_cleanup(curl);
+        close(fd);
+        unlink(dest);
+        free(url); free(dest); free(proxy); free(proxy_auth); free(ua);
+        set_err(err_buf, err_cap, "could not apply TLS/protocol security options");
+        return 4u;
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &fs);
 
@@ -630,6 +642,25 @@ uint32_t sharex_upd_extract_tar_gz(
                 rc = 4u;
                 break;
             }
+            uint64_t dbytes = 0;
+            while (1) {
+                la_ssize_t n = archive_read_data(a, buf, sizeof(buf));
+                if (n == 0) break;
+                if (n < 0) {
+                    set_err(err_buf, err_cap, archive_error_string(a) ? archive_error_string(a) : "decompression error");
+                    rc = 3u;
+                    break;
+                }
+                uint64_t un = (uint64_t)n;
+                if (un > max_entry_bytes || dbytes > max_entry_bytes - un || un > max_total_bytes || total_bytes > max_total_bytes - un) {
+                    set_err(err_buf, err_cap, "archive directory entry exceeded size limit");
+                    rc = 3u;
+                    break;
+                }
+                dbytes += un;
+                total_bytes += un;
+            }
+            if (rc != 0) break;
             continue;
         }
 
@@ -709,11 +740,14 @@ uint32_t sharex_upd_extract_tar_gz(
 
         if (files_buf && files_cap > 0) {
             size_t rlen = strlen(rel);
-            if (files_len + rlen + 1 <= files_cap) {
-                memcpy(files_buf + files_len, rel, rlen);
-                files_len += rlen;
-                files_buf[files_len++] = '\n';
+            if (rlen + 1 > files_cap || files_len > files_cap - (rlen + 1)) {
+                set_err(err_buf, err_cap, "archive file list exceeded buffer limit");
+                rc = 3u;
+                break;
             }
+            memcpy(files_buf + files_len, rel, rlen);
+            files_len += rlen;
+            files_buf[files_len++] = '\n';
         }
     }
 

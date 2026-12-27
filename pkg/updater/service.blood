@@ -222,18 +222,33 @@ pub fn locate_staged_executable(extracted: [str], exe_name: str) -> Option<str> 
     .None
 }
 
-/// Verifies every required relative file exists as a regular file inside `extracted`.
-pub fn check_required_files(extracted: [str], required: [str]) -> Result<(), str> {
+/// Verifies every required file exists inside the staged bundle layout beside the chosen executable
+/// (or in its parent folder for `sharex-launcher`).
+pub fn check_required_files_beside(extracted: [str], exe_rel: str, required: [str]) -> Result<(), str> {
+    let exe_dir = match try std.path.parent(exe_rel) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    let parent_dir = if !exe_dir.is_empty() {
+        match try std.path.parent(exe_dir) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
     for req in required {
+        let want_beside = if exe_dir.is_empty() { req.clone() } else { "$exe_dir/$req" }
+        let want_parent = if parent_dir.is_empty() { req.clone() } else { "$parent_dir/$req" }
         let found = false
         for got in extracted {
-            if got == req || got.ends_with("/$req") {
+            if got == want_beside || (req == "sharex-launcher" && got == want_parent) {
                 found = true
                 break
             }
         }
         if !found {
-            return .Err("archive missing required file '$req'")
+            return .Err("archive missing required file '$req' beside $exe_rel")
         }
     }
     .Ok(())
@@ -247,6 +262,20 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
             kind: .Disabled,
             current_version: cfg.current_version.clone(),
             message: "Update checks are disabled by settings.",
+            checked_at_s: now_s,
+        }
+        let _ = save_status(cfg.settings_folder, st)
+        return st
+    }
+
+    // On non-Linux targets (Windows/macOS), avoid invoking the unsupported native transport stub:
+    // return a clean notify-only link to GitHub Releases instead of an error.
+    if !std.os.linux() {
+        let st = UpdateStatus {
+            kind: .Available,
+            current_version: cfg.current_version.clone(),
+            release_url: "${trim_slash(cfg.release_base)}/releases/latest",
+            message: "Manual updates on this platform",
             checked_at_s: now_s,
         }
         let _ = save_status(cfg.settings_folder, st)
@@ -341,7 +370,7 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     let rel_url = release_page_url(cfg.release_base, rel.tag_name)
     let notes = sanitize_notes(rel.body)
     let target_ver = match parse_version(rel.tag_name, true) {
-        .Some(v) => if v.is_pre { "${v.major}.${v.minor}.${v.patch}-pre" } else { "${v.major}.${v.minor}.${v.patch}" },
+        .Some(v) => if v.is_pre { "${v.major}.${v.minor}.${v.patch}-${v.pre}" } else { "${v.major}.${v.minor}.${v.patch}" },
         .None => rel.tag_name.clone(),
     }
 
@@ -461,6 +490,7 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         want_os: cfg.want_os.clone(),
         want_arch: cfg.want_arch.clone(),
         want_kind: cfg.want_kind.clone(),
+        expected_version: target_ver.clone(),
         now_epoch_s: now_s,
     }
     let (man, art) = match verify_manifest_trust(man_bytes.view_of(), check) {
@@ -618,24 +648,6 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         },
     }
 
-    if !cfg.required_files.is_empty() {
-        if check_required_files(extracted.view_of(), cfg.required_files.view_of()) is .Err(e) {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: e,
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
-        }
-    }
-
     let exe_name = slots.slot_executable_name()
     let .Some(exe_rel) = locate_staged_executable(extracted.view_of(), exe_name) else {
         let st = UpdateStatus {
@@ -651,6 +663,24 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         }
         let _ = save_status(cfg.settings_folder, st)
         return st
+    }
+
+    if !cfg.required_files.is_empty() {
+        if check_required_files_beside(extracted.view_of(), exe_rel, cfg.required_files.view_of()) is .Err(e) {
+            let st = UpdateStatus {
+                kind: .Failed,
+                current_version: cfg.current_version.clone(),
+                target_version: man.version.clone(),
+                target_tag: rel.tag_name.clone(),
+                release_url: rel_url,
+                notes,
+                message: e,
+                checked_at_s: now_s,
+                can_retry: true,
+            }
+            let _ = save_status(cfg.settings_folder, st)
+            return st
+        }
     }
 
     let staged_exe = slots.path_join(tmp_stage, exe_rel)
@@ -727,8 +757,15 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         },
     }
     let target_slot = cur_state.active.other()
-    let running_slot = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
-    if cur_state.active != state.active || cur_state.pending is .Some(_) || man.seq <= cur_state.last_seq || cur_state.is_failed_version(man.version) || (!running_slot.is_empty() && target_slot.directory() == running_slot) {
+    let env_running = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
+    let file_running_opt: Option<str> = try std.sys.Fs.read_text(slots.path_join(slot_root, "running.slot"))
+    let file_running = match file_running_opt {
+        .Some(t) => t.trim(),
+        .None => "",
+    }
+    let conflicts_running = (!env_running.is_empty() && target_slot.directory() == env_running)
+        || ((file_running == "slot_a" || file_running == "slot_b") && target_slot.directory() == file_running)
+    if cur_state.active != state.active || cur_state.pending is .Some(_) || man.seq <= cur_state.last_seq || cur_state.is_failed_version(man.version) || conflicts_running {
         slots.release_state_lock(move lock_fd)
         let st = UpdateStatus {
             kind: .Failed,
@@ -793,10 +830,13 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         exe_rel_path: .Some(exe_rel),
     })
     let save_res = try { store.save_unlocked(cur_state)? }
+    // Clean up our own rename BEFORE releasing state.lock so a racing worker's commit is never deleted.
+    if save_res is .Err(_) {
+        let _ = try store.collect_slot(target_slot)
+    }
     slots.release_state_lock(move lock_fd)
     match save_res {
         .Err(e) => {
-            let _ = try store.collect_slot(target_slot)
             let st = UpdateStatus {
                 kind: .Failed,
                 current_version: cfg.current_version.clone(),

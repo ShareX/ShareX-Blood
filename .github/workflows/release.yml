@@ -494,6 +494,9 @@ jobs:
 
   release:
     name: Assemble manifest and draft release
+    concurrency:
+      group: release-sequence
+      cancel-in-progress: false
     needs: [prepare, linux, windows, macos, windows-arm64-smoke, macos-x64-smoke]
     if: >-
       always() &&
@@ -541,17 +544,25 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # Durable monotonic release sequence: take max(previous manifest seq, previous release count, github run number floor) + 1
-          # so deleting or redrafting releases never resets seq below a previously shipped manifest.
-          others="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.tag_name != env.RELEASE_TAG) | .id' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
-          max_seq=0
+          # Durable monotonic release sequence (serialized via concurrency group above):
+          # Floor above all earlier shipped v0.1.0..v0.4.0 manifests plus GITHUB_RUN_NUMBER so
+          # deleting or redrafting releases never reuses an earlier sequence.
+          BASE_SEQ=100
+          run_floor=$((BASE_SEQ + GITHUB_RUN_NUMBER))
+          max_seq="$run_floor"
           for tag in $(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" --jq '.[] | select(.tag_name != env.RELEASE_TAG) | .tag_name'); do
-            mseq="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/sharex-release.json" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d.get("seq",0)))' 2>/dev/null || echo 0)"
-            if (( mseq > max_seq )); then max_seq="$mseq"; fi
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/sharex-release.json"
+            http_code="$(curl -sS -L -o /tmp/prev-manifest.json -w '%{http_code}' "$url")"
+            if [[ "$http_code" == "200" ]]; then
+              mseq="$(python3 -c 'import json; print(int(json.load(open("/tmp/prev-manifest.json"))["seq"]))')"
+              if (( mseq > max_seq )); then max_seq="$mseq"; fi
+            elif [[ "$http_code" != "404" ]]; then
+              echo "error: failed to fetch manifest for $tag (HTTP $http_code)" >&2
+              exit 1
+            fi
           done
-          base="$others"
-          if (( max_seq > base )); then base="$max_seq"; fi
-          seq=$((base + 1))
+          rm -f /tmp/prev-manifest.json
+          seq=$((max_seq + 1))
           "$RUNNER_TEMP/release-packager" manifest \
             --dir Output \
             --version "$VERSION" \
