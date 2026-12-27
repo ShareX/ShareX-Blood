@@ -1,13 +1,13 @@
 ---
 name: publish-release
-description: Publish a requested combined ShareX Blood release from ShareX/ShareX-Blood: update CHANGELOG.md using the changelog skill, sync versions across all 37 binaries and app.rc files, verify and stage artifacts with tools/release (release-packager), tag vX.Y.Z, monitor CI or upload verified bundles, check sharex-release.json and ShareX-named assets, and apply pre-alpha channel policy. Local builds or packaging do not authorize publishing.
+description: Publish a requested combined ShareX Blood release from ShareX/ShareX-Blood: update CHANGELOG.md using the changelog skill, sync versions across all 37 binaries and app.rc files, verify and stage artifacts with tools/release (release-packager), tag vX.Y.Z, monitor CI or upload verified bundles, check sharex-release.json and ShareX-Blood-named assets, and apply pre-alpha channel policy. Local builds or packaging do not authorize publishing.
 ---
 
 # ShareX Blood Publish Release
 
 Use this skill only when explicitly asked by the maintainer to publish a ShareX Blood release. Local builds, verification runs, or staging requests do not authorize bumping versions, pushing tags, or publishing GitHub Releases.
 
-ShareX Blood ships as a **combined release only** containing all 37 standalone Blood binaries together (see `docs/releases.md`). Release asset names and titles follow `ShareX-<version>-<os>-<arch>` across Windows, macOS, and Linux, matching ShareX Canary. The GitHub Release body embeds the matching section from root `CHANGELOG.md` inline above the sorted `### Checksums (SHA-256)` table and never links to `https://getsharex.com/changelog`. See [references/artifact-naming.md](references/artifact-naming.md) for the complete asset matrix, payload checklist, and CLI flow.
+ShareX Blood ships as a **combined release only** containing all 37 standalone Blood binaries together (see `docs/releases.md`). Release asset names follow `ShareX-Blood-<version>-<os>-<arch>` across Windows, macOS, and Linux, distinct from other ShareX editions while keeping the manifest named `sharex-release.json`. The GitHub Release body embeds the matching section from root `CHANGELOG.md` inline above the sorted `### Checksums (SHA-256)` table and never links to `https://getsharex.com/changelog`. See [references/artifact-naming.md](references/artifact-naming.md) for the complete asset matrix, payload checklist, and CLI flow.
 
 > [!NOTE]
 > All release verification, staging, manifest generation, and release body formatting live in the Blood package `tools/release` (`release-packager`), invoked by `.github/workflows/release.yml` (`name: Release`). Per `AGENTS.md`, keep release tooling in Blood and do not add `.sh`, `.ps1`, or `.py` helper scripts. Manual runs of `release.yml` default to `dry_run: true` so artifacts can be checked without creating a GitHub Release.
@@ -66,17 +66,17 @@ Run the release steps in strict order.
        ```sh
        release-packager.exe stage-windows --dir <bins> --version X.Y.Z --arch <x64|arm64> --out Output --repo-root .
        ```
-       Produces `ShareX-X.Y.Z-windows-<arch>-setup.exe` (Inno Setup 6, `{autopf}` per-user default, root `sharex.exe`, `Tools\` shortcuts, `bin\` helpers) and `ShareX-X.Y.Z-windows-<arch>-portable.zip` (root `sharex.exe`, `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `Portable` marker, `bin\` helpers).
+       Produces `ShareX-Blood-X.Y.Z-windows-<arch>-setup.exe` (Inno Setup 6, `{autopf}` per-user default, root `sharex.exe`, `Tools\` shortcuts, `bin\` helpers) and `ShareX-Blood-X.Y.Z-windows-<arch>-portable.zip` (root `sharex.exe`, `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `Portable` marker, `bin\` helpers).
      - **Linux (`x64` / `arm64`):**
        ```sh
        release-packager stage-linux --dir <bins> --version X.Y.Z --arch <x64|arm64> --out Output --repo-root .
        ```
-       Produces `ShareX-X.Y.Z-linux-<arch>.tar.gz`. When `.deb`, `.rpm`, or `.AppImage` are built (via `packaging/linux/nfpm.yaml.in` / `appimagetool`), place them in `Output/` with exact `ShareX-X.Y.Z-linux-<arch>.{deb,rpm,AppImage}` names before generating the manifest.
+       Produces `ShareX-Blood-X.Y.Z-linux-<arch>.tar.gz`. When `.deb`, `.rpm`, or `.AppImage` are built (via `packaging/linux/nfpm.yaml.in` / `appimagetool`), place them in `Output/` with exact `ShareX-Blood-X.Y.Z-linux-<arch>.{deb,rpm,AppImage}` names before generating the manifest.
      - **macOS (`arm64` / `x64`):**
        ```sh
        release-packager stage-macos --dir <bins> --version X.Y.Z --arch <arm64|x64> --out Output --repo-root .
        ```
-       Produces `ShareX-X.Y.Z-macos-<arch>.zip` and `ShareX-X.Y.Z-macos-<arch>.dmg` containing `ShareX.app` (macOS 15.0+ floor, `ShareX.icns`, `Info.plist`, ad-hoc signed unless signing identity is configured).
+       Produces `ShareX-Blood-X.Y.Z-macos-<arch>.zip` and `ShareX-Blood-X.Y.Z-macos-<arch>.dmg` containing `ShareX.app` (macOS 15.0+ floor, `ShareX.icns`, `Info.plist`, ad-hoc signed unless signing identity is configured).
    - Smoke-test the produced installer/archive on each shipped target before tagging (install or unpack, launch `sharex`, confirm version and tool launches).
    - Generate `sharex-release.json` and `RELEASE_BODY.md` from all staged artifacts in `Output/`:
      ```sh
@@ -124,7 +124,7 @@ Run the release steps in strict order.
    - Inspect the draft release with `gh release view "vX.Y.Z" --repo ShareX/ShareX-Blood --json url,isDraft,isPrerelease,name,assets,body`.
    - Confirm:
      - Title is `ShareX X.Y.Z`.
-     - Every uploaded artifact matches `ShareX-X.Y.Z-<os>-<arch>...` from [references/artifact-naming.md](references/artifact-naming.md) and only tested targets are shipped.
+     - Every uploaded artifact matches `ShareX-Blood-X.Y.Z-<os>-<arch>...` from [references/artifact-naming.md](references/artifact-naming.md) and only tested targets are shipped.
      - `sharex-release.json` is attached and its `artifacts` list, sizes, and lowercase SHA-256 hashes match the uploaded files.
      - Release body embeds the `CHANGELOG.md` section for `X.Y.Z` followed by `### Checksums (SHA-256)` and never links to `https://getsharex.com/changelog`.
    - **Channel policy:**

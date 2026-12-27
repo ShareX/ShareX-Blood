@@ -6,11 +6,13 @@ All notable changes to ShareX Blood are documented in this file.
 
 ### Added
 
+- **Windows A/B launcher and slot layout:** Windows installer and portable packages now ship `sharex-launcher.exe` as root `sharex.exe` with native Windows security checks (DLL search restrictions, reparse-point and DACL checks, pinned SHA-256 verification, and Authenticode publisher continuity) and adopt `app\` into A/B slots with automatic rollback after two failed starts. Windows still updates manually for now; automatic download and staging are planned in a follow-up.
 - **Online A/B updater on Linux:** ShareX Blood now checks GitHub Releases 15 seconds after startup, every 5 hours, and on demand from **Settings** or **About**. On Linux user installs it downloads the update over HTTPS in the background, checks its size and SHA-256 checksum, unpacks it safely into the inactive A/B slot, and shows **Restart to update** in the title bar and top of the tray menu with no popups. System packages (`.deb`, `.rpm`, Flatpak, Snap) only show a release link. If a new version fails twice before opening cleanly, ShareX automatically returns to the previous version.
 - **Update controls and status:** Added auto-check, disable, channel (`Stable` / `Pre-release`), proxy, and **Retry** controls in **Settings**, plus an **Updates** row with **Check** / **Retry** and **Release** in **About**. Respects GitHub's rate-limit cooldown.
 
 ### Changed
 
+- **Release asset names:** Starting with the next release, all packaged downloads use the `ShareX-Blood-<version>-<os>-<arch>` prefix instead of `ShareX-<version>-...` so they cannot be confused with other ShareX editions. The release manifest stays `sharex-release.json`, and installed app names, folders, and executables are unchanged.
 - **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
 
 ## [ShareX 0.4.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.1) - 2026-12-27

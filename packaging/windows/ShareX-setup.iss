@@ -1,5 +1,5 @@
 #define MyAppName "ShareX Blood"
-#define MyPackagePrefix "ShareX"
+#define MyPackagePrefix "ShareX-Blood"
 #ifndef Platform
   #define Platform "x64"
 #endif
