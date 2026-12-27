@@ -120,6 +120,10 @@ priv struct AboutState {
     update_label: str = "Not checked yet"
     update_can_retry: bool = false
     update_release_url: str = ""
+    update_checking: bool = false
+    update_prev_status: str = ""
+    update_poll_ns: u64 = 0u64
+    update_deadline_ns: u64 = 0u64
     reduced_motion: bool = false
     window_focused: bool = true
     suite: Vec<about.core.SuiteStatus> = Vec.new()
@@ -162,8 +166,12 @@ priv fn hero_rect(vw: f32, vh: f32) -> (f32, f32, f32, f32) {
     if inner_w < 0.0 { inner_w = 0.0 }
     let x0 = (vw - inner_w) * 0.5
     let y0 = blood_sheet.TITLE_H + 1.0 + 12.0
-    let hero_h = vh - 324.0
-    if hero_h < about.core.HERO_MIN_H { hero_h = about.core.HERO_MIN_H }
+    let hero_h = if vh < 500.0 {
+        100.0
+    } else {
+        let h = vh - 324.0
+        if h < about.core.HERO_MIN_H { about.core.HERO_MIN_H } else { h }
+    }
     (x0, y0, inner_w, hero_h)
 }
 
@@ -545,13 +553,23 @@ priv fn read_update_row(settings_dir: str) -> (str, bool, str) needs { std.sys.F
     let label = match kind {
         "up_to_date" => "Up to date"
         "staged" => if target.is_empty() { "Update ready — restart ShareX" } else { "v$target ready — restart ShareX" }
-        "available" => if target.is_empty() { "Update available" } else { "v$target available" }
+        "available" => if target.is_empty() { if msg.is_empty() { "Manual update" } else { msg } } else { "v$target available" }
         "rate_limited" => if msg.is_empty() { "Rate limited" } else { msg }
         "failed" => if msg.is_empty() { "Check failed" } else { msg }
         "disabled" => "Disabled"
         _ => "Not checked yet"
     }
     (label, can_retry || kind == "rate_limited" || kind == "failed", rel_url)
+}
+
+priv fn detach_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move e
+            kept.abort()
+        },
+    }
 }
 
 priv fn find_sharex_exe(about_exe: str, tools_folder: str) -> Option<str> needs { std.sys.Fs } {
@@ -785,6 +803,25 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         if !st.status_msg.is_empty() && now >= st.status_until_ns {
             st.status_msg = ""
             st.redraw = true
+        }
+        if st.update_checking && now >= st.update_poll_ns {
+            st.update_poll_ns = now + 500_000_000u64
+            let sep = if std.os.windows() { "\\" } else { "/" }
+            let raw_opt: Option<str> = try std.sys.Fs.read_text("${st.settings_folder}${sep}update-status.json")
+            let raw_now: str = raw_opt ?? ""
+            if raw_now != st.update_prev_status && !raw_now.is_empty() {
+                st.update_checking = false
+                let (ul, ur, uu) = read_update_row(st.settings_folder)
+                st.update_label = ul
+                st.update_can_retry = ur
+                st.update_release_url = uu
+                set_status(mut st, "Updates: ${st.update_label}", now)
+            } else if now >= st.update_deadline_ns {
+                st.update_checking = false
+                st.update_label = "Check timed out"
+                st.update_can_retry = true
+                set_status(mut st, "Updates: Check timed out", now)
+            }
         }
 
         if st.redraw {
@@ -1113,6 +1150,7 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             set_status(mut st, "Rescanned suite: $count of ${st.suite.len()} installed", now)
         }
         .CheckUpdates { force } => {
+            if st.update_checking { return }
             let .Some(sx) = find_sharex_exe(st.exe_path, st.tools_folder) else {
                 set_status(mut st, "Could not find sharex binary to check for updates", now)
                 return
@@ -1127,16 +1165,30 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
                 program: sx,
                 args,
                 cwd: "",
-                stdout: .Capture,
-                stderr: .Capture,
-                timeout_ns: 60_000_000_000u64,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 0u64,
             }
-            let _run: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-            let (ul, ur, uu) = read_update_row(st.settings_folder)
-            st.update_label = ul
-            st.update_can_retry = ur
-            st.update_release_url = uu
-            set_status(mut st, "Updates: ${st.update_label}", now)
+            let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+            let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+            match move spawn_res {
+                .Ok(child) => {
+                    let sep = if std.os.windows() { "\\" } else { "/" }
+                    let prev_opt: Option<str> = try std.sys.Fs.read_text("${st.settings_folder}${sep}update-status.json")
+                    st.update_prev_status = prev_opt ?? ""
+                    detach_child(move child)
+                    st.update_checking = true
+                    st.update_poll_ns = now + 500_000_000u64
+                    st.update_deadline_ns = now + 330_000_000_000u64
+                    st.update_label = "Checking..."
+                    set_status(mut st, "Checking for updates in the background...", now)
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    st.update_label = "Check failed (${kind.message()})"
+                    st.update_can_retry = true
+                    set_status(mut st, st.update_label.clone(), now)
+                },
+            }
         }
         .OpenUpdateRelease => {
             if !st.update_release_url.is_empty() {
@@ -1419,8 +1471,9 @@ priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, 
         draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
         v.rect("vr3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.row("vr_upd", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
-            v.text_box("vk_upd", "Updates", .Fixed { pt: 118.0 }, .Hug, vkey_st)
-            v.text("vv_upd", st.update_label, vval_st)
+            v.text_box("vk_upd", "Updates", .Fixed { pt: if compact { 76.0 } else { 118.0 } }, .Hug, vkey_st)
+            let upd_text = if compact { st.update_label.replace(" — restart ShareX", " — restart") } else { st.update_label.clone() }
+            v.text("vv_upd", upd_text, vval_st)
             v.space()
             if !st.update_release_url.is_empty() {
                 v.button_styled("vu_open", "Release", cp_st, .OpenUpdateRelease)
@@ -1450,15 +1503,18 @@ priv fn draw_liquid_hero(st: AboutState, inner_w: f32, hero_h: f32, mut v: ui.Vi
 
 priv fn draw_takeover_hero(st: AboutState, c: AboutColors, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
     let t = st.takeover ?? about.core.takeover_settled()
+    let compact_hero = hero_h < 140.0
     let (hcx, hcy_raw) = about.core.heart_center(inner_w, hero_h)
-    let hcy = hcy_raw - 26.0
+    let hcy = if compact_hero { hero_h * 0.5 } else { hcy_raw - 26.0 }
     let (base_ch, base_lo) = about.core.heart_diameters(inner_w, hero_h)
     let sc = t.logo_scale.to_f32()
-    let port_d = base_ch * 1.06 * sc
-    let logo_d = base_lo * 1.06 * sc
+    let raw_port = base_ch * 1.06 * sc
+    let max_port = hero_h - 16.0
+    let port_d = if compact_hero && max_port > 24.0 && raw_port > max_port { max_port } else { raw_port }
+    let logo_d = if raw_port > 0.0 { base_lo * 1.06 * sc * (port_d / raw_port) } else { base_lo * 1.06 * sc }
     let halo_d = base_ch * 2.05
 
-    if !st.halo_tex.is_none() {
+    if !compact_hero && !st.halo_tex.is_none() {
         v.col("tk_halo_wrap", ui.Box {
             w: .Fill
             h: .Fill
@@ -1504,14 +1560,16 @@ priv fn draw_takeover_hero(st: AboutState, c: AboutColors, inner_w: f32, hero_h:
             }
         })
     })
-    let title_a = t.version_opacity.to_f32()
-    let sub_a = t.credits_opacity.to_f32()
-    let tk_title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center), color: .Some(with_alpha(c.ink, title_a)) })
-    let tk_sub_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(with_alpha(c.quiet, sub_a)) })
-    v.col("tk_caption", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 90.0, left: 0.0 }, align: .Center, justify: .End, gap: 2.0 }, |mut v| {
-        v.text("tk_nm", "ShareX Blood ${about.core.APP_VERSION}", tk_title_st)
-        v.text("tk_cr", "Jaex, McoreD & ShareX contributors · ${about.core.LICENSE_NAME}", tk_sub_st)
-    })
+    if !compact_hero {
+        let title_a = t.version_opacity.to_f32()
+        let sub_a = t.credits_opacity.to_f32()
+        let tk_title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center), color: .Some(with_alpha(c.ink, title_a)) })
+        let tk_sub_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(with_alpha(c.quiet, sub_a)) })
+        v.col("tk_caption", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 90.0, left: 0.0 }, align: .Center, justify: .End, gap: 2.0 }, |mut v| {
+            v.text("tk_nm", "ShareX Blood ${about.core.APP_VERSION}", tk_title_st)
+            v.text("tk_cr", "Jaex, McoreD & ShareX contributors · ${about.core.LICENSE_NAME}", tk_sub_st)
+        })
+    }
 }
 
 priv fn draw_heart_hero(st: AboutState, c: AboutColors, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
