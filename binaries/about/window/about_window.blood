@@ -1,8 +1,9 @@
-/// Interactive ShareX Blood About Window: Living Heart hero with the real ShareX Blood logo
-/// beating in the centre, 37 curved veins feeding real installed vs missing suite tools,
-/// hover return-beam inspector, logo-click shockwave & blood splash, 2-second skippable
-/// blood entrance, 3-ring 7-column Suite Map, Credits & licenses, keyboard navigation,
-/// dark and light themes, reduced-motion still view, and pause when unfocused/off-tab.
+/// Interactive ShareX Blood About Window supporting three hero effects chosen at random
+/// without repeating the last open (`--effect heart|liquid|takeover` overrides for previews):
+/// 1. Living Heart (`core/vessel.blood`) — beating logo, 37 curved veins, smooth entrance
+/// 2. Real Liquid (`core/liquid.blood` + `core/liquid_paint.blood`) — interactive liquid tank
+/// 3. Blood Takeover (`core/takeover.blood`) — smooth 2D SDF pour/hold/drain reveal + Replay
+/// Shared chrome (header, tabs, theme, versions, links, Suite Map, Credits) is never duplicated.
 namespace about.window
 
 priv const WIN_W: f32 = 620.0
@@ -15,6 +16,7 @@ priv const TAU_F32: f32 = 6.2831853
 priv const HALO_SIDE: u64 = 192u64
 priv const ENTRANCE_W: u64 = 512u64
 priv const ENTRANCE_H: u64 = 320u64
+priv const LIQUID_FRAME_NS: u64 = 15_000_000u64
 
 @derive(Copy, Eq)
 pub enum AboutMsg {
@@ -22,6 +24,7 @@ pub enum AboutMsg {
     SetTheme { dark: bool }
     OpenSuiteMap
     SkipIntro
+    ReplayIntro
     CopyRow { row: u8 }
     CopyAllInfo
     RescanSuite
@@ -45,8 +48,6 @@ priv struct AboutColors {
     missing_stroke: ui.Color
     pill_bg: ui.Color
     porthole_bg: ui.Color
-    entrance_body: ui.Color
-    entrance_edge: ui.Color
     dark: bool
 }
 
@@ -68,8 +69,6 @@ priv fn about_colors(dark: bool) -> AboutColors {
             missing_stroke: ui.Color.from_rgb(0x52525bu32, 0.88)
             pill_bg: ui.Color.from_rgb(0x0e0e10u32, 0.92)
             porthole_bg: ui.Color.from_rgb(0x12080au32, 1.0)
-            entrance_body: ui.Color.from_rgb(0x7c0c1fu32, 1.0)
-            entrance_edge: ui.Color.from_rgb(0xc81a34u32, 1.0)
             dark: true
         }
     } else {
@@ -89,8 +88,6 @@ priv fn about_colors(dark: bool) -> AboutColors {
             missing_stroke: ui.Color.from_rgb(0x9a8f86u32, 0.92)
             pill_bg: ui.Color.from_rgb(0xfffdfbu32, 0.95)
             porthole_bg: ui.Color.from_rgb(0xfff5f6u32, 1.0)
-            entrance_body: ui.Color.from_rgb(0x8e1228u32, 1.0)
-            entrance_edge: ui.Color.from_rgb(0xdc1f3au32, 1.0)
             dark: false
         }
     }
@@ -112,6 +109,7 @@ priv struct HeroSnap {
 priv struct AboutState {
     dark: bool = true
     tab: about.cli.StartTab = .Overview
+    effect: about.core.AboutEffect = .Heart
     vw: f32 = WIN_W
     vh: f32 = WIN_H
     mono_face: u8 = ui.FACE_MONO
@@ -120,19 +118,29 @@ priv struct AboutState {
     reduced_motion: bool = false
     window_focused: bool = true
     suite: Vec<about.core.SuiteStatus> = Vec.new()
-    heart: about.core.HeartState = about.core.HeartState {}
-    nodes: Vec<about.core.HeartNode> = Vec.new()
-    logo_tex: ui.ImageId = ui.ImageId.none()
-    logo_w: u64 = 0u64
-    logo_h: u64 = 0u64
+    // Effect-specific state: strictly ONLY the active effect allocates buffers/textures.
+    heart: Option<about.core.HeartState> = .None
+    nodes: Vec<about.core.HeartNode> = []
+    liquid: Option<about.core.Liquid> = .None
+    liquid_cv: Option<about.core.LiquidCanvas> = .None
+    liquid_tex: ui.ImageId = ui.ImageId.none()
+    liquid_logo_px: Vec<u8> = []
+    liquid_logo_side: u64 = 0u64
+    mouse_x: f32 = 0.0
+    mouse_y: f32 = 0.0
+    fed_x: f32 = -1.0
+    fed_y: f32 = 0.0
+    liquid_ns: u64 = 0u64
+    takeover: Option<about.core.TakeoverState> = .None
+    overlay_buf: Vec<u8> = []
+    overlay_tex: ui.ImageId = ui.ImageId.none()
     halo_tex: ui.ImageId = ui.ImageId.none()
-    entrance_tex: ui.ImageId = ui.ImageId.none()
-    entrance_buf: Vec<u8> = Vec.new()
+    logo_tex: ui.ImageId = ui.ImageId.none()
     skip_gesture: about.core.SkipGesture = about.core.SkipGesture {}
     pressed_heart_hit: about.core.HeartHit = .None
     focused_suite: u64 = 0u64
     grid_focused: bool = false
-    copied_row: u8 = 255u8 // 0..2 version rows, 3 all-info, 255 none
+    copied_row: u8 = 255u8
     copied_until_ns: u64 = 0u64
     shake_index: Option<u64> = .None
     shake_start_ns: u64 = 0u64
@@ -159,6 +167,19 @@ priv fn hero_rect(vw: f32, vh: f32) -> (f32, f32, f32, f32) {
     let hero_h = vh - 288.0
     if hero_h < about.core.HERO_MIN_H { hero_h = about.core.HERO_MIN_H }
     (x0, y0, inner_w, hero_h)
+}
+
+priv fn opening_active(st: AboutState) -> bool {
+    match st.effect {
+        .Heart => if st.heart is .Some(h) { h.entrance_active } else { false }
+        .Takeover => if st.takeover is .Some(t) { t.active } else { false }
+        .Liquid => false
+    }
+}
+
+priv fn effect_ratio(suite: [about.core.SuiteStatus]) -> f32 {
+    if suite.len() == 0u64 { return 0.0 }
+    about.core.count_installed(suite).to_f32() / suite.len().to_f32()
 }
 
 priv fn ui_color_to_rgba8(col: ui.Color) -> svg.Rgba8 {
@@ -210,6 +231,20 @@ priv fn render_suite_icon(mut st: AboutState, mut win: ui.Window, idx: u64, time
     frame.done
 }
 
+priv fn rebuild_halo(mut st: AboutState, mut win: ui.Window) needs { ui.WindowHost } {
+    match st.effect {
+        .Heart => {
+            let px = about.core.render_heart_halo_rgba(HALO_SIDE, st.dark)
+            st.halo_tex = win.replace_image(st.halo_tex, px.view_of(), HALO_SIDE, HALO_SIDE)
+        }
+        .Takeover => {
+            let px = about.core.render_logo_halo_rgba(HALO_SIDE, st.dark)
+            st.halo_tex = win.replace_image(st.halo_tex, px.view_of(), HALO_SIDE, HALO_SIDE)
+        }
+        .Liquid => {}
+    }
+}
+
 priv fn rebuild_all_icons(mut st: AboutState, mut win: ui.Window) needs { ui.WindowHost } {
     let cols = about_colors(st.dark)
     if icons.parse_key("about") is .Some(hdr) {
@@ -231,8 +266,7 @@ priv fn rebuild_all_icons(mut st: AboutState, mut win: ui.Window) needs { ui.Win
     for i in 0u64..st.suite.len() {
         let _ = render_suite_icon(mut st, mut win, i, -1.0, false)
     }
-    let halo_px = about.core.render_heart_halo_rgba(HALO_SIDE, st.dark)
-    st.halo_tex = win.replace_image(st.halo_tex, halo_px.view_of(), HALO_SIDE, HALO_SIDE)
+    rebuild_halo(mut st, mut win)
     st.icon_anim_active = false
 }
 
@@ -246,23 +280,54 @@ priv fn settle_suite_effects(mut st: AboutState, mut win: ui.Window) needs { ui.
         st.hover_suite = .None
     }
     st.icon_anim_active = false
-    st.heart.shake_index = .None
-    st.heart.shake_age_s = 0.0
-    st.heart.hover_hit = .None
-    st.heart.hover_t = 0.0
-}
-
-priv fn live_heart_shake_dx(st: AboutState) -> f32 {
-    match st.heart.shake_index {
-        .Some(si) => about.core.node_shake_dx(st.heart, si)
-        .None => 0.0
+    if st.heart is .Some(hb) {
+        let h = hb
+        h.shake_index = .None
+        h.shake_age_s = 0.0
+        h.hover_hit = .None
+        h.hover_t = 0.0
+        st.heart = .Some(h)
     }
 }
 
-priv fn hit_test_hero_live(st: AboutState, px: f32, py: f32, hw: f32, hh: f32) -> about.core.HeartHit {
-    if px < 0.0 || py < 0.0 || px > hw || py > hh { return .None }
-    let sc = about.core.heart_scale(st.heart, st.reduced_motion)
-    about.core.hit_test_heart_drawn(st.nodes.view_of(), hw, hh, px, py, sc, st.heart.shake_index, live_heart_shake_dx(st))
+priv fn upload_overlay(mut st: AboutState, mut win: ui.Window) needs { ui.WindowHost } {
+    match st.effect {
+        .Heart => {
+            if st.heart is .Some(h) && h.entrance_active {
+                about.core.render_entrance_rgba(mut st.overlay_buf, ENTRANCE_W, ENTRANCE_H, h.entrance_t, st.dark)
+                st.overlay_tex = win.replace_image(st.overlay_tex, st.overlay_buf.view_of(), ENTRANCE_W, ENTRANCE_H)
+            }
+        }
+        .Takeover => {
+            if st.takeover is .Some(t) && t.active {
+                about.core.render_takeover_rgba(mut st.overlay_buf, about.core.TAKEOVER_TEX_W, about.core.TAKEOVER_TEX_H, t.t_s, st.dark)
+                st.overlay_tex = win.replace_image(st.overlay_tex, st.overlay_buf.view_of(), about.core.TAKEOVER_TEX_W, about.core.TAKEOVER_TEX_H)
+            }
+        }
+        .Liquid => {}
+    }
+}
+
+priv fn finish_opening(mut st: AboutState) {
+    match st.effect {
+        .Heart => {
+            if st.heart is .Some(hb) {
+                let h = hb
+                about.core.heart_finish_entrance(mut h)
+                st.heart = .Some(h)
+            }
+        }
+        .Takeover => {
+            if st.takeover is .Some(tb) {
+                let t = tb
+                about.core.takeover_skip(mut t)
+                st.takeover = .Some(t)
+            }
+        }
+        .Liquid => {}
+    }
+    st.overlay_buf = Vec.new()
+    st.pressed_heart_hit = .None
 }
 
 priv fn start_icon_hover(mut st: AboutState, mut win: ui.Window, idx: u64, now_ns: u64) needs { ui.WindowHost } {
@@ -313,14 +378,89 @@ priv fn suite_cell_at(st: AboutState, px: f32, py: f32) -> Option<u64> {
     .None
 }
 
+priv fn hit_test_hero_live(st: AboutState, px: f32, py: f32, hw: f32, hh: f32) -> about.core.HeartHit {
+    let .Some(h) = st.heart else { return .None }
+    if px < 0.0 || py < 0.0 || px > hw || py > hh { return .None }
+    let sc = about.core.heart_scale(h, st.reduced_motion)
+    let dx = match h.shake_index {
+        .Some(si) => about.core.node_shake_dx(h, si)
+        .None => 0.0
+    }
+    about.core.hit_test_heart_drawn(st.nodes.view_of(), hw, hh, px, py, sc, h.shake_index, dx)
+}
+
+priv fn pointer_on_tank(mut st: AboutState, px: f32, py: f32, down: bool) {
+    let taken = std.mem.replace(mut st.liquid, .None)
+    let .Some(liq) = move taken else { return }
+    let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
+    let x = px - hx
+    let y = py - hy
+    if x < 0.0 || x > hw || y < 0.0 || y > hh {
+        st.fed_x = -1.0
+        st.liquid = .Some(move liq)
+        return
+    }
+    st.mouse_x = x
+    st.mouse_y = y
+    if st.fed_x < 0.0 {
+        st.fed_x = x
+        st.fed_y = y
+    }
+    let on_overlay = y > hh - 90.0 && (x < 330.0 || x > hw - 190.0)
+    if down && !on_overlay {
+        about.core.liquid_click(mut liq, x, y)
+    }
+    st.liquid = .Some(move liq)
+}
+
+priv fn paint_tank(mut st: AboutState, mut win: ui.Window, dt: f32) needs { ui.WindowHost } {
+    let taken_l = std.mem.replace(mut st.liquid, .None)
+    let .Some(liq) = move taken_l else { return }
+    let taken_c = std.mem.replace(mut st.liquid_cv, .None)
+    let .Some(cv) = move taken_c else {
+        st.liquid = .Some(move liq)
+        return
+    }
+    let (_, _, w, h) = hero_rect(st.vw, st.vh)
+    liq.w = w
+    liq.h = h
+    liq.level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
+    if st.reduced_motion {
+        about.core.liquid_settle(mut liq)
+    } else if dt > 0.0 {
+        if st.fed_x >= 0.0 && (st.mouse_x != st.fed_x || st.mouse_y != st.fed_y) {
+            about.core.liquid_move(mut liq, st.mouse_x, st.mouse_y, st.mouse_x - st.fed_x, st.mouse_y - st.fed_y, dt)
+            st.fed_x = st.mouse_x
+            st.fed_y = st.mouse_y
+        }
+        about.core.liquid_advance(mut liq, dt)
+    }
+    let px = win.pixel_size()
+    let scale = std.f32.clamp(px.w.to_f32() / st.vw, 1.0, 2.0)
+    about.core.liquid_paint(mut cv, liq, st.dark, scale, st.liquid_logo_px.view_of(), st.liquid_logo_side)
+    if cv.w > 0u64 {
+        st.liquid_tex = win.replace_image(st.liquid_tex, cv.rgba.view_of(), cv.w, cv.h)
+    }
+    st.liquid = .Some(move liq)
+    st.liquid_cv = .Some(move cv)
+}
+
 pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let exe_path = own_exe_path()
     let suite = scan_suite(exe_path, opts.tools_folder)
     let installed = about.core.count_installed(suite.view_of())
     let total = suite.len()
-    // Play the 2-second blood entrance once per Overview open (skipped for other tabs / reduced motion / headless).
-    let play_entrance = opts.tab == .Overview && !opts.reduced_motion && opts.headless_out.is_empty()
+    let now0 = std.sys.Clock.now()
 
+    // Choose one effect for this open (never repeating the last random pick) and save best-effort.
+    let saved_last = read_last_effect()
+    let seed = now0 ^ ((now0 >> 17u64) ^ (total << 13u64) ^ (installed << 27u64))
+    let effect = about.core.resolve_effect(opts.effect, saved_last, seed)
+    if opts.effect.is_none() {
+        write_last_effect(effect)
+    }
+
+    let play_opening = opts.tab == .Overview && !opts.reduced_motion && opts.headless_out.is_empty()
     let w_pt = if opts.width >= 480.0 { opts.width } else { WIN_W }
     let h_pt = if opts.height >= 400.0 { opts.height } else { WIN_H }
     let win = ui.Window.open(w_pt, h_pt, "ShareX Blood", if opts.dark { .Dark } else { .Light }, .Standard {})
@@ -335,31 +475,61 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         let _ = win.font_features(ui.FACE_USER, "-liga,-calt")
     }
 
-    let logo_tex = ui.ImageId.none()
-    let logo_w: u64 = 0u64
-    let logo_h: u64 = 0u64
     let (lw, lh, lpx) = app_assets.logo_rgba_from(exe_path, launcher_path_env())
-    let up = win.upload_image(lpx.view_of(), lw.to_u64(), lh.to_u64())
-    if !up.is_none() {
-        logo_tex = up
-        logo_w = lw.to_u64()
-        logo_h = lh.to_u64()
+    let logo_tex = ui.ImageId.none()
+    let liquid_logo_px: Vec<u8> = []
+    let liquid_logo_side: u64 = 0u64
+    let (_, _, init_hw, init_hh) = hero_rect(w_pt, h_pt)
+
+    let heart: Option<about.core.HeartState> = .None
+    let nodes: Vec<about.core.HeartNode> = []
+    let liquid: Option<about.core.Liquid> = .None
+    let liquid_cv: Option<about.core.LiquidCanvas> = .None
+    let takeover: Option<about.core.TakeoverState> = .None
+    let overlay_buf: Vec<u8> = Vec.new()
+
+    match effect {
+        .Heart => {
+            logo_tex = win.upload_image(lpx.view_of(), lw.to_u64(), lh.to_u64())
+            heart = .Some(about.core.heart_init(installed, total, play_opening))
+            nodes = Vec.with_capacity(suite.len())
+            about.core.update_heart_nodes(mut nodes, suite.view_of(), init_hw, init_hh, 0.0, opts.reduced_motion)
+            if play_opening {
+                overlay_buf = Vec.filled(ENTRANCE_W * ENTRANCE_H * 4u64, 0u8)
+            }
+        }
+        .Liquid => {
+            let side = if lw == lh { lw.to_u64() } else { 0u64 }
+            let liq = about.core.liquid_new(init_hw, init_hh, about.core.liquid_level_for(effect_ratio(suite.view_of())))
+            about.core.liquid_load_logo(mut liq, lpx.view_of(), side)
+            if opts.reduced_motion {
+                about.core.liquid_settle(mut liq)
+            }
+            liquid = .Some(move liq)
+            liquid_cv = .Some(about.core.liquid_canvas())
+            liquid_logo_px = move lpx
+            liquid_logo_side = side
+        }
+        .Takeover => {
+            logo_tex = win.upload_image(lpx.view_of(), lw.to_u64(), lh.to_u64())
+            takeover = .Some(about.core.takeover_init(play_opening, opts.reduced_motion))
+            if play_opening {
+                overlay_buf = Vec.filled(about.core.TAKEOVER_TEX_W * about.core.TAKEOVER_TEX_H * 4u64, 0u8)
+            }
+        }
     }
 
-    let (_, _, init_hw, init_hh) = hero_rect(w_pt, h_pt)
-    let now0 = std.sys.Clock.now()
     let parsed_icons: Vec<Option<blood_icons_desktop.ParsedIcon>> = Vec.with_capacity(suite.len())
     let icon_tex: Vec<ui.ImageId> = Vec.with_capacity(suite.len())
     for i in 0u64..suite.len() {
         parsed_icons.push(icons.parse_key(suite[i].id))
         icon_tex.push(ui.ImageId.none())
     }
-    let nodes: Vec<about.core.HeartNode> = Vec.with_capacity(suite.len())
-    about.core.update_heart_nodes(mut nodes, suite.view_of(), init_hw, init_hh, 0.0, opts.reduced_motion)
 
     let st = AboutState {
         dark: opts.dark
         tab: opts.tab
+        effect
         vw: w_pt
         vh: h_pt
         mono_face
@@ -367,24 +537,30 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         tools_folder: opts.tools_folder.clone()
         reduced_motion: opts.reduced_motion
         suite
-        heart: about.core.heart_init(installed, total, play_entrance)
+        heart
         nodes
+        liquid
+        liquid_cv
+        liquid_logo_px
+        liquid_logo_side
+        liquid_ns: now0
+        takeover
+        overlay_buf
         logo_tex
-        logo_w
-        logo_h
-        entrance_buf: if play_entrance { Vec.filled(ENTRANCE_W * ENTRANCE_H * 4u64, 0u8) } else { Vec.new() }
         parsed_icons
         icon_tex
         last_frame_ns: now0
     }
     rebuild_all_icons(mut st, mut win)
-    if st.heart.entrance_active {
-        about.core.render_entrance_rgba(mut st.entrance_buf, ENTRANCE_W, ENTRANCE_H, st.heart.entrance_t, st.dark)
-        st.entrance_tex = win.replace_image(st.entrance_tex, st.entrance_buf.view_of(), ENTRANCE_W, ENTRANCE_H)
+    if opening_active(st) {
+        upload_overlay(mut st, mut win)
     }
 
     let scene = ui.Scene.new<AboutMsg>(w_pt, h_pt)
     if !opts.headless_out.is_empty() {
+        if st.effect == .Liquid && st.tab == .Overview {
+            paint_tank(mut st, mut win, 0.0)
+        }
         present_about(st, mut win, mut scene, true)
         let ok = win.screenshot(opts.headless_out)
         win.close()
@@ -402,21 +578,53 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         st.last_frame_ns = now
 
         let animating = false
-        let heart_visible = st.tab == .Overview && st.window_focused
-        if heart_visible && about.core.heart_moving(st.heart, st.reduced_motion) {
-            let was_ent = st.heart.entrance_active
-            let still = about.core.heart_advance(mut st.heart, dt, st.reduced_motion)
-            let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
-            about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, st.heart.clock_s, st.reduced_motion)
-            if st.heart.entrance_active {
-                about.core.render_entrance_rgba(mut st.entrance_buf, ENTRANCE_W, ENTRANCE_H, st.heart.entrance_t, st.dark)
-                st.entrance_tex = win.replace_image(st.entrance_tex, st.entrance_buf.view_of(), ENTRANCE_W, ENTRANCE_H)
-            } else if was_ent {
-                st.entrance_buf = Vec.new()
+        let hero_live = st.tab == .Overview && st.window_focused && !st.reduced_motion
+
+        match st.effect {
+            .Heart => {
+                if hero_live && st.heart is .Some(hb) && about.core.heart_moving(hb, st.reduced_motion) {
+                    let h = hb
+                    let was_ent = h.entrance_active
+                    let still = about.core.heart_advance(mut h, dt, st.reduced_motion)
+                    let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
+                    about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, h.clock_s, st.reduced_motion)
+                    let ent_now = h.entrance_active
+                    st.heart = .Some(h)
+                    if ent_now {
+                        upload_overlay(mut st, mut win)
+                    } else if was_ent {
+                        st.overlay_buf = Vec.new()
+                    }
+                    st.redraw = true
+                    if still { animating = true }
+                }
             }
-            st.redraw = true
-            if still { animating = true }
+            .Takeover => {
+                if hero_live && st.takeover is .Some(tb) && tb.active {
+                    let t = tb
+                    let still = about.core.takeover_advance(mut t, dt, st.reduced_motion)
+                    st.takeover = .Some(t)
+                    if still {
+                        upload_overlay(mut st, mut win)
+                        animating = true
+                    } else {
+                        st.overlay_buf = Vec.new()
+                    }
+                    st.redraw = true
+                }
+            }
+            .Liquid => {
+                let since = now - st.liquid_ns
+                if st.tab == .Overview && (st.redraw || (hero_live && since >= LIQUID_FRAME_NS)) {
+                    let step = if hero_live { std.f32.min(since.to_f64().to_f32() / 1_000_000_000.0, 0.066) } else { 0.0 }
+                    paint_tank(mut st, mut win, step)
+                    st.liquid_ns = now
+                    st.redraw = true
+                }
+                if hero_live { animating = true }
+            }
         }
+
         let suite_visible = st.window_focused && st.tab == .Suite
         if suite_visible && st.shake_index is .Some(si) {
             let age = (now - st.shake_start_ns).to_f64() / 1_000_000_000.0
@@ -435,11 +643,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                 let age = (now - st.hover_start_ns).to_f64() / 1_000_000_000.0
                 let done = render_suite_icon(mut st, mut win, hi, age, false)
                 st.redraw = true
-                if done {
-                    st.icon_anim_active = false
-                } else {
-                    animating = true
-                }
+                if done { st.icon_anim_active = false } else { animating = true }
             } else {
                 st.icon_anim_active = false
             }
@@ -459,8 +663,11 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
             st.redraw = false
         }
 
-        // Target ~60 fps while moving; sleep when paused (blurred/off-tab) or reduced-motion.
         let wait_ms: u64 = if animating { 16u64 } else { 250u64 }
+        if st.effect == .Liquid && hero_live {
+            let spent = std.sys.Clock.now() - st.liquid_ns
+            wait_ms = if spent >= LIQUID_FRAME_NS { 1u64 } else { (LIQUID_FRAME_NS - spent) / 1_000_000u64 + 1u64 }
+        }
         if !animating && st.copied_row != 255u8 && st.copied_until_ns > now {
             let rem = (st.copied_until_ns - now) / 1_000_000u64 + 1u64
             if rem < wait_ms { wait_ms = rem }
@@ -481,6 +688,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                 st.window_focused = false
                 about.core.skip_gesture_clear(mut st.skip_gesture)
                 st.pressed_heart_hit = .None
+                st.fed_x = -1.0
                 settle_suite_effects(mut st, mut win)
                 st.redraw = true
                 let _ = route_about_ev(mut st, mut win, mut scene, ev)
@@ -489,6 +697,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
             if ev.kind == ui.engine.EV_FOCUS {
                 st.window_focused = true
                 st.last_frame_ns = std.sys.Clock.now()
+                st.liquid_ns = st.last_frame_ns
                 st.redraw = true
                 continue
             }
@@ -499,18 +708,19 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                     st.vw = nw
                     st.vh = nh
                     st.pressed_heart_hit = .None
-                    let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
-                    about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, st.heart.clock_s, st.reduced_motion)
+                    if st.effect == .Heart && st.heart is .Some(h) {
+                        let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
+                        about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, h.clock_s, st.reduced_motion)
+                    }
                     st.redraw = true
                 }
                 let _ = route_about_ev(mut st, mut win, mut scene, ev)
                 continue
             }
-            // Any key skips the blood entrance immediately and swallows repeats/text/release.
             if ev.kind == ui.engine.EV_KEY {
                 let key = ev.a.to_u32()
                 let is_repeat = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
-                if st.heart.entrance_active {
+                if opening_active(st) {
                     about.core.skip_gesture_start_key(mut st.skip_gesture, key)
                     apply_msg(mut st, mut win, .SkipIntro)
                     continue
@@ -532,8 +742,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                     continue
                 }
             }
-            // Any click skips the blood entrance immediately and swallows its matching release.
-            if ev.kind == ui.engine.EV_DOWN && st.heart.entrance_active {
+            if ev.kind == ui.engine.EV_DOWN && opening_active(st) {
                 about.core.skip_gesture_start_pointer(mut st.skip_gesture)
                 apply_msg(mut st, mut win, .SkipIntro)
                 continue
@@ -542,21 +751,25 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                 if about.core.skip_gesture_swallow_pointer_up(mut st.skip_gesture) {
                     continue
                 }
-                if st.pressed_heart_hit != .None {
+                if st.effect == .Heart && st.pressed_heart_hit != .None {
                     let down_hit = st.pressed_heart_hit
                     st.pressed_heart_hit = .None
-                    if st.tab == .Overview && !st.heart.entrance_active {
+                    if st.tab == .Overview && !opening_active(st) {
                         let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
                         let px = ev.a.to_f32() / 16.0 - hx
                         let py = ev.b.to_f32() / 16.0 - hy
-                        let on_suite_btn = px >= hw - 160.0 && py >= hh - 58.0
-                        let up_hit = if !on_suite_btn { hit_test_hero_live(st, px, py, hw, hh) } else { about.core.HeartHit.None }
+                        let on_btn = px >= hw - 240.0 && py >= hh - 58.0
+                        let up_hit = if !on_btn { hit_test_hero_live(st, px, py, hw, hh) } else { about.core.HeartHit.None }
                         if up_hit == down_hit {
                             match down_hit {
                                 .Heart => {
-                                    about.core.heart_click_pulse(mut st.heart, st.reduced_motion)
-                                    let motto = about.core.pulse_motto(st.heart.pulse_clicks - 1u64)
-                                    set_status(mut st, motto, std.sys.Clock.now())
+                                    if st.heart is .Some(hb) {
+                                        let h = hb
+                                        about.core.heart_click_pulse(mut h, st.reduced_motion)
+                                        let clicks = h.pulse_clicks - 1u64
+                                        st.heart = .Some(h)
+                                        set_status(mut st, about.core.pulse_motto(clicks), std.sys.Clock.now())
+                                    }
                                 }
                                 .Node { index } => apply_msg(mut st, mut win, .LaunchIndex { index })
                                 .None => {}
@@ -566,29 +779,40 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
                     continue
                 }
             }
-            if ev.kind == ui.engine.EV_MOVE && st.tab == .Overview && !st.heart.entrance_active {
-                let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
-                let px = ev.a.to_f32() / 16.0 - hx
-                let py = ev.b.to_f32() / 16.0 - hy
-                let next_hit = hit_test_hero_live(st, px, py, hw, hh)
-                if next_hit != st.heart.hover_hit {
-                    st.heart.hover_hit = next_hit
-                    st.heart.hover_t = 0.0
-                    st.redraw = true
+            if ev.kind == ui.engine.EV_MOVE && st.tab == .Overview && !opening_active(st) {
+                let px = ev.a.to_f32() / 16.0
+                let py = ev.b.to_f32() / 16.0
+                if st.effect == .Heart && st.heart is .Some(hb) {
+                    let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
+                    let next_hit = hit_test_hero_live(st, px - hx, py - hy, hw, hh)
+                    if next_hit != hb.hover_hit {
+                        let h = hb
+                        h.hover_hit = next_hit
+                        h.hover_t = 0.0
+                        st.heart = .Some(h)
+                        st.redraw = true
+                    }
+                } else if st.effect == .Liquid {
+                    pointer_on_tank(mut st, px, py, false)
                 }
             }
-            if ev.kind == ui.engine.EV_DOWN && st.tab == .Overview && !st.heart.entrance_active {
-                let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
-                let px = ev.a.to_f32() / 16.0 - hx
-                let py = ev.b.to_f32() / 16.0 - hy
-                // Leave the bottom-right "Open Suite Map" button region to the scene router.
-                let on_suite_btn = px >= hw - 160.0 && py >= hh - 58.0
-                if !on_suite_btn {
-                    let hit = hit_test_hero_live(st, px, py, hw, hh)
-                    if hit != .None {
-                        st.pressed_heart_hit = hit
-                        continue
+            if ev.kind == ui.engine.EV_DOWN && st.tab == .Overview && !opening_active(st) {
+                let px = ev.a.to_f32() / 16.0
+                let py = ev.b.to_f32() / 16.0
+                if st.effect == .Heart {
+                    let (hx, hy, hw, hh) = hero_rect(st.vw, st.vh)
+                    let lx = px - hx
+                    let ly = py - hy
+                    let on_btn = lx >= hw - 240.0 && ly >= hh - 58.0
+                    if !on_btn {
+                        let hit = hit_test_hero_live(st, lx, ly, hw, hh)
+                        if hit != .None {
+                            st.pressed_heart_hit = hit
+                            continue
+                        }
                     }
+                } else if st.effect == .Liquid {
+                    pointer_on_tank(mut st, px, py, true)
                 }
             }
             if ev.kind == ui.engine.EV_MOVE && st.tab == .Suite {
@@ -664,23 +888,23 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
     let now = std.sys.Clock.now()
     match msg {
         .SetTab { tab } => {
-            if tab != .Overview && st.heart.entrance_active {
-                about.core.heart_finish_entrance(mut st.heart)
-                st.entrance_buf = Vec.new()
+            if tab != .Overview && opening_active(st) {
+                finish_opening(mut st)
             }
             settle_suite_effects(mut st, mut win)
             st.pressed_heart_hit = .None
+            st.fed_x = -1.0
             st.tab = tab
             st.grid_focused = false
             st.redraw = true
         }
         .OpenSuiteMap => {
-            if st.heart.entrance_active {
-                about.core.heart_finish_entrance(mut st.heart)
-                st.entrance_buf = Vec.new()
+            if opening_active(st) {
+                finish_opening(mut st)
             }
             settle_suite_effects(mut st, mut win)
             st.pressed_heart_hit = .None
+            st.fed_x = -1.0
             st.tab = .Suite
             st.grid_focused = true
             st.redraw = true
@@ -689,18 +913,43 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             if st.dark != dark {
                 st.dark = dark
                 rebuild_all_icons(mut st, mut win)
-                if st.heart.entrance_active {
-                    about.core.render_entrance_rgba(mut st.entrance_buf, ENTRANCE_W, ENTRANCE_H, st.heart.entrance_t, st.dark)
-                    st.entrance_tex = win.replace_image(st.entrance_tex, st.entrance_buf.view_of(), ENTRANCE_W, ENTRANCE_H)
+                if opening_active(st) {
+                    upload_overlay(mut st, mut win)
                 }
                 st.redraw = true
             }
         }
         .SkipIntro => {
-            about.core.heart_finish_entrance(mut st.heart)
-            st.entrance_buf = Vec.new()
-            st.pressed_heart_hit = .None
+            finish_opening(mut st)
             st.redraw = true
+        }
+        .ReplayIntro => {
+            if st.reduced_motion { return }
+            st.tab = .Overview
+            match st.effect {
+                .Heart => {
+                    if st.heart is .Some(hb) {
+                        let h = about.core.heart_init(about.core.count_installed(st.suite.view_of()), hb.total_count, true)
+                        st.heart = .Some(h)
+                        st.overlay_buf = Vec.filled(ENTRANCE_W * ENTRANCE_H * 4u64, 0u8)
+                        upload_overlay(mut st, mut win)
+                        st.last_frame_ns = now
+                        st.redraw = true
+                    }
+                }
+                .Takeover => {
+                    if st.takeover is .Some(tb) {
+                        let t = tb
+                        about.core.takeover_replay(mut t, st.reduced_motion)
+                        st.takeover = .Some(t)
+                        st.overlay_buf = Vec.filled(about.core.TAKEOVER_TEX_W * about.core.TAKEOVER_TEX_H * 4u64, 0u8)
+                        upload_overlay(mut st, mut win)
+                        st.last_frame_ns = now
+                        st.redraw = true
+                    }
+                }
+                .Liquid => {}
+            }
         }
         .CopyRow { row } => {
             let (label, value) = match row {
@@ -730,9 +979,20 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             st.pressed_heart_hit = .None
             st.suite = scan_suite(st.exe_path, st.tools_folder)
             let count = about.core.count_installed(st.suite.view_of())
-            about.core.heart_set_count(mut st.heart, count, st.suite.len(), st.reduced_motion)
-            let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
-            about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, st.heart.clock_s, st.reduced_motion)
+            if st.heart is .Some(hb) {
+                let h = hb
+                about.core.heart_set_count(mut h, count, st.suite.len(), st.reduced_motion)
+                let (_, _, hw, hh) = hero_rect(st.vw, st.vh)
+                about.core.update_heart_nodes(mut st.nodes, st.suite.view_of(), hw, hh, h.clock_s, st.reduced_motion)
+                st.heart = .Some(h)
+            }
+            if st.liquid is .Some(_) {
+                let taken = std.mem.replace(mut st.liquid, .None)
+                if move taken is .Some(liq) {
+                    liq.level = about.core.liquid_level_for(effect_ratio(st.suite.view_of()))
+                    st.liquid = .Some(move liq)
+                }
+            }
             rebuild_all_icons(mut st, mut win)
             set_status(mut st, "Rescanned suite: $count of ${st.suite.len()} installed", now)
         }
@@ -754,7 +1014,11 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
                 let item = st.suite[index]
                 st.focused_suite = index
                 if !item.installed {
-                    about.core.heart_shake_node(mut st.heart, index, st.reduced_motion)
+                    if st.heart is .Some(hb) {
+                        let h = hb
+                        about.core.heart_shake_node(mut h, index, st.reduced_motion)
+                        st.heart = .Some(h)
+                    }
                     if !st.reduced_motion {
                         st.shake_index = .Some(index)
                         st.shake_start_ns = now
@@ -763,7 +1027,11 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
                 } else if !item.interactive {
                     set_status(mut st, "${item.title} (${item.id}) is a headless helper binary", now)
                 } else if item.id == "about" {
-                    about.core.heart_click_pulse(mut st.heart, st.reduced_motion)
+                    if st.heart is .Some(hb) {
+                        let h = hb
+                        about.core.heart_click_pulse(mut h, st.reduced_motion)
+                        st.heart = .Some(h)
+                    }
                     set_status(mut st, "You are already inside About ShareX", now)
                 } else {
                     match launch_binary(item.path) {
@@ -842,12 +1110,12 @@ priv fn draw_about(st: AboutState, mut v: ui.View<AboutMsg>) {
     let rule_st = v.style(ui.Style { bg: .Some(c.rule) })
     let quiet_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
     let mono_foot_st = v.style(ui.Style { font: ui.Font.aligned(11.0, st.mono_face, .Right), color: .Some(c.quiet) })
+    let compact = st.vw < 540.0
 
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("about_root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
-            // Header (44pt)
+            // Shared header (44pt)
             v.row("title_bar", ui.Box { w: .Fill, h: .Fixed { pt: blood_sheet.TITLE_H }, align: .Center }, |mut v| {
-                let compact = st.vw < 540.0
                 v.rect("bm", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar_st })
                 v.spacer("sp1", .Fixed { pt: if compact { 6.0 } else { 12.0 } }, .Fixed { pt: 1.0 })
                 if !st.header_icon_tex.is_none() {
@@ -868,7 +1136,6 @@ priv fn draw_about(st: AboutState, mut v: ui.View<AboutMsg>) {
             })
             v.rect("top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
 
-            // Body centred up to max width 908pt
             let (_, _, inner_w, hero_h) = hero_rect(st.vw, st.vh)
             v.row("body_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
                 v.col("body_col", ui.Box { w: .Fixed { pt: inner_w }, h: .Fill, pad: ui.Insets.xy(0.0, 12.0), gap: 10.0 }, |mut v| {
@@ -890,13 +1157,13 @@ priv fn draw_about(st: AboutState, mut v: ui.View<AboutMsg>) {
                 })
             })
 
-            // Footer (30pt)
+            // Shared footer (30pt)
             v.rect("bot_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
             v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }, |mut v| {
                 let foot = if !st.status_msg.is_empty() {
                     st.status_msg.clone()
                 } else {
-                    "ShareX Blood ${about.core.APP_VERSION} · ${about.core.LICENSE_NAME}"
+                    "ShareX Blood ${about.core.APP_VERSION} · ${about.core.effect_label(st.effect)} · ${about.core.LICENSE_NAME}"
                 }
                 v.text("foot_t", foot, quiet_st)
                 v.space()
@@ -904,29 +1171,282 @@ priv fn draw_about(st: AboutState, mut v: ui.View<AboutMsg>) {
             })
         })
 
-        // Whole-window 2-second smooth blood entrance overlay (removed completely once finished).
-        if st.heart.entrance_active {
-            if !st.entrance_tex.is_none() {
-                v.image("blood_entrance", ui.Size { w: st.vw, h: st.vh }, st.entrance_tex)
+        // Whole-window opening curtain for Heart and Takeover (removed completely once settled).
+        if opening_active(st) {
+            if !st.overlay_tex.is_none() {
+                v.image("opening_curtain", ui.Size { w: st.vw, h: st.vh }, st.overlay_tex)
             }
-            let skip_st = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x12080au32, 0.94))
-                border: .Some(ui.Color.from_rgb(0xff6b80u32, 0.65))
-                border_w: 1.0
-                radius: 6.0
-                pad: ui.Insets.xy(12.0, 5.0)
-                font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
-                color: .Some(ui.Color.from_rgb(0xffffffu32, 0.96))
-            })
-            v.col("ent_skip_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 56.0, right: 24.0, bottom: 0.0, left: 20.0 }, justify: .Start, align: .End }, |mut v| {
-                v.button_styled("ent_skip", "Click or press any key to skip", skip_st, .SkipIntro)
-            })
+            let skip_a: f32 = match st.effect {
+                .Takeover => if st.takeover is .Some(t) { t.skip_opacity.to_f32() } else { 1.0 }
+                _ => 1.0
+            }
+            if skip_a > 0.04 {
+                let skip_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x12080au32, 0.94 * skip_a))
+                    border: .Some(ui.Color.from_rgb(0xff6b80u32, 0.65 * skip_a))
+                    border_w: 1.0
+                    radius: 6.0
+                    pad: ui.Insets.xy(12.0, 5.0)
+                    font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
+                    color: .Some(ui.Color.from_rgb(0xffffffu32, 0.96 * skip_a))
+                })
+                v.col("ent_skip_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 56.0, right: 24.0, bottom: 0.0, left: 20.0 }, justify: .Start, align: .End }, |mut v| {
+                    v.button_styled("ent_skip", "Click or press any key to skip", skip_st, .SkipIntro)
+                })
+            }
         }
     })
 }
 
-/// Layer 1 of Living Heart: ambient rings, 37 curved veins,
-/// outward blood pulses, hover return-beam back to the heart, and click shockwave + splash.
+priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
+    let hero_bg = v.style(ui.Style { bg: .Some(c.s1), border: .Some(c.rule), border_w: 1.0, radius: about.core.HERO_RADIUS })
+    let pill_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(14.0, 8.0) })
+    let count_st = v.style(ui.Style { font: ui.Font.aligned(28.0, st.mono_face, .Left), color: .Some(c.ink) })
+    let cap_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
+    let btn_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule_strong), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c.ink) })
+    let sect_st = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Left), color: .Some(c.quiet) })
+    let link_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(c.text), hover_color: .Some(c.ink) })
+    let ver_box_st = v.style(ui.Style { bg: .Some(c.s1), border: .Some(c.rule), border_w: 1.0, radius: 6.0 })
+    let rule_st = v.style(ui.Style { bg: .Some(c.rule) })
+
+    // Sequential reveal alphas for Blood Takeover (always 1.0 for Heart/Liquid or at rest).
+    let ver_a: f32 = if st.effect == .Takeover && st.takeover is .Some(t) { t.version_opacity.to_f32() } else { 1.0 }
+    let cr_a: f32 = if st.effect == .Takeover && st.takeover is .Some(t) { t.credits_opacity.to_f32() } else { 1.0 }
+    let vkey_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left), color: .Some(with_alpha(c.quiet, ver_a)) })
+    let vval_st = v.style(ui.Style { font: ui.Font.aligned(12.0, st.mono_face, .Left), color: .Some(with_alpha(c.ink, ver_a)) })
+    let cp_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right), color: .Some(with_alpha(c.quiet, ver_a)), hover_color: .Some(c.ink) })
+    let cp_ok_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Right), color: .Some(c.red_bright) })
+    let cr_link_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(with_alpha(c.text, cr_a)), hover_color: .Some(c.ink) })
+
+    let installed = about.core.count_installed(st.suite.view_of())
+    let total = st.suite.len()
+    let shown_count = if st.effect == .Heart && st.heart is .Some(h) { h.shown_count } else { installed }
+
+    v.stack("hero", ui.Box { w: .Fill, h: .Fixed { pt: hero_h }, style: hero_bg }, |mut v| {
+        match st.effect {
+            .Heart => draw_heart_hero(st, c, inner_w, hero_h, mut v)
+            .Liquid => draw_liquid_hero(st, inner_w, hero_h, mut v)
+            .Takeover => draw_takeover_hero(st, c, inner_w, hero_h, mut v)
+        }
+
+        // Shared bottom corner HUD across all three effects (+ Replay where opening exists).
+        v.col("ov_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), justify: .End }, |mut v| {
+            v.row("hud_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+                v.col("count_pill", ui.Box { w: .Hug, h: .Hug, gap: 1.0, style: pill_st }, |mut v| {
+                    v.text("cnt_num", "$shown_count / $total", count_st)
+                    v.text("cnt_cap", "tools installed on this machine", cap_st)
+                })
+                v.space()
+                if (st.effect == .Heart || st.effect == .Takeover) && !st.reduced_motion && !opening_active(st) {
+                    v.button_box("replay_btn", "Replay", .Hug, .Fixed { pt: 28.0 }, btn_st, .ReplayIntro)
+                }
+                v.button_box("open_suite", "Open Suite Map", .Hug, .Fixed { pt: 28.0 }, btn_st, .OpenSuiteMap)
+            })
+        })
+    })
+
+    // Shared versions header + card
+    v.row("ver_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+        v.text("ver_lbl", "VERSIONS", sect_st)
+        v.space()
+        let all_lbl = if st.copied_row == 3u8 { "Copied ✓" } else { "Copy all system info" }
+        v.button_styled("copy_all", all_lbl, if st.copied_row == 3u8 { cp_ok_st } else { cp_st }, .CopyAllInfo)
+    })
+
+    v.col("ver_card", ui.Box { w: .Fill, h: .Hug, style: ver_box_st }, |mut v| {
+        draw_version_row(mut v, 0u8, "ShareX Blood", about.core.APP_VERSION, st.copied_row == 0u8, vkey_st, vval_st, cp_st, cp_ok_st)
+        v.rect("vr1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        draw_version_row(mut v, 1u8, "Blood language", about.core.BLOOD_TOOLCHAIN, st.copied_row == 1u8, vkey_st, vval_st, cp_st, cp_ok_st)
+        v.rect("vr2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
+    })
+
+    // Shared links row (28pt)
+    let use_link = if st.effect == .Takeover { cr_link_st } else { link_st }
+    v.row("links_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 12.0, align: .Center }, |mut v| {
+        v.button_styled("lk0", "GitHub", use_link, .OpenLink { which: 0u32 })
+        v.button_styled("lk1", "Releases", use_link, .OpenLink { which: 1u32 })
+        v.button_styled("lk2", "Report issue", use_link, .OpenLink { which: 2u32 })
+        v.button_styled("lk3", "getsharex.com", use_link, .OpenLink { which: 3u32 })
+        v.button_styled("lk4", "Blood language", use_link, .OpenLink { which: 4u32 })
+        v.space()
+        v.button_box("rescan", "Rescan", .Hug, .Fixed { pt: 28.0 }, btn_st, .RescanSuite)
+    })
+}
+
+priv fn draw_liquid_hero(st: AboutState, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
+    if !st.liquid_tex.is_none() {
+        v.image("hero_liq", ui.Size { w: inner_w, h: hero_h }, st.liquid_tex)
+    }
+}
+
+priv fn draw_takeover_hero(st: AboutState, c: AboutColors, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
+    let t = st.takeover ?? about.core.takeover_settled()
+    let (hcx, hcy_raw) = about.core.heart_center(inner_w, hero_h)
+    let hcy = hcy_raw - 20.0
+    let (base_ch, base_lo) = about.core.heart_diameters(inner_w, hero_h)
+    let sc = t.logo_scale.to_f32()
+    let port_d = base_ch * 1.06 * sc
+    let logo_d = base_lo * 1.06 * sc
+    let halo_d = base_ch * 2.05
+
+    if !st.halo_tex.is_none() {
+        v.col("tk_halo_wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets {
+                top: if hcy - halo_d * 0.5 > 0.0 { hcy - halo_d * 0.5 } else { 0.0 }
+                right: 0.0
+                bottom: 0.0
+                left: if hcx - halo_d * 0.5 > 0.0 { hcx - halo_d * 0.5 } else { 0.0 }
+            }
+            align: .Start
+        }, |mut v| {
+            v.image("tk_halo", ui.Size { w: halo_d, h: halo_d }, st.halo_tex)
+        })
+    }
+
+    let la = t.logo_opacity.to_f32()
+    let port_st = v.style(ui.Style {
+        bg: .Some(with_alpha(c.porthole_bg, la))
+        border: .Some(with_alpha(c.red, la))
+        border_w: 1.6
+        radius: port_d * 0.5
+    })
+    v.col("tk_port_wrap", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets {
+            top: if hcy - port_d * 0.5 > 4.0 { hcy - port_d * 0.5 } else { 4.0 }
+            right: 0.0
+            bottom: 0.0
+            left: if hcx - port_d * 0.5 > 4.0 { hcx - port_d * 0.5 } else { 4.0 }
+        }
+        align: .Start
+    }, |mut v| {
+        v.stack("tk_port_stk", ui.Box { w: .Fixed { pt: port_d }, h: .Fixed { pt: port_d } }, |mut v| {
+            v.row("tk_porthole", ui.Box { w: .Fixed { pt: port_d }, h: .Fixed { pt: port_d }, align: .Center, justify: .Center, style: port_st }, |mut v| {
+                if !st.logo_tex.is_none() && la > 0.04 {
+                    v.image("tk_logo", ui.Size { w: logo_d, h: logo_d }, st.logo_tex)
+                }
+            })
+            if la < 0.99 {
+                let veil_st = v.style(ui.Style { bg: .Some(with_alpha(c.s1, 1.0 - la)), radius: port_d * 0.5 })
+                v.rect("tk_veil", ui.Box { w: .Fixed { pt: port_d }, h: .Fixed { pt: port_d }, style: veil_st })
+            }
+        })
+    })
+    let title_a = t.version_opacity.to_f32()
+    let sub_a = t.credits_opacity.to_f32()
+    let tk_title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center), color: .Some(with_alpha(c.ink, title_a)) })
+    let tk_sub_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(with_alpha(c.quiet, sub_a)) })
+    v.col("tk_caption", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 78.0, left: 0.0 }, align: .Center, justify: .End, gap: 2.0 }, |mut v| {
+        v.text("tk_nm", "ShareX Blood ${about.core.APP_VERSION}", tk_title_st)
+        v.text("tk_cr", "Jaex, McoreD & ShareX contributors · ${about.core.LICENSE_NAME}", tk_sub_st)
+    })
+}
+
+priv fn draw_heart_hero(st: AboutState, c: AboutColors, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
+    let .Some(h) = st.heart else { return }
+    let hud_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule_strong), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let hud_title_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Left), color: .Some(c.ink) })
+    let hud_sub_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
+    let badge_ok_st = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Left), color: .Some(c.red_bright) })
+    let badge_miss_st = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Left), color: .Some(c.quiet) })
+
+    let shake_dx: f32 = match h.shake_index {
+        .Some(si) => about.core.node_shake_dx(h, si)
+        .None => 0.0
+    }
+    let snap = HeroSnap {
+        beat_phase: h.beat_phase.to_f32()
+        beat_pulse: h.beat_pulse.to_f32()
+        click_age_s: h.click_age_s.to_f32()
+        hover_t: h.hover_t.to_f32()
+        hover_hit: h.hover_hit
+        shake_index: h.shake_index
+        shake_dx
+        dark: c.dark
+        reduced_motion: st.reduced_motion
+    }
+    let (hcx, hcy) = about.core.heart_center(inner_w, hero_h)
+    let (base_ch, base_lo) = about.core.heart_diameters(inner_w, hero_h)
+    let sc = about.core.heart_scale(h, st.reduced_motion)
+    let port_d = base_ch * sc
+    let logo_d = base_lo * sc
+    let halo_d = base_ch * (1.88 + 0.16 * snap.beat_pulse)
+    let nodes = st.nodes.view_of()
+
+    if !st.halo_tex.is_none() {
+        v.col("halo_wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets {
+                top: if hcy - halo_d * 0.5 > 0.0 { hcy - halo_d * 0.5 } else { 0.0 }
+                right: 0.0
+                bottom: 0.0
+                left: if hcx - halo_d * 0.5 > 0.0 { hcx - halo_d * 0.5 } else { 0.0 }
+            }
+            align: .Start
+        }, |mut v| {
+            v.image("halo_img", ui.Size { w: halo_d, h: halo_d }, st.halo_tex)
+        })
+    }
+
+    v.canvas("hero_veins", ui.Size { w: inner_w, h: hero_h }, |mut cv, _t| {
+        paint_heart_veins(nodes, snap, mut cv)
+    })
+    v.canvas("hero_nodes", ui.Size { w: inner_w, h: hero_h }, |mut cv, _t| {
+        paint_heart_nodes(nodes, snap, mut cv)
+    })
+
+    let port_border_col = if h.hover_hit == .Heart || h.click_bounce > 0.25 { c.red_bright } else { c.red }
+    let port_st = v.style(ui.Style {
+        bg: .Some(c.porthole_bg)
+        border: .Some(port_border_col)
+        border_w: if h.hover_hit == .Heart { 2.4 } else { 1.6 }
+        radius: port_d * 0.5
+    })
+    v.col("port_wrap", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets {
+            top: if hcy - port_d * 0.5 > 4.0 { hcy - port_d * 0.5 } else { 4.0 }
+            right: 0.0
+            bottom: 0.0
+            left: if hcx - port_d * 0.5 > 4.0 { hcx - port_d * 0.5 } else { 4.0 }
+        }
+        align: .Start
+    }, |mut v| {
+        v.row("porthole", ui.Box { w: .Fixed { pt: port_d }, h: .Fixed { pt: port_d }, align: .Center, justify: .Center, style: port_st }, |mut v| {
+            if !st.logo_tex.is_none() {
+                v.image("logo", ui.Size { w: logo_d, h: logo_d }, st.logo_tex)
+            }
+        })
+    })
+
+    if h.hover_hit is .Node { index } && index < st.suite.len() {
+        let item = st.suite[index]
+        let badge = if !item.installed { "MISSING" } else if !item.interactive { "HELPER" } else { "INSTALLED" }
+        let hint = if !item.installed { "Not built in this folder" } else if !item.interactive { "Headless helper binary" } else { "Click to open" }
+        v.col("hov_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), align: .Center, justify: .Start }, |mut v| {
+            v.row("hov_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: hud_st }, |mut v| {
+                v.text("hv_nm", item.title, hud_title_st)
+                v.text("hv_rg", item.ring.label(), hud_sub_st)
+                v.text("hv_st", badge, if item.installed { badge_ok_st } else { badge_miss_st })
+                v.text("hv_ht", hint, hud_sub_st)
+            })
+        })
+    } else if h.hover_hit == .Heart {
+        v.col("hov_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), align: .Center, justify: .Start }, |mut v| {
+            v.row("hov_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: hud_st }, |mut v| {
+                v.text("hv_h1", "ShareX Blood Heart", hud_title_st)
+                v.text("hv_h2", "Click to pulse shockwave", hud_sub_st)
+            })
+        })
+    }
+}
+
 priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv: ui.canvas.Ctx) {
     let w = cv.bounds.w
     let h = cv.bounds.h
@@ -936,7 +1456,6 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
     let (chamber_d, _) = about.core.heart_diameters(w, h)
     let center = ui.canvas.Pt.new(cx, cy)
 
-    // 1. Guide rings kept cleanly inside the hero bounds (smooth halo renders behind canvas).
     let guide_col = with_alpha(cols.rule_strong, if snap.dark { 0.28 } else { 0.42 })
     let guide_st = ui.canvas.StrokeStyle { width: 0.9, ink: guide_col, caps: 0u32 }
     let max_up = cy - 18.0
@@ -947,7 +1466,6 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
     cv.arc(center, guide_max * 0.72, 0.0, TAU_F32, guide_st)
     cv.arc(center, guide_max * 0.94, 0.0, TAU_F32, guide_st)
 
-    // 3. All 37 organic curved veins + outward blood pulses (zero drops: <= 102 strokes).
     let hovered_idx: Option<u64> = match snap.hover_hit {
         .Node { index } => .Some(index)
         _ => .None
@@ -961,7 +1479,6 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
         let is_hov = hovered_idx is .Some(hi) && hi == i
 
         if is_hov {
-            // Hovered vein glows warmly and pulses BACK to the heart.
             cv.quad_bezier(p0, ctrl, p1, ui.canvas.StrokeStyle { width: n.vein_w + 4.5, ink: with_alpha(cols.red_bright, 0.28), caps: ui.CAP_ROUND })
             cv.quad_bezier(p0, ctrl, p1, ui.canvas.StrokeStyle { width: n.vein_w + 1.2, ink: cols.vein_lit, caps: ui.CAP_ROUND })
             if !snap.reduced_motion {
@@ -971,9 +1488,7 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
                 let rs1 = if head < 0.0 { 0.0 } else if head > 1.0 { 1.0 } else { head }
                 if rs1 > rs0 + 0.01 {
                     let bright = ui.Color.from_rgb(0xffdde2u32, 0.96)
-                    let pst = ui.canvas.StrokeStyle { width: n.vein_w + 2.2, ink: bright, caps: ui.CAP_ROUND }
-                    // Reversed control points drive the pulse strictly from tool back to heart.
-                    cv.pulse(p1, ctrl, p0, rs0, rs1, 16.0, pst)
+                    cv.pulse(p1, ctrl, p0, rs0, rs1, 16.0, ui.canvas.StrokeStyle { width: n.vein_w + 2.2, ink: bright, caps: ui.CAP_ROUND })
                 }
             }
         } else if n.installed {
@@ -981,8 +1496,7 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
             if !snap.reduced_motion {
                 let (s0, s1, alpha) = about.core.vein_pulse_window(snap.beat_phase.to_f64(), n.ring_idx, n.phase_off.to_f64(), snap.click_age_s.to_f64())
                 if alpha > 0.04 && s1 > s0 + 0.01 {
-                    let pst = ui.canvas.StrokeStyle { width: n.vein_w + 1.6, ink: with_alpha(cols.red_bright, alpha), caps: ui.CAP_ROUND }
-                    cv.pulse(p0, ctrl, p1, s0, s1, 18.0, pst)
+                    cv.pulse(p0, ctrl, p1, s0, s1, 18.0, ui.canvas.StrokeStyle { width: n.vein_w + 1.6, ink: with_alpha(cols.red_bright, alpha), caps: ui.CAP_ROUND })
                 }
             }
         } else {
@@ -991,31 +1505,25 @@ priv fn paint_heart_veins(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
         }
     }
 
-    // 4. Logo-click shockwave rings + ballistic splash droplets.
     if snap.click_age_s >= 0.0 && snap.click_age_s.to_f64() < about.core.SHOCKWAVE_DURATION_S && !snap.reduced_motion {
         let max_r = (if w > h { w } else { h }) * 0.62
         let u1 = snap.click_age_s / about.core.SHOCKWAVE_DURATION_S.to_f32()
         let r1 = chamber_d * 0.48 + about.core.ease_out_cubic(u1.to_f64()).to_f32() * max_r
-        let a1 = (1.0 - u1) * 0.78
-        cv.arc(center, r1, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 3.5 * (1.0 - u1 * 0.5), ink: with_alpha(cols.red_bright, a1), caps: 0u32 })
+        cv.arc(center, r1, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 3.5 * (1.0 - u1 * 0.5), ink: with_alpha(cols.red_bright, (1.0 - u1) * 0.78), caps: 0u32 })
         if snap.click_age_s > 0.14 {
             let u2 = (snap.click_age_s - 0.14) / (about.core.SHOCKWAVE_DURATION_S.to_f32() - 0.14)
             let r2 = chamber_d * 0.44 + about.core.ease_out_cubic(u2.to_f64()).to_f32() * (max_r * 0.85)
-            let a2 = (1.0 - u2) * 0.45
-            cv.arc(center, r2, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 2.0, ink: with_alpha(cols.red, a2), caps: 0u32 })
+            cv.arc(center, r2, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 2.0, ink: with_alpha(cols.red, (1.0 - u2) * 0.45), caps: 0u32 })
         }
         for i in 0u64..about.core.SPLASH_DROPS {
             let drop = about.core.splash_drop(i, snap.click_age_s.to_f64(), cx, cy, chamber_d * 0.48)
             if drop.alpha > 0.04 {
-                let dst = ui.canvas.StrokeStyle { width: 2.8, ink: with_alpha(cols.red_bright, drop.alpha), caps: ui.CAP_ROUND }
-                cv.line(ui.canvas.Pt.new(drop.x0, drop.y0), ui.canvas.Pt.new(drop.x1, drop.y1), dst)
+                cv.line(ui.canvas.Pt.new(drop.x0, drop.y0), ui.canvas.Pt.new(drop.x1, drop.y1), ui.canvas.StrokeStyle { width: 2.8, ink: with_alpha(cols.red_bright, drop.alpha), caps: ui.CAP_ROUND })
             }
         }
     }
 }
 
-/// Layer 2 of Living Heart: 37 tool nodes rendered above veins.
-/// Installed tools fill with crimson blood and glow; missing tools stay empty outlines.
 priv fn paint_heart_nodes(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv: ui.canvas.Ctx) {
     let cols = about_colors(snap.dark)
     let hovered_idx: Option<u64> = match snap.hover_hit {
@@ -1028,7 +1536,6 @@ priv fn paint_heart_nodes(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
         let pt = ui.canvas.Pt.new(n.x + dx, n.y)
         let is_hov = hovered_idx is .Some(hi) && hi == i
         let r = if is_hov { n.radius + 2.4 } else { n.radius }
-
         if n.installed {
             let pulse_boost = if snap.reduced_motion {
                 0.28
@@ -1037,186 +1544,14 @@ priv fn paint_heart_nodes(nodes: [about.core.HeartNode], snap: HeroSnap, mut cv:
                 pa * 0.42
             }
             let glow_a = if is_hov { 0.56 } else { (if snap.dark { 0.20 } else { 0.14 }) + pulse_boost * 0.9 }
-            let glow_col = if is_hov { cols.red_bright } else { cols.red }
-            // Soft outer glow halo
-            cv.arc(pt, r + 2.8, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: if is_hov { 9.5 } else { 8.0 }, ink: with_alpha(glow_col, glow_a), caps: 0u32 })
-            // Solid blood fill disc (radius 0.50*r with width 1.08*r leaves zero pinhole)
+            cv.arc(pt, r + 2.8, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: if is_hov { 9.5 } else { 8.0 }, ink: with_alpha(if is_hov { cols.red_bright } else { cols.red }, glow_a), caps: 0u32 })
             cv.arc(pt, r * 0.50, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: r * 1.08, ink: if is_hov { cols.red_bright } else { cols.red }, caps: 0u32 })
-            // Subtle glossy rim (crisp white on hover; soft rose sheen at rest)
             let rim = if is_hov { ui.Color.from_rgb(0xffffffu32, 0.95) } else { ui.Color.from_rgb(0xffa4b2u32, if snap.dark { 0.42 } else { 0.34 }) }
             cv.arc(pt, r, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: if is_hov { 1.8 } else { 0.9 }, ink: rim, caps: 0u32 })
         } else {
-            // Missing tool: strictly empty outline with no fill or glow.
-            let m_col = if is_hov { cols.ink } else { cols.missing_stroke }
-            cv.arc(pt, r, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: if is_hov { 2.0 } else { 1.5 }, ink: m_col, caps: 0u32 })
+            cv.arc(pt, r, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: if is_hov { 2.0 } else { 1.5 }, ink: if is_hov { cols.ink } else { cols.missing_stroke }, caps: 0u32 })
         }
     }
-}
-
-priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, inner_w: f32, hero_h: f32, mut v: ui.View<AboutMsg>) {
-    let hero_bg = v.style(ui.Style { bg: .Some(c.s1), border: .Some(c.rule), border_w: 1.0, radius: about.core.HERO_RADIUS })
-    let pill_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(14.0, 8.0) })
-    let hud_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule_strong), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let count_st = v.style(ui.Style { font: ui.Font.aligned(28.0, st.mono_face, .Left), color: .Some(c.ink) })
-    let cap_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
-    let hud_title_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Left), color: .Some(c.ink) })
-    let hud_sub_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
-    let badge_ok_st = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Left), color: .Some(c.red_bright) })
-    let badge_miss_st = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Left), color: .Some(c.quiet) })
-    let btn_st = v.style(ui.Style { bg: .Some(c.pill_bg), border: .Some(c.rule_strong), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c.ink) })
-    let sect_st = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Left), color: .Some(c.quiet) })
-    let link_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left), color: .Some(c.text), hover_color: .Some(c.ink) })
-    let ver_box_st = v.style(ui.Style { bg: .Some(c.s1), border: .Some(c.rule), border_w: 1.0, radius: 6.0 })
-    let rule_st = v.style(ui.Style { bg: .Some(c.rule) })
-    let vkey_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left), color: .Some(c.quiet) })
-    let vval_st = v.style(ui.Style { font: ui.Font.aligned(12.0, st.mono_face, .Left), color: .Some(c.ink) })
-    let cp_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right), color: .Some(c.quiet), hover_color: .Some(c.ink) })
-    let cp_ok_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.s2), border_w: 0.0, radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Right), color: .Some(c.red_bright) })
-
-    let shake_dx: f32 = match st.heart.shake_index {
-        .Some(si) => about.core.node_shake_dx(st.heart, si)
-        .None => 0.0
-    }
-    let snap = HeroSnap {
-        beat_phase: st.heart.beat_phase.to_f32()
-        beat_pulse: st.heart.beat_pulse.to_f32()
-        click_age_s: st.heart.click_age_s.to_f32()
-        hover_t: st.heart.hover_t.to_f32()
-        hover_hit: st.heart.hover_hit
-        shake_index: st.heart.shake_index
-        shake_dx
-        dark: c.dark
-        reduced_motion: st.reduced_motion
-    }
-    let (hcx, hcy) = about.core.heart_center(inner_w, hero_h)
-    let (base_ch, base_lo) = about.core.heart_diameters(inner_w, hero_h)
-    let sc = about.core.heart_scale(st.heart, st.reduced_motion)
-    let port_d = base_ch * sc
-    let logo_d = base_lo * sc
-    let nodes = st.nodes.view_of()
-
-    let halo_d = base_ch * (1.88 + 0.16 * snap.beat_pulse)
-    let halo_left = hcx - halo_d * 0.5
-    let halo_top = hcy - halo_d * 0.5
-
-    v.stack("hero", ui.Box { w: .Fill, h: .Fixed { pt: hero_h }, style: hero_bg }, |mut v| {
-        // Layer 0: smooth pixel-rendered Gaussian halo behind the veins and beating logo
-        if !st.halo_tex.is_none() {
-            v.col("halo_wrap", ui.Box {
-                w: .Fill
-                h: .Fill
-                pad: ui.Insets {
-                    top: if halo_top > 0.0 { halo_top } else { 0.0 }
-                    right: 0.0
-                    bottom: 0.0
-                    left: if halo_left > 0.0 { halo_left } else { 0.0 }
-                }
-                align: .Start
-            }, |mut v| {
-                v.image("halo_img", ui.Size { w: halo_d, h: halo_d }, st.halo_tex)
-            })
-        }
-
-        // Layer 1: guide rings, 37 curved veins, blood pulses, shockwave, splash
-        v.canvas("hero_veins", ui.Size { w: inner_w, h: hero_h }, |mut cv, _t| {
-            paint_heart_veins(nodes, snap, mut cv)
-        })
-
-        // Layer 2: 37 tool nodes (installed filled & glowing; missing empty outlines)
-        v.canvas("hero_nodes", ui.Size { w: inner_w, h: hero_h }, |mut cv, _t| {
-            paint_heart_nodes(nodes, snap, mut cv)
-        })
-
-        // Layer 3: Real ShareX Blood logo beating inside its chamber at the center
-        let port_border_col = if st.heart.hover_hit == .Heart || st.heart.click_bounce > 0.25 { c.red_bright } else { c.red }
-        let port_st = v.style(ui.Style {
-            bg: .Some(c.porthole_bg)
-            border: .Some(port_border_col)
-            border_w: if st.heart.hover_hit == .Heart { 2.4 } else { 1.6 }
-            radius: port_d * 0.5
-        })
-        let port_left = hcx - port_d * 0.5
-        let port_top = hcy - port_d * 0.5
-        v.col("port_wrap", ui.Box {
-            w: .Fill
-            h: .Fill
-            pad: ui.Insets {
-                top: if port_top > 4.0 { port_top } else { 4.0 }
-                right: 0.0
-                bottom: 0.0
-                left: if port_left > 4.0 { port_left } else { 4.0 }
-            }
-            align: .Start
-        }, |mut v| {
-            v.row("porthole", ui.Box { w: .Fixed { pt: port_d }, h: .Fixed { pt: port_d }, align: .Center, justify: .Center, style: port_st }, |mut v| {
-                if !st.logo_tex.is_none() {
-                    v.image("logo", ui.Size { w: logo_d, h: logo_d }, st.logo_tex)
-                }
-            })
-        })
-
-        // Layer 4: Hover inspector pill (top-center) when hovering a tool or the heart logo
-        if st.heart.hover_hit is .Node { index } && index < st.suite.len() {
-            let item = st.suite[index]
-            let badge = if !item.installed { "MISSING" } else if !item.interactive { "HELPER" } else { "INSTALLED" }
-            let hint = if !item.installed { "Not built in this folder" } else if !item.interactive { "Headless helper binary" } else { "Click to open" }
-            v.col("hov_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), align: .Center, justify: .Start }, |mut v| {
-                v.row("hov_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: hud_st }, |mut v| {
-                    v.text("hv_nm", item.title, hud_title_st)
-                    v.text("hv_rg", item.ring.label(), hud_sub_st)
-                    v.text("hv_st", badge, if item.installed { badge_ok_st } else { badge_miss_st })
-                    v.text("hv_ht", hint, hud_sub_st)
-                })
-            })
-        } else if st.heart.hover_hit == .Heart {
-            v.col("hov_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), align: .Center, justify: .Start }, |mut v| {
-                v.row("hov_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: hud_st }, |mut v| {
-                    v.text("hv_h1", "ShareX Blood Heart", hud_title_st)
-                    v.text("hv_h2", "Click to pulse shockwave", hud_sub_st)
-                })
-            })
-        }
-
-        // Layer 5: Bottom corner HUD (count pill + Open Suite Map button)
-        v.col("ov_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), justify: .End }, |mut v| {
-            v.row("hud_row", ui.Box { w: .Fill, h: .Hug, align: .End }, |mut v| {
-                v.col("count_pill", ui.Box { w: .Hug, h: .Hug, gap: 1.0, style: pill_st }, |mut v| {
-                    v.text("cnt_num", "${st.heart.shown_count} / ${st.heart.total_count}", count_st)
-                    v.text("cnt_cap", "tools installed on this machine", cap_st)
-                })
-                v.space()
-                v.button_box("open_suite", "Open Suite Map", .Hug, .Fixed { pt: 28.0 }, btn_st, .OpenSuiteMap)
-            })
-        })
-    })
-
-    // Versions header + Copy all system info
-    v.row("ver_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
-        v.text("ver_lbl", "VERSIONS", sect_st)
-        v.space()
-        let all_lbl = if st.copied_row == 3u8 { "Copied ✓" } else { "Copy all system info" }
-        v.button_styled("copy_all", all_lbl, if st.copied_row == 3u8 { cp_ok_st } else { cp_st }, .CopyAllInfo)
-    })
-
-    // Versions card (3 rows of 34pt)
-    v.col("ver_card", ui.Box { w: .Fill, h: .Hug, style: ver_box_st }, |mut v| {
-        draw_version_row(mut v, 0u8, "ShareX Blood", about.core.APP_VERSION, st.copied_row == 0u8, vkey_st, vval_st, cp_st, cp_ok_st)
-        v.rect("vr1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
-        draw_version_row(mut v, 1u8, "Blood language", about.core.BLOOD_TOOLCHAIN, st.copied_row == 1u8, vkey_st, vval_st, cp_st, cp_ok_st)
-        v.rect("vr2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
-        draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
-    })
-
-    // Links row (28pt)
-    v.row("links_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 12.0, align: .Center }, |mut v| {
-        v.button_styled("lk0", "GitHub", link_st, .OpenLink { which: 0u32 })
-        v.button_styled("lk1", "Releases", link_st, .OpenLink { which: 1u32 })
-        v.button_styled("lk2", "Report issue", link_st, .OpenLink { which: 2u32 })
-        v.button_styled("lk3", "getsharex.com", link_st, .OpenLink { which: 3u32 })
-        v.button_styled("lk4", "Blood language", link_st, .OpenLink { which: 4u32 })
-        v.space()
-        v.button_box("rescan", "Rescan", .Hug, .Fixed { pt: 28.0 }, btn_st, .RescanSuite)
-    })
 }
 
 priv fn draw_version_row(
@@ -1245,7 +1580,6 @@ priv fn draw_suite(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, inn
     draw_suite_ring(st, c, pal, .ToolsUtilities, "TOOLS & UTILITIES", cell_w, mut v)
 }
 
-/// Draws a subtle dashed rounded-corner hint border for missing Suite Map cells.
 priv fn missing_dash_border(mut c: ui.canvas.Ctx, col: ui.Color) {
     let w = c.bounds.w
     let h = c.bounds.h

@@ -1,12 +1,12 @@
-# about: interactive About Window & Living Heart
+# about: interactive About Window & Three Hero Effects
 
-Standalone Blood binary for ShareX Blood's interactive About Window: live **Living Heart** visualizer showing the real ShareX Blood logo beating at the centre with curved veins to all 37 standalone binaries, a 2-second skippable blood entrance, live sibling binary health inspector with one-click launch, system diagnostics copy, links, credits, and GPL-3.0-or-later license viewer.
+Standalone Blood binary for ShareX Blood's interactive About Window. On each open it randomly picks one of three Overview hero effects without repeating the previous one (`--effect heart|liquid|takeover` overrides for previews and tests), sharing the same header, tabs, theme switcher, Versions card, Links row, Suite Map (37 standalone binaries), Credits, and GPL-3.0-or-later license viewer.
 
 ## Modes
 
 | Command | What it does |
 | --- | --- |
-| `about [options]` | Opens the interactive About ShareX Blood window (`--theme dark|light`, `--tab overview|suite|credits`, `--tools-folder <dir>`, `--reduced-motion`, `--replay-intro`, `--size WxH`). |
+| `about [options]` | Opens the interactive About ShareX Blood window (`--theme dark|light`, `--tab overview|suite|credits`, `--effect heart|liquid|takeover`, `--tools-folder <dir>`, `--reduced-motion`, `--replay-intro`, `--size WxH`). |
 | `about --info [--tools-folder <dir>]` | Prints the plain-text System & Build Info diagnostics report to `stdout` without opening a window. |
 | `about --job` | Reads one `Contract: 1` JSON request on `stdin` and writes structured JSON to `stdout`. |
 | `about --help`, `--version` | `about 0.4.0 contract 1` |
@@ -45,11 +45,11 @@ Reply on `stdout`:
 
 ## Interactive features (new in ShareX Blood)
 
-- **Living Heart:** The real ShareX Blood logo (`pkg/app_assets`) beats with a double-peak cardiac cycle at the centre of the Overview hero. Curved veins connect it to all 37 suite tools across three rings (Core Shell, Capture & Media, Tools & Utilities). Each beat pushes visible crimson pulses outward along the installed veins.
-- **Real install state:** Installed tools fill with crimson blood and glow; missing tools remain empty outlines, driven strictly by the live sibling binary scan.
-- **Hover and click interactions:** Hovering a tool lights its vein back to the heart with an inward pulse and shows its name, ring, status badge, and role. Clicking an installed interactive tool launches it; clicking a missing tool shakes its node and shows missing feedback. Clicking the logo triggers expanding shockwave rings, splash droplets, a strong vein surge, and cycles suite mottos in the footer.
-- **Blood entrance:** On open, blood pours down the window and drains away over about 2 seconds to reveal the logo. Plays once per open; any click or key skips straight to the resting heart.
-- **Motion and power:** Targets ~60 fps while visible and focused on Overview, pauses when unfocused or on another tab, and honours `--reduced-motion` with a finished still view (no entrance and no loop).
+- **Three rotating hero effects:** On each open, `about` chooses randomly between **Living Heart** (`core/vessel.blood`), **Real Liquid** (`core/liquid.blood` + `core/liquid_paint.blood`), and **Blood Takeover** (`core/takeover.blood`), never repeating the last random pick saved in `sharex-blood/about/last-effect` under `XDG_DATA_HOME`, `LOCALAPPDATA`, or `~/.local/share`. Missing, unreadable, or unwritable state never stops About from opening. `--effect heart|liquid|takeover` overrides selection for previews and tests without overwriting the saved last random choice.
+- **Living Heart:** The real ShareX Blood logo (`pkg/app_assets`, with launcher fallback in staged slots) beats with a double-peak cardiac cycle at the centre of the Overview hero. Curved veins connect it to all 37 suite tools across three rings (Core Shell, Capture & Media, Tools & Utilities). Installed tools fill with crimson blood and glow; missing tools remain empty outlines. Hovering lights a vein back to the heart; clicking the logo triggers shockwave rings and splash droplets; a skippable 2-second smooth blood entrance plays on open.
+- **Real Liquid:** Interactive wave tank whose fill reflects the installed binary count, with a floating ShareX Blood logo that responds to pointer movement, click splashes, and click-to-melt droplets that re-form.
+- **Blood Takeover:** A 4.6-second skippable opening where smooth asymmetric blood drips pour across the whole window, hold, and drain to reveal the calm resting logo, version, and credits sequentially. Offers a visible **Replay** button and uses zero CPU once settled.
+- **Skip, Replay, motion, and memory:** Only the chosen effect allocates state or textures. All openings arm only on Overview, skip on any click or key (consuming repeats, text, and release so shortcuts do not leak), and pause when unfocused or off Overview. `--reduced-motion` shows a still view with no opening sequence or continuous motion.
 - **Suite Map (`N/37`):** Live binary scanner grouped by ring with keyboard navigation, `blood-icons` artwork, missing dashed borders, and one-click launch.
 - **One-click diagnostics:** **Copy all system info** and per-row **Copy** buttons copy version, platform, Blood toolchain, installed binary count, and executable path to the clipboard.
 - **Hooked into `sharex`:** Reachable from the `sharex` title bar (**About**), left sidebar (**About ShareX**), and System Tray menu (**About ShareX...**), inheriting the active Dark/Light theme and `ToolsFolder`.

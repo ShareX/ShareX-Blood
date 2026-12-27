@@ -6,7 +6,7 @@ All notable changes to ShareX Blood are documented in this file.
 
 ### Changed
 
-- **About window Living Heart:** Replaced the calm vessel hero with a beating ShareX Blood logo feeding curved veins to all 37 suite tools, filled glowing installed nodes vs empty missing outlines, hover return-beam inspector, logo-click shockwave and splash, and a skippable 2-second blood entrance (honouring `--reduced-motion` and pausing when unfocused or off Overview).
+- **About window rotating hero effects:** Ships all three hero effects together — **Living Heart** (beating logo, 37 curved veins, smooth entrance), **Real Liquid** (interactive fluid tank with floating meltable logo), and **Blood Takeover** (smooth 2D SDF pour/hold/drain reveal with Replay) — picking one at random on each open without repeating the last (`$XDG_DATA_HOME/sharex-blood/about/last-effect`, safe on missing or unreadable state), adding `--effect heart|liquid|takeover`, allocating only the chosen effect, pausing when unfocused or off Overview, and honouring `--reduced-motion`.
 
 ## [ShareX 0.3.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.1) - 2026-12-26
 
