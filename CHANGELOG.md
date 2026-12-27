@@ -2,6 +2,12 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- **About logo on Windows and macOS:** Windows installers, Windows portable zips, and macOS app bundles now ship `sharex.png` (next to `sharex.exe` on Windows and inside `Contents/Resources/` on macOS), and packaging fails if the logo is missing on any platform.
+
 ## [ShareX 0.4.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.0) - 2026-12-27
 
 The first full release of **ShareX Blood**. It brings a new Statistics page, a redesigned About window, and automatic borders and effects on your captures. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
