@@ -13,9 +13,18 @@ All notable changes to ShareX Blood are documented in this file.
 
 - **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
 
+## [ShareX 0.4.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.1) - 2026-12-27
+
+Fixed the missing ShareX logo in the About window on Windows and macOS. The affected packages showed a plain ring instead.
+
 ### Fixed
 
-- **About logo on Windows and macOS:** Windows installers, Windows portable zips, and macOS app bundles now ship `sharex.png` (next to `sharex.exe` on Windows and inside `Contents/Resources/` on macOS), and packaging fails if the logo is missing on any platform.
+- Windows installers, Windows portable ZIPs and macOS app bundles now include `sharex.png`. Packaging stops if the logo is missing.
+
+### Known limits & platform notes
+
+- Windows, Linux and macOS packages are available for x64 and arm64. The downloads are unsigned.
+- Automated packaging checks verify that the logo file is present. The About window was not visually verified on macOS.
 
 ## [ShareX 0.4.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.0) - 2026-12-27
 

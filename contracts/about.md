@@ -9,7 +9,7 @@ Standalone Blood binary for ShareX Blood's interactive About Window. On each ope
 | `about [options]` | Opens the interactive About ShareX Blood window (`--theme dark|light`, `--tab overview|suite|credits`, `--effect heart|liquid|takeover`, `--tools-folder <dir>`, `--reduced-motion`, `--replay-intro`, `--size WxH`). |
 | `about --info [--tools-folder <dir>]` | Prints the plain-text System & Build Info diagnostics report to `stdout` without opening a window. |
 | `about --job` | Reads one `Contract: 1` JSON request on `stdin` and writes structured JSON to `stdout`. |
-| `about --help`, `--version` | `about 0.4.0 contract 1` |
+| `about --help`, `--version` | `about 0.4.1 contract 1` |
 
 Exit codes: `0` ok, `1` failed, `2` bad arguments or bad JSON request.
 
@@ -29,7 +29,7 @@ Reply on `stdout`:
 {
   "Contract": 1,
   "Ok": true,
-  "Version": "0.4.0",
+  "Version": "0.4.1",
   "BloodVersion": "0.0.23+sharex.1",
   "BloodCommit": "8b164856",
   "Toolchain": "0.0.23+sharex.1 (8b164856, 32 fork patches)",
