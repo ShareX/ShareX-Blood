@@ -2,11 +2,46 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## Unreleased
+## [ShareX 0.4.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.0) - 2026-12-27
+
+The first full release of **ShareX Blood**. It brings a new Statistics page, a redesigned About window, and automatic borders and effects on your captures. All **37 standalone binaries** ship together for Windows, Linux, and macOS on `x64` and `arm64`.
+
+### Highlights
+
+- **Statistics:** See your capture history as liquid-filled charts, a treemap, and an activity heatmap, and export the filtered view as a PNG.
+- **New About window:** Opens with one of three animated effects (**Living Heart**, **Real Liquid**, or **Blood Takeover**) and includes a map of every tool in the suite.
+- **Effects on every capture:** A new after-capture step can apply your selected Image Effects preset automatically. It is off by default.
+- **New look:** The main window, Tools Hub, and About now share one icon set, and new text watermarks are blood red.
+
+### Added
+
+- **Statistics shortcuts:** Open Statistics from the sidebar, the tray menu, or the Tools Hub.
+- **About window effects:** A different effect plays each time you open About. Click or press any key to skip it, use **Replay** to watch it again, or choose one with `--effect heart|liquid|takeover`. In Real Liquid, clicking the logo melts it into droplets. `--reduced-motion` shows the finished page straight away.
+- **Apply Image Effects after capture:** Turn it on in the after-capture steps. Files picked up by watch folders are left untouched.
+- **BloodLineBorder preset:** Image Effects now starts with this border preset when you have no saved presets.
 
 ### Changed
 
-- **About window rotating hero effects:** Ships all three hero effects together — **Living Heart** (beating logo, 37 curved veins, smooth entrance), **Real Liquid** (interactive fluid tank with floating meltable logo), and **Blood Takeover** (smooth 2D SDF pour/hold/drain reveal with Replay) — picking one at random on each open without repeating the last (`$XDG_DATA_HOME/sharex-blood/about/last-effect`, safe on missing or unreadable state), adding `--effect heart|liquid|takeover`, allocating only the chosen effect, pausing when unfocused or off Overview, and honouring `--reduced-motion`.
+- **Statistics name:** The **Stats** tab in History is now called **Statistics**.
+- **Text watermark:** The default is now a glossy crimson badge with warm white text. Saved presets are not changed.
+- **Blood toolchain:** Updated to Blood `0.0.23`.
+
+### Fixed
+
+- **Linux tray icon:** The tray now shows the ShareX Blood logo.
+- **Imported presets:** Image Effects remembers which preset is selected after you import one.
+- **About on Linux:** Arrow keys, Tab, Enter, and Space now work, and the tool map scrolls in small windows.
+
+### Known limits & platform notes
+
+- **Not on macOS yet:** Screen capture and scrolling capture are not supported on macOS.
+- **Scrolling Capture on GNOME and KDE Wayland:** Not supported yet. It works on Windows and on Hyprland and Sway.
+- **ShareX Trigger on Windows:** `sharex-trigger` cannot reach a running ShareX yet and stops with an error.
+- **OCR and Background Remover models:** ONNX Runtime is included in all packages, but the model files are not.
+- **What was tested:** The new features were tested on Linux `x64`. All six platform packages are built in CI, where every program is checked to start and report its version.
+- **Pre-alpha Blood toolchain:** Blood itself is still pre-alpha, and its TLS and crypto packages have not had an independent audit.
+- **Upload destinations:** Only `img.fish` and Amazon S3 are built. Settings for other destinations are kept untouched.
+- **Unsigned binaries:** The Windows and macOS downloads are not signed by a trusted publisher, so your operating system may show a warning.
 
 ## [ShareX 0.3.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.3.1) - 2026-12-26
 
