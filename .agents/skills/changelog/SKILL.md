@@ -10,7 +10,7 @@ Creates or updates a clear, human-friendly root `CHANGELOG.md` for ShareX Blood,
 ## Format (required by `release-packager`)
 
 ```markdown
-## [ShareX <version>](https://github.com/ShareX/ShareX-Blood/releases/tag/v<version>) - YYYY-MM-DD {#v<version>}
+## [ShareX <version>](https://github.com/ShareX/ShareX-Blood/releases/tag/v<version>) - YYYY-MM-DD
 ```
 
 - `<version>` is plain SemVer without a leading `v` (for example `0.1.0`).
