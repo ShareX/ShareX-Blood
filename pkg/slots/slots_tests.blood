@@ -277,3 +277,101 @@ test "path helpers handle component boundaries cleanly" {
     assert strip_prefix_path("/root/slot_a/sharex", "/root") == .Some("slot_a/sharex")
     assert strip_prefix_path("/root2/slot_a/sharex", "/root") is .None
 }
+
+test "default_slot_root uses sharex-blood/updater and ignores legacy sharex/updater" {
+    if std.os.linux() {
+        let m1: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+            ("HOME", "/home/tester"),
+            ("XDG_DATA_HOME", "/home/tester/.data"),
+        ])?
+        provide { std.sys.Env.Fixed(move m1) } {
+            let root: Option<str> = default_slot_root("/home/tester/.local/bin/sharex-launcher")
+            assert root == .Some("/home/tester/.data/sharex-blood/updater")
+        }
+        let m2: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+            ("HOME", "/home/tester"),
+        ])?
+        provide { std.sys.Env.Fixed(move m2) } {
+            let root: Option<str> = default_slot_root("/home/tester/.local/bin/sharex-launcher")
+            assert root == .Some("/home/tester/.local/share/sharex-blood/updater")
+        }
+    }
+}
+
+test "commit_pending rechecks active, running slot, pending, seq, and failed list under state.lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("commit-pending")?
+        defer cleanup_root(store)
+        let d: Digest = write_slot_program(store, .B, std.bytes.of_str("new").view_of())?
+        let init: SlotState = SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: ["0.4.1"],
+        }
+        store.save(init)?
+
+        // Wrong expected_active rejected.
+        let r1 = try { store.commit_pending(.B, "slot_a", .B, "0.5.0", 6u64, d, .None)? }
+        assert r1 is .Err(.State { .. })
+        // Refuses to overwrite running slot.
+        let r2 = try { store.commit_pending(.A, "slot_b", .B, "0.5.0", 6u64, d, .None)? }
+        assert r2 is .Err(.State { .. })
+        // Refuses stale/equal seq.
+        let r3 = try { store.commit_pending(.A, "slot_a", .B, "0.5.0", 5u64, d, .None)? }
+        assert r3 is .Err(.State { .. })
+        // Refuses failed skiplist version.
+        let r4 = try { store.commit_pending(.A, "slot_a", .B, "0.4.1", 6u64, d, .None)? }
+        assert r4 is .Err(.State { .. })
+        // Refuses active slot target.
+        let r5 = try { store.commit_pending(.A, "slot_a", .A, "0.5.0", 6u64, d, .None)? }
+        assert r5 is .Err(.State { .. })
+
+        // Valid commit succeeds.
+        let committed: SlotState = store.commit_pending(.A, "slot_a", .B, "0.5.0", 6u64, d, .Some("app/sharex"))?
+        assert committed.pending is .Some(_)
+
+        // Second commit while pending exists is refused.
+        let r6 = try { store.commit_pending(.A, "slot_a", .B, "0.6.0", 7u64, d, .None)? }
+        assert r6 is .Err(.State { .. })
+    }
+}
+
+test "confirm_healthy requires exact slot, version, and seq match and preserves rollback until confirmed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc } {
+        let store: SlotStore = make_test_root("confirm-healthy")?
+        defer cleanup_root(store)
+        let d: Digest = write_slot_program(store, .B, std.bytes.of_str("v0.5").view_of())?
+        let init: SlotState = SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 1u64,
+            pending: .None,
+            failed_versions: [],
+        }
+        store.save(init)?
+        let _ = store.commit_pending(.A, "slot_a", .B, "0.5.0", 2u64, d, .None)?
+
+        // Mismatched slot, version, or seq do not promote.
+        assert store.confirm_healthy(.A, "0.5.0", 2u64)? is .None
+        assert store.confirm_healthy(.B, "0.5.1", 2u64)? is .None
+        assert store.confirm_healthy(.B, "0.5.0", 99u64)? is .None
+        let still: SlotState = store.load()?
+        assert still.active == .A
+        assert still.pending is .Some(_)
+
+        // Exact match promotes and returns previous slot (.A).
+        let old: Option<Slot> = store.confirm_healthy(.B, "0.5.0", 2u64)?
+        assert old == .Some(.A)
+        let after: SlotState = store.load()?
+        assert after.active == .B
+        assert after.active_version == "0.5.0"
+        assert after.last_seq == 2u64
+        assert after.pending is .None
+    }
+}

@@ -248,8 +248,14 @@ priv fn launch_primary(
     }
 
     let plan: Option<slots.BootPlan> = store.begin_boot(mut state)?
-    let (slot, version, expected_opt, exe_rel_path): (slots.Slot, str, Option<slots.Digest>, Option<str>) = match plan {
-        .Some(p) => (p.slot, p.version, .Some(p.exe_sha256), p.exe_rel_path),
+    let (slot, version, expected_opt, exe_rel_path, pending_seq_opt): (slots.Slot, str, Option<slots.Digest>, Option<str>, Option<u64>) = match plan {
+        .Some(p) => {
+            let pseq: Option<u64> = match state.pending {
+                .Some(ps) => .Some(ps.seq),
+                .None => .None,
+            }
+            (p.slot, p.version, .Some(p.exe_sha256), p.exe_rel_path, pseq)
+        },
         .None => (
             state.active,
             state.active_version.clone(),
@@ -258,6 +264,7 @@ priv fn launch_primary(
                 .Some(s) => .Some(s.clone()),
                 .None => .None,
             },
+            .None,
         ),
     }
 
@@ -288,25 +295,22 @@ priv fn launch_primary(
 
     write_running_slot(root, slot.directory())?
 
-    let env: std.sys.EnvMap = child_environment(launcher, root, .Some(slot))
+    let env: std.sys.EnvMap = child_environment_primary(launcher, root, .Some(slot), pending_seq_opt, version)
     let slot_dir: str = store.slot_dir(slot)
     let cwd: str = working_folder(executable, slot_dir)
     let code: i32 = slots.run_child(executable, raw_args, cwd, move env)?
 
-    let healthy: bool = code == 0i32
-    if healthy {
+    // Only the matching primary app confirms health after reaching readiness (via confirm_healthy under state.lock).
+    // Report healthy=true here only when the primary app actually promoted this pending boot (or no pending was active).
+    let healthy: bool = if pending_seq_opt is .Some(pseq) {
         let current: slots.SlotState = store.load()?
-        let still_pending_same: bool = match current.pending {
-            .Some(p) => p.slot == slot && p.version == version,
+        let still_pending: bool = match current.pending {
+            .Some(p) => p.slot == slot && p.version == version && p.seq == pseq,
             .None => false,
         }
-        if still_pending_same {
-            let mark_res = try { store.mark_healthy(mut current)? }
-            match mark_res {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-        }
+        code == 0i32 && !still_pending && current.active == slot && current.active_version == version
+    } else {
+        code == 0i32
     }
 
     Launch {
@@ -577,6 +581,32 @@ priv fn launch_beside(
     }
 }
 
+/// Builds the child environment for the primary launcher boot, passing pending health-confirmation
+/// metadata only when booting a pending slot.
+priv fn child_environment_primary(
+    launcher: str,
+    root: str,
+    slot: Option<slots.Slot>,
+    pending_seq: Option<u64>,
+    version: str,
+) -> std.sys.EnvMap needs { std.sys.Env } {
+    let env: std.sys.EnvMap = child_environment(launcher, root, slot)
+    env = env_set_str(move env, slots.PRIMARY_BOOT_ENV, "1")
+    match (slot, pending_seq) {
+        (.Some(s), .Some(seq)) => {
+            env = env_set_str(move env, slots.PENDING_SLOT_ENV, s.directory())
+            env = env_set_str(move env, slots.PENDING_VERSION_ENV, version)
+            env = env_set_str(move env, slots.PENDING_SEQ_ENV, "$seq")
+        },
+        _ => {
+            env = env_set_str(move env, slots.PENDING_SLOT_ENV, "")
+            env = env_set_str(move env, slots.PENDING_VERSION_ENV, "")
+            env = env_set_str(move env, slots.PENDING_SEQ_ENV, "")
+        },
+    }
+    env
+}
+
 /// Builds the child environment, always setting all four launcher variables and stripping slot
 /// directories from `PATH`.
 priv fn child_environment(launcher: str, root: str, slot: Option<slots.Slot>) -> std.sys.EnvMap needs { std.sys.Env } {
@@ -594,6 +624,10 @@ priv fn child_environment(launcher: str, root: str, slot: Option<slots.Slot>) ->
     env = env_set_str(move env, slots.SLOT_ROOT_ENV, slot_root_val)
     env = env_set_str(move env, slots.ACTIVE_SLOT_ENV, active_slot_val)
     env = env_set_str(move env, slots.NO_UPDATES_ENV, no_updates_val)
+    env = env_set_str(move env, slots.PRIMARY_BOOT_ENV, "")
+    env = env_set_str(move env, slots.PENDING_SLOT_ENV, "")
+    env = env_set_str(move env, slots.PENDING_VERSION_ENV, "")
+    env = env_set_str(move env, slots.PENDING_SEQ_ENV, "")
 
     if std.sys.Env.var_bytes("PATH") is .Some(raw_path) {
         if path_without_the_slots(root, raw_path.view_of()) is .Some(filtered) {
