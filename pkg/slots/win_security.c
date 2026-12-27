@@ -631,6 +631,15 @@ uint32_t sharex_win_pin_check_and_spawn(
         set_err(err, err_cap, "could not open launcher for Authenticode verification");
         return 5u;
     }
+    BY_HANDLE_FILE_INFORMATION lbfi;
+    if (!GetFileInformationByHandle(pinned_launcher, &lbfi) ||
+        (lbfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(pinned_launcher);
+        CloseHandle(pinned);
+        free(launcher); free(exe); free(cwd); free(cmdline); free(env); free(user_sid);
+        set_err(err, err_cap, "pinned launcher is a directory or reparse point");
+        return 5u;
+    }
     SignerInfo ls = verify_authenticode(launcher, pinned_launcher);
     CloseHandle(pinned_launcher);
     SignerInfo ps = verify_authenticode(exe, pinned);
