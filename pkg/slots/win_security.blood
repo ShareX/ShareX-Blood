@@ -83,13 +83,36 @@ pub fn win_check_path_safe(path: str) needs { WinSecurity } fails { Error } {
     }
 }
 
+priv fn bytes_contain_nul(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn compare_bytes_ci(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        let ca = ascii_upper(a[i])
+        let cb = ascii_upper(b[i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
 /// Quotes one argument following Microsoft's `CommandLineToArgvW` rules.
+/// Quotes empty arguments, quotes, and any ASCII whitespace/control character (`<= 0x20` or `0x7f`).
 pub fn windows_quote_arg(arg: [u8], mut out: std.bytes.Bytes) {
     let needs_quote = arg.len == 0u64
     if !needs_quote {
         for i in 0u64..arg.len {
             let b = arg[i]
-            if b == ' ' || b == '\t' || b == '\n' || b == '"' {
+            if b <= 0x20u8 || b == 0x7fu8 || b == '"' {
                 needs_quote = true
                 break
             }
@@ -126,24 +149,48 @@ pub fn windows_quote_arg(arg: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// Builds a Windows command line starting with `exe` followed by `raw_args`.
-pub fn windows_cmdline(exe: str, raw_args: [std.bytes.Bytes]) -> std.bytes.Bytes {
+/// Rejects embedded NUL bytes so arguments cannot be silently truncated.
+pub fn windows_cmdline(exe: str, raw_args: [std.bytes.Bytes]) -> std.bytes.Bytes fails { Error } {
+    let exe_b = std.bytes.of_str(exe)
+    if bytes_contain_nul(exe_b.view_of()) {
+        fail state_err("embedded NUL byte in executable path")
+    }
     let out = std.bytes.Bytes.new()
-    windows_quote_arg(std.bytes.of_str(exe).view_of(), mut out)
+    windows_quote_arg(exe_b.view_of(), mut out)
     for i in 0u64..raw_args.len {
+        let a = raw_args[i].view_of()
+        if bytes_contain_nul(a) {
+            fail state_err("embedded NUL byte in command-line argument")
+        }
         out.push_byte(' ')
-        windows_quote_arg(raw_args[i].view_of(), mut out)
+        windows_quote_arg(a, mut out)
     }
     out
 }
 
-/// Encodes `env` as a double-NUL terminated UTF-8 `KEY=VALUE\0...\0\0` block.
-pub fn env_block_utf8(env: std.sys.EnvMap) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+/// Encodes `env` as a case-insensitively sorted, double-NUL terminated UTF-8 `KEY=VALUE\0...\0\0` block.
+/// Empty environments encode as two NUL bytes (`\0\0`) as required by `CREATE_UNICODE_ENVIRONMENT`.
+pub fn env_block_utf8(env: std.sys.EnvMap) -> std.bytes.Bytes fails { Error } {
     let entries = env.entries_bytes()
+    let order: Vec<u64> = []
     for i in 0u64..entries.len() {
-        out.push_bytes(entries[i].key.view_of())
+        let k = entries[i].key.view_of()
+        let v = entries[i].value.view_of()
+        if bytes_contain_nul(k) || bytes_contain_nul(v) {
+            fail state_err("embedded NUL byte in environment variable")
+        }
+        order.push(i)
+    }
+    order.sort_by { a, b => compare_bytes_ci(entries[a].key.view_of(), entries[b].key.view_of()) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..order.len() {
+        let idx = order[i]
+        out.push_bytes(entries[idx].key.view_of())
         out.push_byte('=')
-        out.push_bytes(entries[i].value.view_of())
+        out.push_bytes(entries[idx].value.view_of())
+        out.push_byte(0u8)
+    }
+    if order.len() == 0u64 {
         out.push_byte(0u8)
     }
     out.push_byte(0u8)
@@ -161,8 +208,8 @@ pub fn win_pin_check_and_spawn(
     raw_args: [std.bytes.Bytes],
     env: std.sys.EnvMap,
 ) -> i32 needs { WinSecurity } fails { Error } {
-    let cmdline = windows_cmdline(exe, raw_args)
-    let env_blk = env_block_utf8(env)
+    let cmdline = windows_cmdline(exe, raw_args)?
+    let env_blk = env_block_utf8(env)?
     let out_exit = Vec.filled<u8>(4u64, 0u8)
     let err = Vec.filled<u8>(512u64, 0u8)
     let sha_hex = expected_sha256.to_hex()
