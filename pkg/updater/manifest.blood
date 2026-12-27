@@ -1,0 +1,290 @@
+/// Schema-1 release manifest (`sharex-release.json`) parser and central trust validator.
+/// Follows ShareX Canary's trust model (HTTPS from fixed ShareX/ShareX-Blood release URL,
+/// validated manifest, exact size + SHA-256, no downgrade). All manifest trust checks live
+/// in `verify_manifest_trust` so manifest signing can be added in one place later.
+namespace updater
+
+pub const MANIFEST_SCHEMA: u64 = 1u64
+pub const PRODUCT: str = "sharex-blood"
+pub const REPO: str = "ShareX/ShareX-Blood"
+pub const API_BASE: str = "https://api.github.com"
+pub const RELEASE_BASE: str = "https://github.com/ShareX/ShareX-Blood"
+pub const MANIFEST_FILE: str = "sharex-release.json"
+pub const MAX_MANIFEST_BYTES: u64 = 4_194_304u64       // 4 MiB
+pub const MAX_ARTIFACT_BYTES: u64 = 536_870_912u64     // 512 MiB download cap
+pub const MAX_EXTRACT_TOTAL_BYTES: u64 = 1_073_741_824u64 // 1 GiB total extracted cap
+pub const MAX_EXTRACT_ENTRY_BYTES: u64 = 268_435_456u64   // 256 MiB per-entry cap
+pub const MAX_EXTRACT_ENTRIES: u32 = 512u32
+pub const MAX_FUTURE_SKEW_S: i64 = 86_400i64           // 24 hours
+
+pub struct ManifestArtifact {
+    pub id: str
+    pub kind: str
+    pub os: str
+    pub arch: str
+    pub file: str
+    pub size: u64
+    pub sha256: str
+}
+
+pub struct ReleaseManifest {
+    pub schema: u64
+    pub product: str
+    pub repo: str
+    pub seq: u64
+    pub version: str
+    pub channel: str
+    pub min_updater_version: str
+    pub issued_at: str
+    pub artifacts: Vec<ManifestArtifact>
+}
+
+pub struct ManifestCheck {
+    pub current_version: str
+    pub current_updater_version: str
+    pub last_seq: u64
+    pub failed_versions: Vec<str>
+    pub want_channel: str
+    pub want_os: str
+    pub want_arch: str
+    pub want_kind: str
+    pub now_epoch_s: i64
+}
+
+pub fn is_valid_sha256_hex(hex: str) -> bool {
+    if hex.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = hex.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_safe_plain_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains(":") { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SSZ` into Unix epoch seconds for future-skew validation.
+pub fn parse_rfc3339_utc(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() < 20u64 { return .None }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' || (t.byte(10u64) != 'T' && t.byte(10u64) != ' ') {
+        return .None
+    }
+    if t.byte(13u64) != ':' || t.byte(16u64) != ':' { return .None }
+    let year = parse_digits_i64(t, 0u64, 4u64)?
+    let month = parse_digits_i64(t, 5u64, 2u64)?
+    let day = parse_digits_i64(t, 8u64, 2u64)?
+    let hour = parse_digits_i64(t, 11u64, 2u64)?
+    let min = parse_digits_i64(t, 14u64, 2u64)?
+    let sec = parse_digits_i64(t, 17u64, 2u64)?
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 { return .None }
+    if hour < 0i64 || hour > 23i64 || min < 0i64 || min > 59i64 || sec < 0i64 || sec > 60i64 { return .None }
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    .Some(days * 86_400i64 + hour * 3_600i64 + min * 60i64 + sec)
+}
+
+priv fn parse_digits_i64(s: str, start: u64, len: u64) -> Option<i64> {
+    let val = 0i64
+    for i in start..start + len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10i64 + (b - '0').to_i64()
+    }
+    .Some(val)
+}
+
+/// Parses and validates the schema-1 `sharex-release.json` manifest strictly.
+pub fn parse_manifest_bytes(bytes: [u8]) -> Result<ReleaseManifest, str> {
+    if bytes.len > MAX_MANIFEST_BYTES {
+        return .Err("manifest exceeds size limit")
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err("manifest is not valid UTF-8"),
+    }
+    let v: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("manifest is not valid JSON"),
+    }
+    if !v.is_object() { return .Err("manifest must be a JSON object") }
+
+    let schema = json_u64_field(v, "schema") ?? return .Err("manifest missing schema")
+    if schema != MANIFEST_SCHEMA { return .Err("unsupported manifest schema $schema") }
+
+    let product = json_str_field(v, "product") ?? return .Err("manifest missing product")
+    if product != PRODUCT { return .Err("manifest product '$product' does not match $PRODUCT") }
+
+    let repo = json_str_field(v, "repo") ?? return .Err("manifest missing repo")
+    if repo != REPO { return .Err("manifest repo '$repo' does not match $REPO") }
+
+    let seq = json_u64_field(v, "seq") ?? return .Err("manifest missing seq")
+    if seq == 0u64 { return .Err("manifest seq must be >= 1") }
+
+    let version = json_str_field(v, "version") ?? return .Err("manifest missing version")
+    if parse_version(version, false) is .None {
+        return .Err("manifest version '$version' is invalid")
+    }
+
+    let channel = ascii_lower(json_str_field(v, "channel") ?? return .Err("manifest missing channel"))
+    if channel != "stable" && channel != "prerelease" {
+        return .Err("manifest channel '$channel' must be stable or prerelease")
+    }
+
+    let min_updater_version = json_str_field(v, "min_updater_version") ?? "0.1.0"
+    if parse_version(min_updater_version, false) is .None {
+        return .Err("manifest min_updater_version '$min_updater_version' is invalid")
+    }
+
+    let issued_at = json_str_field(v, "issued_at") ?? ""
+
+    let artifacts: Vec<ManifestArtifact> = []
+    let seen_ids: Vec<str> = []
+    if v.get_view("artifacts") is .Some(av) && av.is_array() {
+        for i in 0u64..av.len() {
+            let .Some(item) = av.at_view(i) else { continue }
+            if !item.is_object() { return .Err("manifest artifact entry must be an object") }
+            let id = json_str_field(item, "id") ?? return .Err("artifact missing id")
+            let kind = json_str_field(item, "kind") ?? return .Err("artifact missing kind")
+            let os_name = ascii_lower(json_str_field(item, "os") ?? return .Err("artifact missing os"))
+            let arch = ascii_lower(json_str_field(item, "arch") ?? return .Err("artifact missing arch"))
+            let file = json_str_field(item, "file") ?? return .Err("artifact missing file")
+            let size = json_u64_field(item, "size") ?? return .Err("artifact missing size")
+            let sha256 = ascii_lower(json_str_field(item, "sha256") ?? return .Err("artifact missing sha256"))
+
+            if id.is_empty() { return .Err("artifact id is empty") }
+            for sid in seen_ids {
+                if sid == id { return .Err("duplicate artifact id '$id'") }
+            }
+            seen_ids.push(id.clone())
+            if !is_safe_plain_filename(file) {
+                return .Err("artifact file '$file' must be a plain filename")
+            }
+            if size == 0u64 || size > MAX_ARTIFACT_BYTES {
+                return .Err("artifact size $size is out of bounds")
+            }
+            if !is_valid_sha256_hex(sha256) {
+                return .Err("artifact sha256 must be 64 lowercase hex characters")
+            }
+            artifacts.push(ManifestArtifact { id, kind, os: os_name, arch, file, size, sha256 })
+        }
+    } else {
+        return .Err("manifest missing artifacts array")
+    }
+    if artifacts.is_empty() { return .Err("manifest contains no artifacts") }
+
+    .Ok(ReleaseManifest {
+        schema,
+        product,
+        repo,
+        seq,
+        version,
+        channel,
+        min_updater_version,
+        issued_at,
+        artifacts,
+    })
+}
+
+/// Central trust boundary for release manifests.
+/// Currently validates exact manifest fields, monotonic sequence, downgrade prevention,
+/// skiplist, channel compatibility, updater minimum version, future clock skew, and selects
+/// the matching platform artifact. When manifest signing is introduced later, add signature
+/// verification right here against `raw_bytes`.
+pub fn verify_manifest_trust(raw_bytes: [u8], check: ManifestCheck) -> Result<(ReleaseManifest, ManifestArtifact), str> {
+    let man = parse_manifest_bytes(raw_bytes)?
+
+    if man.seq <= check.last_seq {
+        return .Err("manifest seq ${man.seq} is not newer than last_seq ${check.last_seq}")
+    }
+    let .Some(cand_v) = parse_version(man.version, false) else {
+        return .Err("invalid candidate version '${man.version}'")
+    }
+    let .Some(cur_v) = parse_version(check.current_version, true) else {
+        return .Err("invalid current version '${check.current_version}'")
+    }
+    if !is_newer(cand_v, cur_v) {
+        return .Err("version ${man.version} is not newer than ${check.current_version}")
+    }
+    if check.want_channel == "stable" && man.channel != "stable" {
+        return .Err("prerelease ${man.version} skipped on stable channel")
+    }
+    for fv in check.failed_versions {
+        if fv == man.version {
+            return .Err("version ${man.version} is on the failed skiplist")
+        }
+    }
+    if parse_version(man.min_updater_version, false) is .Some(min_u) {
+        if parse_version(check.current_updater_version, true) is .Some(cur_u) {
+            if is_newer(min_u, cur_u) {
+                return .Err("update ${man.version} requires updater ${man.min_updater_version}")
+            }
+        }
+    }
+    if !man.issued_at.is_empty() && check.now_epoch_s > 0i64 {
+        let .Some(issued) = parse_rfc3339_utc(man.issued_at) else {
+            return .Err("manifest issued_at '${man.issued_at}' is not valid UTC RFC 3339")
+        }
+        if issued > check.now_epoch_s + MAX_FUTURE_SKEW_S {
+            return .Err("manifest issued_at is more than 24 hours in the future")
+        }
+    }
+
+    for i in 0u64..man.artifacts.len() {
+        let a = man.artifacts[i]
+        if a.os == check.want_os && a.arch == check.want_arch && a.kind == check.want_kind {
+            return .Ok((man, ManifestArtifact {
+                id: a.id.clone(),
+                kind: a.kind.clone(),
+                os: a.os.clone(),
+                arch: a.arch.clone(),
+                file: a.file.clone(),
+                size: a.size,
+                sha256: a.sha256.clone(),
+            }))
+        }
+    }
+    .Err("no ${check.want_os}/${check.want_arch} ${check.want_kind} artifact in manifest")
+}

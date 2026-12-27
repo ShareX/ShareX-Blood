@@ -1,0 +1,204 @@
+/// GitHub Releases parsing, URL builders, note sanitization, and rate-limit cooldown rules.
+/// Matches ShareX Canary's `updater_service.rs` behavior.
+namespace updater
+
+pub const MAX_RATE_LIMIT_WAIT_S: i64 = 3_600i64
+pub const DEFAULT_RATE_LIMIT_WAIT_S: i64 = 60i64
+pub const AUTO_CHECK_STARTUP_DELAY_S: i64 = 15i64
+pub const AUTO_CHECK_INTERVAL_S: i64 = 18_000i64 // 5 hours
+pub const MAX_NOTES_LEN: u64 = 8_000u64
+
+pub struct GitHubRelease {
+    pub tag_name: str
+    pub body: str
+    pub prerelease: bool
+    pub draft: bool
+    pub published_at: str
+}
+
+/// Percent-encodes one URL path segment (RFC 3986 unreserved kept literal).
+pub fn encode_url_segment(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds the release page URL from the tag alone (never trusts `html_url` from JSON).
+pub fn release_page_url(base: str, tag: str) -> str {
+    let b = trim_trailing_slash(base)
+    "$b/releases/tag/${encode_url_segment(tag)}"
+}
+
+/// Builds a release asset download URL from base, tag, and plain filename.
+pub fn release_file_url(base: str, tag: str, file: str) -> str {
+    let b = trim_trailing_slash(base)
+    "$b/releases/download/${encode_url_segment(tag)}/${encode_url_segment(file)}"
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Strips CR, control chars (except LF/TAB), and invisible/bidi formatting characters.
+pub fn sanitize_notes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let it = text.chars()
+    for ch in it {
+        if ch == 13u32 { continue }
+        if ch == 10u32 || ch == 9u32 {
+            out.push_byte(ch.to_u8())
+            continue
+        }
+        if ch < 32u32 || ch == 127u32 { continue }
+        if ch == 0x061Cu32 || ch == 0xFEFFu32 { continue }
+        if ch >= 0x200Bu32 && ch <= 0x200Fu32 { continue }
+        if ch >= 0x202Au32 && ch <= 0x202Eu32 { continue }
+        if ch >= 0x2060u32 && ch <= 0x2064u32 { continue }
+        if ch >= 0x2066u32 && ch <= 0x206Fu32 { continue }
+        let s = std.text.from_scalar(ch)
+        out.push_str(s)
+        if out.len() >= MAX_NOTES_LEN { break }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+/// Parses GitHub `/repos/<owner>/<repo>/releases` JSON array.
+pub fn parse_releases_json(bytes: [u8]) -> Result<Vec<GitHubRelease>, str> {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err("GitHub releases response is not UTF-8"),
+    }
+    let v: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("GitHub releases response is not valid JSON"),
+    }
+    if !v.is_array() { return .Err("GitHub releases response must be a JSON array") }
+    let out: Vec<GitHubRelease> = []
+    for i in 0u64..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let tag = match item.get_view("tag_name") {
+            .Some(f) => f.as_str() ?? "",
+            .None => "",
+        }
+        if tag.is_empty() { continue }
+        let body = match item.get_view("body") {
+            .Some(f) => f.as_str() ?? "",
+            .None => "",
+        }
+        let prerelease = match item.get_view("prerelease") {
+            .Some(f) => f.as_bool() ?? false,
+            .None => false,
+        }
+        let draft = match item.get_view("draft") {
+            .Some(f) => f.as_bool() ?? false,
+            .None => false,
+        }
+        let published_at = match item.get_view("published_at") {
+            .Some(f) => f.as_str() ?? "",
+            .None => "",
+        }
+        out.push(GitHubRelease { tag_name: tag.clone(), body: body.clone(), prerelease, draft, published_at: published_at.clone() })
+    }
+    .Ok(out)
+}
+
+/// Picks the newest eligible release for `channel` (`"stable"` or `"prerelease"`),
+/// ignoring drafts and non-semver tags.
+pub fn pick_latest_release(releases: [GitHubRelease], channel: str, current_version: str) -> Option<GitHubRelease> {
+    let .Some(cur_v) = parse_version(current_version, true) else { return .None }
+    let best: Option<(GitHubRelease, Version)> = .None
+    for i in 0u64..releases.len() {
+        let r = releases[i]
+        if r.draft { continue }
+        if channel == "stable" && r.prerelease { continue }
+        let .Some(v) = parse_version(r.tag_name, true) else { continue }
+        if !is_newer(v, cur_v) { continue }
+        let take = match best {
+            .None => true,
+            .Some((_, bv)) => is_newer(v, bv),
+        }
+        if take {
+            best = .Some((GitHubRelease {
+                tag_name: r.tag_name.clone(),
+                body: r.body.clone(),
+                prerelease: r.prerelease,
+                draft: r.draft,
+                published_at: r.published_at.clone(),
+            }, v))
+        }
+    }
+    match best {
+        .Some((r, _)) => .Some(r),
+        .None => .None,
+    }
+}
+
+/// Parsed HTTP response headers relevant to GitHub API rate-limit handling.
+@derive(Copy)
+pub struct HttpMeta {
+    pub status: u32 = 0u32
+    pub has_retry_after: bool = false
+    pub has_rl_remaining: bool = false
+    pub has_rl_reset: bool = false
+    pub retry_after_s: i64 = 0i64
+    pub rl_remaining: i64 = 0i64
+    pub rl_reset_s: i64 = 0i64
+    pub body_len: u64 = 0u64
+}
+
+/// Computes when GitHub will accept requests again if `meta` represents a rate limit.
+/// Returns `.None` for non-rate-limit 403s or other status codes. Caps wait at 1 hour.
+pub fn rate_limit_retry_at(meta: HttpMeta, now_s: i64) -> Option<i64> {
+    if meta.status != 403u32 && meta.status != 429u32 { return .None }
+    let wait_s: i64 = if meta.has_retry_after {
+        meta.retry_after_s
+    } else if meta.has_rl_remaining && meta.rl_remaining == 0i64 {
+        if meta.has_rl_reset {
+            let d = meta.rl_reset_s - now_s
+            if d < 0i64 { 0i64 } else { d }
+        } else {
+            DEFAULT_RATE_LIMIT_WAIT_S
+        }
+    } else if meta.status == 429u32 {
+        DEFAULT_RATE_LIMIT_WAIT_S
+    } else {
+        return .None
+    }
+    let clamped = if wait_s < 1i64 {
+        1i64
+    } else if wait_s > MAX_RATE_LIMIT_WAIT_S {
+        MAX_RATE_LIMIT_WAIT_S
+    } else {
+        wait_s
+    }
+    .Some(now_s + clamped)
+}
+
+/// Returns `true` when a stored rate-limit deadline is still active (guards against clock skew).
+pub fn is_rate_limited(retry_at_s: i64, now_s: i64) -> bool {
+    retry_at_s > now_s && (retry_at_s - now_s) <= MAX_RATE_LIMIT_WAIT_S
+}

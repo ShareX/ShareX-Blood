@@ -1,0 +1,229 @@
+/// Unit and native-security tests for `pkg/updater`.
+namespace updater
+
+priv const VALID_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv fn sample_manifest(version: str, seq: u64, channel: str, file: str, size: u64, sha: str, issued_at: str) -> str {
+    "{\"schema\":1,\"product\":\"sharex-blood\",\"repo\":\"ShareX/ShareX-Blood\",\"seq\":$seq,\"version\":\"$version\",\"channel\":\"$channel\",\"min_updater_version\":\"0.1.0\",\"issued_at\":\"$issued_at\",\"artifacts\":[{\"id\":\"linux-x64-tarball\",\"kind\":\"slot\",\"os\":\"linux\",\"arch\":\"x86_64\",\"file\":\"$file\",\"size\":$size,\"sha256\":\"$sha\"}]}"
+}
+
+priv fn base_check(now_s: i64) -> ManifestCheck {
+    ManifestCheck {
+        current_version: "0.4.0",
+        current_updater_version: "0.4.0",
+        last_seq: 4u64,
+        failed_versions: ["0.4.9"],
+        want_channel: "stable",
+        want_os: "linux",
+        want_arch: "x86_64",
+        want_kind: "slot",
+        now_epoch_s: now_s,
+    }
+}
+
+test "version parsing guards overflow and orders prereleases before release" {
+    assert parse_version("v0.4.0", false) is .None
+    assert parse_version("v0.4.0", true) is .Some(_)
+    assert parse_version("99999999999999999999999.0.0", false) is .None
+    assert parse_version("0.4", false) is .None
+    assert parse_version("0.4.0-alpha.1", false) is .Some(_)
+    assert is_newer_str("0.5.0", "0.4.0")
+    assert is_newer_str("0.4.0", "0.4.0-alpha.1")
+    assert is_newer_str("0.4.0-alpha.2", "0.4.0-alpha.1")
+    assert !is_newer_str("0.4.0", "0.4.0")
+    assert !is_newer_str("0.3.9", "0.4.0")
+}
+
+test "verify_manifest_trust accepts valid manifest and rejects downgrade, stale seq, skiplist, future skew, bad fields" {
+    let now_s = parse_rfc3339_utc("2026-12-27T05:00:00Z") ?? 0i64
+    let ok = sample_manifest("0.5.0", 5u64, "stable", "ShareX-0.5.0-linux-x64.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    let res = verify_manifest_trust(std.bytes.of_str(ok).view_of(), base_check(now_s))
+    assert res is .Ok(_)
+
+    // Downgrade
+    let down = sample_manifest("0.3.0", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(down).view_of(), base_check(now_s)) is .Err(_)
+    // Stale seq
+    let stale = sample_manifest("0.5.0", 4u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(stale).view_of(), base_check(now_s)) is .Err(_)
+    // Failed skiplist
+    let skip = sample_manifest("0.4.9", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(skip).view_of(), base_check(now_s)) is .Err(_)
+    // Prerelease on stable channel
+    let pre = sample_manifest("0.5.0", 5u64, "prerelease", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(pre).view_of(), base_check(now_s)) is .Err(_)
+    // Future skew > 24h
+    let fut = sample_manifest("0.5.0", 5u64, "stable", "a.tar.gz", 1024u64, VALID_SHA, "2026-12-29T05:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(fut).view_of(), base_check(now_s)) is .Err(_)
+    // Path escape filename
+    let esc = sample_manifest("0.5.0", 5u64, "stable", "../evil.tar.gz", 1024u64, VALID_SHA, "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(esc).view_of(), base_check(now_s)) is .Err(_)
+    // Wrong SHA-256
+    let badsha = sample_manifest("0.5.0", 5u64, "stable", "a.tar.gz", 1024u64, "nothex", "2026-12-27T04:00:00Z")
+    assert verify_manifest_trust(std.bytes.of_str(badsha).view_of(), base_check(now_s)) is .Err(_)
+    // Wrong repo
+    let badrepo = ok.replace("ShareX/ShareX-Blood", "evil/fork")
+    assert verify_manifest_trust(std.bytes.of_str(badrepo).view_of(), base_check(now_s)) is .Err(_)
+    // Wrong product
+    let badprod = ok.replace("sharex-blood", "other-app")
+    assert verify_manifest_trust(std.bytes.of_str(badprod).view_of(), base_check(now_s)) is .Err(_)
+}
+
+test "install mode detection handles system packages, Flatpak, Snap, AppImage, and Linux A/B" {
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/usr/bin/sharex", home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/opt/sharex/sharex", home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", flatpak: true, home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", snap: true, home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", appimage: "/home/u/ShareX.AppImage", home: "/home/u" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "macos", exe_path: "/Applications/ShareX.app/Contents/MacOS/sharex" }) is .NotifyOnly { .. }
+    assert detect_install_mode(InstallContext { os_name: "linux", exe_path: "/home/u/.local/lib/sharex", launcher_without_slots: true, home: "/home/u" }) is .NotifyOnly { .. }
+
+    let ab = detect_install_mode(InstallContext {
+        os_name: "linux",
+        exe_path: "/home/u/.local/lib/sharex-blood/app/sharex",
+        home: "/home/u",
+    })
+    assert ab is .AbSlot { root: "/home/u/.local/share/sharex-blood/updater" }
+}
+
+test "GitHub releases selection, URL construction, note sanitization, and rate limits" {
+    let json = "[{\"tag_name\":\"v0.6.0\",\"draft\":true,\"prerelease\":false,\"body\":\"d\"},{\"tag_name\":\"v0.5.0-alpha.1\",\"draft\":false,\"prerelease\":true,\"body\":\"p\"},{\"tag_name\":\"v0.4.5\",\"draft\":false,\"prerelease\":false,\"body\":\"ok\\r\\n\\u202Eevil\"}]"
+    let rels = match parse_releases_json(std.bytes.of_str(json).view_of()) {
+        .Ok(r) => r,
+        .Err(e) => fail slots.state_err(e),
+    }
+    let stable = pick_latest_release(rels.view_of(), "stable", "0.4.0")
+    assert stable is .Some(_)
+    if stable is .Some(r) {
+        assert r.tag_name == "v0.4.5"
+        assert sanitize_notes(r.body) == "ok\nevil"
+    }
+    let pre = pick_latest_release(rels.view_of(), "prerelease", "0.4.0")
+    if pre is .Some(r) {
+        assert r.tag_name == "v0.5.0-alpha.1"
+    }
+    assert release_page_url("https://github.com/ShareX/ShareX-Blood", "v0.4.5") == "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.5"
+    assert release_file_url("https://github.com/ShareX/ShareX-Blood/", "v0.4.5", "a b.tar.gz") == "https://github.com/ShareX/ShareX-Blood/releases/download/v0.4.5/a%20b.tar.gz"
+
+    // 429 Retry-After
+    assert rate_limit_retry_at(HttpMeta { status: 429u32, has_retry_after: true, retry_after_s: 120i64 }, 1000i64) == .Some(1120i64)
+    // 403 X-RateLimit-Remaining: 0 with reset timestamp capped at 1h
+    assert rate_limit_retry_at(HttpMeta { status: 403u32, has_rl_remaining: true, rl_remaining: 0i64, has_rl_reset: true, rl_reset_s: 99999i64 }, 1000i64) == .Some(4600i64)
+    // Non-rate-limit 403 ignored
+    assert rate_limit_retry_at(HttpMeta { status: 403u32 }, 1000i64) is .None
+    assert is_rate_limited(1500i64, 1000i64)
+    assert !is_rate_limited(999i64, 1000i64)
+    assert !is_rate_limited(10000i64, 1000i64)
+}
+
+test "update-status.json encodes and decodes cleanly" {
+    let st = UpdateStatus {
+        kind: .Staged,
+        current_version: "0.4.0",
+        target_version: "0.5.0",
+        target_tag: "v0.5.0",
+        target_seq: 9u64,
+        release_url: "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.0",
+        notes: "Fixes",
+        message: "Ready",
+        checked_at_s: 12345i64,
+        rate_limit_until_s: 0i64,
+        can_retry: false,
+        restart_ready: true,
+    }
+    let decoded = match decode_status(encode_status(st)) {
+        .Ok(d) => d,
+        .Err(e) => fail slots.state_err(e),
+    }
+    assert decoded.kind == .Staged
+    assert decoded.target_version == "0.5.0"
+    assert decoded.target_seq == 9u64
+    assert decoded.restart_ready
+}
+
+priv fn make_tmp(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { slots.Error } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let p = slots.path_join(base, "sharex-blood-upd-$name-${std.sys.Process.pid()}-${slots.unix_nanos()}")
+    let _ = try std.sys.Fs.remove_tree(p)
+    slots.create_dir_all_with_mode(p, slots.PRIVATE_DIR)?
+    p
+}
+
+priv fn run_py(code: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "python3",
+        args: ["-c", code.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .Err("python3 fixture builder failed"),
+    }
+}
+
+test "native tar.gz extraction accepts safe archive and rejects traversal, symlink, duplicate, and size bomb" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, Native } {
+        let root = make_tmp("tar")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. Valid archive with executable (0o7777 -> sanitized to 0o755) + data file.
+        let good = slots.path_join(root, "good.tar.gz")
+        let good_dst = slots.path_join(root, "good-dst")
+        slots.create_dir_all_with_mode(good_dst, slots.PRIVATE_DIR)?
+        let py_good = "import tarfile, io\nwith tarfile.open('$good', 'w:gz') as tf:\n  b=b'#!/bin/sh\\necho ok\\n'\n  i=tarfile.TarInfo('app/sharex'); i.size=len(b); i.mode=0o4777\n  tf.addfile(i, io.BytesIO(b))\n  d=b'hello'\n  j=tarfile.TarInfo('app/data.txt'); j.size=len(d); j.mode=0o666\n  tf.addfile(j, io.BytesIO(d))\n"
+        assert run_py(py_good) is .Ok(_)
+        let files = match extract_tar_gz_safe(good, good_dst, 1_048_576u64, 1_048_576u64, 16u32) {
+            .Ok(f) => f,
+            .Err(e) => fail slots.state_err(e),
+        }
+        assert files.len() == 2u64
+        assert locate_staged_executable(files.view_of(), "sharex") == .Some("app/sharex")
+        assert check_required_files(files.view_of(), ["app/sharex", "app/data.txt"]) is .Ok(_)
+        assert check_required_files(files.view_of(), ["app/missing.so"]) is .Err(_)
+        let exe_st = std.os.lstat(slots.path_join(good_dst, "app/sharex"))?
+        assert (std.sys.stat_mode(exe_st) & 0o7777u16) == 0o755u16
+        let data_st = std.os.lstat(slots.path_join(good_dst, "app/data.txt"))?
+        assert (std.sys.stat_mode(data_st) & 0o7777u16) == 0o644u16
+
+        // 2. Traversal rejected.
+        let trav = slots.path_join(root, "trav.tar.gz")
+        let trav_dst = slots.path_join(root, "trav-dst")
+        slots.create_dir_all_with_mode(trav_dst, slots.PRIVATE_DIR)?
+        assert run_py("import tarfile, io\nwith tarfile.open('$trav', 'w:gz') as tf:\n  b=b'x'; i=tarfile.TarInfo('../escape'); i.size=1; tf.addfile(i, io.BytesIO(b))\n") is .Ok(_)
+        assert extract_tar_gz_safe(trav, trav_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 3. Symlink rejected.
+        let sym = slots.path_join(root, "sym.tar.gz")
+        let sym_dst = slots.path_join(root, "sym-dst")
+        slots.create_dir_all_with_mode(sym_dst, slots.PRIVATE_DIR)?
+        assert run_py("import tarfile\nwith tarfile.open('$sym', 'w:gz') as tf:\n  i=tarfile.TarInfo('app/link'); i.type=tarfile.SYMTYPE; i.linkname='/etc/passwd'; tf.addfile(i)\n") is .Ok(_)
+        assert extract_tar_gz_safe(sym, sym_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 4. Hardlink rejected.
+        let hard = slots.path_join(root, "hard.tar.gz")
+        let hard_dst = slots.path_join(root, "hard-dst")
+        slots.create_dir_all_with_mode(hard_dst, slots.PRIVATE_DIR)?
+        assert run_py("import tarfile\nwith tarfile.open('$hard', 'w:gz') as tf:\n  i=tarfile.TarInfo('app/h'); i.type=tarfile.LNKTYPE; i.linkname='app/a'; tf.addfile(i)\n") is .Ok(_)
+        assert extract_tar_gz_safe(hard, hard_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 5. Case-insensitive duplicate path rejected.
+        let dup = slots.path_join(root, "dup.tar.gz")
+        let dup_dst = slots.path_join(root, "dup-dst")
+        slots.create_dir_all_with_mode(dup_dst, slots.PRIVATE_DIR)?
+        assert run_py("import tarfile, io\nwith tarfile.open('$dup', 'w:gz') as tf:\n  b=b'a'\n  for n in ('app/Foo','app/foo'):\n    i=tarfile.TarInfo(n); i.size=1; tf.addfile(i, io.BytesIO(b))\n") is .Ok(_)
+        assert extract_tar_gz_safe(dup, dup_dst, 1_048_576u64, 1_048_576u64, 16u32) is .Err(_)
+
+        // 6. Decompression byte cap enforced.
+        let bomb = slots.path_join(root, "bomb.tar.gz")
+        let bomb_dst = slots.path_join(root, "bomb-dst")
+        slots.create_dir_all_with_mode(bomb_dst, slots.PRIVATE_DIR)?
+        assert run_py("import tarfile, io\nwith tarfile.open('$bomb', 'w:gz') as tf:\n  b=b'A'*131072; i=tarfile.TarInfo('app/big'); i.size=len(b); tf.addfile(i, io.BytesIO(b))\n") is .Ok(_)
+        assert extract_tar_gz_safe(bomb, bomb_dst, 65536u64, 1_048_576u64, 16u32) is .Err(_)
+    }
+}

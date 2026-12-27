@@ -1,0 +1,190 @@
+/// Blood FFI declarations and safe wrappers for `updater_native.c`.
+namespace updater
+
+pub shareable extern service Native {
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn http_get(
+        url: [u8],
+        proxy: [u8],
+        proxy_auth: [u8],
+        ua: [u8],
+        timeout_s: u32,
+        max_bytes: u64,
+        allow_loopback: u32,
+        meta48: [u8],
+        out_buf: [u8],
+        err_buf: [u8],
+    ) -> u32 = "sharex_upd_http_get";
+
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn http_download(
+        url: [u8],
+        dest: [u8],
+        proxy: [u8],
+        proxy_auth: [u8],
+        ua: [u8],
+        timeout_s: u32,
+        max_bytes: u64,
+        allow_loopback: u32,
+        meta48: [u8],
+        err_buf: [u8],
+    ) -> u32 = "sharex_upd_http_download";
+
+    @target(os = "linux", os = "macos", os = "windows")
+    priv fn extract_tar_gz(
+        arch: [u8],
+        dest: [u8],
+        max_total_bytes: u64,
+        max_entry_bytes: u64,
+        max_entries: u32,
+        files_buf: [u8],
+        files_len_out8: [u8],
+        err_buf: [u8],
+    ) -> u32 = "sharex_upd_extract_tar_gz";
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..8u64 {
+        v = v | (b[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn read_i64_le(b: [u8], off: u64) -> i64 {
+    read_u64_le(b, off).to_i64()
+}
+
+priv fn unpack_meta(meta: [u8]) -> HttpMeta {
+    HttpMeta {
+        status: read_u32_le(meta, 0u64),
+        has_retry_after: meta[4u64] != 0u8,
+        has_rl_remaining: meta[5u64] != 0u8,
+        has_rl_reset: meta[6u64] != 0u8,
+        retry_after_s: read_i64_le(meta, 8u64),
+        rl_remaining: read_i64_le(meta, 16u64),
+        rl_reset_s: read_i64_le(meta, 24u64),
+        body_len: read_u64_le(meta, 32u64),
+    }
+}
+
+priv fn cstr_buf_to_str(buf: [u8]) -> str {
+    let end = 0u64
+    while end < buf.len && buf[end] != 0u8 {
+        end += 1u64
+    }
+    match try std.text.from_utf8_slice(buf[0u64..end]) {
+        .Ok(s) => s,
+        .Err(_) => "native updater error",
+    }
+}
+
+/// Fetches a bounded HTTPS response into memory (loopback HTTP allowed ONLY when `allow_loopback` is true).
+pub fn fetch_bytes(
+    url: str,
+    proxy: str,
+    proxy_auth: str,
+    ua: str,
+    timeout_s: u32,
+    max_bytes: u64,
+    allow_loopback: bool,
+) -> Result<(HttpMeta, Vec<u8>), str> needs { Native } {
+    let meta = Vec.filled<u8>(48u64, 0u8)
+    let out = Vec.filled<u8>(max_bytes, 0u8)
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let rc = Native.http_get(
+        std.bytes.of_str(url).view_of(),
+        std.bytes.of_str(proxy).view_of(),
+        std.bytes.of_str(proxy_auth).view_of(),
+        std.bytes.of_str(ua).view_of(),
+        timeout_s,
+        max_bytes,
+        if allow_loopback { 1u32 } else { 0u32 },
+        meta.view_of(),
+        out.view_of(),
+        err.view_of(),
+    )
+    if rc != 0u32 {
+        return .Err(cstr_buf_to_str(err.view_of()))
+    }
+    let m = unpack_meta(meta.view_of())
+    let body = out.slice(0u64, m.body_len)
+    .Ok((m, body))
+}
+
+/// Streams a bounded HTTPS download directly to `dest_path` (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600).
+pub fn download_file(
+    url: str,
+    dest_path: str,
+    proxy: str,
+    proxy_auth: str,
+    ua: str,
+    timeout_s: u32,
+    max_bytes: u64,
+    allow_loopback: bool,
+) -> Result<HttpMeta, str> needs { Native } {
+    let meta = Vec.filled<u8>(48u64, 0u8)
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let rc = Native.http_download(
+        std.bytes.of_str(url).view_of(),
+        std.bytes.of_str(dest_path).view_of(),
+        std.bytes.of_str(proxy).view_of(),
+        std.bytes.of_str(proxy_auth).view_of(),
+        std.bytes.of_str(ua).view_of(),
+        timeout_s,
+        max_bytes,
+        if allow_loopback { 1u32 } else { 0u32 },
+        meta.view_of(),
+        err.view_of(),
+    )
+    if rc != 0u32 {
+        return .Err(cstr_buf_to_str(err.view_of()))
+    }
+    .Ok(unpack_meta(meta.view_of()))
+}
+
+/// Safely extracts a `.tar.gz` archive into an existing real directory `dest_dir`.
+/// Refuses symlinks, hardlinks, FIFOs, devices, traversal, duplicate paths, and over-budget archives.
+/// Returns the list of extracted relative regular file paths.
+pub fn extract_tar_gz_safe(
+    archive_path: str,
+    dest_dir: str,
+    max_total_bytes: u64,
+    max_entry_bytes: u64,
+    max_entries: u32,
+) -> Result<Vec<str>, str> needs { Native } {
+    let files_buf = Vec.filled<u8>(262_144u64, 0u8)
+    let files_len8 = Vec.filled<u8>(8u64, 0u8)
+    let err = Vec.filled<u8>(512u64, 0u8)
+    let rc = Native.extract_tar_gz(
+        std.bytes.of_str(archive_path).view_of(),
+        std.bytes.of_str(dest_dir).view_of(),
+        max_total_bytes,
+        max_entry_bytes,
+        max_entries,
+        files_buf.view_of(),
+        files_len8.view_of(),
+        err.view_of(),
+    )
+    if rc != 0u32 {
+        return .Err(cstr_buf_to_str(err.view_of()))
+    }
+    let flen = read_u64_le(files_len8.view_of(), 0u64)
+    let text = match try std.text.from_utf8_slice(files_buf.view_of()[0u64..flen]) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("extracted file list was not valid UTF-8"),
+    }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    .Ok(out)
+}
