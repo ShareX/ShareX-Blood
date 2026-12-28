@@ -4,6 +4,8 @@
 
 # ShareX Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/sharex/sharex-blood.svg)](https://bloodpkg.org/pkg/sharex/sharex-blood/)
+
 **More experimental than Canary.**
 
 ShareX Blood is ShareX rewritten one standalone binary at a time in
