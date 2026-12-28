@@ -22,11 +22,22 @@ pub enum News {
 }
 
 /// A user-requested download of one or more models (`key` is the model name or `BASE_DOWNLOAD_KEY`).
-pub struct DlAsk {
+/// Each request owns its own cancellation flag so cancelling or closing can never be cleared by a worker.
+pub linear struct DlAsk {
     pub gen: u64
     pub key: str
     pub model_names: Vec<str>
     pub dest_root: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn DlAsk.new(gen: u64, key: str, model_names: Vec<str>, dest_root: str, move cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> DlAsk {
+    DlAsk { gen, key: key.clone(), model_names: model_names.clone(), dest_root: dest_root.clone(), cancel }
+}
+
+pub fn DlAsk.release(move ask: DlAsk) {
+    let DlAsk { cancel, .. } = move ask
+    std.sync.Shared.release_atomic(move cancel)
 }
 
 /// Result of a model download request.
@@ -56,7 +67,11 @@ pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.C
             if !file.is_empty() {
                 match move ocr.engine.load_picture(file) {
                     .Ok(p) => { picture = move p }
-                    .Err(why) => { let _ = news.try_send(.Failed { id, why }); continue }
+                    .Err(why) => {
+                        last_picture = .None
+                        let _ = news.try_send(.Failed { id, why })
+                        continue
+                    }
                 }
             }
             last_picture = .Some(imaging.copy(picture))
@@ -88,17 +103,22 @@ pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.C
 }
 
 /// Runs explicit model downloads one request at a time, skipping requests cancelled while queued.
+/// Never clears a request's cancel flag or `shutdown`.
 pub fn dl_work(
     asks: std.sync.Channel<DlAsk>,
     news: std.sync.Channel<DlNews>,
     active_gen: std.sync.Atomic<u64>,
-    cancel: std.sync.Atomic<bool>,
+    shutdown: std.sync.Atomic<bool>,
     received: std.sync.Atomic<u64>,
 ) needs { http.Client, std.sys.Clock, std.sys.Fs } {
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
-        let DlAsk { gen, key, model_names, dest_root } = move ask
-        if active_gen.load(std.sync.Ordering.Relaxed) != gen {
+        let DlAsk { gen, key, model_names, dest_root, cancel } = move ask
+        defer std.sync.Shared.release_atomic(move cancel)
+        let cancelled_early = std.sync.Shared.with(cancel, |c| {
+            c.load(std.sync.Ordering.Relaxed) || shutdown.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen
+        })
+        if cancelled_early {
             let _ = news.try_send(.Cancelled { gen, key })
             continue
         }
@@ -113,25 +133,31 @@ pub fn dl_work(
             let _ = news.try_send(.Failed { gen, key, why: "Unknown language model." })
             continue
         }
-        cancel.store(false, std.sync.Ordering.Relaxed)
         received.store(0u64, std.sync.Ordering.Relaxed)
         let offset = 0u64
-        let outcome: Result<(), str> = .Ok(())
-        for i in 0..models.len() {
-            if cancel.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen {
-                outcome = .Err("the download was cancelled")
-                break
+        let outcome: Result<(), str> = std.sync.Shared.with(cancel, |req_cancel| {
+            let out: Result<(), str> = .Ok(())
+            for i in 0..models.len() {
+                if req_cancel.load(std.sync.Ordering.Relaxed) || shutdown.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen {
+                    out = .Err("the download was cancelled")
+                    break
+                }
+                let model = models[i]
+                match ocr.engine.install_model(model, dest_root, offset, req_cancel, received) {
+                    .Ok(()) => { offset += ocr.engine.model_total_size(model) }
+                    .Err(why) => { out = .Err(why); break }
+                }
             }
-            let model = models[i]
-            match ocr.engine.install_model(model, dest_root, offset, cancel, received) {
-                .Ok(()) => { offset += ocr.engine.model_total_size(model) }
-                .Err(why) => { outcome = .Err(why); break }
-            }
-        }
+            out
+        })
         match move outcome {
             .Ok(()) => { let _ = news.try_send(.Done { gen, key }) }
             .Err(why) => {
-                if cancel.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen || why.contains("cancelled") {
+                let was_cancelled = std.sync.Shared.with(cancel, |c| c.load(std.sync.Ordering.Relaxed))
+                    || shutdown.load(std.sync.Ordering.Relaxed)
+                    || active_gen.load(std.sync.Ordering.Relaxed) != gen
+                    || why.contains("cancelled")
+                if was_cancelled {
                     let _ = news.try_send(.Cancelled { gen, key })
                 } else {
                     let _ = news.try_send(.Failed { gen, key, why })

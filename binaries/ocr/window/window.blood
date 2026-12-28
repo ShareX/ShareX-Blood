@@ -50,7 +50,7 @@ pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys
     let dl_asks = std.sync.Channel.unbounded<DlAsk>()
     let dl_news = std.sync.Channel.unbounded<DlNews>()
     let dl_active_gen = std.sync.Atomic.new(0u64)
-    let dl_cancel = std.sync.Atomic.new(false)
+    let dl_shutdown = std.sync.Atomic.new(false)
     let dl_received = std.sync.Atomic.new(0u64)
 
     if !q.file.is_empty() { s.read_file(asks, q.file) }
@@ -59,11 +59,11 @@ pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys
         let worker = fork { work(at.clone(), asks, news) }
         let downloader = fork {
             provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                dl_work(dl_asks, dl_news, dl_active_gen, dl_cancel, dl_received)
+                dl_work(dl_asks, dl_news, dl_active_gen, dl_shutdown, dl_received)
             }
         }
-        code = run_loop(mut s, at, asks, news, dl_asks, dl_news, dl_active_gen, dl_cancel, dl_received)
-        dl_cancel.store(true, std.sync.Ordering.Relaxed)
+        code = run_loop(mut s, at, asks, news, dl_asks, dl_news, dl_active_gen, dl_shutdown, dl_received)
+        dl_shutdown.store(true, std.sync.Ordering.Relaxed)
         asks.close()
         dl_asks.close()
         let _ = worker.join_ok()
@@ -71,7 +71,7 @@ pub fn open_window(q: ocr.cli.WindowRequest) -> u8 needs { onnx.OnnxSys, std.sys
     }
     asks.release()
     news.release()
-    dl_asks.release()
+    std.sync.Channel.close_drain(move dl_asks, |move leftover| { DlAsk.release(move leftover) })
     dl_news.release()
     if move claimed is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     code
@@ -143,6 +143,24 @@ priv fn covers_open(r: ui.app.Runner<Win, Msg>, count: u64) -> bool {
     true
 }
 
+priv fn cancel_active_download_move(move active: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    if move active is .Some(flag) {
+        std.sync.Shared.with(flag, |c| c.store(true, std.sync.Ordering.Relaxed))
+        std.sync.Shared.release_atomic(move flag)
+    }
+}
+
+priv fn cancel_active_download(mut active: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    cancel_active_download_move(move std.mem.take(mut active))
+}
+
+priv fn replace_active_cancel(mut active: Option<std.sync.Shared<std.sync.Atomic<bool>>>, move next: std.sync.Shared<std.sync.Atomic<bool>>) {
+    if move std.mem.replace(mut active, .Some(move next)) is .Some(old) {
+        std.sync.Shared.with(old, |c| c.store(true, std.sync.Ordering.Relaxed))
+        std.sync.Shared.release_atomic(move old)
+    }
+}
+
 priv fn run_loop(
     mut s: State,
     at: ocr.engine.Places,
@@ -151,11 +169,16 @@ priv fn run_loop(
     dl_asks: std.sync.Channel<DlAsk>,
     dl_news: std.sync.Channel<DlNews>,
     dl_active_gen: std.sync.Atomic<u64>,
-    dl_cancel: std.sync.Atomic<bool>,
+    dl_shutdown: std.sync.Atomic<bool>,
     dl_received: std.sync.Atomic<u64>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.ScreenHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
+    let active_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer {
+        dl_shutdown.store(true, std.sync.Ordering.Relaxed)
+        cancel_active_download_move(move active_cancel)
+    }
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
@@ -193,7 +216,7 @@ priv fn run_loop(
             r.invalidate(.Main)
         }
         let handle = r.window_handle(.Main)
-        if handle != 0u64 && s.hear(handle, news) { r.invalidate(.Main) }
+        if handle != 0u64 && s.hear(handle, asks, news) { r.invalidate(.Main) }
         if s.hear_downloads(at, asks, dl_news, dl_received) { r.invalidate(.Main) }
         if s.tick(std.perf.now_ns()) { r.invalidate(.Main) }
         s.settle()
@@ -235,7 +258,7 @@ priv fn run_loop(
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    s.handle(move msg, handle, at, asks, dl_asks, dl_active_gen, dl_cancel, dl_received)
+                    s.handle(move msg, handle, at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
                     s.settle()
                     r.invalidate(.Main)
                     if s.want_pick || s.picker.picking() || s.busy || s.langs.dl_status == .Running { r.wake_now() }
@@ -254,13 +277,14 @@ priv fn run_loop(
 }
 
 /// Takes what the OCR worker says. True when there is something new to show.
-priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> bool needs { ui.WindowHost } {
+priv fn State.hear(mut s: State, handle: u64, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> bool needs { ui.WindowHost } {
     let fresh = false
     while move news.try_recv() is .Ok(n) {
         match move n {
             .Shown { id, picture, w, h } => if id == s.last {
                 let raw = ui.WindowHost.image(handle, s.image.raw.to_u64(), picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
                 s.image = ui.ImageId { raw: raw.to_u32() }
+                s.image_ready = true
                 s.image_w = w
                 s.image_h = h
                 s.file = s.asked_file.clone()
@@ -281,7 +305,15 @@ priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> b
                 s.last_ocr_text = ""
                 s.editor.set("")
                 s.scan.fail()
-                if s.langs.has_base_missing() && why == ocr.engine.MODELS_MISSING_MESSAGE {
+                if !s.image_ready {
+                    s.image_w = 0u32
+                    s.image_h = 0u32
+                    s.file = ""
+                }
+                // If base models finished installing while this picture was hitting open_from, retry now.
+                if why == ocr.engine.MODELS_MISSING_MESSAGE && s.image_ready && !s.langs.has_base_missing() && !s.text_edited() {
+                    s.retry_with_model(asks, "")
+                } else if s.langs.has_base_missing() && why == ocr.engine.MODELS_MISSING_MESSAGE {
                     s.say("")
                 } else {
                     s.wrong(why)
@@ -322,10 +354,10 @@ priv fn State.hear_downloads(
                     s.langs.waiting_base = .None
                     if !s.langs.has_base_missing() {
                         if move pending_base is .Some(text_snapshot) {
-                            if (!s.text_edited() || s.editor.value == text_snapshot) && !s.image.is_none() {
+                            if !s.busy && s.image_ready && (!s.text_edited() || s.editor.value == text_snapshot) {
                                 s.retry_with_model(asks, "")
                             }
-                        } else if s.image.is_none() {
+                        } else if !s.image_ready {
                             s.say("OCR models downloaded. Select an image or region.")
                         }
                     }
@@ -336,7 +368,7 @@ priv fn State.hear_downloads(
                         let list = languages()
                         if idx < list.len() && list[idx].model_name == key && !s.langs.is_missing(key) {
                             // Do not overwrite text the user edited while the download ran.
-                            if (!s.text_edited() || s.editor.value == text_snapshot) && !s.image.is_none() {
+                            if s.image_ready && (!s.text_edited() || s.editor.value == text_snapshot) {
                                 s.retry_with_model(asks, key)
                             }
                         }
@@ -371,6 +403,10 @@ priv fn State.hear_downloads(
 priv fn State.start(mut s: State, asks: std.sync.Channel<Ask>, file: str, move picture: image.Image) {
     s.last += 1u64
     s.busy = true
+    s.image_ready = false
+    s.image_w = 0u32
+    s.image_h = 0u32
+    s.file = ""
     s.scan.stop()
     s.forget_result()
     s.langs.image_replaced()
@@ -380,6 +416,7 @@ priv fn State.start(mut s: State, asks: std.sync.Channel<Ask>, file: str, move p
 }
 
 priv fn State.retry_with_model(mut s: State, asks: std.sync.Channel<Ask>, model_name: str) {
+    if !s.image_ready { return }
     s.last += 1u64
     s.busy = true
     s.langs.trusted = model_name.clone()
@@ -402,12 +439,13 @@ priv fn State.download_base_now(
     asks: std.sync.Channel<Ask>,
     dl_asks: std.sync.Channel<DlAsk>,
     dl_active_gen: std.sync.Atomic<u64>,
+    mut active_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     dl_received: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } {
     s.langs.refresh_missing(at.models, at.downloaded_models)
     let missing = ocr.engine.missing_base_models(at.models, at.downloaded_models)
     if missing.is_empty() {
-        if !s.image.is_none() { s.retry_with_model(asks, "") }
+        if s.image_ready { s.retry_with_model(asks, "") }
         return
     }
     if s.langs.dl_status == .Running && s.langs.dl_model == BASE_DOWNLOAD_KEY { return }
@@ -417,6 +455,9 @@ priv fn State.download_base_now(
         names.push(missing[i].name.clone())
         total += ocr.engine.model_total_size(missing[i])
     }
+    let req_cancel = std.sync.Shared.new_atomic<bool>(false)
+    let worker_cancel = req_cancel.share()
+    replace_active_cancel(mut active_cancel, move req_cancel)
     s.langs.waiting = .None
     s.langs.waiting_base = .Some(s.editor.value.clone())
     s.langs.dl_gen += 1u64
@@ -429,7 +470,17 @@ priv fn State.download_base_now(
     dl_received.store(0u64, std.sync.Ordering.Relaxed)
     dl_active_gen.store(gen, std.sync.Ordering.Relaxed)
     s.say("")
-    let _ = dl_asks.try_send(DlAsk { gen, key: BASE_DOWNLOAD_KEY.clone(), model_names: names, dest_root: at.downloaded_models.clone() })
+    let sent = dl_asks.try_send(DlAsk.new(gen, BASE_DOWNLOAD_KEY, names, at.downloaded_models, move worker_cancel))
+    match move sent {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            DlAsk.release(move item)
+            cancel_active_download(mut active_cancel)
+            s.langs.dl_status = .Failed
+            s.langs.dl_error = "can't start download"
+            s.langs.waiting_base = .None
+        }
+    }
 }
 
 priv fn State.retry_scan_now(
@@ -438,23 +489,27 @@ priv fn State.retry_scan_now(
     asks: std.sync.Channel<Ask>,
     dl_asks: std.sync.Channel<DlAsk>,
     dl_active_gen: std.sync.Atomic<u64>,
+    mut active_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     dl_received: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } {
     s.langs.refresh_missing(at.models, at.downloaded_models)
     if s.langs.has_base_missing() {
-        s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+        s.download_base_now(at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
         return
     }
     let index = s.langs.selected
     let snapshot = s.editor.value.clone()
     match move s.langs.ask_retry(index, snapshot) {
         .Some(model_name) => {
-            if !s.image.is_none() { s.retry_with_model(asks, model_name) }
+            if s.image_ready { s.retry_with_model(asks, model_name) }
         }
         .None => {
             let lang = s.langs.current_language()
             if s.langs.dl_status == .Running && s.langs.dl_model == lang.model_name { return }
             let .Some(model) = ocr.engine.model_by_name(lang.model_name) else { return }
+            let req_cancel = std.sync.Shared.new_atomic<bool>(false)
+            let worker_cancel = req_cancel.share()
+            replace_active_cancel(mut active_cancel, move req_cancel)
             s.langs.waiting_base = .None
             s.langs.dl_gen += 1u64
             let gen = s.langs.dl_gen
@@ -466,7 +521,17 @@ priv fn State.retry_scan_now(
             dl_received.store(0u64, std.sync.Ordering.Relaxed)
             dl_active_gen.store(gen, std.sync.Ordering.Relaxed)
             s.say("")
-            let _ = dl_asks.try_send(DlAsk { gen, key: model.name.clone(), model_names: [model.name.clone()], dest_root: at.downloaded_models.clone() })
+            let sent = dl_asks.try_send(DlAsk.new(gen, model.name, [model.name.clone()], at.downloaded_models, move worker_cancel))
+            match move sent {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    DlAsk.release(move item)
+                    cancel_active_download(mut active_cancel)
+                    s.langs.dl_status = .Failed
+                    s.langs.dl_error = "can't start download"
+                    s.langs.waiting = .None
+                }
+            }
         }
     }
 }
@@ -490,7 +555,7 @@ priv fn State.handle(
     asks: std.sync.Channel<Ask>,
     dl_asks: std.sync.Channel<DlAsk>,
     dl_active_gen: std.sync.Atomic<u64>,
-    dl_cancel: std.sync.Atomic<bool>,
+    mut active_cancel: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     dl_received: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
     match move msg {
@@ -559,7 +624,7 @@ priv fn State.handle(
             if s.text_edited() {
                 s.langs.confirm_replace = true
             } else {
-                s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                s.download_base_now(at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
             }
         }
         .RetryScan => {
@@ -567,16 +632,16 @@ priv fn State.handle(
             if s.text_edited() {
                 s.langs.confirm_replace = true
             } else {
-                s.retry_scan_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                s.retry_scan_now(at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
             }
         }
         .ConfirmReplace => {
             s.langs.confirm_replace = false
             if !s.busy {
                 if s.langs.has_base_missing() {
-                    s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                    s.download_base_now(at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
                 } else {
-                    s.retry_scan_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                    s.retry_scan_now(at, asks, dl_asks, dl_active_gen, mut active_cancel, dl_received)
                 }
             }
         }
@@ -584,7 +649,7 @@ priv fn State.handle(
         .CancelDownload => {
             s.langs.dl_gen += 1u64
             dl_active_gen.store(s.langs.dl_gen, std.sync.Ordering.Relaxed)
-            dl_cancel.store(true, std.sync.Ordering.Relaxed)
+            cancel_active_download(mut active_cancel)
             s.langs.dl_status = .Idle
             s.langs.dl_received = 0u64
             s.langs.waiting = .None

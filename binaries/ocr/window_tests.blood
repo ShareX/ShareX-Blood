@@ -194,3 +194,62 @@ test "base model missing state computes combined download size" {
     assert !ls.has_base_missing()
     assert ls.base_missing_bytes() == 0u64
 }
+
+test "replacing a picture during base download keeps waiting_base and dl_label tracks active download" {
+    let ls = ocr.window.LangState {
+        dl_model: ocr.window.BASE_DOWNLOAD_KEY.clone()
+        dl_status: .Running
+        waiting_base: .Some("old")
+        waiting: .Some((0u64, "old"))
+        trusted: "cyrillic_PP-OCRv5_mobile_rec"
+    }
+    std.test.assert_eq("base_label", ls.dl_label(), "OCR models")
+    ls.image_replaced()
+    assert ls.waiting is .None
+    assert ls.waiting_base == .Some("")
+    assert ls.trusted.is_empty()
+
+    ls.dl_model = ocr.engine.KOREAN_MODEL.name.clone()
+    std.test.assert_eq("ko_label", ls.dl_label(), "한국어 (Korean)")
+    ls.image_replaced()
+    assert ls.waiting_base is .None
+}
+
+test "download_fail_text uses disk wording for local install failures" {
+    assert ocr.window.download_fail_text("can't write inference.onnx (PermissionDenied)", "OCR models").contains("disk space")
+    assert ocr.window.download_fail_text("inference.yml does not match its expected SHA-256 checksum", "OCR models").contains("disk space")
+    assert ocr.window.download_fail_text("the download failed (timeout)", "OCR models").contains("connection")
+}
+
+test "download worker skips a request whose own cancel flag is already set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let asks = std.sync.Channel.unbounded<ocr.window.DlAsk>()
+        let news = std.sync.Channel.unbounded<ocr.window.DlNews>()
+        let active_gen = std.sync.Atomic.new(1u64)
+        let shutdown = std.sync.Atomic.new(false)
+        let received = std.sync.Atomic.new(0u64)
+        let req_cancel = std.sync.Shared.new_atomic<bool>(true)
+        let worker_cancel = req_cancel.share()
+        let sent = asks.try_send(ocr.window.DlAsk.new(
+            1u64,
+            ocr.engine.CYRILLIC_MODEL.name.clone(),
+            [ocr.engine.CYRILLIC_MODEL.name.clone()],
+            "/nonexistent/ocr-cancel-test",
+            move worker_cancel,
+        ))
+        match move sent {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                ocr.window.DlAsk.release(move item)
+                assert false
+            }
+        }
+        asks.close()
+        ocr.window.dl_work(asks, news, active_gen, shutdown, received)
+        let got = news.try_recv()
+        assert got is .Ok(.Cancelled { gen: 1u64, .. })
+        std.sync.Shared.release_atomic(move req_cancel)
+        std.sync.Channel.close_drain(move asks, |move leftover| { ocr.window.DlAsk.release(move leftover) })
+        news.release()
+    }
+}
