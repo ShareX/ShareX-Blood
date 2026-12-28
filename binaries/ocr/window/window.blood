@@ -281,7 +281,11 @@ priv fn State.hear(mut s: State, handle: u64, news: std.sync.Channel<News>) -> b
                 s.last_ocr_text = ""
                 s.editor.set("")
                 s.scan.fail()
-                s.wrong(why)
+                if s.langs.has_base_missing() && why == ocr.engine.MODELS_MISSING_MESSAGE {
+                    s.say("")
+                } else {
+                    s.wrong(why)
+                }
             }
         }
         fresh = true
@@ -307,20 +311,34 @@ priv fn State.hear_downloads(
     }
     while move dl_news.try_recv() is .Ok(ev) {
         match move ev {
-            .Done { gen, model_name } => {
+            .Done { gen, key } => {
                 if gen != s.langs.dl_gen { continue }
                 s.langs.dl_status = .Idle
                 s.langs.dl_error = ""
                 s.langs.dl_received = s.langs.dl_total
                 s.langs.refresh_missing(at.models, at.downloaded_models)
-                let pending = s.langs.waiting.clone()
-                s.langs.waiting = .None
-                if move pending is .Some((idx, text_snapshot)) {
-                    let list = languages()
-                    if idx < list.len() && list[idx].model_name == model_name && !s.langs.is_missing(model_name) {
-                        // Do not overwrite text the user edited while the download ran.
-                        if (!s.text_edited() || s.editor.value == text_snapshot) && !s.image.is_none() {
-                            s.retry_with_model(asks, model_name)
+                if key == BASE_DOWNLOAD_KEY {
+                    let pending_base = s.langs.waiting_base.clone()
+                    s.langs.waiting_base = .None
+                    if !s.langs.has_base_missing() {
+                        if move pending_base is .Some(text_snapshot) {
+                            if (!s.text_edited() || s.editor.value == text_snapshot) && !s.image.is_none() {
+                                s.retry_with_model(asks, "")
+                            }
+                        } else if s.image.is_none() {
+                            s.say("OCR models downloaded. Select an image or region.")
+                        }
+                    }
+                } else {
+                    let pending = s.langs.waiting.clone()
+                    s.langs.waiting = .None
+                    if move pending is .Some((idx, text_snapshot)) {
+                        let list = languages()
+                        if idx < list.len() && list[idx].model_name == key && !s.langs.is_missing(key) {
+                            // Do not overwrite text the user edited while the download ran.
+                            if (!s.text_edited() || s.editor.value == text_snapshot) && !s.image.is_none() {
+                                s.retry_with_model(asks, key)
+                            }
                         }
                     }
                 }
@@ -330,14 +348,18 @@ priv fn State.hear_downloads(
                 if gen != s.langs.dl_gen { continue }
                 s.langs.dl_status = .Idle
                 s.langs.waiting = .None
+                s.langs.waiting_base = .None
+                s.langs.refresh_missing(at.models, at.downloaded_models)
                 fresh = true
             }
-            .Failed { gen, model_name, why } => {
+            .Failed { gen, key, why } => {
                 if gen != s.langs.dl_gen { continue }
                 s.langs.dl_status = .Failed
-                s.langs.dl_model = model_name
+                s.langs.dl_model = key
                 s.langs.dl_error = why
                 s.langs.waiting = .None
+                s.langs.waiting_base = .None
+                s.langs.refresh_missing(at.models, at.downloaded_models)
                 s.say("")
                 fresh = true
             }
@@ -374,6 +396,42 @@ priv fn State.retry_with_model(mut s: State, asks: std.sync.Channel<Ask>, model_
     })
 }
 
+priv fn State.download_base_now(
+    mut s: State,
+    at: ocr.engine.Places,
+    asks: std.sync.Channel<Ask>,
+    dl_asks: std.sync.Channel<DlAsk>,
+    dl_active_gen: std.sync.Atomic<u64>,
+    dl_received: std.sync.Atomic<u64>,
+) needs { std.sys.Fs } {
+    s.langs.refresh_missing(at.models, at.downloaded_models)
+    let missing = ocr.engine.missing_base_models(at.models, at.downloaded_models)
+    if missing.is_empty() {
+        if !s.image.is_none() { s.retry_with_model(asks, "") }
+        return
+    }
+    if s.langs.dl_status == .Running && s.langs.dl_model == BASE_DOWNLOAD_KEY { return }
+    let names: Vec<str> = []
+    let total = 0u64
+    for i in 0..missing.len() {
+        names.push(missing[i].name.clone())
+        total += ocr.engine.model_total_size(missing[i])
+    }
+    s.langs.waiting = .None
+    s.langs.waiting_base = .Some(s.editor.value.clone())
+    s.langs.dl_gen += 1u64
+    let gen = s.langs.dl_gen
+    s.langs.dl_model = BASE_DOWNLOAD_KEY.clone()
+    s.langs.dl_status = .Running
+    s.langs.dl_error = ""
+    s.langs.dl_received = 0u64
+    s.langs.dl_total = total
+    dl_received.store(0u64, std.sync.Ordering.Relaxed)
+    dl_active_gen.store(gen, std.sync.Ordering.Relaxed)
+    s.say("")
+    let _ = dl_asks.try_send(DlAsk { gen, key: BASE_DOWNLOAD_KEY.clone(), model_names: names, dest_root: at.downloaded_models.clone() })
+}
+
 priv fn State.retry_scan_now(
     mut s: State,
     at: ocr.engine.Places,
@@ -383,6 +441,10 @@ priv fn State.retry_scan_now(
     dl_received: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } {
     s.langs.refresh_missing(at.models, at.downloaded_models)
+    if s.langs.has_base_missing() {
+        s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+        return
+    }
     let index = s.langs.selected
     let snapshot = s.editor.value.clone()
     match move s.langs.ask_retry(index, snapshot) {
@@ -393,6 +455,7 @@ priv fn State.retry_scan_now(
             let lang = s.langs.current_language()
             if s.langs.dl_status == .Running && s.langs.dl_model == lang.model_name { return }
             let .Some(model) = ocr.engine.model_by_name(lang.model_name) else { return }
+            s.langs.waiting_base = .None
             s.langs.dl_gen += 1u64
             let gen = s.langs.dl_gen
             s.langs.dl_model = model.name.clone()
@@ -403,7 +466,7 @@ priv fn State.retry_scan_now(
             dl_received.store(0u64, std.sync.Ordering.Relaxed)
             dl_active_gen.store(gen, std.sync.Ordering.Relaxed)
             s.say("")
-            let _ = dl_asks.try_send(DlAsk { gen, model_name: model.name.clone(), dest_root: at.downloaded_models.clone() })
+            let _ = dl_asks.try_send(DlAsk { gen, key: model.name.clone(), model_names: [model.name.clone()], dest_root: at.downloaded_models.clone() })
         }
     }
 }
@@ -491,6 +554,14 @@ priv fn State.handle(
                 s.keep()
             }
         }
+        .DownloadBase => {
+            if s.busy { return }
+            if s.text_edited() {
+                s.langs.confirm_replace = true
+            } else {
+                s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+            }
+        }
         .RetryScan => {
             if s.busy { return }
             if s.text_edited() {
@@ -501,7 +572,13 @@ priv fn State.handle(
         }
         .ConfirmReplace => {
             s.langs.confirm_replace = false
-            if !s.busy { s.retry_scan_now(at, asks, dl_asks, dl_active_gen, dl_received) }
+            if !s.busy {
+                if s.langs.has_base_missing() {
+                    s.download_base_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                } else {
+                    s.retry_scan_now(at, asks, dl_asks, dl_active_gen, dl_received)
+                }
+            }
         }
         .CancelReplace => { s.langs.confirm_replace = false }
         .CancelDownload => {
@@ -511,6 +588,7 @@ priv fn State.handle(
             s.langs.dl_status = .Idle
             s.langs.dl_received = 0u64
             s.langs.waiting = .None
+            s.langs.waiting_base = .None
             s.say("Download cancelled.")
         }
     }

@@ -21,18 +21,19 @@ pub enum News {
     Failed { id: u64, why: str }
 }
 
-/// A user-requested model download.
+/// A user-requested download of one or more models (`key` is the model name or `BASE_DOWNLOAD_KEY`).
 pub struct DlAsk {
     pub gen: u64
-    pub model_name: str
+    pub key: str
+    pub model_names: Vec<str>
     pub dest_root: str
 }
 
 /// Result of a model download request.
 pub enum DlNews {
-    Done { gen: u64, model_name: str }
-    Cancelled { gen: u64, model_name: str }
-    Failed { gen: u64, model_name: str, why: str }
+    Done { gen: u64, key: str }
+    Cancelled { gen: u64, key: str }
+    Failed { gen: u64, key: str, why: str }
 }
 
 priv fn news_text(why: ocr.engine.Fault) -> str { ocr.engine.fault_text(why) }
@@ -63,7 +64,7 @@ pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.C
             let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
         }
         if engine is .None {
-            match move try ocr.engine.open(at.library, at.models) {
+            match move try ocr.engine.open_from(at.library, at.models, at.downloaded_models) {
                 .Ok(e) => { engine = .Some(move e) }
                 .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }); continue }
             }
@@ -86,7 +87,7 @@ pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.C
     if move engine is .Some(e) { ocr.engine.close(move e) }
 }
 
-/// Runs explicit model downloads one at a time, skipping requests cancelled while queued.
+/// Runs explicit model downloads one request at a time, skipping requests cancelled while queued.
 pub fn dl_work(
     asks: std.sync.Channel<DlAsk>,
     news: std.sync.Channel<DlNews>,
@@ -96,25 +97,44 @@ pub fn dl_work(
 ) needs { http.Client, std.sys.Clock, std.sys.Fs } {
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
-        let DlAsk { gen, model_name, dest_root } = move ask
+        let DlAsk { gen, key, model_names, dest_root } = move ask
         if active_gen.load(std.sync.Ordering.Relaxed) != gen {
-            let _ = news.try_send(.Cancelled { gen, model_name })
+            let _ = news.try_send(.Cancelled { gen, key })
             continue
         }
-        let .Some(model) = ocr.engine.model_by_name(model_name) else {
-            let _ = news.try_send(.Failed { gen, model_name, why: "Unknown language model." })
+        let models: Vec<ocr.engine.DownloadableModel> = []
+        let bad = for i in 0..model_names.len() {
+            match ocr.engine.model_by_name(model_names[i]) {
+                .Some(m) => models.push(m)
+                .None => break true
+            }
+        } else { false }
+        if bad || models.is_empty() {
+            let _ = news.try_send(.Failed { gen, key, why: "Unknown language model." })
             continue
         }
         cancel.store(false, std.sync.Ordering.Relaxed)
         received.store(0u64, std.sync.Ordering.Relaxed)
-        let res = ocr.engine.install_model(model, dest_root, cancel, received)
-        match move res {
-            .Ok(()) => { let _ = news.try_send(.Done { gen, model_name }) }
+        let offset = 0u64
+        let outcome: Result<(), str> = .Ok(())
+        for i in 0..models.len() {
+            if cancel.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen {
+                outcome = .Err("the download was cancelled")
+                break
+            }
+            let model = models[i]
+            match ocr.engine.install_model(model, dest_root, offset, cancel, received) {
+                .Ok(()) => { offset += ocr.engine.model_total_size(model) }
+                .Err(why) => { outcome = .Err(why); break }
+            }
+        }
+        match move outcome {
+            .Ok(()) => { let _ = news.try_send(.Done { gen, key }) }
             .Err(why) => {
-                if cancel.load(std.sync.Ordering.Relaxed) || why.contains("cancelled") {
-                    let _ = news.try_send(.Cancelled { gen, model_name })
+                if cancel.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen || why.contains("cancelled") {
+                    let _ = news.try_send(.Cancelled { gen, key })
                 } else {
-                    let _ = news.try_send(.Failed { gen, model_name, why })
+                    let _ = news.try_send(.Failed { gen, key, why })
                 }
             }
         }
