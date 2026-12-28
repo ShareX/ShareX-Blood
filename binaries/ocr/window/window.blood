@@ -216,7 +216,7 @@ priv fn run_loop(
             r.invalidate(.Main)
         }
         let handle = r.window_handle(.Main)
-        if handle != 0u64 && s.hear(handle, asks, news) { r.invalidate(.Main) }
+        if handle != 0u64 && s.hear(handle, at, asks, news) { r.invalidate(.Main) }
         if s.hear_downloads(at, asks, dl_news, dl_received) { r.invalidate(.Main) }
         if s.tick(std.perf.now_ns()) { r.invalidate(.Main) }
         s.settle()
@@ -276,8 +276,37 @@ priv fn run_loop(
     0u8
 }
 
+/// Handles a failed OCR read, refreshing model availability on `models-missing`
+/// and allowing at most one automatic retry tied to a just-completed base download.
+pub fn State.read_failed(mut s: State, at: ocr.engine.Places, asks: std.sync.Channel<Ask>, why: str) needs { std.sys.Fs } {
+    s.busy = false
+    s.found = .None
+    s.last_ocr_text = ""
+    s.editor.set("")
+    s.scan.fail()
+    if !s.image_ready {
+        s.image_w = 0u32
+        s.image_h = 0u32
+        s.file = ""
+    }
+    let allow_auto_retry = s.langs.auto_retry_ready
+    s.langs.auto_retry_ready = false
+    if why == ocr.engine.MODELS_MISSING_MESSAGE {
+        s.langs.refresh_missing(at.models, at.downloaded_models)
+        if allow_auto_retry && s.image_ready && !s.langs.has_base_missing() && !s.text_edited() {
+            s.retry_with_model(asks, "")
+        } else if s.langs.has_base_missing() {
+            s.say("")
+        } else {
+            s.wrong(why)
+        }
+    } else {
+        s.wrong(why)
+    }
+}
+
 /// Takes what the OCR worker says. True when there is something new to show.
-priv fn State.hear(mut s: State, handle: u64, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> bool needs { ui.WindowHost } {
+priv fn State.hear(mut s: State, handle: u64, at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> bool needs { std.sys.Fs, ui.WindowHost } {
     let fresh = false
     while move news.try_recv() is .Ok(n) {
         match move n {
@@ -294,30 +323,14 @@ priv fn State.hear(mut s: State, handle: u64, asks: std.sync.Channel<Ask>, news:
             }
             .Read { id, found } => if id == s.last {
                 s.busy = false
+                s.langs.auto_retry_ready = false
                 s.found = .Some(found)
                 s.scan.finish()
                 s.reformat()
                 if s.settings.auto_copy && s.has_text() { s.copy_out(handle, s.editor.value.clone()) } else { s.say("") }
             }
             .Failed { id, why } => if id == s.last {
-                s.busy = false
-                s.found = .None
-                s.last_ocr_text = ""
-                s.editor.set("")
-                s.scan.fail()
-                if !s.image_ready {
-                    s.image_w = 0u32
-                    s.image_h = 0u32
-                    s.file = ""
-                }
-                // If base models finished installing while this picture was hitting open_from, retry now.
-                if why == ocr.engine.MODELS_MISSING_MESSAGE && s.image_ready && !s.langs.has_base_missing() && !s.text_edited() {
-                    s.retry_with_model(asks, "")
-                } else if s.langs.has_base_missing() && why == ocr.engine.MODELS_MISSING_MESSAGE {
-                    s.say("")
-                } else {
-                    s.wrong(why)
-                }
+                s.read_failed(at, asks, why)
             }
         }
         fresh = true
@@ -354,7 +367,11 @@ priv fn State.hear_downloads(
                     s.langs.waiting_base = .None
                     if !s.langs.has_base_missing() {
                         if move pending_base is .Some(text_snapshot) {
-                            if !s.busy && s.image_ready && (!s.text_edited() || s.editor.value == text_snapshot) {
+                            let safe_to_replace = !s.text_edited() || s.editor.value == text_snapshot
+                            if s.busy && safe_to_replace {
+                                s.langs.auto_retry_ready = true
+                            } else if !s.busy && s.image_ready && safe_to_replace {
+                                s.langs.auto_retry_ready = false
                                 s.retry_with_model(asks, "")
                             }
                         } else if !s.image_ready {
@@ -381,6 +398,7 @@ priv fn State.hear_downloads(
                 s.langs.dl_status = .Idle
                 s.langs.waiting = .None
                 s.langs.waiting_base = .None
+                s.langs.auto_retry_ready = false
                 s.langs.refresh_missing(at.models, at.downloaded_models)
                 fresh = true
             }
@@ -391,6 +409,7 @@ priv fn State.hear_downloads(
                 s.langs.dl_error = why
                 s.langs.waiting = .None
                 s.langs.waiting_base = .None
+                s.langs.auto_retry_ready = false
                 s.langs.refresh_missing(at.models, at.downloaded_models)
                 s.say("")
                 fresh = true
@@ -647,16 +666,23 @@ priv fn State.handle(
         }
         .CancelReplace => { s.langs.confirm_replace = false }
         .CancelDownload => {
-            s.langs.dl_gen += 1u64
-            dl_active_gen.store(s.langs.dl_gen, std.sync.Ordering.Relaxed)
             cancel_active_download(mut active_cancel)
-            s.langs.dl_status = .Idle
-            s.langs.dl_received = 0u64
-            s.langs.waiting = .None
-            s.langs.waiting_base = .None
-            s.say("Download cancelled.")
+            s.cancel_download_state(at, dl_active_gen)
         }
     }
+}
+
+/// Resets download UI state on Cancel and refreshes missing models from disk immediately.
+pub fn State.cancel_download_state(mut s: State, at: ocr.engine.Places, dl_active_gen: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    s.langs.dl_gen += 1u64
+    dl_active_gen.store(s.langs.dl_gen, std.sync.Ordering.Relaxed)
+    s.langs.dl_status = .Idle
+    s.langs.dl_received = 0u64
+    s.langs.waiting = .None
+    s.langs.waiting_base = .None
+    s.langs.auto_retry_ready = false
+    s.langs.refresh_missing(at.models, at.downloaded_models)
+    s.say("Download cancelled.")
 }
 
 priv fn State.open_service(mut s: State) needs { ui.desktop.Host } {

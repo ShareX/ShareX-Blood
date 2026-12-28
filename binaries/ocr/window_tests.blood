@@ -253,3 +253,73 @@ test "download worker skips a request whose own cancel flag is already set" {
         news.release()
     }
 }
+
+test "models-missing refreshes availability and never loops without a completed base download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sxb-ocr-retry-loop-")?
+        defer { let _ = try td.close() }
+        let root = td.path()
+        let at = ocr.engine.Places { library: "", models: "", downloaded_models: root.clone() }
+        let asks = std.sync.Channel.unbounded<ocr.window.Ask>()
+        defer asks.release()
+
+        // Startup snapshot falsely claims models are present (deleted before opening an image).
+        let s = ocr.window.State { busy: true, image_ready: true }
+        s.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert !s.busy
+        assert s.langs.has_base_missing()
+        assert asks.try_recv() is .Err(_)
+
+        // Now install both base models and simulate a single post-download retry budget.
+        let det = std.path.join(root, ocr.engine.BASE_DET_MODEL.name)
+        let rec = std.path.join(root, ocr.engine.BASE_REC_MODEL.name)
+        std.sys.Fs.make_dir_all(det)?
+        std.sys.Fs.make_dir_all(rec)?
+        std.sys.write_text(std.path.join(det, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(det, "inference.yml"), "y")?
+        std.sys.write_text(std.path.join(rec, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(rec, "inference.yml"), "y")?
+
+        let s2 = ocr.window.State { busy: true, image_ready: true }
+        s2.langs.auto_retry_ready = true
+        s2.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert s2.busy
+        assert !s2.langs.auto_retry_ready
+        assert asks.try_recv() is .Ok(_)
+
+        // A second models-missing failure must NOT loop even while models exist on disk.
+        s2.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert !s2.busy
+        assert asks.try_recv() is .Err(_)
+        assert s2.error == ocr.engine.MODELS_MISSING_MESSAGE
+    }
+}
+
+test "cancel_download_state refreshes missing models from disk immediately" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sxb-ocr-cancel-refresh-")?
+        defer { let _ = try td.close() }
+        let root = td.path()
+        let at = ocr.engine.Places { library: "", models: "", downloaded_models: root.clone() }
+        let det = std.path.join(root, ocr.engine.BASE_DET_MODEL.name)
+        std.sys.Fs.make_dir_all(det)?
+        std.sys.write_text(std.path.join(det, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(det, "inference.yml"), "y")?
+
+        let s = ocr.window.State {}
+        s.langs.base_missing = [ocr.engine.BASE_DET_MODEL.name.clone(), ocr.engine.BASE_REC_MODEL.name.clone()]
+        s.langs.dl_status = .Running
+        s.langs.dl_gen = 2u64
+        s.langs.auto_retry_ready = true
+        let active_gen = std.sync.Atomic.new(2u64)
+
+        s.cancel_download_state(at, active_gen)
+        assert s.langs.dl_gen == 3u64
+        assert active_gen.load(std.sync.Ordering.Relaxed) == 3u64
+        assert s.langs.dl_status == .Idle
+        assert !s.langs.auto_retry_ready
+        assert s.langs.base_missing.len() == 1u64
+        assert s.langs.base_missing[0u64] == ocr.engine.BASE_REC_MODEL.name
+        assert s.status == "Download cancelled."
+    }
+}
