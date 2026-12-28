@@ -14,13 +14,21 @@ user opens a web service with the text.
 `--personal-folder DIR` chooses the settings folder of the window. Otherwise it is the path in
 `Documents/ShareX/PersonalPath.cfg`, or `Documents/ShareX`.
 
-## Files beside the program
+## Files beside the program and downloaded models
 
 - ONNX Runtime 1.24.4 (1.23.2 on Intel Macs), included in the release packages: `libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`. `SHAREX_ONNX_LIB` names another one.
 - `Models/PP-OCRv6_small_det` and `Models/PP-OCRv6_small_rec`, each with `inference.onnx` and `inference.yml`, the same
   files as in Canary. `SHAREX_OCR_MODELS` names another folder.
+- Optional script recognition models downloaded only when the user clicks **Download and retry** in the window:
+  `cyrillic_PP-OCRv5_mobile_rec` (about 8 MB, 11 common Cyrillic languages plus 22 under **More**) and
+  `korean_PP-OCRv5_mobile_rec` (about 13.5 MB). Each model is pinned to a Hugging Face commit revision, verified by
+  exact byte size and SHA-256 checksum, downloaded in 256 KiB ranged HTTPS chunks into a staging folder under a
+  per-model lock file, and renamed into place. Existing user files, subdirectories, and symlinks are never removed.
+- Downloaded models live in `<personal-folder>/Models` (overridden by `--personal-folder DIR`), which stays writable
+  per user and survives updates. `ocr --job` and `ocr read` read already-installed script models from both folders and
+  never start a download.
 
-Without them the program answers with `models-missing`.
+Without the base models the program answers with `models-missing`.
 
 While the window reads, a blood scan runs over the picture; when the text arrives a last pass of about
 0.3 s uncovers its boxes. The text, the copy buttons and saving never wait for it, and nothing is drawn
@@ -43,7 +51,8 @@ Reference: `ShareX/ShareX-Canary` commit `09326ec4872f3ad53250a39ade933405d2e6ea
 | Copy recognized text automatically | Done |
 | Web services: choose, open, add, remove, reset, close after opening | Done |
 | Text saved as `.txt` beside the picture, UTF-8 with byte order mark | Done: Save as text, `--save`, `SaveText` |
-| Model discovery (`medium`/`small`/`tiny`) and `SHAREX_OCR_MODELS` override | Done (in-app model download manager is not included; `ocr` stays offline and reads local `Models/`) |
+| Model discovery (`medium`/`small`/`tiny`) and `SHAREX_OCR_MODELS` override | Done |
+| On-demand Cyrillic and Korean script models (**Retry scan in**, **Download and retry**, progress, cancel, failed retry, confirm before replacing edited text) | Done (ported from `ShareX-GPUI` `origin/rust`: pinned commit revisions, exact size + SHA-256, staging + rename, inter-process lock, safe user-file handling, per-user `<personal-folder>/Models`. CLI and `--job` never download.) |
 | OCR as a task after a capture | Part of `sharex`, which calls `ocr --job`. Not wired yet |
 | Position and panel width kept in the settings | Not kept |
 
@@ -74,8 +83,17 @@ after `SaveText`. A picture without text is `Ok` with an empty `Text`. A failure
 ## Settings
 
 `OCR.json` in the personal folder, with Canary's names: `SingleLine`, `SeparateParagraphs`, `Silent`, `AutoCopy`,
-`ServiceLinks` (`Name`, `Url`), `CloseWindowAfterOpeningServiceLink`, `SelectedServiceLink`, and `Dark`. A file that
-can't be read is reported and left alone. One window for each personal folder (`OCR.window.lock`).
+`ServiceLinks` (`Name`, `Url`), `CloseWindowAfterOpeningServiceLink`, `SelectedServiceLink`, `Dark`, and
+`OcrRetryLanguage` (last language chosen in **Retry scan in**). A file that can't be read is reported and left alone.
+One window for each personal folder (`OCR.window.lock`).
+
+## Notes on differences from ShareX Rust
+
+- Uses Blood's pure `http.Client` ranged HTTPS downloader (same pattern as `pkg/ffmpeg_setup`, with relative redirect
+  resolution restricted to `https://`). App proxy settings from `OCR.json` are not yet wired.
+- Downloadable models live in a plain table (`binaries/ocr/engine/downloads.blood`) so additional models (such as
+  PP-OCRv6 small) can be added as table entries later.
+- In-window language picker and replace confirmation use Blood Sheet modal overlays instead of native dropdown/message-box controls.
 
 ## Service addresses
 
