@@ -16,7 +16,7 @@ ShareX Blood can now update itself on Windows. OCR downloads its models when you
 ### Added
 
 - **Automatic updates on Windows:** ShareX checks GitHub 15 seconds after it starts, every 5 hours, and when you ask. Each download is checked against its published size and SHA-256 checksum before it is used. If a new version fails to open twice, ShareX goes back to the previous one.
-- **Update notices on Linux and macOS:** ShareX tells you when a new version is out and links to its download page.
+- **Update notices on Linux:** ShareX tells you when a new version is out and links to its download page. On macOS, it links to the latest release without checking whether it is newer.
 - **Update settings:** Turn automatic checks on or off, choose **Stable** or **Pre-release**, or set a proxy in **Settings**. **About** has a new **Updates** row.
 - **OCR model downloads:** The basic models are about 31 MB, Cyrillic is about 8 MB, and Korean is about 13.5 MB. The window shows progress and lets you cancel. Nothing downloads until you click, and `ocr --job` and the command line never download models.
 - **OCR languages:** **Retry scan in** lists 12 common languages, with 22 more under **More**. ShareX asks before it replaces text you have edited.
@@ -34,7 +34,7 @@ ShareX Blood can now update itself on Windows. OCR downloads its models when you
 ### Known limits & platform notes
 
 - **Install this version yourself:** 0.4.1 and older cannot update themselves. On Windows, automatic updates start with the release after this one.
-- **Updates that stay manual:** On Linux and macOS, download and install new versions yourself.
+- **Updates that stay manual:** On Linux and macOS, download and install new versions yourself. The same applies on Windows if ShareX is installed for all users and runs without administrator rights, or if a portable copy is in a folder that other users can change.
 - **Not tested by hand:** A live online update on Windows, because this is the first release with the updater. The OCR window was checked by hand on Linux only. Its automated tests passed on Linux, Windows and macOS.
 - **OCR models:** The models are not included in the packages, so the first read needs an internet connection. OCR works offline after that. In Korean text, spaces after `:` and `.` can be missing.
 - **Not on macOS yet:** Screen capture and scrolling capture are not supported on macOS.
