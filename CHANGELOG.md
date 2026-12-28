@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.5.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.0) - 2026-12-28
+## [ShareX 0.5.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.1) - 2026-12-28
 
 ShareX Blood can now update itself on Windows. OCR downloads its models when you ask for them, and can read Cyrillic and Korean text.
 
