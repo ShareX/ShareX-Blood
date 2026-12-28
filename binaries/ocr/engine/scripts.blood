@@ -1,0 +1,593 @@
+/// Extra writing systems (Cyrillic and Korean) that the main PP-OCRv6 recognition model has no letters for.
+/// Port of `ShareX-GPUI` `crates/sharex-ocr/src/scripts.rs`.
+namespace ocr.engine
+
+/// A letter read with less confidence than this may be one of a script the main model does not know.
+pub const SURE_SCORE: f32 = 0.9
+/// A stretch longer than this (in line heights) with nothing read may be a word of another script.
+pub const UNREAD_STRETCH: f32 = 1.0
+
+/// A line gets words of a script only when one of them is read at least this surely.
+const MIN_WORD_SCORE: f32 = 0.8
+const MIN_SHORT_WORD_SCORE: f32 = 0.9
+const MIN_LETTER_SCORE: f32 = 0.95
+/// Two models place the same character at most this far apart, in line heights.
+const SAME_PLACE: f32 = 0.5
+/// How much more of a word that both models can read the script's model has to find to replace what is in the line.
+const MORE_TEXT: f32 = 1.1
+/// How much further apart a letter and a sign are taken to be.
+const OTHER_KIND: f32 = 0.25
+
+@derive(Copy, Eq)
+pub enum ScriptId {
+    Cyrillic,
+    Korean,
+}
+
+pub fn script_model_name(s: ScriptId) -> str {
+    match s {
+        .Cyrillic => CYRILLIC_MODEL.name.clone()
+        .Korean => KOREAN_MODEL.name.clone()
+    }
+}
+
+pub fn script_has_one_letter_words(s: ScriptId) -> bool {
+    match s {
+        .Cyrillic => false
+        .Korean => true
+    }
+}
+
+pub fn all_scripts() -> Vec<ScriptId> {
+    [.Cyrillic, .Korean]
+}
+
+priv fn script_order(name: str) -> u64 {
+    if name == CYRILLIC_MODEL.name { 0u64 } else if name == KOREAN_MODEL.name { 1u64 } else { 2u64 }
+}
+
+priv fn is_cyrillic_char(c: u32) -> bool { c >= 0x400u32 && c <= 0x52Fu32 }
+
+/// Whole Hangul syllables only: loose parts (jamo) are what icons and lines look like.
+priv fn is_korean_char(c: u32) -> bool { c >= 0xAC00u32 && c <= 0xD7A3u32 }
+
+pub fn is_script_char(s: ScriptId, c: u32) -> bool {
+    match s {
+        .Cyrillic => is_cyrillic_char(c)
+        .Korean => is_korean_char(c)
+    }
+}
+
+priv fn is_alpha_text(text: str) -> bool {
+    for c in std.text.chars(text) {
+        if std.text.is_alphabetic(c) { return true }
+    }
+    false
+}
+
+priv fn is_alnum_text(text: str) -> bool {
+    for c in std.text.chars(text) {
+        if std.text.is_alphanumeric(c) { return true }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(c: u32) -> bool {
+    (c >= 0x41u32 && c <= 0x5Au32) || (c >= 0x61u32 && c <= 0x7Au32)
+}
+
+/// Cyrillic letters and the Latin ones drawn the same.
+priv fn lookalike_latin(c: u32) -> Option<u32> {
+    match c {
+        0x0430u32 => .Some(0x61u32) // а -> a
+        0x0435u32 => .Some(0x65u32) // е -> e
+        0x043Eu32 => .Some(0x6Fu32) // о -> o
+        0x0440u32 => .Some(0x70u32) // р -> p
+        0x0441u32 => .Some(0x63u32) // с -> c
+        0x0443u32 => .Some(0x79u32) // у -> y
+        0x0445u32 => .Some(0x78u32) // х -> x
+        0x0456u32 => .Some(0x69u32) // і -> i
+        0x0458u32 => .Some(0x6Au32) // ј -> j
+        0x0455u32 => .Some(0x73u32) // ѕ -> s
+        0x04CFu32 => .Some(0x6Cu32) // ӏ -> l
+        0x0410u32 => .Some(0x41u32) // А -> A
+        0x0412u32 => .Some(0x42u32) // В -> B
+        0x0415u32 => .Some(0x45u32) // Е -> E
+        0x041Au32 => .Some(0x4Bu32) // К -> K
+        0x041Cu32 => .Some(0x4Du32) // М -> M
+        0x041Du32 => .Some(0x48u32) // Н -> H
+        0x041Eu32 => .Some(0x4Fu32) // О -> O
+        0x0420u32 => .Some(0x50u32) // Р -> P
+        0x0421u32 => .Some(0x43u32) // С -> C
+        0x0422u32 => .Some(0x54u32) // Т -> T
+        0x0423u32 => .Some(0x59u32) // У -> Y
+        0x0425u32 => .Some(0x58u32) // Х -> X
+        0x0406u32 => .Some(0x49u32) // І -> I
+        0x0408u32 => .Some(0x4Au32) // Ј -> J
+        0x04C0u32 => .Some(0x6Cu32) // Ӏ -> l
+        _ => .None
+    }
+}
+
+priv fn lookalike_cyrillic(c: u32) -> Option<u32> {
+    match c {
+        0x61u32 => .Some(0x0430u32) // a -> а
+        0x65u32 => .Some(0x0435u32) // e -> е
+        0x6Fu32 => .Some(0x043Eu32) // o -> о
+        0x70u32 => .Some(0x0440u32) // p -> р
+        0x63u32 => .Some(0x0441u32) // c -> с
+        0x79u32 => .Some(0x0443u32) // y -> у
+        0x78u32 => .Some(0x0445u32) // x -> х
+        0x69u32 => .Some(0x0456u32) // i -> і
+        0x6Au32 => .Some(0x0458u32) // j -> ј
+        0x73u32 => .Some(0x0455u32) // s -> ѕ
+        0x6Cu32 => .Some(0x04CFu32) // l -> ӏ
+        0x41u32 => .Some(0x0410u32) // A -> А
+        0x42u32 => .Some(0x0412u32) // B -> В
+        0x45u32 => .Some(0x0415u32) // E -> Е
+        0x4Bu32 => .Some(0x041Au32) // K -> К
+        0x4Du32 => .Some(0x041Cu32) // M -> М
+        0x48u32 => .Some(0x041Du32) // H -> Н
+        0x4Fu32 => .Some(0x041Eu32) // O -> О
+        0x50u32 => .Some(0x0420u32) // P -> Р
+        0x43u32 => .Some(0x0421u32) // C -> С
+        0x54u32 => .Some(0x0422u32) // T -> Т
+        0x59u32 => .Some(0x0423u32) // Y -> У
+        0x58u32 => .Some(0x0425u32) // X -> Х
+        0x49u32 => .Some(0x0406u32) // I -> І
+        0x4Au32 => .Some(0x0408u32) // J -> Ј
+        _ => .None
+    }
+}
+
+priv fn first_letter(text: str) -> Option<u32> {
+    for c in std.text.chars(text) {
+        if std.text.is_alphabetic(c) { return .Some(c) }
+        return .None
+    }
+    .None
+}
+
+priv fn char_str(c: u32) -> str {
+    let s = ""
+    if std.text.Char.check(c) is .Some(ch) { s.push_char(ch) }
+    s
+}
+
+/// Puts each word that mixes Cyrillic with Latin lookalikes into one alphabet.
+pub fn unmix_words(mut chars: Vec<ReadChar>) {
+    let i = 0u64
+    let n = chars.len()
+    while i < n {
+        while i < n && (first_letter(chars[i].text) is .None) { i += 1u64 }
+        let start = i
+        while i < n && (first_letter(chars[i].text) is .Some(_)) { i += 1u64 }
+        let end = i
+        if start == end { continue }
+        let has_cyrillic = false
+        let cyrillic_only = false
+        let latin_only = false
+        for k in start..end {
+            if first_letter(chars[k].text) is .Some(c) {
+                if is_cyrillic_char(c) {
+                    has_cyrillic = true
+                    if lookalike_latin(c) is .None { cyrillic_only = true }
+                } else if is_ascii_alpha(c) && (lookalike_cyrillic(c) is .None) {
+                    latin_only = true
+                }
+            }
+        }
+        if cyrillic_only && latin_only { continue }
+        let to_lat = !cyrillic_only && latin_only
+        if !to_lat && !has_cyrillic { continue }
+        for k in start..end {
+            if first_letter(chars[k].text) is .Some(c) {
+                let mapped = if to_lat { lookalike_latin(c) } else { lookalike_cyrillic(c) }
+                if mapped is .Some(mc) { chars[k].text = char_str(mc) }
+            }
+        }
+    }
+}
+
+priv fn is_own_char(s: ScriptId, c: ReadChar) -> bool {
+    for ch in std.text.chars(c.text) {
+        if is_script_char(s, ch) && (lookalike_latin(ch) is .None) { return true }
+    }
+    false
+}
+
+priv fn is_script_letter(s: ScriptId, c: ReadChar) -> bool {
+    for ch in std.text.chars(c.text) {
+        if is_script_char(s, ch) { return true }
+    }
+    false
+}
+
+priv fn is_sure_word(s: ScriptId, chars: Vec<ReadChar>, from: u64, to: u64) -> bool {
+    let own_count = 0u64
+    let sum = 0.0f32
+    let len = to - from
+    if len == 0u64 { return false }
+    for i in from..to {
+        if is_own_char(s, chars[i]) { own_count += 1u64 }
+        sum += chars[i].score
+    }
+    let min_score = if own_count == 0u64 {
+        return false
+    } else if own_count == 1u64 && len == 1u64 {
+        if !script_has_one_letter_words(s) { return false }
+        MIN_LETTER_SCORE
+    } else if own_count == 1u64 {
+        MIN_SHORT_WORD_SCORE
+    } else {
+        MIN_WORD_SCORE
+    }
+    sum >= min_score * len.to_f32()
+}
+
+/// One script model that is installed on disk; its ONNX session loads lazily on first need.
+pub struct ScriptModel {
+    pub script: ScriptId
+    pub folder: str
+    pub session: Option<onnx.Session> = .None
+    pub reader: Option<Reader> = .None
+    pub failed: bool = false
+}
+
+pub fn installed_script_models(models_folder: str) -> Vec<ScriptModel> needs { std.sys.Fs } {
+    let out: Vec<ScriptModel> = []
+    for s in all_scripts() {
+        if installed_model_folder(models_folder, script_model_name(s)) is .Some(folder) {
+            out.push(ScriptModel { script: s, folder })
+        }
+    }
+    out
+}
+
+/// Adds script models from `models_folder` for scripts missing from `models` (or whose copy failed).
+pub fn add_installed_script_models(mut models: Vec<ScriptModel>, models_folder: str) needs { std.sys.Fs } {
+    let found_list = installed_script_models(models_folder)
+    for k in 0..found_list.len() {
+        let idx: Option<u64> = .None
+        for i in 0..models.len() {
+            if models[i].script == found_list[k].script { idx = .Some(i); break }
+        }
+        match idx {
+            .Some(i) => {
+                if models[i].failed {
+                    models[i].folder = found_list[k].folder.clone()
+                }
+            }
+            .None => models.push(ScriptModel { script: found_list[k].script, folder: found_list[k].folder.clone() })
+        }
+    }
+    models.sort_by(|a, b| {
+        let ka = script_order(script_model_name(a.script))
+        let kb = script_order(script_model_name(b.script))
+        if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+    })
+}
+
+pub fn ScriptModel.fail(mut m: ScriptModel) needs { onnx.OnnxSys } {
+    m.failed = true
+    if move m.session is .Some(s) {
+        onnx.close(s)
+    }
+    m.session = .None
+    m.reader = .None
+}
+
+pub fn ScriptModel.close(move m: ScriptModel) needs { onnx.OnnxSys } {
+    if move m.session is .Some(s) {
+        onnx.close(s)
+    }
+}
+
+pub fn ScriptModel.ensure_loaded(mut m: ScriptModel) needs { std.sys.Fs, onnx.OnnxSys } fails { Fault } {
+    if m.session is .Some(_) && m.reader is .Some(_) { return }
+    let cfg = config_of(m.folder)?
+    let reader = match move reader_of(cfg) {
+        .Some(r) => r
+        .None => fail Fault.Models { reason: "The OCR recognition model configuration has no character dictionary." }
+    }
+    let session = try { onnx.open(host_path.join(m.folder, MODEL_FILE_NAME))? } catch {
+        e => fail Fault.Run { reason: onnx.message(e) }
+    }
+    m.session = .Some(session)
+    m.reader = .Some(move reader)
+}
+
+@derive(Copy, Eq)
+priv enum RunKind { Script, Letters, Other }
+
+@derive(Copy)
+priv struct Run {
+    kind: RunKind
+    start: u64
+    end: u64
+    is_word_start: bool
+}
+
+priv fn build_runs(s: ScriptId, chars: Vec<ReadChar>) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let is_word_start = true
+    let i = 0u64
+    for k in 0..chars.len() {
+        if chars[k].is_space() {
+            is_word_start = true
+            continue
+        }
+        let kind: RunKind = if is_script_letter(s, chars[k]) {
+            .Script
+        } else if is_alnum_text(chars[k].text) {
+            .Letters
+        } else {
+            .Other
+        }
+        let merged = false
+        if runs.len() > 0u64 {
+            let last_i = runs.len() - 1u64
+            if runs[last_i].kind == kind && !is_word_start {
+                runs[last_i].end = i + 1u64
+                merged = true
+            }
+        }
+        if !merged {
+            runs.push(Run { kind, start: i, end: i + 1u64, is_word_start })
+        }
+        is_word_start = false
+        i += 1u64
+    }
+    runs
+}
+
+priv fn is_in_code(runs: Vec<Run>, n: u64) -> bool {
+    let start = n
+    while start > 0u64 && !runs[start].is_word_start { start -= 1u64 }
+    let end = n + 1u64
+    while end < runs.len() && !runs[end].is_word_start { end += 1u64 }
+    for i in start..end {
+        if runs[i].kind == .Letters { return true }
+    }
+    false
+}
+
+priv fn char_dist(a: ReadChar, b: ReadChar) -> f32 {
+    let diff = a.position - b.position
+    let abs_d = if diff < 0.0f32 { 0.0f32 - diff } else { diff }
+    let penalty = if is_alnum_text(a.text) == is_alnum_text(b.text) { 0.0f32 } else { OTHER_KIND }
+    abs_d + penalty
+}
+
+priv fn nearest_char(chars: Vec<ReadChar>, target: ReadChar) -> Option<u64> {
+    if chars.is_empty() { return .None }
+    let best_i = 0u64
+    let best_d = char_dist(chars[0u64], target)
+    for i in 1u64..chars.len() {
+        let d = char_dist(chars[i], target)
+        if d < best_d { best_d = d; best_i = i }
+    }
+    if best_d <= SAME_PLACE { .Some(best_i) } else { .None }
+}
+
+/// Optimal order-preserving pairing between `old` and `new` minimizing total positional distance.
+priv fn pair_chars(old: Vec<ReadChar>, new_c: Vec<ReadChar>) -> Vec<Option<u64>> {
+    let unpaired = SAME_PLACE / 2.0f32
+    let n_old = old.len()
+    let n_new = new_c.len()
+    let cols = n_new + 1u64
+    let rest: Vec<f32> = Vec.filled((n_old + 1u64) * cols, 0.0f32)
+    let ii = n_old + 1u64
+    while ii > 0u64 {
+        ii -= 1u64
+        let jj = n_new + 1u64
+        while jj > 0u64 {
+            jj -= 1u64
+            let val = if ii == n_old || jj == n_new {
+                (n_old - ii + n_new - jj).to_f32() * unpaired
+            } else {
+                let skip = std.f32.min(rest[(ii + 1u64) * cols + jj], rest[ii * cols + jj + 1u64]) + unpaired
+                std.f32.min(skip, rest[(ii + 1u64) * cols + jj + 1u64] + char_dist(old[ii], new_c[jj]))
+            }
+            rest[ii * cols + jj] = val
+        }
+    }
+    let pairs: Vec<Option<u64>> = Vec.filled(n_old, .None)
+    let i = 0u64
+    let j = 0u64
+    while i < n_old && j < n_new {
+        let least = rest[i * cols + j]
+        if least == rest[(i + 1u64) * cols + j + 1u64] + char_dist(old[i], new_c[j]) {
+            pairs[i] = .Some(j)
+            i += 1u64
+            j += 1u64
+        } else if least == rest[(i + 1u64) * cols + j] + unpaired {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    pairs
+}
+
+/// Puts the words of `s` from `found` into `line`, leaving Latin/digits/other scripts intact.
+/// Returns `true` when `line` changed.
+pub fn fill_in_script(s: ScriptId, mut line: Reading, mut found: Reading) -> bool {
+    unmix_words(mut found.chars)
+    let old: Vec<ReadChar> = []
+    for k in 0..line.chars.len() {
+        if !line.chars[k].is_space() { old.push(line.chars[k].clone()) }
+    }
+    let new_c: Vec<ReadChar> = []
+    for k in 0..found.chars.len() {
+        if !found.chars[k].is_space() { new_c.push(found.chars[k].clone()) }
+    }
+    let pairs = pair_chars(old, new_c)
+    let read_again: Vec<Option<u64>> = Vec.with_capacity(old.len())
+    for k in 0..old.len() {
+        let mapped: Option<u64> = match pairs[k] {
+            .Some(idx) => .Some(idx)
+            .None => nearest_char(new_c, old[k])
+        }
+        read_again.push(mapped)
+    }
+
+    let has_script = false
+    let used: Vec<bool> = Vec.filled(new_c.len(), false)
+    let undecided: Vec<(u64, u64)> = []
+    let last_choice: Option<bool> = .None
+    let runs = build_runs(s, found.chars)
+
+    for n in 0..runs.len() {
+        let run = runs[n]
+        let new_score = 0.0f32
+        for i in run.start..run.end { new_score += new_c[i].score }
+
+        let choice: Option<bool> = .None
+        let skip_run = false
+        match run.kind {
+            .Script => {
+                let any_own = false
+                for i in run.start..run.end {
+                    if is_own_char(s, new_c[i]) { any_own = true; break }
+                }
+                if any_own {
+                    let own_score = 0.0f32
+                    for i in run.start..run.end {
+                        if is_own_char(s, new_c[i]) { own_score += new_c[i].score }
+                    }
+                    let old_score = 0.0f32
+                    for k in 0..old.len() {
+                        if pairs[k] is .Some(pi) && pi >= run.start && pi < run.end && is_own_char(s, new_c[pi]) {
+                            old_score += old[k].score
+                        }
+                    }
+                    let prev_mixed = n > 0u64 && !run.is_word_start && runs[n - 1u64].kind == .Letters
+                    let next_mixed = n + 1u64 < runs.len() && !runs[n + 1u64].is_word_start && runs[n + 1u64].kind == .Letters
+                    let factor = if prev_mixed || next_mixed { MORE_TEXT } else { 1.0f32 }
+                    let is_better = own_score > old_score * factor
+                    if is_better && is_sure_word(s, new_c, run.start, run.end) { has_script = true }
+                    choice = .Some(is_better)
+                } else {
+                    let has_old = false
+                    let all_sure = true
+                    for k in 0..old.len() {
+                        if read_again[k] is .Some(ri) && ri >= run.start && ri < run.end {
+                            has_old = true
+                            if old[k].score < MIN_WORD_SCORE { all_sure = false }
+                        }
+                    }
+                    if !has_old {
+                        choice = .Some(true)
+                    } else if is_in_code(runs, n) && all_sure {
+                        skip_run = true
+                    } else {
+                        choice = last_choice
+                    }
+                }
+            }
+            .Letters | .Other => {
+                let min_s = if run.kind == .Letters { MIN_SCORE } else { MIN_WORD_SCORE }
+                let old_score = 0.0f32
+                for k in 0..old.len() {
+                    if read_again[k] is .Some(ri) && ri >= run.start && ri < run.end {
+                        old_score += old[k].score
+                    }
+                }
+                let is_better = new_score >= min_s * (run.end - run.start).to_f32() && new_score > old_score * MORE_TEXT
+                for i in run.start..run.end { used[i] = is_better }
+                if run.kind == .Letters { last_choice = .Some(false) }
+                skip_run = true
+            }
+        }
+        if skip_run { continue }
+        match choice {
+            .Some(c_val) => {
+                for i in run.start..run.end { used[i] = c_val }
+                last_choice = .Some(c_val)
+                for u in 0..undecided.len() {
+                    let (us, ue) = undecided[u]
+                    for i in us..ue { used[i] = c_val }
+                }
+                undecided.clear()
+            }
+            .None => undecided.push((run.start, run.end))
+        }
+    }
+    if !has_script { return false }
+
+    // Combine surviving old chars with selected new chars, ordered by position.
+    let combined_c: Vec<ReadChar> = []
+    let combined_p: Vec<f32> = []
+    for k in 0..old.len() {
+        let replaced = match read_again[k] {
+            .Some(ri) => used[ri]
+            .None => false
+        }
+        if !replaced {
+            let place = match read_again[k] {
+                .Some(ri) => new_c[ri].position
+                .None => old[k].position
+            }
+            combined_c.push(old[k].clone())
+            combined_p.push(place)
+        }
+    }
+    for i in 0..new_c.len() {
+        if used[i] {
+            combined_c.push(new_c[i].clone())
+            combined_p.push(new_c[i].position)
+        }
+    }
+    let idx_order: Vec<u64> = Vec.from_fn(combined_c.len(), |i| i)
+    idx_order.sort_by(|a, b| order(combined_c[a].position, combined_c[b].position))
+
+    // Collect spaces from `line` that do not fall inside a newly inserted whole word.
+    let spaces: Vec<ReadChar> = []
+    for k in 0..line.chars.len() {
+        let ch = line.chars[k]
+        if !ch.is_space() { continue }
+        let inside_new = false
+        for r_i in 0..runs.len() {
+            let run = runs[r_i]
+            let all_used = true
+            for i in run.start..run.end { if !used[i] { all_used = false; break } }
+            if all_used && run.end > run.start && ch.position >= new_c[run.start].position && ch.position < new_c[run.end - 1u64].position {
+                inside_new = true
+                break
+            }
+        }
+        if !inside_new { spaces.push(ch.clone()) }
+    }
+
+    let result: Vec<ReadChar> = []
+    let sp_idx = 0u64
+    for pos in 0..idx_order.len() {
+        let idx = idx_order[pos]
+        let c = combined_c[idx]
+        let place = combined_p[idx]
+        while sp_idx < spaces.len() && spaces[sp_idx].position < c.position {
+            result.push(spaces[sp_idx].clone())
+            sp_idx += 1u64
+        }
+        if pos > 0u64 {
+            let prev_idx = idx_order[pos - 1u64]
+            let last_c = combined_c[prev_idx]
+            let last_place = combined_p[prev_idx]
+            for fk in 0..found.chars.len() {
+                let fsp = found.chars[fk]
+                if fsp.is_space() && fsp.position >= last_place && fsp.position < place {
+                    let clamped = std.f32.min(std.f32.max(fsp.position, last_c.position), c.position)
+                    result.push(ReadChar { text: fsp.text.clone(), score: fsp.score, position: clamped })
+                }
+            }
+        }
+        result.push(c.clone())
+    }
+    while sp_idx < spaces.len() {
+        result.push(spaces[sp_idx].clone())
+        sp_idx += 1u64
+    }
+    line.chars = move result
+    true
+}
