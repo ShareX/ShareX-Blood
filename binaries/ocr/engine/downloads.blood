@@ -1,0 +1,408 @@
+/// Pinned OCR script models and the safe, cancellable HTTPS downloader.
+/// Matches `ShareX-GPUI` `crates/sharex-ocr/src/downloads.rs` and `crates/sharex-app/src/ocr_models.rs`,
+/// reusing `pkg/ffmpeg_setup`'s pure-Blood ranged HTTPS + SHA-256 + lock + staging-rename pattern.
+/// Nothing here runs unless the user explicitly clicks to download a model.
+namespace ocr.engine
+
+/// Hugging Face names ONNX downloads with this suffix, so a folder copied from there as-is is found too.
+pub const DOWNLOAD_FOLDER_SUFFIX: str = "_onnx"
+pub const MODEL_FILE_NAME: str = "inference.onnx"
+pub const CONFIG_FILE_NAME: str = "inference.yml"
+
+/// 256 KiB chunks keep progress smooth and cancellation responsive.
+pub const PART_BYTES: u64 = 262_144u64
+priv const TRIES: u32 = 4u32
+priv const MAX_HOPS: u32 = 5u32
+priv const PART_TIMEOUT_MS: u64 = 120_000u64
+priv const PROGRESS_INTERVAL_NS: i64 = 150_000_000i64
+
+/// One file of a model as it is at the pinned commit.
+@derive(Eq)
+pub struct ModelFile {
+    pub name: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// A model hosted on Hugging Face at a pinned commit revision (never a branch).
+/// Adding another model (such as the PP-OCRv6 small models later) is one more entry in `downloadable_models()`.
+@derive(Eq)
+pub struct DownloadableModel {
+    pub name: str
+    pub repository: str
+    pub revision: str
+    pub files: [ModelFile; 2]
+}
+
+pub const CYRILLIC_MODEL: DownloadableModel = DownloadableModel {
+    name: "cyrillic_PP-OCRv5_mobile_rec"
+    repository: "PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx"
+    revision: "2cef88145434beb8afa9dd82d77d799eb1ad7b29"
+    files: [
+        ModelFile { name: "inference.onnx", size: 8_048_799u64, sha256: "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5" }
+        ModelFile { name: "inference.yml", size: 6_991u64, sha256: "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501" }
+    ]
+}
+
+pub const KOREAN_MODEL: DownloadableModel = DownloadableModel {
+    name: "korean_PP-OCRv5_mobile_rec"
+    repository: "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx"
+    revision: "5c6f574b8e2230adf4287b33e736d71b9fabd28e"
+    files: [
+        ModelFile { name: "inference.onnx", size: 13_418_787u64, sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08" }
+        ModelFile { name: "inference.yml", size: 96_039u64, sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998" }
+    ]
+}
+
+/// Every downloadable model known to this build, in order.
+pub fn downloadable_models() -> Vec<DownloadableModel> {
+    [CYRILLIC_MODEL, KOREAN_MODEL]
+}
+
+pub fn model_by_name(name: str) -> Option<DownloadableModel> {
+    for m in downloadable_models() {
+        if m.name == name { return .Some(m) }
+    }
+    .None
+}
+
+pub fn model_file_url(model: DownloadableModel, file: ModelFile) -> str {
+    "https://huggingface.co/${model.repository}/resolve/${model.revision}/${file.name}"
+}
+
+pub fn model_total_size(model: DownloadableModel) -> u64 {
+    model.files[0u64].size + model.files[1u64].size
+}
+
+/// The folder of `name` inside `models_folder`, when both `inference.onnx` and `inference.yml` are present as files.
+pub fn installed_model_folder(models_folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if models_folder.is_empty() { return .None }
+    let names: [str; 2] = [name.clone(), "${name}${DOWNLOAD_FOLDER_SUFFIX}"]
+    for i in 0..2u64 {
+        let folder = host_path.join(models_folder, names[i])
+        if is_file(host_path.join(folder, MODEL_FILE_NAME)) && is_file(host_path.join(folder, CONFIG_FILE_NAME)) {
+            return .Some(folder)
+        }
+    }
+    .None
+}
+
+pub fn is_model_installed(model: DownloadableModel, models_folder: str) -> bool needs { std.sys.Fs } {
+    installed_model_folder(models_folder, model.name) is .Some(_)
+}
+
+/// The downloadable models that neither `bundled_models` nor `downloaded_models` has installed.
+pub fn missing_models(bundled_models: str, downloaded_models: str) -> Vec<DownloadableModel> needs { std.sys.Fs } {
+    let out: Vec<DownloadableModel> = []
+    for m in downloadable_models() {
+        if !is_model_installed(m, bundled_models) && !is_model_installed(m, downloaded_models) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Path of the advisory lock file held while installing `model` into `root`.
+pub fn model_lock_path(model: DownloadableModel, root: str) -> str {
+    host_path.join(root, ".download-${model.name}.lock")
+}
+
+/// Fetches the raw bytes of one pinned model file. Injectable in tests without touching the network.
+pub service ModelFetch {
+    fn fetch_file(url: str, size: u64, sha256: str, done_before: u64, cancel: std.sync.Atomic<bool>, received: std.sync.Atomic<u64>) -> Result<Vec<u8>, str>;
+}
+
+pub layer LiveModelFetch: ModelFetch needs { http.Client, std.sys.Clock } {
+    fn fetch_file(url: str, size: u64, sha256: str, done_before: u64, cancel: std.sync.Atomic<bool>, received: std.sync.Atomic<u64>) -> Result<Vec<u8>, str> {
+        fetch_model_file(url, size, sha256, done_before, cancel, received)
+    }
+}
+
+/// Downloads `model` into `root` over HTTPS, checking exact size and SHA-256 for each file,
+/// holding an inter-process lock, staging into a temporary folder, and renaming into place.
+pub fn install_model(
+    model: DownloadableModel,
+    root: str,
+    cancel: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    provide { LiveModelFetch } {
+        install_with(model, root, cancel, received)
+    }
+}
+
+/// Same as `install_model`, using whichever `ModelFetch` service layer is provided.
+pub fn install_with(
+    model: DownloadableModel,
+    root: str,
+    cancel: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { ModelFetch, std.sys.Clock, std.sys.Fs } {
+    if is_model_installed(model, root) { return .Ok(()) }
+    try { std.sys.Fs.make_dir_all(root)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("can't create $root (${kind.message()})")
+    }
+    let lock_fd = match move acquire_lock(model, root, cancel) {
+        .Ok(fd) => fd
+        .Err(why) => return .Err(why)
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    if is_model_installed(model, root) { return .Ok(()) }
+
+    let prefix = ".download-${model.name}-"
+    // Only the holder of the lock creates staging folders, so any matching folder here is stale.
+    if (try std.sys.Fs.list(root)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            if entries[i].name.starts_with(prefix) && !(entries[i].kind is .Symlink) {
+                std.sys.Fs.remove_tree(host_path.join(root, entries[i].name)) ?? ()
+            }
+        }
+    }
+    let staging = host_path.join(root, "${prefix}${std.os.current_pid()}")
+    let result = match fill_staging(model, staging, cancel, received) {
+        .Ok(()) => move_into_place(model, staging, host_path.join(root, model.name))
+        .Err(why) => .Err(why)
+    }
+    if result is .Err(_) {
+        std.sys.Fs.remove_tree(staging) ?? ()
+    }
+    result
+}
+
+priv fn acquire_lock(model: DownloadableModel, root: str, cancel: std.sync.Atomic<bool>) -> Result<std.os.Fd, str> needs { std.sys.Clock, std.sys.Fs } {
+    let path = model_lock_path(model, root)
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("can't open $path (${kind.message()})")
+    }
+    loop {
+        if cancel.load(std.sync.Ordering.Relaxed) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("the download was cancelled")
+        }
+        let locked: Result<bool, str> = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            .Ok(true)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .Ok(false)
+            std.sys.IoError { kind, .. } => .Err("can't lock $path (${kind.message()})")
+        }
+        match move locked {
+            .Ok(true) => return .Ok(move fd)
+            .Ok(false) => std.sys.Clock.sleep(std.time.Duration { ns: PROGRESS_INTERVAL_NS })
+            .Err(why) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err(why.clone())
+            }
+        }
+    }
+}
+
+priv fn fill_staging(
+    model: DownloadableModel,
+    staging: str,
+    cancel: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { ModelFetch, std.sys.Clock, std.sys.Fs } {
+    std.sys.Fs.remove_tree(staging) ?? ()
+    try { std.sys.Fs.make_dir_all(staging)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("can't create $staging (${kind.message()})")
+    }
+    let done = 0u64
+    for i in 0..2u64 {
+        if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
+        let file = model.files[i]
+        let bytes = match move ModelFetch.fetch_file(model_file_url(model, file), file.size, file.sha256, done, cancel, received) {
+            .Ok(b) => b
+            .Err(why) => return .Err(why)
+        }
+        if bytes.len() != file.size {
+            return .Err("${file.name} is ${bytes.len()} bytes, not the expected ${file.size}")
+        }
+        let got = sha256_hex(bytes.view_of())
+        if got != file.sha256 {
+            return .Err("${file.name} does not match its expected SHA-256 checksum")
+        }
+        if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
+        let dest = std.path.OsPath.from_str(host_path.join(staging, file.name))
+        let wrote: Result<(), str> = try {
+            let fd = std.sys.Fs.open_mode_os(dest, .CreateNew, 420u32)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("can't write ${file.name} (${kind.message()})")
+        }
+        if move wrote is .Err(why) { return .Err(why) }
+        done += bytes.len()
+        received.store(done, std.sync.Ordering.Relaxed)
+    }
+    if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
+    .Ok(())
+}
+
+/// Replaces only an incomplete model folder holding nothing besides our known regular model files.
+/// Refuses symlinks, files, subdirectories, and any unknown user file.
+priv fn move_into_place(model: DownloadableModel, staging: str, target: str) -> Result<(), str> needs { std.sys.Fs } {
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(target)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => return .Err("can't replace $target (${kind.message()})")
+    }
+    if existing is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .Err("$target is not a folder, move it and try again")
+        }
+        let entries = try { std.sys.Fs.list(target)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("can't replace $target (${kind.message()})")
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let is_known = (e.name == model.files[0u64].name || e.name == model.files[1u64].name) && (e.kind is .File)
+            if !is_known {
+                return .Err("$target holds other files, move them and try again")
+            }
+        }
+        for i in 0..2u64 {
+            let p = host_path.join(target, model.files[i].name)
+            try { std.sys.Fs.remove(p)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => {}
+                std.sys.IoError { kind, .. } => return .Err("can't replace $target (${kind.message()})")
+            }
+        }
+        try { std.sys.Fs.remove(target)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("can't replace $target, remove it and try again (${kind.message()})")
+        }
+    }
+    try { std.sys.Fs.rename(staging, target)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("can't create $target (${kind.message()})")
+    }
+    .Ok(())
+}
+
+/// Fetches one file in ranged HTTPS parts with cancellation and progress updates.
+pub fn fetch_model_file(
+    url: str,
+    expected_size: u64,
+    expected_sha256: str,
+    done_before: u64,
+    cancel: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) -> Result<Vec<u8>, str> needs { http.Client, std.sys.Clock } {
+    let data: Vec<u8> = Vec.with_capacity(expected_size)
+    let address = url.clone()
+    let failures = 0u32
+    while data.len() < expected_size {
+        if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
+        let from = data.len()
+        let left = expected_size - from
+        let want = if left < PART_BYTES { left } else { PART_BYTES }
+        match fetch_part(address, from, want, expected_size, cancel) {
+            .Part { bytes, at } => {
+                data.push_bytes(bytes.view_of())
+                address = at
+                failures = 0u32
+                received.store(done_before + data.len(), std.sync.Ordering.Relaxed)
+            }
+            .Cancelled => return .Err("the download was cancelled")
+            .Problem { message } => {
+                failures += 1u32
+                if failures >= TRIES { return .Err(message) }
+                // Redirected signed CDN URLs can expire between retries.
+                address = url.clone()
+                let wait_ms = 500u64 * failures.to_u64()
+                let waited = 0u64
+                while waited < wait_ms {
+                    if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    waited += 100u64
+                }
+            }
+        }
+    }
+    let got = sha256_hex(data.view_of())
+    if got != expected_sha256 {
+        return .Err("the downloaded file does not match its expected SHA-256 checksum")
+    }
+    .Ok(move data)
+}
+
+pub enum GotPart {
+    Part { bytes: Vec<u8>, at: str }
+    Cancelled
+    Problem { message: str }
+}
+
+/// Resolves `location` against `current` (supporting relative `/path` redirects like Hugging Face's 307).
+/// Returns `.None` if the resolved address is not `https://`.
+pub fn resolve_https_redirect(current: str, location: str) -> Option<str> {
+    let loc = location.trim()
+    if loc.is_empty() { return .None }
+    if loc.starts_with("https://") { return .Some(loc.clone()) }
+    if loc.starts_with("http://") { return .None }
+    if loc.starts_with("//") { return .Some("https:${loc}") }
+    if !loc.starts_with("/") { return .None }
+    if !current.starts_with("https://") { return .None }
+    let rest: view str = current[8u64..current.len()]
+    let slash = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' { slash = i; break }
+    }
+    if slash == 0u64 { return .None }
+    let origin: view str = current[0u64..8u64 + slash]
+    .Some("${origin}${loc}")
+}
+
+/// Reads `want` bytes at `from`, following HTTPS redirects manually (including relative `/...` ones).
+pub fn fetch_part(url: str, from: u64, want: u64, total_size: u64, cancel: std.sync.Atomic<bool>) -> GotPart needs { http.Client } {
+    let address = url.clone()
+    for _ in 0u32..MAX_HOPS {
+        if cancel.load(std.sync.Ordering.Relaxed) { return .Cancelled }
+        if !address.starts_with("https://") { return .Problem { message: "the download address is not secure" } }
+        let last = from + want - 1u64
+        let asked: Result<http.ClientRequest, http.InvalidHeader> = try {
+            .Ok(http.ClientRequest.get(address).with_header("Range", "bytes=${from}-${last}")?)
+        } catch {
+            e => .Err(e)
+        }
+        let .Ok(plain) = move asked else { return .Problem { message: "the request could not be made" } }
+        let req = plain.with_max_response_bytes(total_size + 65_536u64).with_timeout(http.ClientTimeout { total_ms: PART_TIMEOUT_MS })
+        let resp = http.Client.execute(req) catch {
+            e => return .Problem { message: "the download failed (${short_reason(e.describe())})" }
+        }
+        match resp.status {
+            206u16 => {
+                if resp.bytes().len() != want { return .Problem { message: "the server sent a part of the wrong size" } }
+                return .Part { bytes: resp.bytes().to_vec(), at: address }
+            }
+            200u16 if from == 0u64 && resp.bytes().len() == total_size => {
+                return .Part { bytes: resp.bytes().to_vec(), at: address }
+            }
+            301u16 | 302u16 | 303u16 | 307u16 | 308u16 => {
+                let .Some(next_loc) = resp.header("location") else { return .Problem { message: "the server sent an empty redirect" } }
+                let .Some(next_url) = resolve_https_redirect(address, next_loc) else {
+                    return .Problem { message: "the download address is not secure" }
+                }
+                address = next_url
+            }
+            _ => return .Problem { message: "the server answered ${resp.status}" }
+        }
+    }
+    .Problem { message: "the server redirected too often" }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    let digest = hash.finish()
+    let all: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 { all.push(digest[i]) }
+    std.text.to_hex(all)
+}
+
+pub fn short_reason(text: str) -> str {
+    let last = text.clone()
+    for part in text.split(": ") {
+        if !part.trim().is_empty() { last = part.trim().clone() }
+    }
+    last
+}
