@@ -280,3 +280,101 @@ test "parse_tool_args accepts allowlisted sibling tools and rejects unknown or u
     let normal: Vec<std.bytes.Bytes> = [bytes_of("--version")]
     assert parse_tool_args(normal.view_of()) is .None
 }
+
+priv fn make_runnable_app(root: str) -> Vec<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, slots.Error } {
+    let app: str = slots.path_join(root, SHIPPED_APP)
+    slots.create_dir_all_with_mode(app, slots.PRIVATE_DIR)?
+    let exe: str = slots.path_join(app, slots.slot_executable_name())
+    if std.os.windows() {
+        let comspec = std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe"
+        let bytes = std.sys.Fs.read(comspec)?
+        std.sys.Fs.write(exe, bytes)?
+        [bytes_of("/c"), bytes_of("exit"), bytes_of("0")]
+    } else {
+        std.sys.Fs.write(exe, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let fd: std.os.Fd = std.sys.Fs.open(exe, std.sys.OpenHow.Read)?
+        let m = try { std.sys.set_file_mode(fd, 0o755u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m is .Ok(_)
+        []
+    }
+}
+
+priv fn make_dir_unsafe(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.os.windows() {
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "icacls",
+            args: [path.clone(), "/grant", "*S-1-5-32-545:(OI)(CI)M"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10_000_000_000u64,
+        })?
+    } else {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let m = try { std.sys.set_file_mode(fd, 0o777u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m is .Ok(_)
+    }
+}
+
+priv fn restore_dir_private(path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.windows() {
+        let fd_res = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+        if move fd_res is .Ok(fd) {
+            let _ = try { std.sys.set_file_mode(fd, 0o700u32)? }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+}
+
+test "fallback policy enforces strict checks unless Portable marker is present" {
+    // Failed check_root or damaged slots.json: only explicit Portable marker may fall back.
+    assert fallback_for_root_or_state_error(false) == .Refuse
+    assert fallback_for_root_or_state_error(true) == .Portable
+
+    // check_root passed and running.lock failed (e.g. non-admin Program Files install):
+    // without Portable marker, fall back with strict run_verified_child checks.
+    assert fallback_for_checked_root(true, false) == .Verified
+    assert fallback_for_checked_root(true, true) == .Portable
+    assert fallback_for_checked_root(false, false) == .Refuse
+    assert fallback_for_checked_root(false, true) == .Refuse
+}
+
+test "unsafe folder without Portable marker is refused; portable copy with marker still starts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("unsafe-no-marker")?
+        defer {
+            restore_dir_private(root)
+            cleanup_dir(root)
+        }
+        let launcher: str = slots.path_join(root, if std.os.windows() { "sharex.exe" } else { "sharex-launcher" })
+        let args = make_runnable_app(root)?
+        make_dir_unsafe(root)?
+
+        // Without Portable marker, unsafe folder must fail closed.
+        let refused = launch(root, launcher, args.view_of())
+        assert refused is .Err(.State { .. })
+
+        // Adding Portable marker allows the portable fallback to start.
+        std.sys.Fs.write(slots.path_join(root, PORTABLE_MARKER), std.bytes.of_str(""))?
+        let started = launch(root, launcher, args.view_of())
+        match started {
+            .Ok(info) => assert info.code == 0i32,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "damaged slots.json without Portable marker is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("damaged-state-no-marker")?
+        defer cleanup_dir(root)
+        let launcher: str = slots.path_join(root, if std.os.windows() { "sharex.exe" } else { "sharex-launcher" })
+        let args = make_runnable_app(root)?
+        std.sys.Fs.write(slots.path_join(root, slots.STATE_FILE), std.bytes.of_str("{not json"))?
+
+        let refused = launch(root, launcher, args.view_of())
+        assert refused is .Err(.State { .. })
+    }
+}

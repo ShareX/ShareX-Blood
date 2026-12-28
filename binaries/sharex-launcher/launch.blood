@@ -71,6 +71,22 @@ priv fn has_portable_marker(root: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+@derive(Copy, std.Eq, std.Show)
+priv enum FallbackMode {
+    Refuse
+    Verified
+    Portable
+}
+
+priv fn fallback_for_root_or_state_error(explicit_portable: bool) -> FallbackMode {
+    if explicit_portable { .Portable } else { .Refuse }
+}
+
+priv fn fallback_for_checked_root(portable: bool, explicit_portable: bool) -> FallbackMode {
+    if !portable { return .Refuse }
+    if explicit_portable { .Portable } else { .Verified }
+}
+
 /// Runs an allowlisted sibling tool from the active slot (read-only slot lookup; never alters
 /// `slots.json`, `running.lock`, or `restart.lock`). Falls back to `<root>/app/<tool>` or
 /// `<root>/bin/<tool>` with relaxed ACLs ONLY when an explicit `Portable` marker is present.
@@ -369,6 +385,7 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
     slots.create_dir_all_with_mode(root, slots.PRIVATE_DIR)?
     let store: slots.SlotStore = slots.SlotStore.new(root)
     let portable: bool = is_portable_folder(root, launcher)
+    let explicit_portable: bool = portable && has_portable_marker(root)
 
     let root_err: Option<slots.Error> = try {
         store.check_root()?
@@ -377,10 +394,10 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
         e => .Some(e),
     }
     if root_err is .Some(err) {
-        if portable {
-            return launch_without_slots(store, launcher, root, raw_args, err)?
+        match fallback_for_root_or_state_error(explicit_portable) {
+            .Portable => return launch_without_slots(store, launcher, root, raw_args, err, false)?,
+            .Verified | .Refuse => fail err,
         }
-        fail err
     }
 
     let lock_res: Result<Option<std.os.Fd>, slots.Error> = try {
@@ -391,10 +408,11 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
     let lock_opt: Option<std.os.Fd> = match move lock_res {
         .Ok(opt) => opt,
         .Err(err) => {
-            if portable {
-                return launch_without_slots(store, launcher, root, raw_args, err)?
+            match fallback_for_checked_root(portable, explicit_portable) {
+                .Portable => return launch_without_slots(store, launcher, root, raw_args, err, false)?,
+                .Verified => return launch_without_slots(store, launcher, root, raw_args, err, true)?,
+                .Refuse => fail err,
             }
-            fail err
         },
     }
 
@@ -410,10 +428,10 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
                 .Some(old_fd) => std.sys.Fs.close_quiet(move old_fd),
                 .None => {},
             }
-            if portable {
-                return launch_without_slots(store, launcher, root, raw_args, err)?
+            match fallback_for_root_or_state_error(explicit_portable) {
+                .Portable => return launch_without_slots(store, launcher, root, raw_args, err, false)?,
+                .Verified | .Refuse => fail err,
             }
-            fail err
         },
     }
 
@@ -422,7 +440,11 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
         .None => {
             if portable && state.active_sha256 is .None && state.pending is .None {
                 let reason: slots.Error = slots.state_err("the update slots are not set up yet")
-                return launch_without_slots(store, launcher, root, raw_args, reason)?
+                match fallback_for_checked_root(portable, explicit_portable) {
+                    .Portable => return launch_without_slots(store, launcher, root, raw_args, reason, false)?,
+                    .Verified => return launch_without_slots(store, launcher, root, raw_args, reason, true)?,
+                    .Refuse => fail reason,
+                }
             }
             return launch_beside(store, state, launcher, root, raw_args)?
         },
@@ -430,7 +452,7 @@ priv fn launch_inner(root: str, launcher: str, raw_args: [std.bytes.Bytes]) -> L
 
     // Hold `running.lock` until `launch_inner` finishes (including while the child runs).
     let run_result: Result<Launch, slots.Error> = try {
-        .Ok(launch_primary(store, mut state, portable, launcher, root, raw_args)?)
+        .Ok(launch_primary(store, mut state, portable, explicit_portable, launcher, root, raw_args)?)
     } catch {
         e => .Err(e),
     }
@@ -445,6 +467,7 @@ priv fn launch_primary(
     store: slots.SlotStore,
     mut state: slots.SlotState,
     portable: bool,
+    explicit_portable: bool,
     launcher: str,
     root: str,
     raw_args: [std.bytes.Bytes],
@@ -457,7 +480,11 @@ priv fn launch_primary(
             e => .Some(e),
         }
         if adopt_err is .Some(err) {
-            return launch_without_slots(store, launcher, root, raw_args, err)?
+            match fallback_for_checked_root(portable, explicit_portable) {
+                .Portable => return launch_without_slots(store, launcher, root, raw_args, err, false)?,
+                .Verified => return launch_without_slots(store, launcher, root, raw_args, err, true)?,
+                .Refuse => fail err,
+            }
         }
     }
 
@@ -584,13 +611,15 @@ pub fn adopt_shipped_app_with_version(store: slots.SlotStore, mut state: slots.S
     slots.rename_path(slots.path_join(store.root, SHIPPED_APP), slots.path_join(folder, SHIPPED_APP))?
 }
 
-/// Starts a portable ShareX outside its slots without changing anything on disk.
+/// Starts a ShareX instance outside its slots without changing anything on disk.
+/// Keeps strict owner/ACL/DLL checks unless `require_private_acl` is `false` (explicit `Portable` marker).
 priv fn launch_without_slots(
     store: slots.SlotStore,
     launcher: str,
     root: str,
     raw_args: [std.bytes.Bytes],
     reason: slots.Error,
+    require_private_acl: bool,
 ) -> Launch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, slots.WinSecurity } fails { slots.Error } {
     std.sys.Stdio.eprintln("sharex-launcher: starting without update slots: ${reason.message()}")
     let (slot, executable, trusted_digest): (slots.Slot, str, Option<slots.Digest>) = program_without_slots_with_digest(store)?
@@ -602,7 +631,11 @@ priv fn launch_without_slots(
         .Some(d) => d,
         .None => slots.digest_of_file(executable)?,
     }
-    let code: i32 = slots.run_portable_verified_child(launcher, executable, digest, child_args.view_of(), cwd, move env)?
+    let code: i32 = if require_private_acl {
+        slots.run_verified_child(launcher, executable, digest, child_args.view_of(), cwd, move env)?
+    } else {
+        slots.run_portable_verified_child(launcher, executable, digest, child_args.view_of(), cwd, move env)?
+    }
     Launch {
         slot,
         version: slots.SlotState.default().active_version,

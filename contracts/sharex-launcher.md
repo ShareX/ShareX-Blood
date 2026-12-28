@@ -148,12 +148,19 @@ directory. On failure, the temporary file is removed.
 
 ## Portable mode
 
-Active when `launcher.parent() == root` and either running on Windows or `<root>/Portable` is a
-regular file. Failures during `check_root`, locking, `load`, or `adopt_shipped_app` fall back to
-`launch_without_slots`: prints `sharex-launcher: starting without update slots: <reason>` to stderr,
-runs `<root>/app/<exe>` (rejecting symlinks and non-files) or a trusted state-recorded slot whose
-digest still matches (never guessing an unrecorded slot), and sets `SHAREX_SLOT_ROOT=""`,
-`SHAREX_ACTIVE_SLOT=""`, and `SHAREX_LAUNCHER_NO_UPDATES="1"`.
+Active for relaxed fallback only when `launcher.parent() == root` and `<root>/Portable` is a
+regular file. On Windows, `launcher.parent() == root` without a `Portable` marker still adopts
+`<root>/app/` on first start and allows read-only fallback when `check_root()` passed and only
+`running.lock` failed (for example a non-admin user running an `/ALLUSERS` install in
+`C:\Program Files\ShareX Blood`), or when slots are not set up yet or `adopt_shipped_app` fails.
+In that non-marked fallback, `launch_without_slots` keeps strict owner, ACL, and DLL checks via
+`slots.run_verified_child`. Fallback after a failed `check_root()` or `load()`, and relaxed ACL
+checks (`slots.run_portable_verified_child`), are allowed only when `<root>/Portable` is a regular
+file. When falling back, `launch_without_slots` prints
+`sharex-launcher: starting without update slots: <reason>` to stderr, runs `<root>/app/<exe>`
+(rejecting symlinks and non-files) or a trusted state-recorded slot whose digest still matches
+(never guessing an unrecorded slot), and sets `SHAREX_SLOT_ROOT=""`, `SHAREX_ACTIVE_SLOT=""`, and
+`SHAREX_LAUNCHER_NO_UPDATES="1"`.
 
 ## Reference and provenance
 
