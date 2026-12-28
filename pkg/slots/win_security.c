@@ -385,6 +385,71 @@ uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint
     return (uint32_t)rc;
 }
 
+// Checks that a Portable marker is a regular file (not a folder or reparse point)
+// and, on volumes with persistent ACLs (NTFS/ReFS), is owned by the current user or a
+// trusted system account. Does not inspect the file's DACL so user-unzipped copies in
+// inherited-write folders still work. Volumes without FILE_PERSISTENT_ACLS (FAT/exFAT)
+// are allowed. Fails closed if attributes, volume flags, or owner cannot be read.
+uint32_t sharex_win_check_portable_marker(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap) {
+    wchar_t *wpath = utf8_to_wide(path_p, path_n);
+    if (!wpath) {
+        set_err(err, err_cap, "invalid UTF-8 portable marker path");
+        return 1u;
+    }
+    HANDLE h = CreateFileW(wpath, READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        set_err(err, err_cap, "cannot open portable marker");
+        return 1u;
+    }
+    BY_HANDLE_FILE_INFORMATION bfi;
+    if (!GetFileInformationByHandle(h, &bfi) ||
+        (bfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        set_err(err, err_cap, "portable marker is a folder or reparse point");
+        return 1u;
+    }
+    DWORD fs_flags = 0;
+    if (!GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, &fs_flags, NULL, 0)) {
+        CloseHandle(h);
+        set_err(err, err_cap, "cannot inspect volume flags for portable marker");
+        return 1u;
+    }
+    if ((fs_flags & FILE_PERSISTENT_ACLS) == 0) {
+        CloseHandle(h);
+        return 0u;
+    }
+    wchar_t *user_sid = current_user_sid_str();
+    if (!user_sid) {
+        CloseHandle(h);
+        set_err(err, err_cap, "cannot determine Windows user SID");
+        return 1u;
+    }
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PSID owner = NULL;
+    DWORD st = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+        &owner, NULL, NULL, NULL, &sd);
+    CloseHandle(h);
+    if (st != ERROR_SUCCESS || !owner) {
+        if (sd) LocalFree(sd);
+        free(user_sid);
+        set_err(err, err_cap, "cannot read owner of portable marker");
+        return 1u;
+    }
+    LPWSTR owner_str = NULL;
+    int ok = ConvertSidToStringSidW(owner, &owner_str) && is_trusted_sid_str(owner_str, user_sid);
+    if (owner_str) LocalFree(owner_str);
+    if (sd) LocalFree(sd);
+    free(user_sid);
+    if (!ok) {
+        set_err(err, err_cap, "portable marker belongs to an untrusted owner");
+        return 1u;
+    }
+    return 0u;
+}
+
 // SHA-256 of an already-pinned handle using Windows CNG (BCrypt).
 static int hash_handle_sha256_hex(HANDLE h, char out_hex[65]) {
     BCRYPT_ALG_HANDLE alg = NULL;
@@ -765,6 +830,12 @@ uint32_t sharex_win_hold_app_mutex(const uint8_t *name_p, uint64_t name_n) {
 uint32_t sharex_win_check_path_safe(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap, uint32_t require_private_acl) {
     (void)path_p; (void)path_n; (void)require_private_acl;
     set_err_stub(err, err_cap, "Windows security check is only supported on Windows");
+    return 1u;
+}
+
+uint32_t sharex_win_check_portable_marker(const uint8_t *path_p, uint64_t path_n, uint8_t *err, uint64_t err_cap) {
+    (void)path_p; (void)path_n;
+    set_err_stub(err, err_cap, "Windows portable marker check is only supported on Windows");
     return 1u;
 }
 

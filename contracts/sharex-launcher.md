@@ -153,14 +153,25 @@ directory. On failure, the temporary file is removed.
 ## Portable mode
 
 Active for relaxed fallback only when `launcher.parent() == root` and `<root>/Portable` is a
-regular file. On Windows, `launcher.parent() == root` without a `Portable` marker still adopts
+trusted regular file (never a folder, symlink, or reparse point).
+- On Windows, the marker is opened with `FILE_FLAG_OPEN_REPARSE_POINT` (rejecting folders and
+  reparse points). Drives without `FILE_PERSISTENT_ACLS` (FAT/exFAT) are allowed; on drives with
+  persistent ACLs (NTFS/ReFS), the owner SID must match the current user or a trusted system
+  account (`LocalSystem`, `Administrators`, `TrustedInstaller`). If attributes, volume flags, or
+  the owner cannot be read, the marker is not trusted. The file's DACL is intentionally not checked
+  so user-unzipped portable copies in inherited-write folders still work.
+- On Linux and macOS, `lstat` must report a regular file owned by the current effective user or
+  `root` (`uid 0`).
+
+On Windows, `launcher.parent() == root` without a trusted `Portable` marker still adopts
 `<root>/app/` on first start and allows read-only fallback when `check_root()` passed and only
 `running.lock` failed (for example a non-admin user running an `/ALLUSERS` install in
 `C:\Program Files\ShareX Blood`), or when slots are not set up yet or `adopt_shipped_app` fails.
 In that non-marked fallback, `launch_without_slots` keeps strict owner, ACL, and DLL checks via
-`slots.run_verified_child`. Fallback after a failed `check_root()` or `load()`, and relaxed ACL
-checks (`slots.run_portable_verified_child`), are allowed only when `<root>/Portable` is a regular
-file. When falling back, `launch_without_slots` prints
+`slots.run_verified_child`. Both `launch` and `--tool` require `is_portable_folder(root, launcher)`
+and a trusted `Portable` marker before falling back after a failed `check_root()` or `load()` or
+using relaxed ACL checks (`slots.run_portable_verified_child`), so a `slot-root` file cannot
+redirect `--tool` into another folder. When falling back, `launch_without_slots` prints
 `sharex-launcher: starting without update slots: <reason>` to stderr, runs `<root>/app/<exe>`
 (rejecting symlinks and non-files) or a trusted state-recorded slot whose digest still matches
 (never guessing an unrecorded slot), and sets `SHAREX_SLOT_ROOT=""`, `SHAREX_ACTIVE_SLOT=""`, and

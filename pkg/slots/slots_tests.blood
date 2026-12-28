@@ -475,3 +475,54 @@ test "windows_cmdline quotes control chars, rejects NULs, and env_block_utf8 sor
     assert validate_exe_rel_path("app/sharex.exe")? == "app/sharex.exe"
     assert (try { validate_exe_rel_path("app\\sharex.exe")? }) is .Err(.State { .. })
 }
+
+test "is_trusted_portable_marker checks owner rule, rejects missing, folder, and symlink, and allows user-owned file in writable dir" {
+    assert is_trusted_posix_owner(1000u32, 1000u32)
+    assert is_trusted_posix_owner(0u32, 1000u32)
+    assert is_trusted_posix_owner(0u32, 0u32)
+    assert !is_trusted_posix_owner(1001u32, 1000u32)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, WinSecurity } {
+        let store: SlotStore = make_test_root("portable-marker")?
+        defer cleanup_root(store)
+        let marker: str = path_join(store.root, "Portable")
+
+        // Missing file is rejected.
+        let missing = try { is_trusted_portable_marker(marker)? }
+        assert missing is .Err(_)
+
+        // Folder named Portable is rejected.
+        create_dir_all_with_mode(marker, PRIVATE_DIR)?
+        let folder_res = try { is_trusted_portable_marker(marker)? }
+        assert (match folder_res { .Ok(v) => !v, .Err(_) => true })
+        remove_dir_all(marker)?
+
+        // Regular file owned by current user is accepted even when writable by others (DACL not checked).
+        std.sys.Fs.write(marker, std.bytes.of_str(""))?
+        if std.os.windows() {
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "icacls",
+                args: [marker.clone(), "/grant", "*S-1-5-32-545:M"],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 10_000_000_000u64,
+            })?
+        } else {
+            let fd: std.os.Fd = std.sys.Fs.open(marker, std.sys.OpenHow.Read)?
+            let m = try { std.sys.set_file_mode(fd, 0o666u32)? }
+            std.sys.Fs.close_quiet(move fd)
+            assert m is .Ok(_)
+        }
+        assert is_trusted_portable_marker(marker)?
+
+        // Symlink named Portable is rejected on POSIX (lstat does not follow).
+        if !std.os.windows() {
+            let target: str = path_join(store.root, "target")
+            std.sys.Fs.write(target, std.bytes.of_str(""))?
+            std.sys.Fs.remove(marker)?
+            std.sys.Fs.symlink(target, marker)?
+            assert !is_trusted_portable_marker(marker)?
+        }
+    }
+}

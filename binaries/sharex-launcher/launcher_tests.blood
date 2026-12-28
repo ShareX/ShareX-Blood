@@ -171,7 +171,7 @@ test "a linked app folder is refused" {
 }
 
 test "only a folder with Portable marker beside launcher is portable on Unix" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
         let root: str = make_test_dir("marker")?
         defer cleanup_dir(root)
         let launcher: str = slots.path_join(root, "sharex-launcher")
@@ -497,5 +497,59 @@ test "non-window runs do not burn pending attempts while unconfirmed normal star
         let rolled = store.load()?
         assert rolled.pending is .None
         assert rolled.is_failed_version("0.5.0")
+    }
+}
+
+priv fn make_runnable_tool(root: str, tool_id: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, slots.Error } {
+    let app: str = slots.path_join(root, SHIPPED_APP)
+    slots.create_dir_all_with_mode(app, slots.PRIVATE_DIR)?
+    let exe_name: str = if std.os.windows() { "$tool_id.exe" } else { tool_id.clone() }
+    let exe: str = slots.path_join(app, exe_name)
+    if std.os.windows() {
+        let sys = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let bytes = std.sys.Fs.read("$sys\\System32\\whoami.exe")?
+        std.sys.Fs.write(exe, bytes)?
+    } else {
+        std.sys.Fs.write(exe, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let fd: std.os.Fd = std.sys.Fs.open(exe, std.sys.OpenHow.Read)?
+        let m = try { std.sys.set_file_mode(fd, 0o755u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m is .Ok(_)
+    }
+}
+
+test "launch_tool refuses unsafe redirected slot-root even when target has Portable marker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let launcher_dir: str = make_test_dir("tool-gate-launcher")?
+        let other_root: str = make_test_dir("tool-gate-target")?
+        defer {
+            restore_dir_private(other_root)
+            cleanup_dir(other_root)
+            cleanup_dir(launcher_dir)
+        }
+        let launcher_name: str = if std.os.windows() { "sharex.exe" } else { "sharex-launcher" }
+        let other_launcher: str = slots.path_join(launcher_dir, launcher_name)
+        let co_launcher: str = slots.path_join(other_root, launcher_name)
+        ensure_launcher_file(other_launcher)?
+        ensure_launcher_file(co_launcher)?
+        make_runnable_tool(other_root, "about")?
+        make_dir_unsafe(other_root)?
+
+        // Without Portable marker, unsafe root is refused even when co-located.
+        let no_marker = launch_tool(other_root, co_launcher, "about", [])
+        assert no_marker is .Err(.State { .. })
+
+        // With trusted Portable marker in other_root, a launcher outside other_root (e.g. via slot-root) is refused.
+        std.sys.Fs.write(slots.path_join(other_root, PORTABLE_MARKER), std.bytes.of_str(""))?
+        assert has_portable_marker(other_root)
+        let redirected = launch_tool(other_root, other_launcher, "about", [])
+        assert redirected is .Err(.State { .. })
+
+        // When co-located in other_root with the trusted Portable marker, --tool starts cleanly.
+        let allowed = launch_tool(other_root, co_launcher, "about", [])
+        match allowed {
+            .Ok(code) => assert code == 0i32,
+            .Err(e) => fail e,
+        }
     }
 }
