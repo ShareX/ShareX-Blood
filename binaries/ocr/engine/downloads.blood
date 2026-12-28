@@ -202,16 +202,10 @@ pub fn install_with(
         return .Ok(())
     }
 
-    let prefix = ".download-${model.name}-"
-    // Only the holder of the lock creates staging folders, so any matching folder here is stale.
-    if (try std.sys.Fs.list(root)) is .Ok(entries) {
-        for i in 0..entries.len() {
-            if entries[i].name.starts_with(prefix) && !(entries[i].kind is .Symlink) {
-                std.sys.Fs.remove_tree(host_path.join(root, entries[i].name)) ?? ()
-            }
-        }
+    let staging = match create_staging_dir(model, root) {
+        .Ok(dir) => dir
+        .Err(why) => return .Err(why)
     }
-    let staging = host_path.join(root, "${prefix}${std.os.current_pid()}")
     let result = match fill_staging(model, staging, done_before, cancel, received) {
         .Ok(()) => move_into_place(model, staging, host_path.join(root, model.name))
         .Err(why) => .Err(why)
@@ -220,6 +214,28 @@ pub fn install_with(
         std.sys.Fs.remove_tree(staging) ?? ()
     }
     result
+}
+
+/// Creates a fresh staging directory owned exclusively by this attempt, never touching existing entries.
+priv fn create_staging_dir(model: DownloadableModel, root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let pid = std.os.current_pid()
+    for _ in 0u32..64u32 {
+        let seq = std.sync.next_unique_id()
+        let path = host_path.join(root, ".download-${model.name}-${pid}-${seq}")
+        let made: Result<bool, str> = try {
+            std.sys.Fs.create_dir(path)?
+            .Ok(true)
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => .Ok(false)
+            std.sys.IoError { kind, .. } => .Err("can't create $path (${kind.message()})")
+        }
+        match move made {
+            .Ok(true) => return .Ok(path)
+            .Ok(false) => continue
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    .Err("can't create a temporary folder in $root")
 }
 
 priv fn acquire_lock(model: DownloadableModel, root: str, cancel: std.sync.Atomic<bool>) -> Result<std.os.Fd, str> needs { std.sys.Clock, std.sys.Fs } {
@@ -257,17 +273,13 @@ priv fn fill_staging(
     cancel: std.sync.Atomic<bool>,
     received: std.sync.Atomic<u64>,
 ) -> Result<(), str> needs { ModelFetch, std.sys.Fs } {
-    std.sys.Fs.remove_tree(staging) ?? ()
-    try { std.sys.Fs.make_dir_all(staging)? } catch {
-        std.sys.IoError { kind, .. } => return .Err("can't create $staging (${kind.message()})")
-    }
     let done = done_before
     for i in 0..2u64 {
         if cancel.load(std.sync.Ordering.Relaxed) { return .Err("the download was cancelled") }
         let file = model.files[i]
         let bytes = match move ModelFetch.fetch_file(model_file_url(model, file), file.size, file.sha256, done, cancel, received) {
             .Ok(b) => b
-            .Err(why) => return .Err(why)
+            .Err(why) => return .Err(why.clone())
         }
         if bytes.len() != file.size {
             return .Err("${file.name} is ${bytes.len()} bytes, not the expected ${file.size}")
