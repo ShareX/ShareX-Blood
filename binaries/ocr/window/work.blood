@@ -1,46 +1,122 @@
-/// The worker: it owns the models and reads one picture after the other, so that the window never waits.
+/// The OCR and model-download workers. Neither blocks the window thread.
 namespace ocr.window
 
 /// Largest side of the picture that the window shows.
 priv const SHOWN_SIDE: u32 = 2048u32
 
-/// A picture to read: a file, or pixels when `file` is empty.
-pub struct Ask { pub id: u64, pub file: str = "", pub picture: image.Image }
+/// A picture to read (file, pixels, or `retry_last` to re-run on the previously loaded picture)
+/// with an optional `trusted` script model name.
+pub struct Ask {
+    pub id: u64
+    pub file: str = ""
+    pub picture: image.Image
+    pub retry_last: bool = false
+    pub trusted: str = ""
+}
 
-/// First what the picture looks like, then what is written in it.
+/// First what the picture looks like (when new), then what is written in it.
 pub enum News {
     Shown { id: u64, picture: image.Image, w: u32, h: u32 }
     Read { id: u64, found: ocr.engine.Found }
     Failed { id: u64, why: str }
 }
 
+/// A user-requested model download.
+pub struct DlAsk {
+    pub gen: u64
+    pub model_name: str
+    pub dest_root: str
+}
+
+/// Result of a model download request.
+pub enum DlNews {
+    Done { gen: u64, model_name: str }
+    Cancelled { gen: u64, model_name: str }
+    Failed { gen: u64, model_name: str, why: str }
+}
+
 priv fn news_text(why: ocr.engine.Fault) -> str { ocr.engine.fault_text(why) }
 
 pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, onnx.OnnxSys } {
     let engine: Option<ocr.engine.Engine> = .None
+    let last_picture: Option<image.Image> = .None
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
-        let Ask { id, file, picture } = move ask
-        if !file.is_empty() {
-            match move ocr.engine.load_picture(file) {
-                .Ok(p) => { picture = move p }
-                .Err(why) => { let _ = news.try_send(.Failed { id, why }); continue }
+        let Ask { id, file, picture, retry_last, trusted } = move ask
+        if retry_last {
+            match last_picture {
+                .Some(prev) => { picture = imaging.copy(prev) }
+                .None => {
+                    let _ = news.try_send(.Failed { id, why: "Select an image or region first." })
+                    continue
+                }
             }
+        } else {
+            if !file.is_empty() {
+                match move ocr.engine.load_picture(file) {
+                    .Ok(p) => { picture = move p }
+                    .Err(why) => { let _ = news.try_send(.Failed { id, why }); continue }
+                }
+            }
+            last_picture = .Some(imaging.copy(picture))
+            let small = try { imaging.thumbnail(picture, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(picture) }
+            let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
         }
-        let small = try { imaging.thumbnail(picture, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(picture) }
-        let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
         if engine is .None {
             match move try ocr.engine.open(at.library, at.models) {
                 .Ok(e) => { engine = .Some(move e) }
                 .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }); continue }
             }
         }
-        if engine is .Some(e) {
-            match move try ocr.engine.read(mut e, picture) {
-                .Ok(found) => { let _ = news.try_send(.Read { id, found }) }
-                .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }) }
+        match move engine {
+            .Some(e) => {
+                e.add_script_models(at.downloaded_models)
+                let trust_opt: Option<str> = if trusted.is_empty() { .None } else { .Some(trusted.clone()) }
+                match move try ocr.engine.read_trusting(mut e, picture, trust_opt) {
+                    .Ok(found) => { let _ = news.try_send(.Read { id, found }) }
+                    .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }) }
+                }
+                engine = .Some(move e)
+            }
+            .None => {
+                engine = .None
             }
         }
     }
     if move engine is .Some(e) { ocr.engine.close(move e) }
+}
+
+/// Runs explicit model downloads one at a time, skipping requests cancelled while queued.
+pub fn dl_work(
+    asks: std.sync.Channel<DlAsk>,
+    news: std.sync.Channel<DlNews>,
+    active_gen: std.sync.Atomic<u64>,
+    cancel: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
+        let DlAsk { gen, model_name, dest_root } = move ask
+        if active_gen.load(std.sync.Ordering.Relaxed) != gen {
+            let _ = news.try_send(.Cancelled { gen, model_name })
+            continue
+        }
+        let .Some(model) = ocr.engine.model_by_name(model_name) else {
+            let _ = news.try_send(.Failed { gen, model_name, why: "Unknown language model." })
+            continue
+        }
+        cancel.store(false, std.sync.Ordering.Relaxed)
+        received.store(0u64, std.sync.Ordering.Relaxed)
+        let res = ocr.engine.install_model(model, dest_root, cancel, received)
+        match move res {
+            .Ok(()) => { let _ = news.try_send(.Done { gen, model_name }) }
+            .Err(why) => {
+                if cancel.load(std.sync.Ordering.Relaxed) || why.contains("cancelled") {
+                    let _ = news.try_send(.Cancelled { gen, model_name })
+                } else {
+                    let _ = news.try_send(.Failed { gen, model_name, why })
+                }
+            }
+        }
+    }
 }
