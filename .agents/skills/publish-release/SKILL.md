@@ -117,8 +117,8 @@ Run the release steps in strict order.
        Output/*
      ```
    - **Failure recovery:** If a CI workflow fails, inspect the failing job log and do not publish the failed draft.
-     - **Transient CI runner / capacity outage** (such as GitHub Actions hosted macOS runner acquisition timeouts or capacity cancellations with zero code or packaging defects and nothing published): when the release is already approved by the maintainer, automatically retry by incrementing to the **next patch version** (`vX.Y.(Z+1)`, never reusing or force-moving a failed tag), syncing version constants and `CHANGELOG.md`, committing, tagging, pushing, and arming the release watcher again without asking for re-approval.
-     - **Code, build, or packaging failure:** Fix the root cause in code or workflow, commit and push the fix, and retry with the **next patch version** (`vX.Y.(Z+1)`). Never reuse or force-move a failed tag.
+     - **Optional macOS runner outage or failure:** On full releases, macOS builds (`macos-arm64` and `macos-x64` + `macos-x64-smoke`) are optional. If a macOS runner cannot be acquired or a macOS build/smoke fails while Linux, Windows, and Windows ARM64 smoke pass, proceed with whichever verified macOS architectures completed (or without macOS) and note omitted macOS builds in the release body. Do not bump the patch version just for a macOS runner outage.
+     - **Required-platform failure or transient outage:** If Linux, Windows, or Windows ARM64 smoke fails or cannot acquire runners and nothing has been published, fix the root cause (or retry at the next patch version for a runner outage under existing maintainer approval). Never reuse or force-move a failed tag.
 
 7. **Step 7: Verify release assets, manifest, body, and apply channel policy**
    - Inspect the draft release with `gh release view "vX.Y.Z" --repo ShareX/ShareX-Blood --json url,isDraft,isPrerelease,name,assets,body`.
