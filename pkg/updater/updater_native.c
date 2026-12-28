@@ -974,8 +974,8 @@ static uint32_t win_http_transfer(
         return 4u;
     }
 
-    uint32_t clamped_s = timeout_s == 0 ? 30u : (timeout_s > 600u ? 600u : timeout_s);
-    int recv_ms = (int)(clamped_s * 1000u);
+    uint32_t clamped_s = timeout_s == 0 ? 30u : (timeout_s > 1800u ? 1800u : timeout_s);
+    int recv_ms = clamped_s > 60u ? 60000 : (int)(clamped_s * 1000u);
     ULONGLONG deadline_ms = GetTickCount64() + (ULONGLONG)clamped_s * 1000ULL;
     WinHttpSetTimeouts(hSession, 15000, 15000, 30000, recv_ms);
 
