@@ -2,20 +2,45 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## Unreleased
+## [ShareX 0.5.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.0) - 2026-12-28
+
+ShareX Blood can now update itself on Windows and Linux. OCR downloads its models when you ask for them, and can read Cyrillic and Korean text.
+
+### Highlights
+
+- **Updates inside ShareX:** Windows and Linux user installs download new versions in the background. Click **Restart to update** when it suits you.
+- **OCR without manual setup:** Click **Download and retry** in the OCR window, and it fetches the models it needs and reads your picture again.
+- **More OCR languages:** Read Russian, Ukrainian, Korean and 31 other languages with **Retry scan in**.
+- **OCR scan animation:** A glowing blood scan sweeps over the picture while it is being read.
 
 ### Added
 
-- **OCR on-demand model downloads (no bundled models):** OCR models are no longer bundled in packages. Without the basic PP-OCRv6 small models (~31 MB together), the OCR window says so and offers **Download and retry (31 MB)**, then reads the same picture automatically. The window also includes **Retry scan in** (12 common languages plus 22 more under **More**) with **Download and retry** for Cyrillic (~8 MB) and Korean (~13.5 MB), progress with **Cancel**, a failed state with retry, and a confirmation prompt before replacing edited text. Every model is pinned to an official PaddlePaddle Hugging Face commit revision, verified by exact size and SHA-256 checksum, installed safely into the per-user `Models` folder under an inter-process lock, and never downloaded automatically from `ocr --job` or the command line. Existing models and `SHAREX_OCR_MODELS` continue to work offline.
-- **OCR scan animation:** While the OCR window reads a picture, a glowing blood scan sweeps over it, then uncovers the found text boxes from top to bottom. The result is never delayed, and reduced motion shows a still picture instead.
-- **Windows A/B launcher and slot layout:** Windows installer and portable packages now ship `sharex-launcher.exe` as root `sharex.exe` with native Windows security checks (DLL search restrictions, reparse-point and DACL checks, pinned SHA-256 verification, and Authenticode publisher continuity) and adopt `app\` into A/B slots with automatic rollback after two failed starts. Windows still updates manually for now; automatic download and staging are planned in a follow-up.
-- **Online A/B updater on Linux:** ShareX Blood now checks GitHub Releases 15 seconds after startup, every 5 hours, and on demand from **Settings** or **About**. On Linux user installs it downloads the update over HTTPS in the background, checks its size and SHA-256 checksum, unpacks it safely into the inactive A/B slot, and shows **Restart to update** in the title bar and top of the tray menu with no popups. System packages (`.deb`, `.rpm`, Flatpak, Snap) only show a release link. If a new version fails twice before opening cleanly, ShareX automatically returns to the previous version.
-- **Update controls and status:** Added auto-check, disable, channel (`Stable` / `Pre-release`), proxy, and **Retry** controls in **Settings**, plus an **Updates** row with **Check** / **Retry** and **Release** in **About**. Respects GitHub's rate-limit cooldown.
+- **Automatic updates on Windows and Linux:** ShareX checks GitHub 15 seconds after it starts, every 5 hours, and when you ask. Each download is checked against its published size and SHA-256 checksum before it is used. If a new version fails to open twice, ShareX goes back to the previous one.
+- **Update settings:** Turn automatic checks on or off, choose **Stable** or **Pre-release**, or set a proxy in **Settings**. **About** has a new **Updates** row.
+- **OCR model downloads:** The basic models are about 31 MB, Cyrillic is about 8 MB, and Korean is about 13.5 MB. The window shows progress and lets you cancel. Nothing downloads until you click, and `ocr --job` and the command line never download models.
+- **OCR languages:** **Retry scan in** lists 12 common languages, with 22 more under **More**. ShareX asks before it replaces text you have edited.
+- **OCR scan animation:** Found text is uncovered from top to bottom. It never delays the result, and reduced motion shows a still picture instead.
 
 ### Changed
 
-- **Release asset names:** Starting with the next release, all packaged downloads use the `ShareX-Blood-<version>-<os>-<arch>` prefix instead of `ShareX-<version>-...` so they cannot be confused with other ShareX editions. The release manifest stays `sharex-release.json`, and installed app names, folders, and executables are unchanged.
-- **Default Linux updater folder:** Moved to `sharex-blood/updater` (under `$XDG_DATA_HOME` or `~/.local/share`) while preserving any explicitly configured root and leaving legacy shared `sharex/updater` untouched.
+- **Download names:** Packages are now called `ShareX-Blood-<version>-<os>-<arch>`, so they are not confused with other ShareX editions. The installed app keeps its name.
+- **Windows startup:** `sharex.exe` is now a small launcher that checks the app before starting it and keeps the previous version for rollback. Shortcuts, Send To and the Explorer menu open tools from the current version.
+- **Linux update folder:** Updates are now kept in `sharex-blood/updater`. An update folder you set yourself is still used.
+
+### Fixed
+
+- **About on Windows:** The same opening effect no longer plays twice in a row, and About can find `sharex.exe` when it checks for updates.
+
+### Known limits & platform notes
+
+- **Install this version yourself:** 0.4.1 and older cannot update themselves. Automatic updates start with the release after this one.
+- **Updates that stay manual:** macOS and Linux system packages only show a link to the release.
+- **Not tested by hand:** A full update from one public release to the next, because this is the first release with the updater. The OCR window was checked by hand on Linux only. Its automated tests passed on Linux, Windows and macOS.
+- **OCR models:** The models are not included in the packages, so the first read needs an internet connection. OCR works offline after that. In Korean text, spaces after `:` and `.` can be missing.
+- **Not on macOS yet:** Screen capture and scrolling capture are not supported on macOS.
+- **Packages:** Windows, Linux and macOS packages are available for x64 and arm64. Every program in each package is started in automated checks.
+- **Unsigned downloads:** The Windows and macOS packages are not signed by a trusted publisher, so your system may show a warning.
+- **Pre-alpha Blood toolchain:** Blood itself is still pre-alpha, and its TLS and crypto packages have not had an independent audit.
 
 ## [ShareX 0.4.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.1) - 2026-12-27
 
