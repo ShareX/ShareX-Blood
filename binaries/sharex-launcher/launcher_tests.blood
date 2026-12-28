@@ -281,6 +281,14 @@ test "parse_tool_args accepts allowlisted sibling tools and rejects unknown or u
     assert parse_tool_args(normal.view_of()) is .None
 }
 
+priv fn ensure_launcher_file(launcher: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.windows() {
+        let sys = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let bytes = std.sys.Fs.read("$sys\\System32\\whoami.exe")?
+        std.sys.Fs.write(launcher, bytes)?
+    }
+}
+
 priv fn make_runnable_app(root: str) -> Vec<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, slots.Error } {
     let app: str = slots.path_join(root, SHIPPED_APP)
     slots.create_dir_all_with_mode(app, slots.PRIVATE_DIR)?
@@ -349,6 +357,7 @@ test "unsafe folder without Portable marker is refused; portable copy with marke
             cleanup_dir(root)
         }
         let launcher: str = slots.path_join(root, if std.os.windows() { "sharex.exe" } else { "sharex-launcher" })
+        ensure_launcher_file(launcher)?
         let args = make_runnable_app(root)?
         make_dir_unsafe(root)?
 
@@ -376,5 +385,117 @@ test "damaged slots.json without Portable marker is refused" {
 
         let refused = launch(root, launcher, args.view_of())
         assert refused is .Err(.State { .. })
+    }
+}
+
+priv fn write_slot_runnable(store: slots.SlotStore, slot: slots.Slot) -> slots.Digest needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, slots.Error } {
+    let dir: str = store.slot_dir(slot)
+    slots.create_dir_all_with_mode(dir, slots.PRIVATE_DIR)?
+    let exe: str = store.executable_of(slot)
+    if std.os.windows() {
+        let sys = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let bytes = std.sys.Fs.read("$sys\\System32\\whoami.exe")?
+        std.sys.Fs.write(exe, bytes)?
+        slots.Digest.of(bytes.view_of())
+    } else {
+        let script = std.bytes.of_str("#!/bin/sh\nexit 0\n")
+        std.sys.Fs.write(exe, script)?
+        let fd: std.os.Fd = std.sys.Fs.open(exe, std.sys.OpenHow.Read)?
+        let m = try { std.sys.set_file_mode(fd, 0o755u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert m is .Ok(_)
+        slots.Digest.of(script.view_of())
+    }
+}
+
+test "counts_as_boot_attempt matches normal window starts only" {
+    let abs = if std.os.windows() { "C:\\sharex-settings" } else { "/tmp/sharex-settings" }
+    let empty: Vec<std.bytes.Bytes> = []
+    assert counts_as_boot_attempt(empty.view_of())
+    let bg: Vec<std.bytes.Bytes> = [bytes_of("--background")]
+    assert counts_as_boot_attempt(bg.view_of())
+    let folder: Vec<std.bytes.Bytes> = [bytes_of("--folder"), bytes_of(abs)]
+    assert counts_as_boot_attempt(folder.view_of())
+    let folder_bg: Vec<std.bytes.Bytes> = [bytes_of("--folder"), bytes_of(abs), bytes_of("--background")]
+    assert counts_as_boot_attempt(folder_bg.view_of())
+    let bg_folder: Vec<std.bytes.Bytes> = [bytes_of("--background"), bytes_of("--folder"), bytes_of(abs)]
+    assert counts_as_boot_attempt(bg_folder.view_of())
+
+    let non_window: [str; 8] = ["--version", "-V", "--help", "-h", "--job", "--update-worker", "--force-retry", "--unknown"]
+    for i in 0u64..8u64 {
+        let a: Vec<std.bytes.Bytes> = [bytes_of(non_window[i])]
+        assert !counts_as_boot_attempt(a.view_of())
+    }
+    let ver_folder: Vec<std.bytes.Bytes> = [bytes_of("--folder"), bytes_of(abs), bytes_of("--version")]
+    assert !counts_as_boot_attempt(ver_folder.view_of())
+    let upd_force: Vec<std.bytes.Bytes> = [bytes_of("--update-worker"), bytes_of("--force-retry")]
+    assert !counts_as_boot_attempt(upd_force.view_of())
+    let hotkey: Vec<std.bytes.Bytes> = [bytes_of("--hotkey"), bytes_of("capture")]
+    assert !counts_as_boot_attempt(hotkey.view_of())
+    let missing_folder: Vec<std.bytes.Bytes> = [bytes_of("--folder")]
+    assert !counts_as_boot_attempt(missing_folder.view_of())
+    let rel_folder: Vec<std.bytes.Bytes> = [bytes_of("--folder"), bytes_of("relative/path")]
+    assert !counts_as_boot_attempt(rel_folder.view_of())
+    let dup_bg: Vec<std.bytes.Bytes> = [bytes_of("--background"), bytes_of("--background")]
+    assert !counts_as_boot_attempt(dup_bg.view_of())
+}
+
+test "non-window runs do not burn pending attempts while unconfirmed normal starts still roll back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("attempt-gating")?
+        defer cleanup_dir(root)
+        let launcher: str = slots.path_join(root, if std.os.windows() { "sharex.exe" } else { "sharex-launcher" })
+        ensure_launcher_file(launcher)?
+        let store: slots.SlotStore = slots.SlotStore.new(root)
+        let dig_a = write_slot_runnable(store, .A)?
+        let dig_b = write_slot_runnable(store, .B)?
+        let init = slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .Some(dig_a),
+            active_exe_rel_path: .None,
+            last_seq: 1u64,
+            pending: .None,
+            failed_versions: [],
+        }
+        store.save(init)?
+        let _ = store.commit_pending(.A, "slot_a", .B, "0.5.0", 2u64, dig_b, .None)?
+
+        // Non-window runs must leave pending.attempts at 0 and run active slot A.
+        let ver: Vec<std.bytes.Bytes> = [bytes_of("--version")]
+        let job: Vec<std.bytes.Bytes> = [bytes_of("--job")]
+        let upd: Vec<std.bytes.Bytes> = [bytes_of("--update-worker")]
+        let r1 = launch(root, launcher, ver.view_of())?
+        let r2 = launch(root, launcher, ver.view_of())?
+        let r3 = launch(root, launcher, job.view_of())?
+        let r4 = launch(root, launcher, upd.view_of())?
+        assert r1.slot == .A && r2.slot == .A && r3.slot == .A && r4.slot == .A
+        let after_cli = store.load()?
+        assert !after_cli.is_failed_version("0.5.0")
+        match after_cli.pending {
+            .Some(p) => assert p.attempts == 0u32,
+            .None => fail slots.state_err("pending update was dropped by non-window runs"),
+        }
+
+        // Normal starts (including --background) that exit without confirming health must count and roll back.
+        let bg: Vec<std.bytes.Bytes> = [bytes_of("--background")]
+        let normal: Vec<std.bytes.Bytes> = []
+        let b1 = launch(root, launcher, bg.view_of())?
+        assert b1.slot == .B && !b1.healthy
+        match store.load()?.pending {
+            .Some(p) => assert p.attempts == 1u32,
+            .None => fail slots.state_err("expected pending after first unconfirmed boot"),
+        }
+        let b2 = launch(root, launcher, normal.view_of())?
+        assert b2.slot == .B && !b2.healthy
+        match store.load()?.pending {
+            .Some(p) => assert p.attempts == 2u32,
+            .None => fail slots.state_err("expected pending after second unconfirmed boot"),
+        }
+        let b3 = launch(root, launcher, normal.view_of())?
+        assert b3.slot == .A
+        let rolled = store.load()?
+        assert rolled.pending is .None
+        assert rolled.is_failed_version("0.5.0")
     }
 }

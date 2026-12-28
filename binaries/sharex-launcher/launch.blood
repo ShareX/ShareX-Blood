@@ -352,6 +352,45 @@ priv fn is_ascii_digits(b: [u8]) -> bool {
     true
 }
 
+/// True only when `child_args` (after stripping `-restart-after`) starts ShareX normally
+/// (default start or `--background`, optionally with `--folder <abs>`). Non-window modes
+/// (`--version`, `--help`, `--job`, `--update-worker`, `--hotkey`, invalid flags) must not
+/// consume a pending update's boot attempts.
+pub fn counts_as_boot_attempt(child_args: [std.bytes.Bytes]) -> bool {
+    let seen_mode = false
+    let i = 0u64
+    while i < child_args.len {
+        let arg: str = match try std.text.from_utf8_slice(child_args[i].view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        if arg == "--folder" {
+            if i + 1u64 >= child_args.len {
+                return false
+            }
+            let folder: str = match try std.text.from_utf8_slice(child_args[i + 1u64].view_of()) {
+                .Ok(s) => s,
+                .Err(_) => return false,
+            }
+            if !slots.is_absolute_path(folder) {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        if seen_mode {
+            return false
+        }
+        if arg == "--background" {
+            seen_mode = true
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
 priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     if a.len != b.len {
         return false
@@ -488,7 +527,13 @@ priv fn launch_primary(
         }
     }
 
-    let plan: Option<slots.BootPlan> = store.begin_boot_reserved(mut state, RUNNING_SLOT)?
+    let child_args = strip_restart_after(raw_args)
+    let is_boot_attempt = counts_as_boot_attempt(child_args.view_of())
+    let plan: Option<slots.BootPlan> = if is_boot_attempt {
+        store.begin_boot_reserved(mut state, RUNNING_SLOT)?
+    } else {
+        .None
+    }
     let (slot, version, expected_opt, exe_rel_path, pending_seq_opt): (slots.Slot, str, Option<slots.Digest>, Option<str>, Option<u64>) = match plan {
         .Some(p) => {
             let pseq: Option<u64> = match state.pending {
@@ -527,16 +572,21 @@ priv fn launch_primary(
 
     // Do not eagerly collect the inactive slot here: staging clears its target slot under state.lock,
     // and collecting after begin_boot unlocks could delete a freshly staged pending update.
-    let env: std.sys.EnvMap = child_environment_primary(launcher, root, .Some(slot), pending_seq_opt, version)
+    let env: std.sys.EnvMap = if is_boot_attempt {
+        child_environment_primary(launcher, root, .Some(slot), pending_seq_opt, version)
+    } else {
+        child_environment(launcher, root, .Some(slot))
+    }
     let slot_dir: str = store.slot_dir(slot)
     let cwd: str = working_folder(executable, slot_dir)
-    let child_args = strip_restart_after(raw_args)
     let child_res: Result<i32, slots.Error> = try { .Ok(slots.run_verified_child(launcher, executable, expected, child_args.view_of(), cwd, move env)?) } catch { e => .Err(e) }
 
-    let clr_lock = try { slots.acquire_state_lock(root)? }
-    if move clr_lock is .Ok(cfd) {
-        let _ = try std.sys.Fs.remove(slots.path_join(root, RUNNING_SLOT))
-        slots.release_state_lock(move cfd)
+    if is_boot_attempt {
+        let clr_lock = try { slots.acquire_state_lock(root)? }
+        if move clr_lock is .Ok(cfd) {
+            let _ = try std.sys.Fs.remove(slots.path_join(root, RUNNING_SLOT))
+            slots.release_state_lock(move cfd)
+        }
     }
 
     let code: i32 = match child_res {

@@ -118,9 +118,13 @@ directory. On failure, the temporary file is removed.
 - On the first launcher:
   1. In portable mode, adopt `<root>/app/<exe>` into the inactive slot if present (saving state
      before renaming `app`).
-  2. Call `begin_boot`: if `pending.attempts >= pending.max_attempts`, push `pending.version` to
-     `failed_versions` (if absent), clear `pending`, save state, and fall back to `active`.
+  2. Call `begin_boot` only for normal window starts (no mode flag or `--background`, optionally
+     with `--folder <abs>`): if `pending.attempts >= pending.max_attempts`, push `pending.version`
+     to `failed_versions` (if absent), clear `pending`, save state, and fall back to `active`.
      Otherwise validate `exe_rel_path`, increment `pending.attempts`, and save state before launch.
+     Non-window runs (`--version`, `--help`, `--job`, `--update-worker`, `--hotkey`, or invalid
+     arguments) run the active slot without incrementing `pending.attempts`, clearing `pending`, or
+     setting `SHAREX_PRIMARY_BOOT` / `SHAREX_PENDING_*`.
   3. Determine expected SHA-256. In non-portable mode with no recorded digest, hash the resolved
      executable and persist `active_sha256` (first-start rule). In portable mode with no recorded
      digest, refuse with `there is no ShareX under <root> that can be checked; unzip the ShareX zip over this folder again`.
