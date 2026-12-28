@@ -31,37 +31,64 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
 }
 
-/// The first model with both files, the most exact one first. `kind` is `det` or `rec`. With none, the one ShareX ships.
-pub fn find_model(models: str, kind: str) -> str needs { std.sys.Fs } {
+pub const MODELS_MISSING_MESSAGE: str = "OCR models are missing. Open the OCR window and click Download and retry to get them, or set SHAREX_OCR_MODELS."
+
+/// Finds the first installed model folder for `kind` (`det` or `rec`) in `models`, preferring the most exact size.
+priv fn find_installed_model(models: str, kind: str) -> Option<str> needs { std.sys.Fs } {
+    if models.is_empty() { return .None }
     let sizes: [str; 3] = ["medium", "small", "tiny"]
     let endings: [str; 2] = ["", "_onnx"]
     for i in 0..3u64 {
         for j in 0..2u64 {
             let folder = host_path.join(models, "PP-OCRv6_${sizes[i]}_$kind${endings[j]}")
-            if is_file(host_path.join(folder, "inference.onnx")) && is_file(host_path.join(folder, "inference.yml")) { return folder }
+            if is_file(host_path.join(folder, "inference.onnx")) && is_file(host_path.join(folder, "inference.yml")) {
+                return .Some(folder)
+            }
         }
     }
-    host_path.join(models, "PP-OCRv6_small_$kind")
+    .None
+}
+
+/// True when `models` contains any complete `medium`/`small`/`tiny` model folder for `kind` (`det` or `rec`).
+pub fn has_base_model(models: str, kind: str) -> bool needs { std.sys.Fs } {
+    find_installed_model(models, kind) is .Some(_)
+}
+
+/// The first model with both files, the most exact one first. `kind` is `det` or `rec`. With none, the default small path.
+pub fn find_model(models: str, kind: str) -> str needs { std.sys.Fs } {
+    find_installed_model(models, kind) ?? host_path.join(models, "PP-OCRv6_small_$kind")
+}
+
+/// Searches `primary` (`SHAREX_OCR_MODELS` or beside the binary) first, then `fallback` (the per-user downloaded folder).
+pub fn find_model_in(primary: str, fallback: str, kind: str) -> str needs { std.sys.Fs } {
+    if find_installed_model(primary, kind) is .Some(folder) { return folder }
+    if find_installed_model(fallback, kind) is .Some(folder) { return folder }
+    let base = if !fallback.is_empty() { fallback } else { primary }
+    host_path.join(base, "PP-OCRv6_small_$kind")
 }
 
 pub fn config_of(folder: str) -> Config needs { std.sys.Fs } fails { Fault } {
     let config = host_path.join(folder, "inference.yml")
-    if !is_file(config) { fail Fault.Models { reason: "The OCR model configuration file is missing." } }
+    if !is_file(config) { fail Fault.Models { reason: MODELS_MISSING_MESSAGE.clone() } }
     let text = try { std.sys.Fs.read_text(config)? } catch { _ => fail Fault.Models { reason: "The OCR model configuration file could not be read." } }
-    if !is_file(host_path.join(folder, "inference.onnx")) { fail Fault.Models { reason: "The OCR model file is missing." } }
+    if !is_file(host_path.join(folder, "inference.onnx")) { fail Fault.Models { reason: MODELS_MISSING_MESSAGE.clone() } }
     parse_config(text)
 }
 
-/// Loads the library and both main models (script models load lazily when needed).
-pub fn open(library: str, models: str) -> Engine needs { std.sys.Fs, onnx.OnnxSys } fails { Fault } {
-    let detection_model = find_model(models, "det")
-    let recognition_model = find_model(models, "rec")
+/// Loads the library and both main models from `models` (falling back to `downloaded_models`);
+/// script models load lazily when needed.
+pub fn open_from(library: str, models: str, downloaded_models: str) -> Engine needs { std.sys.Fs, onnx.OnnxSys } fails { Fault } {
+    let detection_model = find_model_in(models, downloaded_models, "det")
+    let recognition_model = find_model_in(models, downloaded_models, "rec")
     let rules = rules_of(config_of(detection_model)?)
     let reader = match move reader_of(config_of(recognition_model)?) {
         .Some(r) => r
         .None => fail Fault.Models { reason: "The OCR recognition model configuration has no character dictionary." }
     }
     let script_models = installed_script_models(models)
+    if !downloaded_models.is_empty() && downloaded_models != models {
+        add_installed_script_models(mut script_models, downloaded_models)
+    }
     try {
         onnx.load(library)?
         let detector = onnx.open(host_path.join(detection_model, "inference.onnx"))?

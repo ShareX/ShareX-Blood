@@ -68,9 +68,11 @@ priv fn count_non_lock(model: ocr.engine.DownloadableModel, root: str) -> u64 ne
 
 test "downloadable models are pinned with HTTPS, commit hashes, sizes and checksums" {
     let models = ocr.engine.downloadable_models()
-    assert models.len() == 2u64
-    assert models[0u64].name == ocr.engine.CYRILLIC_MODEL.name
-    assert models[1u64].name == ocr.engine.KOREAN_MODEL.name
+    assert models.len() == 4u64
+    assert models[0u64].name == ocr.engine.BASE_DET_MODEL.name
+    assert models[1u64].name == ocr.engine.BASE_REC_MODEL.name
+    assert models[2u64].name == ocr.engine.CYRILLIC_MODEL.name
+    assert models[3u64].name == ocr.engine.KOREAN_MODEL.name
     for m in models {
         assert m.revision.len() == 40u64
         for i in 0..2u64 {
@@ -80,8 +82,37 @@ test "downloadable models are pinned with HTTPS, commit hashes, sizes and checks
             assert f.sha256.len() == 64u64
         }
     }
+    assert ocr.engine.model_total_size(ocr.engine.BASE_DET_MODEL) == 9_881_397u64
+    assert ocr.engine.model_total_size(ocr.engine.BASE_REC_MODEL) == 21_309_957u64
+    assert ocr.engine.model_total_size(ocr.engine.BASE_DET_MODEL) + ocr.engine.model_total_size(ocr.engine.BASE_REC_MODEL) == 31_191_354u64
     assert ocr.engine.model_total_size(ocr.engine.CYRILLIC_MODEL) == 8_055_790u64
     assert ocr.engine.model_total_size(ocr.engine.KOREAN_MODEL) == 13_514_826u64
+}
+
+test "missing_base_models honors existing medium/small/tiny folders in both roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sxb-ocr-base-")?
+        defer { let _ = try td.close() }
+        let primary = std.path.join(td.path(), "primary")
+        let downloaded = std.path.join(td.path(), "downloaded")
+        assert ocr.engine.missing_base_models(primary, downloaded).len() == 2u64
+
+        let med_det = std.path.join(primary, "PP-OCRv6_medium_det")
+        std.sys.Fs.make_dir_all(med_det)?
+        std.sys.write_text(std.path.join(med_det, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(med_det, "inference.yml"), "y")?
+        let miss1 = ocr.engine.missing_base_models(primary, downloaded)
+        assert miss1.len() == 1u64
+        assert miss1[0u64].name == ocr.engine.BASE_REC_MODEL.name
+
+        let tiny_rec = std.path.join(downloaded, "PP-OCRv6_tiny_rec_onnx")
+        std.sys.Fs.make_dir_all(tiny_rec)?
+        std.sys.write_text(std.path.join(tiny_rec, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(tiny_rec, "inference.yml"), "y")?
+        assert ocr.engine.missing_base_models(primary, downloaded).is_empty()
+        assert ocr.engine.find_model_in(primary, downloaded, "det") == med_det
+        assert ocr.engine.find_model_in(primary, downloaded, "rec") == tiny_rec
+    }
 }
 
 test "installed model folder accepts download suffix and requires both files" {
@@ -112,13 +143,14 @@ test "the model is found after download and not fetched again" {
         let cancel = std.sync.Atomic.new(false)
         let received = std.sync.Atomic.new(0u64)
         assert !ocr.engine.is_model_installed(m, root)
-        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, 100u64, cancel, received) }
         assert ok is .Ok(())
         assert ocr.engine.is_model_installed(m, root)
-        assert received.load(std.sync.Ordering.Relaxed) == 8u64
+        assert received.load(std.sync.Ordering.Relaxed) == 108u64
         assert count_non_lock(m, root) == 1u64
-        let again = provide { FailFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let again = provide { FailFetch } { ocr.engine.install_with(m, root, 100u64, cancel, received) }
         assert again is .Ok(())
+        assert received.load(std.sync.Ordering.Relaxed) == 108u64
     }
 }
 
@@ -131,15 +163,15 @@ test "a wrong hash, size, or broken download leaves nothing" {
         let cancel = std.sync.Atomic.new(false)
         let received = std.sync.Atomic.new(0u64)
 
-        let bad_hash = provide { BadHashFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let bad_hash = provide { BadHashFetch } { ocr.engine.install_with(m, root, 0u64, cancel, received) }
         assert bad_hash is .Err(e1) && e1.contains("SHA-256")
         assert !ocr.engine.is_model_installed(m, root) && count_non_lock(m, root) == 0u64
 
-        let bad_size = provide { BadSizeFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let bad_size = provide { BadSizeFetch } { ocr.engine.install_with(m, root, 0u64, cancel, received) }
         assert bad_size is .Err(e2) && e2.contains("bytes")
         assert !ocr.engine.is_model_installed(m, root) && count_non_lock(m, root) == 0u64
 
-        let broken = provide { BrokenNetFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let broken = provide { BrokenNetFetch } { ocr.engine.install_with(m, root, 0u64, cancel, received) }
         assert broken is .Err(e3) && e3.contains("no network")
         assert !ocr.engine.is_model_installed(m, root) && count_non_lock(m, root) == 0u64
     }
@@ -153,7 +185,7 @@ test "a cancelled download leaves nothing" {
         let m = test_model()
         let cancel = std.sync.Atomic.new(false)
         let received = std.sync.Atomic.new(0u64)
-        let err = provide { CancelOnSecondFetch } { ocr.engine.install_with(m, root, cancel, received) }
+        let err = provide { CancelOnSecondFetch } { ocr.engine.install_with(m, root, 0u64, cancel, received) }
         assert err is .Err(msg) && msg.contains("cancelled")
         assert count_non_lock(m, root) == 0u64
     }
@@ -170,7 +202,7 @@ test "a half-finished folder is replaced and stale downloads are removed" {
         std.sys.write_text(std.path.join(target, "inference.onnx"), "a")?
         std.sys.Fs.make_dir_all(std.path.join(root, ".download-test_model-0-0"))?
         assert !ocr.engine.is_model_installed(m, root)
-        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
+        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, 0u64, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
         assert ok is .Ok(())
         assert ocr.engine.is_model_installed(m, root)
         assert std.sys.Fs.read_text(std.path.join(target, "inference.onnx"))? == "abc"
@@ -189,7 +221,7 @@ test "user files, nested folders, and symlinks in target are kept untouched" {
         std.sys.Fs.make_dir_all(t1)?
         std.sys.write_text(std.path.join(t1, "notes.txt"), "mine")?
         std.sys.write_text(std.path.join(t1, "inference.onnx"), "a")?
-        let e1 = provide { GoodFetch } { ocr.engine.install_with(m, r1, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
+        let e1 = provide { GoodFetch } { ocr.engine.install_with(m, r1, 0u64, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
         assert e1 is .Err(_)
         assert std.sys.Fs.read_text(std.path.join(t1, "inference.onnx"))? == "a"
         assert std.sys.Fs.read_text(std.path.join(t1, "notes.txt"))? == "mine"
@@ -198,7 +230,7 @@ test "user files, nested folders, and symlinks in target are kept untouched" {
         let t2 = std.path.join(r2, m.name)
         std.sys.Fs.make_dir_all(std.path.join(t2, "inference.yml"))?
         std.sys.write_text(std.path.join(t2, "inference.onnx"), "a")?
-        let e2 = provide { GoodFetch } { ocr.engine.install_with(m, r2, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
+        let e2 = provide { GoodFetch } { ocr.engine.install_with(m, r2, 0u64, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
         assert e2 is .Err(_)
         assert std.sys.Fs.read_text(std.path.join(t2, "inference.onnx"))? == "a"
 
@@ -208,7 +240,7 @@ test "user files, nested folders, and symlinks in target are kept untouched" {
         std.sys.Fs.make_dir_all(elsewhere)?
         std.sys.write_text(std.path.join(elsewhere, "inference.onnx"), "a")?
         std.sys.Fs.symlink(elsewhere, std.path.join(r3, m.name))?
-        let e3 = provide { GoodFetch } { ocr.engine.install_with(m, r3, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
+        let e3 = provide { GoodFetch } { ocr.engine.install_with(m, r3, 0u64, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64)) }
         assert e3 is .Err(_)
         assert std.sys.Fs.read_text(std.path.join(elsewhere, "inference.onnx"))? == "a"
     }
@@ -232,7 +264,7 @@ test "a second download waits for the lock and leaves the first staging dir alon
             std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
             scope {
                 let t = fork {
-                    provide { FailFetch } { ocr.engine.install_with(m, root, cancel, received) }
+                    provide { FailFetch } { ocr.engine.install_with(m, root, 0u64, cancel, received) }
                 }
                 std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000i64 })
                 other_kept = std.sys.Fs.exists(other) ?? false
@@ -242,7 +274,7 @@ test "a second download waits for the lock and leaves the first staging dir alon
         }
         assert other_kept
         assert waited is .Err(msg) && msg.contains("cancelled")
-        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, std.sync.Atomic.new(false), received) }
+        let ok = provide { GoodFetch } { ocr.engine.install_with(m, root, 0u64, std.sync.Atomic.new(false), received) }
         assert ok is .Ok(())
         assert !(std.sys.Fs.exists(other)?)
     }
