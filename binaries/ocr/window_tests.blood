@@ -138,3 +138,188 @@ test "the picture stays put when the text arrives" {
     s.forget_result()
     assert s.found is .None && !s.has_text() && s.pills_h() == 0.0 && s.stage_h() == reading
 }
+
+test "the language offered first matches saved choice, system locale, or Russian" {
+    let list = ocr.window.languages()
+    std.test.assert_eq("default_ru", list[ocr.window.preferred_language("", "en-US")].code, "ru")
+    std.test.assert_eq("locale_uk", list[ocr.window.preferred_language("", "uk_UA.UTF-8")].code, "uk")
+    std.test.assert_eq("locale_ko", list[ocr.window.preferred_language("", "ko-KR")].code, "ko")
+    std.test.assert_eq("ro_not_cyrillic", list[ocr.window.preferred_language("", "ro-RO")].code, "ru")
+    std.test.assert_eq("saved_wins", list[ocr.window.preferred_language("kk", "uk-UA")].code, "kk")
+    std.test.assert_eq("unknown_saved_falls_back", list[ocr.window.preferred_language("zz", "bg-BG")].code, "bg")
+}
+
+test "every language is listed once with Korean at the end of common languages" {
+    let list = ocr.window.languages()
+    assert list.len() == 34u64
+    std.test.assert_eq("common_end", list[ocr.window.COMMON_LANGUAGES - 1u64].code, "ko")
+    for i in 0..list.len() {
+        for j in (i + 1u64)..list.len() {
+            assert list[i].code != list[j].code
+        }
+    }
+}
+
+test "a newer retry replaces the one waiting for a download" {
+    let ls = ocr.window.LangState { missing: [ocr.engine.KOREAN_MODEL.name.clone()] }
+    assert ls.ask_retry(11u64, "text") is .None
+    assert ls.waiting == .Some((11u64, "text"))
+    assert ls.ask_retry(0u64, "text") == .Some(ocr.engine.CYRILLIC_MODEL.name.clone())
+    assert ls.waiting is .None
+}
+
+test "edited text detection and OcrRetryLanguage setting round-trip" {
+    let s = ocr.window.State {}
+    assert !s.text_edited()
+    s.last_ocr_text = "Hello"
+    s.editor.set("Hello")
+    assert !s.text_edited()
+    s.editor.set("Hello edited")
+    assert s.text_edited()
+    s.forget_result()
+    assert !s.text_edited()
+
+    let saved = ocr.engine.settings_of(r#"{"OcrRetryLanguage":"ko"}"#) ?? ocr.engine.Settings {}
+    std.test.assert_eq("loaded_lang", saved.retry_language, "ko")
+    let back = ocr.engine.settings_of(ocr.engine.settings_text(saved)) ?? ocr.engine.Settings {}
+    std.test.assert_eq("roundtrip_lang", back.retry_language, "ko")
+}
+
+test "base model missing state computes combined download size" {
+    let ls = ocr.window.LangState { base_missing: [ocr.engine.BASE_DET_MODEL.name.clone(), ocr.engine.BASE_REC_MODEL.name.clone()] }
+    assert ls.has_base_missing()
+    assert ls.base_missing_bytes() == 31_191_354u64
+    assert ls.base_missing_bytes() / 1_000_000u64 == 31u64
+    ls.base_missing = []
+    assert !ls.has_base_missing()
+    assert ls.base_missing_bytes() == 0u64
+}
+
+test "replacing a picture during base download keeps waiting_base and dl_label tracks active download" {
+    let ls = ocr.window.LangState {
+        dl_model: ocr.window.BASE_DOWNLOAD_KEY.clone()
+        dl_status: .Running
+        waiting_base: .Some("old")
+        waiting: .Some((0u64, "old"))
+        trusted: "cyrillic_PP-OCRv5_mobile_rec"
+    }
+    std.test.assert_eq("base_label", ls.dl_label(), "OCR models")
+    ls.image_replaced()
+    assert ls.waiting is .None
+    assert ls.waiting_base == .Some("")
+    assert ls.trusted.is_empty()
+
+    ls.dl_model = ocr.engine.KOREAN_MODEL.name.clone()
+    std.test.assert_eq("ko_label", ls.dl_label(), "한국어 (Korean)")
+    ls.image_replaced()
+    assert ls.waiting_base is .None
+}
+
+test "download_fail_text uses disk wording for local install failures" {
+    assert ocr.window.download_fail_text("can't write inference.onnx (PermissionDenied)", "OCR models").contains("disk space")
+    assert ocr.window.download_fail_text("inference.yml does not match its expected SHA-256 checksum", "OCR models").contains("disk space")
+    assert ocr.window.download_fail_text("the download failed (timeout)", "OCR models").contains("connection")
+}
+
+test "download worker skips a request whose own cancel flag is already set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let asks = std.sync.Channel.unbounded<ocr.window.DlAsk>()
+        let news = std.sync.Channel.unbounded<ocr.window.DlNews>()
+        let active_gen = std.sync.Atomic.new(1u64)
+        let shutdown = std.sync.Atomic.new(false)
+        let received = std.sync.Atomic.new(0u64)
+        let req_cancel = std.sync.Shared.new_atomic<bool>(true)
+        let worker_cancel = req_cancel.share()
+        let sent = asks.try_send(ocr.window.DlAsk.new(
+            1u64,
+            ocr.engine.CYRILLIC_MODEL.name.clone(),
+            [ocr.engine.CYRILLIC_MODEL.name.clone()],
+            "/nonexistent/ocr-cancel-test",
+            move worker_cancel,
+        ))
+        match move sent {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                ocr.window.DlAsk.release(move item)
+                assert false
+            }
+        }
+        asks.close()
+        ocr.window.dl_work(asks, news, active_gen, shutdown, received)
+        let got = news.try_recv()
+        assert got is .Ok(.Cancelled { gen: 1u64, .. })
+        std.sync.Shared.release_atomic(move req_cancel)
+        std.sync.Channel.close_drain(move asks, |move leftover| { ocr.window.DlAsk.release(move leftover) })
+        news.release()
+    }
+}
+
+test "models-missing refreshes availability and never loops without a completed base download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sxb-ocr-retry-loop-")?
+        defer { let _ = try td.close() }
+        let root = td.path()
+        let at = ocr.engine.Places { library: "", models: "", downloaded_models: root.clone() }
+        let asks = std.sync.Channel.unbounded<ocr.window.Ask>()
+        defer asks.release()
+
+        // Startup snapshot falsely claims models are present (deleted before opening an image).
+        let s = ocr.window.State { busy: true, image_ready: true }
+        s.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert !s.busy
+        assert s.langs.has_base_missing()
+        assert asks.try_recv() is .Err(_)
+
+        // Now install both base models and simulate a single post-download retry budget.
+        let det = std.path.join(root, ocr.engine.BASE_DET_MODEL.name)
+        let rec = std.path.join(root, ocr.engine.BASE_REC_MODEL.name)
+        std.sys.Fs.make_dir_all(det)?
+        std.sys.Fs.make_dir_all(rec)?
+        std.sys.write_text(std.path.join(det, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(det, "inference.yml"), "y")?
+        std.sys.write_text(std.path.join(rec, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(rec, "inference.yml"), "y")?
+
+        let s2 = ocr.window.State { busy: true, image_ready: true }
+        s2.langs.auto_retry_ready = true
+        s2.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert s2.busy
+        assert !s2.langs.auto_retry_ready
+        assert asks.try_recv() is .Ok(_)
+
+        // A second models-missing failure must NOT loop even while models exist on disk.
+        s2.read_failed(at, asks, ocr.engine.MODELS_MISSING_MESSAGE)
+        assert !s2.busy
+        assert asks.try_recv() is .Err(_)
+        assert s2.error == ocr.engine.MODELS_MISSING_MESSAGE
+    }
+}
+
+test "cancel_download_state refreshes missing models from disk immediately" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sxb-ocr-cancel-refresh-")?
+        defer { let _ = try td.close() }
+        let root = td.path()
+        let at = ocr.engine.Places { library: "", models: "", downloaded_models: root.clone() }
+        let det = std.path.join(root, ocr.engine.BASE_DET_MODEL.name)
+        std.sys.Fs.make_dir_all(det)?
+        std.sys.write_text(std.path.join(det, "inference.onnx"), "x")?
+        std.sys.write_text(std.path.join(det, "inference.yml"), "y")?
+
+        let s = ocr.window.State {}
+        s.langs.base_missing = [ocr.engine.BASE_DET_MODEL.name.clone(), ocr.engine.BASE_REC_MODEL.name.clone()]
+        s.langs.dl_status = .Running
+        s.langs.dl_gen = 2u64
+        s.langs.auto_retry_ready = true
+        let active_gen = std.sync.Atomic.new(2u64)
+
+        s.cancel_download_state(at, active_gen)
+        assert s.langs.dl_gen == 3u64
+        assert active_gen.load(std.sync.Ordering.Relaxed) == 3u64
+        assert s.langs.dl_status == .Idle
+        assert !s.langs.auto_retry_ready
+        assert s.langs.base_missing.len() == 1u64
+        assert s.langs.base_missing[0u64] == ocr.engine.BASE_REC_MODEL.name
+        assert s.status == "Download cancelled."
+    }
+}

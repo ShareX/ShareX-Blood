@@ -1,46 +1,168 @@
-/// The worker: it owns the models and reads one picture after the other, so that the window never waits.
+/// The OCR and model-download workers. Neither blocks the window thread.
 namespace ocr.window
 
 /// Largest side of the picture that the window shows.
 priv const SHOWN_SIDE: u32 = 2048u32
 
-/// A picture to read: a file, or pixels when `file` is empty.
-pub struct Ask { pub id: u64, pub file: str = "", pub picture: image.Image }
+/// A picture to read (file, pixels, or `retry_last` to re-run on the previously loaded picture)
+/// with an optional `trusted` script model name.
+pub struct Ask {
+    pub id: u64
+    pub file: str = ""
+    pub picture: image.Image
+    pub retry_last: bool = false
+    pub trusted: str = ""
+}
 
-/// First what the picture looks like, then what is written in it.
+/// First what the picture looks like (when new), then what is written in it.
 pub enum News {
     Shown { id: u64, picture: image.Image, w: u32, h: u32 }
     Read { id: u64, found: ocr.engine.Found }
     Failed { id: u64, why: str }
 }
 
+/// A user-requested download of one or more models (`key` is the model name or `BASE_DOWNLOAD_KEY`).
+/// Each request owns its own cancellation flag so cancelling or closing can never be cleared by a worker.
+pub linear struct DlAsk {
+    pub gen: u64
+    pub key: str
+    pub model_names: Vec<str>
+    pub dest_root: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn DlAsk.new(gen: u64, key: str, model_names: Vec<str>, dest_root: str, move cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> DlAsk {
+    DlAsk { gen, key: key.clone(), model_names: model_names.clone(), dest_root: dest_root.clone(), cancel }
+}
+
+pub fn DlAsk.release(move ask: DlAsk) {
+    let DlAsk { cancel, .. } = move ask
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+/// Result of a model download request.
+pub enum DlNews {
+    Done { gen: u64, key: str }
+    Cancelled { gen: u64, key: str }
+    Failed { gen: u64, key: str, why: str }
+}
+
 priv fn news_text(why: ocr.engine.Fault) -> str { ocr.engine.fault_text(why) }
 
 pub fn work(at: ocr.engine.Places, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, onnx.OnnxSys } {
     let engine: Option<ocr.engine.Engine> = .None
+    let last_picture: Option<image.Image> = .None
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
-        let Ask { id, file, picture } = move ask
-        if !file.is_empty() {
-            match move ocr.engine.load_picture(file) {
-                .Ok(p) => { picture = move p }
-                .Err(why) => { let _ = news.try_send(.Failed { id, why }); continue }
+        let Ask { id, file, picture, retry_last, trusted } = move ask
+        if retry_last {
+            match last_picture {
+                .Some(prev) => { picture = imaging.copy(prev) }
+                .None => {
+                    let _ = news.try_send(.Failed { id, why: "Select an image or region first." })
+                    continue
+                }
             }
+        } else {
+            if !file.is_empty() {
+                match move ocr.engine.load_picture(file) {
+                    .Ok(p) => { picture = move p }
+                    .Err(why) => {
+                        last_picture = .None
+                        let _ = news.try_send(.Failed { id, why })
+                        continue
+                    }
+                }
+            }
+            last_picture = .Some(imaging.copy(picture))
+            let small = try { imaging.thumbnail(picture, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(picture) }
+            let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
         }
-        let small = try { imaging.thumbnail(picture, SHOWN_SIDE, SHOWN_SIDE)? } catch { _ => imaging.copy(picture) }
-        let _ = news.try_send(.Shown { id, picture: small, w: picture.w, h: picture.h })
         if engine is .None {
-            match move try ocr.engine.open(at.library, at.models) {
+            match move try ocr.engine.open_from(at.library, at.models, at.downloaded_models) {
                 .Ok(e) => { engine = .Some(move e) }
                 .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }); continue }
             }
         }
-        if engine is .Some(e) {
-            match move try ocr.engine.read(e, picture) {
-                .Ok(found) => { let _ = news.try_send(.Read { id, found }) }
-                .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }) }
+        match move engine {
+            .Some(e) => {
+                e.add_script_models(at.downloaded_models)
+                let trust_opt: Option<str> = if trusted.is_empty() { .None } else { .Some(trusted.clone()) }
+                match move try ocr.engine.read_trusting(mut e, picture, trust_opt) {
+                    .Ok(found) => { let _ = news.try_send(.Read { id, found }) }
+                    .Err(why) => { let _ = news.try_send(.Failed { id, why: news_text(why) }) }
+                }
+                engine = .Some(move e)
+            }
+            .None => {
+                engine = .None
             }
         }
     }
     if move engine is .Some(e) { ocr.engine.close(move e) }
+}
+
+/// Runs explicit model downloads one request at a time, skipping requests cancelled while queued.
+/// Never clears a request's cancel flag or `shutdown`.
+pub fn dl_work(
+    asks: std.sync.Channel<DlAsk>,
+    news: std.sync.Channel<DlNews>,
+    active_gen: std.sync.Atomic<u64>,
+    shutdown: std.sync.Atomic<bool>,
+    received: std.sync.Atomic<u64>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => break }
+        let DlAsk { gen, key, model_names, dest_root, cancel } = move ask
+        defer std.sync.Shared.release_atomic(move cancel)
+        let cancelled_early = std.sync.Shared.with(cancel, |c| {
+            c.load(std.sync.Ordering.Relaxed) || shutdown.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen
+        })
+        if cancelled_early {
+            let _ = news.try_send(.Cancelled { gen, key })
+            continue
+        }
+        let models: Vec<ocr.engine.DownloadableModel> = []
+        let bad = for i in 0..model_names.len() {
+            match ocr.engine.model_by_name(model_names[i]) {
+                .Some(m) => models.push(m)
+                .None => break true
+            }
+        } else { false }
+        if bad || models.is_empty() {
+            let _ = news.try_send(.Failed { gen, key, why: "Unknown language model." })
+            continue
+        }
+        received.store(0u64, std.sync.Ordering.Relaxed)
+        let offset = 0u64
+        let outcome: Result<(), str> = std.sync.Shared.with(cancel, |req_cancel| {
+            let out: Result<(), str> = .Ok(())
+            for i in 0..models.len() {
+                if req_cancel.load(std.sync.Ordering.Relaxed) || shutdown.load(std.sync.Ordering.Relaxed) || active_gen.load(std.sync.Ordering.Relaxed) != gen {
+                    out = .Err("the download was cancelled")
+                    break
+                }
+                let model = models[i]
+                match ocr.engine.install_model(model, dest_root, offset, req_cancel, received) {
+                    .Ok(()) => { offset += ocr.engine.model_total_size(model) }
+                    .Err(why) => { out = .Err(why); break }
+                }
+            }
+            out
+        })
+        match move outcome {
+            .Ok(()) => { let _ = news.try_send(.Done { gen, key }) }
+            .Err(why) => {
+                let was_cancelled = std.sync.Shared.with(cancel, |c| c.load(std.sync.Ordering.Relaxed))
+                    || shutdown.load(std.sync.Ordering.Relaxed)
+                    || active_gen.load(std.sync.Ordering.Relaxed) != gen
+                    || why.contains("cancelled")
+                if was_cancelled {
+                    let _ = news.try_send(.Cancelled { gen, key })
+                } else {
+                    let _ = news.try_send(.Failed { gen, key, why })
+                }
+            }
+        }
+    }
 }

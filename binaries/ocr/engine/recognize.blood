@@ -15,7 +15,70 @@ pub struct Reader {
     pub characters: Vec<str>
 }
 
-pub struct Reading { pub text: str, pub score: f32 }
+/// One recognized character with confidence and horizontal position in line heights.
+@derive(Eq)
+pub struct ReadChar {
+    pub text: str
+    pub score: f32
+    pub position: f32
+}
+
+pub fn ReadChar.is_space(c: ReadChar) -> bool { trim(c.text).is_empty() }
+
+/// Everything a recognition model read in one line.
+pub struct Reading {
+    pub chars: Vec<ReadChar> = []
+    /// Length of the line in line heights.
+    pub length: f32 = 0.0f32
+}
+
+pub fn Reading.text(r: Reading) -> str {
+    let out = ""
+    for i in 0..r.chars.len() { out.push(r.chars[i].text) }
+    out
+}
+
+pub fn Reading.score(r: Reading) -> f32 {
+    if r.chars.is_empty() { return 0.0f32 }
+    let sum = 0.0f32
+    for i in 0..r.chars.len() { sum += r.chars[i].score }
+    sum / r.chars.len().to_f32()
+}
+
+/// Collapses adjacent spaces into one.
+pub fn Reading.join_spaces(mut r: Reading) {
+    let out: Vec<ReadChar> = []
+    for i in 0..r.chars.len() {
+        let is_sp = r.chars[i].is_space()
+        if is_sp && out.len() > 0u64 && out[out.len() - 1u64].is_space() {
+            continue
+        }
+        out.push(r.chars[i].clone())
+    }
+    r.chars = move out
+}
+
+/// Whether another script's model may read more of this line.
+pub fn Reading.may_miss_text(r: Reading) -> bool {
+    let all_space = true
+    for i in 0..r.chars.len() {
+        if !r.chars[i].is_space() { all_space = false; break }
+    }
+    if all_space { return true }
+    let read = 0.0f32
+    let unread = 0.0f32
+    for i in 0..r.chars.len() {
+        let c = r.chars[i]
+        if c.is_space() { continue }
+        unread = std.f32.max(unread, c.position - read)
+        read = c.position
+    }
+    if std.f32.max(unread, r.length - read) > UNREAD_STRETCH { return true }
+    for i in 0..r.chars.len() {
+        if r.chars[i].score < SURE_SCORE && is_alpha_text(r.chars[i].text) { return true }
+    }
+    false
+}
 
 /// Where to draw a line from: its first corner and the edges that become its x and y axes.
 @derive(Copy)
@@ -45,24 +108,23 @@ pub fn line_of(q: Corners) -> Line {
     Line { origin: q.a, across: minus(q.b, q.a), down: minus(q.d, q.a), ratio: w / h }
 }
 
-/// One reading for each box, in the same order.
+/// One detailed `Reading` for each box, in the same order.
 pub fn recognize(session: onnx.Session, reader: Reader, src: Source, boxes: Vec<Corners>) -> Vec<Reading> needs { onnx.OnnxSys } fails { onnx.Error } {
     let lines: Vec<Line> = boxes.map(|q| line_of(q))
-    let results: Vec<Reading> = Vec.from_fn(boxes.len(), |_| Reading { text: "", score: 0.0 })
-    // Lines of similar width go together, so less of each batch is padding.
-    let order: Vec<u64> = Vec.from_fn(boxes.len(), |i| i)
-    order.sort_by(|a, b| ocr.engine.order(lines[a].ratio, lines[b].ratio))
+    let results: Vec<Reading> = Vec.from_fn(boxes.len(), |_| Reading {})
+    let order_ix: Vec<u64> = Vec.from_fn(boxes.len(), |i| i)
+    order_ix.sort_by(|a, b| order(lines[a].ratio, lines[b].ratio))
     let from = 0u64
-    while from < order.len() {
-        let to = std.num.min<u64>(from + BATCH, order.len())
+    while from < order_ix.len() {
+        let to = std.num.min<u64>(from + BATCH, order_ix.len())
         let n = to - from
         let h = reader.height
         let widest = reader.min_width.to_f32() / h.to_f32()
-        for i in from..to { widest = std.f32.max(widest, lines[order[i]].ratio) }
+        for i in from..to { widest = std.f32.max(widest, lines[order_ix[i]].ratio) }
         let w = std.num.min<u64>((h.to_f32() * widest).to_u64(), MAX_LINE)
         let input: Vec<f32> = Vec.filled(n * 3 * h * w, 0.0f32)
         for i in 0..n {
-            let l = lines[order[from + i]]
+            let l = lines[order_ix[from + i]]
             let cw = std.num.clamp<u64>(std.f32.ceil(h.to_f32() * l.ratio).to_u64(), 1, w)
             fill(mut input, i, w, h, crop(src, l.origin, l.across, l.down, cw, h), HALF)
         }
@@ -71,16 +133,23 @@ pub fn recognize(session: onnx.Session, reader: Reader, src: Source, boxes: Vec<
         if out.shape.len() != 3 || out.shape[1] < 0 || out.shape[2] <= 0 { fail bad_output("recognition", "class scores") }
         let (steps, classes) = (out.shape[1].to_u64(), out.shape[2].to_u64())
         if steps > out.values.len() / classes / n { fail bad_output("recognition", "class scores") }
-        for i in 0..n { results[order[from + i]] = decode(reader.characters, out.values, i * steps * classes, steps, classes) }
+        let steps_per_height = h.to_f32() * steps.to_f32() / w.to_f32()
+        let max_ratio = w.to_f32() / h.to_f32()
+        for i in 0..n {
+            let idx = order_ix[from + i]
+            results[idx] = Reading {
+                chars: decode_chars(reader.characters, out.values, i * steps * classes, steps, classes, steps_per_height)
+                length: std.f32.min(lines[idx].ratio, max_ratio)
+            }
+        }
         from = to
     }
     results
 }
 
-/// Takes the likeliest character at each step, merges repeats and drops "nothing".
-pub fn decode(characters: Vec<str>, values: Vec<f32>, start: u64, steps: u64, classes: u64) -> Reading {
-    let text = ""
-    let (sum, count) = (0.0f32, 0u64)
+/// Greedy CTC decoding: take the likeliest character at each step, merge repeats, drop blanks.
+pub fn decode_chars(characters: Vec<str>, values: Vec<f32>, start: u64, steps: u64, classes: u64, steps_per_height: f32) -> Vec<ReadChar> {
+    let chars: Vec<ReadChar> = []
     let previous = classes
     for s in 0..steps {
         let row = start + s * classes
@@ -89,11 +158,10 @@ pub fn decode(characters: Vec<str>, values: Vec<f32>, start: u64, steps: u64, cl
             if values[row + c] > values[row + best] { best = c }
         }
         if best != 0 && best != previous && best < characters.len() {
-            text.push(characters[best])
-            sum += values[row + best]
-            count += 1
+            let pos = if steps_per_height > 0.0f32 { s.to_f32() / steps_per_height } else { s.to_f32() }
+            chars.push(ReadChar { text: characters[best].clone(), score: values[row + best], position: pos })
         }
         previous = best
     }
-    Reading { text, score: if count > 0 { sum / count.to_f32() } else { 0.0 } }
+    chars
 }
