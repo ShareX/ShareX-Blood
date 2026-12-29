@@ -1031,3 +1031,699 @@ pub fn cmd_build_all(args: BuildAllArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
     }
 }
+
+priv const PRIVATE_DIR_MODE: u32 = 448u32 // 0o700
+priv const MACOS_WORKFLOW_NAME: str = "ShareX-Blood macOS CI"
+
+priv fn run_cmd_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ns: u64) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process }
+{
+    ensure_parent(out_path)?
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: ""
+        stdout: .File { path: out_path.clone(), append: false }
+        stderr: .Capture
+        timeout_ns: timeout_ns
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.Nonzero { output } => {
+            remove_file_quiet(out_path)
+            let err_msg = output.stderr.trim()
+            if err_msg.is_empty() {
+                .Err("$program exited non-zero")
+            } else {
+                .Err("$program failed: $err_msg")
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            remove_file_quiet(out_path)
+            .Err("failed to run '$program': ${kind.message()}")
+        }
+    }
+}
+
+priv fn create_private_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let env_tmp = std.sys.Env.var("TMPDIR") ?? ""
+    let base = if env_tmp.is_empty() { "/tmp" } else { env_tmp }
+    for i in 0u64..1000u64 {
+        let candidate = std.path.join(base, "$prefix-$i")
+        match try std.sys.Fs.create_dir_mode(candidate, PRIVATE_DIR_MODE) {
+            .Ok(_) => return .Ok(candidate)
+            .Err(std.sys.IoError { .. }) => continue
+        }
+    }
+    .Err("could not create a unique temporary directory under '$base'")
+}
+
+priv fn gh_download_asset(repo: str, asset_id: str, dst_path: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process }
+{
+    if !is_valid_repo_slug(repo) {
+        return .Err("invalid repository slug '$repo'")
+    }
+    if !is_ascii_digits(asset_id) {
+        return .Err("invalid GitHub asset id '$asset_id'")
+    }
+    let endpoint = "repos/$repo/releases/assets/$asset_id"
+    run_cmd_to_file(
+        "gh",
+        ["api", "-H", "Accept: application/octet-stream", endpoint],
+        dst_path,
+        PACK_TIMEOUT_NS,
+    )
+}
+
+priv struct GhAssetInfo {
+    name: str
+    id: str
+    digest: str
+}
+
+priv struct GhReleaseInfo {
+    is_draft: bool
+    url: str
+    name: str
+    body: str
+    assets: Vec<GhAssetInfo>
+}
+
+priv fn parse_gh_release_view(json_text: str) -> Result<GhReleaseInfo, str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("gh release view returned invalid JSON")
+    }
+    if !v.is_object() {
+        return .Err("gh release view response is not a JSON object")
+    }
+    let is_draft = match v.get_view("isDraft") {
+        .Some(f) => f.as_bool() ?? false
+        .None => return .Err("gh release view missing 'isDraft'")
+    }
+    let url = match v.get_view("url") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let name = match v.get_view("name") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let body = match v.get_view("body") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let assets: Vec<GhAssetInfo> = Vec.new()
+    if v.get_view("assets") is .Some(av) && av.is_array() {
+        for i in 0u64..av.len() {
+            let .Some(item) = av.at_view(i) else { continue }
+            let aname = match item.get_view("name") {
+                .Some(f) => f.as_str() ?? ""
+                .None => continue
+            }
+            let api_url = match item.get_view("apiUrl") {
+                .Some(f) => f.as_str() ?? ""
+                .None => ""
+            }
+            let aid = extract_asset_id_from_api_url(api_url) ?? ""
+            let digest = match item.get_view("digest") {
+                .Some(f) => f.as_str() ?? ""
+                .None => ""
+            }
+            assets.push(GhAssetInfo { name: aname, id: aid, digest })
+        }
+    }
+    .Ok(GhReleaseInfo { is_draft, url, name, body, assets: move assets })
+}
+
+priv fn find_gh_asset(assets: [GhAssetInfo], target_name: str) -> Option<(str, str)> {
+    for a in assets {
+        if a.name == target_name {
+            return .Some((a.id.clone(), a.digest.clone()))
+        }
+    }
+    .None
+}
+
+priv fn resolve_tag_commit_sha(repo: str, tag: str) -> Result<str, str> needs { std.sys.Process } {
+    let ref_json = run_cmd("gh", ["api", "repos/$repo/git/ref/tags/$tag"], "")?
+    let v: std.json.Value = try {
+        std.json.Value.parse(ref_json)?
+    } catch {
+        std.json.Bad { .. } => return .Err("GitHub tag ref API returned invalid JSON")
+    }
+    let .Some(obj) = v.get_view("object") else {
+        return .Err("GitHub tag ref response missing 'object'")
+    }
+    let kind = match obj.get_view("type") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let sha = match obj.get_view("sha") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let depth = 0u64
+    while kind == "tag" {
+        if depth >= 4u64 {
+            return .Err("tag '$tag' peeling exceeded maximum depth")
+        }
+        depth += 1u64
+        if !is_hex_lower(sha, 40u64) {
+            return .Err("invalid tag object SHA '$sha'")
+        }
+        let tag_json = run_cmd("gh", ["api", "repos/$repo/git/tags/$sha"], "")?
+        let tv: std.json.Value = try {
+            std.json.Value.parse(tag_json)?
+        } catch {
+            std.json.Bad { .. } => return .Err("GitHub tag object API returned invalid JSON")
+        }
+        let .Some(tobj) = tv.get_view("object") else {
+            return .Err("GitHub tag object response missing 'object'")
+        }
+        kind = match tobj.get_view("type") {
+            .Some(f) => f.as_str() ?? ""
+            .None => ""
+        }
+        sha = match tobj.get_view("sha") {
+            .Some(f) => f.as_str() ?? ""
+            .None => ""
+        }
+    }
+    if kind != "commit" || !is_hex_lower(sha, 40u64) {
+        return .Err("tag '$tag' did not resolve to a valid 40-hex commit SHA (type='$kind', sha='$sha')")
+    }
+    .Ok(sha)
+}
+
+priv fn verify_private_run(private_repo: str, run_id: str) -> Result<(), str> needs { std.sys.Process } {
+    let json_text = run_cmd(
+        "gh",
+        ["run", "view", run_id.clone(), "--repo", private_repo.clone(), "--json", "status,conclusion,event,workflowName,url"],
+        "",
+    )?
+    let v: std.json.Value = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("gh run view returned invalid JSON")
+    }
+    let status = match v.get_view("status") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let conclusion = match v.get_view("conclusion") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let event = match v.get_view("event") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let wf = match v.get_view("workflowName") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    if status != "completed" {
+        return .Err("run $run_id on '$private_repo' is not completed (status='$status')")
+    }
+    if conclusion != "success" {
+        return .Err("run $run_id on '$private_repo' did not succeed (conclusion='$conclusion')")
+    }
+    if event != "workflow_dispatch" {
+        return .Err("run $run_id on '$private_repo' must be workflow_dispatch (got '$event')")
+    }
+    if wf != MACOS_WORKFLOW_NAME {
+        return .Err("run $run_id on '$private_repo' workflow '$wf' does not match '$MACOS_WORKFLOW_NAME'")
+    }
+    .Ok(())
+}
+
+priv fn download_private_staging_assets(
+    private_repo: str,
+    version: str,
+    run_id: str,
+    dst_dir: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let wanted_tag = "staging-sharex-blood-$version-run-$run_id"
+    let dmg_name = "ShareX-Blood-$version-macos-arm64.dmg"
+    let zip_name = "ShareX-Blood-$version-macos-arm64.zip"
+    let wanted_files: Vec<str> = [dmg_name.clone(), zip_name.clone(), "SHA256SUMS.txt", "metadata.json"]
+
+    let list_json = run_cmd(
+        "gh",
+        ["api", "--paginate", "--slurp", "repos/$private_repo/releases?per_page=100"],
+        "",
+    )?
+    let root: std.json.Value = try {
+        std.json.Value.parse(list_json)?
+    } catch {
+        std.json.Bad { .. } => return .Err("private releases API returned invalid JSON")
+    }
+    if !root.is_array() {
+        return .Err("private releases API response is not an array")
+    }
+
+    let match_count = 0u64
+    let is_draft = false
+    let asset_pairs: Vec<(str, str)> = Vec.new()
+    for p in 0u64..root.len() {
+        let .Some(page) = root.at_view(p) else { continue }
+        if !page.is_array() { continue }
+        for j in 0u64..page.len() {
+            let .Some(rel) = page.at_view(j) else { continue }
+            let tname = match rel.get_view("tag_name") {
+                .Some(f) => f.as_str() ?? ""
+                .None => continue
+            }
+            if tname != wanted_tag { continue }
+            match_count += 1u64
+            is_draft = match rel.get_view("draft") {
+                .Some(f) => f.as_bool() ?? false
+                .None => false
+            }
+            asset_pairs.clear()
+            if rel.get_view("assets") is .Some(av) && av.is_array() {
+                for k in 0u64..av.len() {
+                    let .Some(ait) = av.at_view(k) else { continue }
+                    let aname = match ait.get_view("name") {
+                        .Some(f) => f.as_str() ?? ""
+                        .None => return .Err("staging release asset missing 'name'")
+                    }
+                    let aid_u64 = match ait.get_view("id") {
+                        .Some(f) => f.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    if aid_u64 == 0u64 {
+                        return .Err("staging release asset '$aname' missing numeric 'id'")
+                    }
+                    asset_pairs.push((aname, "${aid_u64}"))
+                }
+            }
+        }
+    }
+    if match_count == 0u64 {
+        return .Err("no staging release '$wanted_tag' found on '$private_repo'")
+    }
+    if match_count > 1u64 {
+        return .Err("multiple staging releases matched '$wanted_tag' on '$private_repo'")
+    }
+    if !is_draft {
+        return .Err("staging release '$wanted_tag' on '$private_repo' is not a draft")
+    }
+    if asset_pairs.len() != wanted_files.len() {
+        return .Err("staging release '$wanted_tag' has ${asset_pairs.len()} asset(s), expected exact 4")
+    }
+    for pair in asset_pairs {
+        let (aname, _) = pair
+        if !wanted_files.contains(aname) {
+            return .Err("staging release '$wanted_tag' has unexpected asset '$aname'")
+        }
+    }
+    for wf in wanted_files {
+        let found_id = ""
+        for pair in asset_pairs {
+            let (aname, aid) = pair
+            if aname == wf {
+                found_id = aid.clone()
+                break
+            }
+        }
+        if found_id.is_empty() {
+            return .Err("staging release '$wanted_tag' missing required asset '$wf'")
+        }
+        gh_download_asset(private_repo, found_id, std.path.join(dst_dir, wf))?
+    }
+    .Ok(())
+}
+
+priv struct VerifiedMacosArtifacts {
+    dmg_path: str
+    zip_path: str
+    dmg_entry: ArtifactEntry
+    zip_entry: ArtifactEntry
+    meta: MacosMetadata
+}
+
+priv fn verify_macos_artifact_dir(
+    dir: str,
+    repo: str,
+    version: str,
+    commit_sha: str,
+    run_id: str,
+) -> Result<VerifiedMacosArtifacts, str> needs { std.sys.Fs } {
+    let dmg_name = "ShareX-Blood-$version-macos-arm64.dmg"
+    let zip_name = "ShareX-Blood-$version-macos-arm64.zip"
+    let expected: Vec<str> = [dmg_name.clone(), zip_name.clone(), "SHA256SUMS.txt", "metadata.json"]
+
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not list artifact dir '$dir': ${kind.message()}")
+    }
+    if entries.len() != expected.len() {
+        return .Err("artifact dir '$dir' has ${entries.len()} entries, expected exact 4 (${dmg_name}, ${zip_name}, SHA256SUMS.txt, metadata.json)")
+    }
+    let seen: Vec<str> = Vec.new()
+    for e in entries {
+        if !expected.contains(e.name) {
+            return .Err("artifact dir '$dir' contains unexpected entry '${e.name}'")
+        }
+        if seen.contains(e.name) {
+            return .Err("artifact dir '$dir' contains duplicate entry '${e.name}'")
+        }
+        seen.push(e.name.clone())
+        let full = std.path.join(dir, e.name)
+        match try std.sys.Fs.stat(full) {
+            .Ok(st) => {
+                if st.kind != .File {
+                    return .Err("artifact '$full' is not a regular file (symlinks and directories are refused)")
+                }
+                if st.len == 0u64 {
+                    return .Err("artifact '$full' is empty")
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => return .Err("could not stat '$full': ${kind.message()}")
+        }
+    }
+    for name in expected {
+        if !seen.contains(name) {
+            return .Err("artifact dir '$dir' missing required file '$name'")
+        }
+    }
+
+    let meta_path = std.path.join(dir, "metadata.json")
+    let sums_path = std.path.join(dir, "SHA256SUMS.txt")
+    let dmg_path = std.path.join(dir, dmg_name)
+    let zip_path = std.path.join(dir, zip_name)
+
+    let meta_text = try {
+        std.sys.Fs.read_text(meta_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not read '$meta_path': ${kind.message()}")
+        std.Malformed { .. } => return .Err("'$meta_path' is not valid UTF-8")
+    }
+    let sums_text = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not read '$sums_path': ${kind.message()}")
+        std.Malformed { .. } => return .Err("'$sums_path' is not valid UTF-8")
+    }
+
+    let meta = validate_macos_metadata(
+        meta_text,
+        MacosMetaExpected {
+            repo: repo.clone()
+            version: version.clone()
+            commit_sha: commit_sha.clone()
+            run_id: run_id.clone()
+            dmg_name: dmg_name.clone()
+            zip_name: zip_name.clone()
+        },
+    )?
+    let sums = parse_sha256sums(sums_text, [dmg_name.clone(), zip_name.clone()])?
+    let sums_dmg = ""
+    let sums_zip = ""
+    for pair in sums {
+        let (fname, fhash) = pair
+        if fname == dmg_name {
+            sums_dmg = fhash.clone()
+        } else if fname == zip_name {
+            sums_zip = fhash.clone()
+        }
+    }
+
+    let (dmg_size, dmg_sha_lower) = sha256_file(dmg_path)?
+    let (zip_size, zip_sha_lower) = sha256_file(zip_path)?
+    let dmg_sha_upper = to_upper_hex(dmg_sha_lower)
+    let zip_sha_upper = to_upper_hex(zip_sha_lower)
+
+    if dmg_sha_upper != meta.dmg_sha256 {
+        return .Err("SHA-256 mismatch for '$dmg_name': computed $dmg_sha_upper, metadata.json has ${meta.dmg_sha256}")
+    }
+    if dmg_sha_upper != sums_dmg {
+        return .Err("SHA-256 mismatch for '$dmg_name': computed $dmg_sha_upper, SHA256SUMS.txt has $sums_dmg")
+    }
+    if zip_sha_upper != meta.zip_sha256 {
+        return .Err("SHA-256 mismatch for '$zip_name': computed $zip_sha_upper, metadata.json has ${meta.zip_sha256}")
+    }
+    if zip_sha_upper != sums_zip {
+        return .Err("SHA-256 mismatch for '$zip_name': computed $zip_sha_upper, SHA256SUMS.txt has $sums_zip")
+    }
+
+    .Ok(VerifiedMacosArtifacts {
+        dmg_path
+        zip_path
+        dmg_entry: ArtifactEntry {
+            id: "macos-arm64-dmg"
+            kind: "dmg"
+            os: "macos"
+            arch: "aarch64"
+            file: dmg_name
+            size: dmg_size
+            sha256: dmg_sha_lower
+        }
+        zip_entry: ArtifactEntry {
+            id: "macos-arm64-app"
+            kind: "macos-app"
+            os: "macos"
+            arch: "aarch64"
+            file: zip_name
+            size: zip_size
+            sha256: zip_sha_lower
+        }
+        meta
+    })
+}
+
+priv fn verify_uploaded_release(
+    repo: str,
+    tag: str,
+    allow_published: bool,
+    dmg_entry: ArtifactEntry,
+    zip_entry: ArtifactEntry,
+    manifest_sha_lower: str,
+) -> Result<(), str> needs { std.sys.Process } {
+    let view_json = run_cmd(
+        "gh",
+        ["release", "view", tag.clone(), "--repo", repo.clone(), "--json", "assets,body,url,isDraft"],
+        "",
+    )?
+    let rel = parse_gh_release_view(view_json)?
+    if !rel.is_draft && !allow_published {
+        return .Err("post-upload check failed: release '$tag' is not a draft")
+    }
+    let checks: Vec<(str, str)> = [
+        (dmg_entry.file.clone(), dmg_entry.sha256.clone()),
+        (zip_entry.file.clone(), zip_entry.sha256.clone()),
+        ("sharex-release.json", manifest_sha_lower.clone()),
+    ]
+    for item in checks {
+        let (fname, want_sha) = item
+        let .Some((_, digest)) = find_gh_asset(rel.assets.view_of(), fname) else {
+            return .Err("post-upload check failed: missing asset '$fname' on release '$tag'")
+        }
+        let want_digest = "sha256:$want_sha"
+        if digest != want_digest {
+            return .Err("post-upload check failed: asset '$fname' digest '$digest' does not match '$want_digest'")
+        }
+    }
+    let dmg_row = "| `${dmg_entry.file}` | `${to_upper_hex(dmg_entry.sha256)}` |"
+    let zip_row = "| `${zip_entry.file}` | `${to_upper_hex(zip_entry.sha256)}` |"
+    if !rel.body.contains(dmg_row) {
+        return .Err("post-upload check failed: release body missing checksum row for '${dmg_entry.file}'")
+    }
+    if !rel.body.contains(zip_row) {
+        return .Err("post-upload check failed: release body missing checksum row for '${zip_entry.file}'")
+    }
+    .Ok(())
+}
+
+/// Runs `attach-macos` and returns a human-readable verification summary line block.
+pub fn attach_macos_run(args: AttachMacosArgs) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let version = tag_version(args.tag)?
+    let online = !args.run_id.is_empty() || !args.dry_run
+    let work_tmp = create_private_temp_dir("sxb-attach-macos-$version")?
+    defer remove_tree_quiet(work_tmp)
+
+    let rel_body = ""
+    let rel_manifest_id = ""
+    let commit_sha = args.expected_sha.clone()
+
+    if online {
+        let rel_json = run_cmd(
+            "gh",
+            ["release", "view", args.tag.clone(), "--repo", args.repo.clone(), "--json", "isDraft,url,name,body,assets"],
+            "",
+        )?
+        let rel = parse_gh_release_view(rel_json)?
+        if !rel.is_draft && !args.allow_published {
+            return .Err("release '${args.tag}' on '${args.repo}' is not a draft (pass --allow-published to override)")
+        }
+        let resolved_sha = resolve_tag_commit_sha(args.repo, args.tag)?
+        if !args.expected_sha.is_empty() && resolved_sha != args.expected_sha {
+            return .Err("tag '${args.tag}' resolves to '$resolved_sha', expected '${args.expected_sha}'")
+        }
+        let compare_json = run_cmd("gh", ["api", "repos/${args.repo}/compare/main...$resolved_sha"], "")?
+        let _ = check_github_compare_status(compare_json)?
+        commit_sha = resolved_sha
+        rel_body = rel.body.clone()
+        if find_gh_asset(rel.assets.view_of(), "sharex-release.json") is .Some((mid, _)) {
+            rel_manifest_id = mid
+        }
+    }
+
+    let art_dir = if !args.run_id.is_empty() {
+        verify_private_run(args.private_repo, args.run_id)?
+        let dl_dir = std.path.join(work_tmp, "staging")
+        ensure_dir(dl_dir)?
+        download_private_staging_assets(args.private_repo, version, args.run_id, dl_dir)?
+        dl_dir
+    } else {
+        args.artifact_dir.clone()
+    }
+
+    let verified = verify_macos_artifact_dir(art_dir, args.repo, version, commit_sha, args.run_id)?
+
+    let man_text = if !args.manifest_in.is_empty() {
+        if !is_regular_file(args.manifest_in) {
+            return .Err("manifest input '${args.manifest_in}' is not a regular file")
+        }
+        try {
+            std.sys.Fs.read_text(args.manifest_in)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not read '${args.manifest_in}': ${kind.message()}")
+            std.Malformed { .. } => return .Err("'${args.manifest_in}' is not valid UTF-8")
+        }
+    } else if online {
+        if rel_manifest_id.is_empty() {
+            return .Err("release '${args.tag}' on '${args.repo}' has no 'sharex-release.json' asset")
+        }
+        let man_dl = std.path.join(work_tmp, "existing-sharex-release.json")
+        gh_download_asset(args.repo, rel_manifest_id, man_dl)?
+        try {
+            std.sys.Fs.read_text(man_dl)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not read downloaded manifest: ${kind.message()}")
+            std.Malformed { .. } => return .Err("downloaded sharex-release.json is not valid UTF-8")
+        }
+    } else {
+        return .Err("attach-macos offline --dry-run requires --manifest-in")
+    }
+
+    let existing_body = if !args.body_in.is_empty() {
+        if !is_regular_file(args.body_in) {
+            return .Err("body input '${args.body_in}' is not a regular file")
+        }
+        try {
+            std.sys.Fs.read_text(args.body_in)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not read '${args.body_in}': ${kind.message()}")
+            std.Malformed { .. } => return .Err("'${args.body_in}' is not valid UTF-8")
+        }
+    } else if online {
+        rel_body
+    } else {
+        ""
+    }
+
+    let man = parse_release_manifest(man_text)?
+    if man.version != version {
+        return .Err("sharex-release.json version '${man.version}' does not match tag version '$version'")
+    }
+    if man.repo != args.repo {
+        return .Err("sharex-release.json repo '${man.repo}' does not match '${args.repo}'")
+    }
+    let added: Vec<ArtifactEntry> = [clone_artifact_op(verified.dmg_entry), clone_artifact_op(verified.zip_entry)]
+    let merged_man = merge_manifest_artifacts(man, added.view_of())
+    let merged_json = encode_release_manifest(merged_man)
+    let merged_body = update_release_body_checksums(existing_body, version, merged_man.artifacts.view_of())
+
+    let mode = if args.dry_run { "dry-run" } else { "uploaded" }
+    if args.dry_run {
+        if !args.manifest_out.is_empty() {
+            write_text(args.manifest_out, merged_json)?
+        }
+        if !args.body_out.is_empty() {
+            write_text(args.body_out, merged_body)?
+        }
+        return .Ok("attach-macos ok ($mode): tag=${args.tag} sha=$commit_sha dmg=${verified.dmg_entry.file}:${to_upper_hex(verified.dmg_entry.sha256)} zip=${verified.zip_entry.file}:${to_upper_hex(verified.zip_entry.sha256)} artifacts=${merged_man.artifacts.len()} seq=${merged_man.seq}")
+    }
+
+    let out_manifest = std.path.join(work_tmp, "sharex-release.json")
+    let out_body = std.path.join(work_tmp, "RELEASE_BODY.md")
+    write_text(out_manifest, merged_json)?
+    write_text(out_body, merged_body)?
+    let (_, manifest_sha_lower) = sha256_file(out_manifest)?
+
+    let _ = run_cmd_within(
+        "gh",
+        [
+            "release",
+            "upload",
+            args.tag.clone(),
+            "--repo",
+            args.repo.clone(),
+            "--clobber",
+            verified.dmg_path.clone(),
+            verified.zip_path.clone(),
+            out_manifest.clone(),
+        ],
+        "",
+        PACK_TIMEOUT_NS,
+    )?
+    let _ = run_cmd(
+        "gh",
+        [
+            "release",
+            "edit",
+            args.tag.clone(),
+            "--repo",
+            args.repo.clone(),
+            "--title",
+            "ShareX $version",
+            "--notes-file",
+            out_body.clone(),
+        ],
+        "",
+    )?
+    verify_uploaded_release(
+        args.repo,
+        args.tag,
+        args.allow_published,
+        verified.dmg_entry,
+        verified.zip_entry,
+        manifest_sha_lower,
+    )?
+    .Ok("attach-macos ok ($mode): tag=${args.tag} sha=$commit_sha dmg=${verified.dmg_entry.file}:${to_upper_hex(verified.dmg_entry.sha256)} zip=${verified.zip_entry.file}:${to_upper_hex(verified.zip_entry.sha256)} artifacts=${merged_man.artifacts.len()} seq=${merged_man.seq}")
+}
+
+priv fn clone_artifact_op(a: ArtifactEntry) -> ArtifactEntry {
+    ArtifactEntry {
+        id: a.id.clone()
+        kind: a.kind.clone()
+        os: a.os.clone()
+        arch: a.arch.clone()
+        file: a.file.clone()
+        size: a.size
+        sha256: a.sha256.clone()
+    }
+}
+
+pub fn cmd_attach_macos(args: AttachMacosArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    match attach_macos_run(args) {
+        .Ok(summary) => {
+            print_line(summary)
+            0u8
+        }
+        .Err(m) => {
+            std.sys.Stdio.eprintln("release-packager: $m")
+            1u8
+        }
+    }
+}
