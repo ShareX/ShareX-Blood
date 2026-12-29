@@ -1,0 +1,180 @@
+namespace sharex.host
+
+priv struct FakeClockState {
+    now_ns: u64
+    sleeps: Vec<i64>
+}
+
+priv shareable service FakeClockCtrl {
+    fn reset(start_ns: u64)
+    fn sleeps() -> Vec<i64>
+    fn now_ns() -> u64
+}
+
+priv layer FakeClock: std.sys.Clock, FakeClockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeClockState>> =
+        std.sync.Shared.new_mutex(FakeClockState { now_ns: 0u64, sleeps: [] })
+
+    fn reset(start_ns: u64) {
+        state.with_mutex { mut s =>
+            s = FakeClockState { now_ns: start_ns, sleeps: [] }
+        }
+    }
+
+    fn sleeps() -> Vec<i64> {
+        state.with_mutex { mut s => s.sleeps.clone() }
+    }
+
+    fn now_ns() -> u64 {
+        state.with_mutex { mut s => s.now_ns }
+    }
+
+    fn now() -> u64 {
+        state.with_mutex { mut s => s.now_ns }
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0 }
+    }
+
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+
+    fn sleep(duration: std.time.Duration) {
+        state.with_mutex { mut s =>
+            s.sleeps.push(duration.ns)
+            if duration.ns > 0 {
+                s.now_ns = s.now_ns.saturating_add(duration.ns.to_u64())
+            }
+        }
+    }
+}
+
+test "connect_retry backs off on transient EAGAIN and succeeds within deadline" {
+    provide { FakeClock } {
+        FakeClockCtrl.reset(1_000u64)
+        let deadline: u64 = std.sys.Clock.now().saturating_add(TIMEOUT_NS)
+        let attempts: u64 = 0u64
+        let res: Result<u64, std.os.Errno> = connect_retry(deadline, { =>
+            attempts += 1u64
+            if attempts < 6u64 {
+                .Err(std.os.Errno { code: std.os.EAGAIN })
+            } else {
+                .Ok(42u64)
+            }
+        })
+        assert res is .Ok(42u64)
+        assert attempts == 6u64
+        let sleeps: Vec<i64> = FakeClockCtrl.sleeps()
+        assert sleeps.len() == 5u64
+        assert sleeps[0] == 10_000_000
+        assert sleeps[1] == 20_000_000
+        assert sleeps[2] == 40_000_000
+        assert sleeps[3] == 50_000_000
+        assert sleeps[4] == 50_000_000
+        assert FakeClockCtrl.now_ns() == 1_000u64 + 170_000_000u64
+    }
+}
+
+test "connect_retry retries EINTR immediately without sleeping" {
+    provide { FakeClock } {
+        FakeClockCtrl.reset(500u64)
+        let deadline: u64 = std.sys.Clock.now().saturating_add(TIMEOUT_NS)
+        let attempts: u64 = 0u64
+        let res: Result<u64, std.os.Errno> = connect_retry(deadline, { =>
+            attempts += 1u64
+            if attempts <= 3u64 {
+                .Err(std.os.Errno { code: std.os.EINTR })
+            } else {
+                .Ok(9u64)
+            }
+        })
+        assert res is .Ok(9u64)
+        assert attempts == 4u64
+        assert FakeClockCtrl.sleeps().len() == 0u64
+        assert FakeClockCtrl.now_ns() == 500u64
+    }
+}
+
+test "connect_retry stops at the 2s deadline on persistent EAGAIN and formats error" {
+    provide { FakeClock } {
+        FakeClockCtrl.reset(0u64)
+        let deadline: u64 = std.sys.Clock.now().saturating_add(TIMEOUT_NS)
+        let attempts: u64 = 0u64
+        let res: Result<u64, std.os.Errno> = connect_retry(deadline, { =>
+            attempts += 1u64
+            .Err(std.os.Errno { code: std.os.EAGAIN })
+        })
+        let msg: str = match res {
+            .Ok(_) => { assert false; return },
+            .Err(err) => {
+                assert err.code == std.os.EAGAIN
+                reach_error(err)
+            },
+        }
+        assert msg.starts_with("cannot reach Hyprland: ")
+        assert msg == "cannot reach Hyprland: ${(std.os.Errno { code: std.os.EAGAIN }).message()}"
+        let sleeps: Vec<i64> = FakeClockCtrl.sleeps()
+        assert sleeps.len() > 0u64
+        assert attempts == sleeps.len() + 1u64
+        assert FakeClockCtrl.now_ns() == TIMEOUT_NS
+        // Final sleep clamps cleanly to remaining budget, never exceeding 50ms.
+        for i in 0..sleeps.len() {
+            assert sleeps[i] > 0 && sleeps[i] <= CONNECT_BACKOFF_MAX_NS.to_i64()
+        }
+        assert sleeps[sleeps.len() - 1u64] == 30_000_000
+    }
+}
+
+test "connect_retry fails immediately on non-retryable errnos" {
+    provide { FakeClock } {
+        let codes: Vec<i32> = [std.os.ENOENT, std.os.ECONNREFUSED, std.os.EACCES]
+        for i in 0..codes.len() {
+            let expected: i32 = codes[i]
+            FakeClockCtrl.reset(100u64)
+            let deadline: u64 = std.sys.Clock.now().saturating_add(TIMEOUT_NS)
+            let attempts: u64 = 0u64
+            let res: Result<u64, std.os.Errno> = connect_retry(deadline, { =>
+                attempts += 1u64
+                .Err(std.os.Errno { code: expected })
+            })
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => assert err.code == expected,
+            }
+            assert attempts == 1u64
+            assert FakeClockCtrl.sleeps().len() == 0u64
+            assert FakeClockCtrl.now_ns() == 100u64
+        }
+    }
+}
+
+test "hypr_request round-trips over a local AF_UNIX socket on Linux" {
+    if !std.os.linux() { return }
+    provide { std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "sxb_hypr_rt")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let sock: str = std.path.join(root, ".socket.sock")
+        let listener: std.os.Fd = std.os.unix_listen(sock, 4)?
+        defer std.os.close_quiet(move listener)
+        let received: str = ""
+        let answer: Result<str, str> = .Err("not run")
+        scope {
+            let server = fork {
+                let conn: std.os.Fd = std.os.unix_accept(listener)?
+                defer std.os.close_quiet(move conn)
+                let buf: [u8; 64] = [0u8; 64]
+                let n: u64 = std.os.recv(conn, mut buf)?
+                let got: str = std.bytes.to_str(buf[0..n]) ?? "<malformed>"
+                let reply: Vec<u8> = std.bytes.of_str("ok")
+                std.os.send_all(conn, reply.view_of())?
+                got
+            }
+            answer = hypr_request(root, "j/status")
+            received = server.join()?
+        }
+        assert received == "j/status"
+        assert answer == .Ok("ok")
+    }
+}
