@@ -180,6 +180,37 @@ pub fn check_version_output(tool: str, version: str, stdout: str) -> Result<(), 
     .Ok(())
 }
 
+/// Checks whether `data` starts with the 8-byte PNG file signature.
+pub fn is_valid_png_bytes(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false }
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0u64..8u64 {
+        if data[i] != sig[i] { return false }
+    }
+    true
+}
+
+/// Checks whether `data` has a valid Windows ICO header (reserved=0, type=1, count>=1).
+pub fn is_valid_ico_bytes(data: [u8]) -> bool {
+    if data.len() < 22u64 { return false }
+    if data[0u64] != 0u8 || data[1u64] != 0u8 { return false }
+    if data[2u64] != 1u8 || data[3u64] != 0u8 { return false }
+    data[4u64] != 0u8 || data[5u64] != 0u8
+}
+
+/// Checks whether `data` has a valid macOS `.icns` container header and matching total length.
+pub fn is_valid_icns_bytes(data: [u8]) -> bool {
+    if data.len() < 16u64 { return false }
+    if data[0u64] != 'i' || data[1u64] != 'c' || data[2u64] != 'n' || data[3u64] != 's' {
+        return false
+    }
+    let total = (data[4u64].to_u64() << 24u64)
+        | (data[5u64].to_u64() << 16u64)
+        | (data[6u64].to_u64() << 8u64)
+        | data[7u64].to_u64()
+    total == data.len()
+}
+
 /// Extracts the quoted version from `#define APP_VERSION "..."` in a Windows `app.rc` file.
 pub fn parse_app_rc_version(content: str) -> Option<str> {
     for line in content.lines() {
@@ -205,13 +236,145 @@ pub fn parse_app_rc_version(content: str) -> Option<str> {
     .None
 }
 
-/// Checks that an `app.rc` file defines `APP_VERSION` equal to `expected_version`.
+/// Extracts the comma-separated version tuple from `#define APP_VERSION_NUMBERS ...` in `app.rc`.
+pub fn parse_app_rc_version_numbers(content: str) -> Option<str> {
+    for line in content.lines() {
+        let t = line.trim()
+        let prefix = "#define APP_VERSION_NUMBERS "
+        if t.starts_with(prefix) {
+            let val = t[prefix.len()..t.len()].trim()
+            if !val.is_empty() { return .Some(val) }
+        }
+    }
+    .None
+}
+
+/// Converts a SemVer string like `0.5.1` or `0.5.1-rc.1` into `0,5,1,0` for Windows `APP_VERSION_NUMBERS`.
+pub fn expected_app_version_numbers(version: str) -> Option<str> {
+    if !is_valid_version(version) { return .None }
+    let core_end = version.len()
+    for i in 0u64..version.len() {
+        let b = version.byte(i)
+        if b == '-' || b == '+' {
+            core_end = i
+            break
+        }
+    }
+    let core = version[0u64..core_end].clone()
+    let commas = core.replace(".", ",")
+    .Some("$commas,0")
+}
+
+/// Checks that an `app.rc` file defines `APP_VERSION` and `APP_VERSION_NUMBERS` matching `expected_version`.
 pub fn check_app_rc(tool: str, expected_version: str, content: str) -> Result<(), str> {
     match parse_app_rc_version(content) {
-        .Some(got) if got == expected_version => .Ok(())
-        .Some(got) => .Err("binaries/$tool/app.rc defines APP_VERSION \"$got\", expected \"$expected_version\"")
-        .None => .Err("binaries/$tool/app.rc is missing #define APP_VERSION \"$expected_version\"")
+        .Some(got) if got == expected_version => ()
+        .Some(got) => return .Err("binaries/$tool/app.rc defines APP_VERSION \"$got\", expected \"$expected_version\"")
+        .None => return .Err("binaries/$tool/app.rc is missing #define APP_VERSION \"$expected_version\"")
     }
+    let .Some(want_nums) = expected_app_version_numbers(expected_version) else {
+        return .Err("invalid expected version '$expected_version' for binaries/$tool/app.rc")
+    }
+    match parse_app_rc_version_numbers(content) {
+        .Some(got_nums) if got_nums == want_nums => .Ok(())
+        .Some(got_nums) => .Err("binaries/$tool/app.rc defines APP_VERSION_NUMBERS $got_nums, expected $want_nums")
+        .None => .Err("binaries/$tool/app.rc is missing #define APP_VERSION_NUMBERS $want_nums")
+    }
+}
+
+priv fn plist_string_value(content: str, key: str) -> Option<str> {
+    let key_tag = "<key>$key</key>"
+    let key_pos = try { content.find(key_tag)? } catch { NotFound { .. } => return .None }
+    let after_key = key_pos + key_tag.len()
+    let str_open = try { content.find_from("<string>", after_key)? } catch { NotFound { .. } => return .None }
+    let next_key: Option<u64> = try content.find_from("<key>", after_key)
+    if next_key is .Some(nk) && nk < str_open { return .None }
+    let val_start = str_open + 8u64
+    let str_close = try { content.find_from("</string>", val_start)? } catch { NotFound { .. } => return .None }
+    .Some(content[val_start..str_close].clone())
+}
+
+/// Validates a rendered macOS `Info.plist` for required bundle identity, icon, and matching version strings.
+pub fn check_info_plist(content: str, expected_version: str) -> Result<(), str> {
+    if content.contains("{{VERSION}}") {
+        return .Err("Info.plist still contains unrendered '{{VERSION}}' placeholder")
+    }
+    match plist_string_value(content, "CFBundleIdentifier") {
+        .Some(v) if v == "com.getsharex.ShareXBlood" => ()
+        .Some(v) => return .Err("Info.plist CFBundleIdentifier is '$v', expected 'com.getsharex.ShareXBlood'")
+        .None => return .Err("Info.plist is missing CFBundleIdentifier")
+    }
+    match plist_string_value(content, "CFBundleExecutable") {
+        .Some(v) if v == "sharex" => ()
+        .Some(v) => return .Err("Info.plist CFBundleExecutable is '$v', expected 'sharex'")
+        .None => return .Err("Info.plist is missing CFBundleExecutable")
+    }
+    match plist_string_value(content, "CFBundleIconFile") {
+        .Some(v) if v == "ShareX" => ()
+        .Some(v) => return .Err("Info.plist CFBundleIconFile is '$v', expected 'ShareX'")
+        .None => return .Err("Info.plist is missing CFBundleIconFile")
+    }
+    match plist_string_value(content, "CFBundleShortVersionString") {
+        .Some(v) if v == expected_version => ()
+        .Some(v) => return .Err("Info.plist CFBundleShortVersionString is '$v', expected '$expected_version'")
+        .None => return .Err("Info.plist is missing CFBundleShortVersionString")
+    }
+    match plist_string_value(content, "CFBundleVersion") {
+        .Some(v) if v == expected_version => ()
+        .Some(v) => return .Err("Info.plist CFBundleVersion is '$v', expected '$expected_version'")
+        .None => return .Err("Info.plist is missing CFBundleVersion")
+    }
+    .Ok(())
+}
+
+/// Validates a rendered Linux `sharex.desktop` file.
+pub fn check_desktop_entry(content: str) -> Result<(), str> {
+    if !content.contains("[Desktop Entry]") {
+        return .Err("sharex.desktop is missing [Desktop Entry] header")
+    }
+    if content.contains("{{EXEC}}") {
+        return .Err("sharex.desktop still contains unrendered '{{EXEC}}' placeholder")
+    }
+    if !content.contains("Exec=") {
+        return .Err("sharex.desktop is missing Exec= entry")
+    }
+    if !content.contains("Icon=sharex") {
+        return .Err("sharex.desktop is missing Icon=sharex")
+    }
+    if !content.contains("StartupWMClass=sharex") {
+        return .Err("sharex.desktop is missing StartupWMClass=sharex")
+    }
+    .Ok(())
+}
+
+/// Validates `packaging/windows/ShareX-setup.iss` for matching version and required runtime assets.
+pub fn check_setup_iss(content: str, expected_version: str) -> Result<(), str> {
+    let want_ver = "#define MyAppVersion \"$expected_version\""
+    if !content.contains(want_ver) {
+        return .Err("ShareX-setup.iss is missing $want_ver")
+    }
+    if !content.contains("Source: \"{#MyAppReleaseDirectory}\\sharex.png\"; DestDir: {app}; Flags: ignoreversion") {
+        return .Err("ShareX-setup.iss does not ship sharex.png to {app}")
+    }
+    if !content.contains("Source: \"{#MyAppReleaseDirectory}\\sharex.png\"; DestDir: {app}\\app; Flags: ignoreversion") {
+        return .Err("ShareX-setup.iss does not ship sharex.png to {app}\\app")
+    }
+    if !content.contains("Source: \"{#MyAppIconSource}\"; DestDir: {app}; Flags: ignoreversion") {
+        return .Err("ShareX-setup.iss does not ship ShareX.ico to {app}")
+    }
+    if !content.contains("Source: \"{#MyAppRootDirectory}\\LICENSE.txt\"; DestDir: {app}; Flags: ignoreversion") {
+        return .Err("ShareX-setup.iss does not ship LICENSE.txt to {app}")
+    }
+    if !content.contains("Source: \"{#MyAppReleaseDirectory}\\Licenses\\*\"; DestDir: {app}\\Licenses;") {
+        return .Err("ShareX-setup.iss does not ship Licenses\\* to {app}\\Licenses")
+    }
+    if !content.contains("Source: \"{#MyAppReleaseDirectory}\\*.dll\"; DestDir: {app}\\app;") {
+        return .Err("ShareX-setup.iss does not ship runtime DLLs to {app}\\app")
+    }
+    if !content.contains("Source: \"{#MyAppReleaseDirectory}\\ffmpeg.exe\"; DestDir: {app}\\bin;") {
+        return .Err("ShareX-setup.iss does not ship ffmpeg.exe to {app}\\bin")
+    }
+    .Ok(())
 }
 
 priv fn extract_bracket_value(line: str) -> Option<str> {
@@ -311,11 +474,8 @@ pub fn encode_icns(png: [u8]) -> Result<Vec<u8>, str> {
     if png.len() < 8u64 {
         return .Err("PNG icon is empty or truncated")
     }
-    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
-    for i in 0u64..8u64 {
-        if png[i] != sig[i] {
-            return .Err("input icon is not a valid PNG file")
-        }
+    if !is_valid_png_bytes(png) {
+        return .Err("input icon is not a valid PNG file")
     }
     if png.len() > 0xFFFF_FFEFu64 {
         return .Err("PNG icon exceeds maximum .icns u32 size")
