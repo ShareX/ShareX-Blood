@@ -80,6 +80,112 @@ pub fn scan_suite_with_launcher(exe_path: str, tools_folder: str, launcher_path:
     out
 }
 
+/// Returns `true` when `path` is a non-empty full path with no leading dash or control characters.
+pub fn is_safe_full_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("-") || !host_path.is_full(path) {
+        return false
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Resolves `<sharex-launcher>` strictly from `launcher_env` (`SHAREX_LAUNCHER_PATH`, when full
+/// and pointing at a regular file) or sibling/parent `sharex-launcher` (`sharex-launcher.exe` on
+/// Windows) relative to `about_exe`'s directory. Never searches `PATH` or accepts relative paths.
+pub fn resolve_launcher_path(about_exe: str, launcher_env: str) -> Option<str> needs { std.sys.Fs } {
+    if is_safe_full_path(launcher_env) && is_regular_file(launcher_env) {
+        return .Some(launcher_env.clone())
+    }
+    let name = if std.os.windows() { "sharex-launcher.exe" } else { "sharex-launcher" }
+    if is_safe_full_path(about_exe) {
+        if (try host_path.parent(about_exe)) is .Ok(exe_dir) && !exe_dir.is_empty() {
+            let beside = host_path.join(exe_dir, name)
+            if is_regular_file(beside) { return .Some(beside) }
+            if (try host_path.parent(exe_dir)) is .Ok(parent) && !parent.is_empty() {
+                let up = host_path.join(parent, name)
+                if is_regular_file(up) { return .Some(up) }
+            }
+        }
+    }
+    .None
+}
+
+/// Runs `sharex --folder <settings_folder> --restart-to-update` directly (no shell, no `PATH`
+/// lookup) with a short timeout. Returns `true` only when `sharex` exits `0`.
+pub fn request_sharex_restart(sharex_exe: str, settings_folder: str) -> bool needs { std.sys.Process } {
+    if !is_safe_full_path(sharex_exe) { return false }
+    let args: Vec<str> = []
+    if !settings_folder.is_empty() {
+        args.push("--folder")
+        args.push(settings_folder.clone())
+    }
+    args.push("--restart-to-update")
+    let cmd = std.sys.Command {
+        program: sharex_exe.clone(),
+        args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 3_000_000_000u64,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        match child.wait()? {
+            .Code { code: 0u8 } => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Spawns `<sharex-launcher>` detached directly (no shell, no `PATH` lookup) so `about` can exit
+/// and release the old slot immediately.
+pub fn launch_launcher_detached(launcher_path: str, settings_folder: str) -> Result<(), str> needs { std.sys.Process } {
+    if !is_safe_full_path(launcher_path) {
+        return .Err("launcher path is not an absolute safe path")
+    }
+    let args: Vec<str> = []
+    if !settings_folder.is_empty() {
+        args.push("--folder")
+        args.push(settings_folder.clone())
+    }
+    let cmd = std.sys.Command {
+        program: launcher_path.clone(),
+        args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        if move std.sys.IoChild.detach(move child) is .Err(std.sys.IoDetachError { child: kept, error }) {
+            kept.abort()
+            return .Err("failed to detach $launcher_path: ${error.kind.message()}")
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to start $launcher_path: ${kind.message()}"),
+    }
+}
+
 /// Returns `SHAREX_LAUNCHER_PATH` when set so staged update slots locate bundled assets.
 pub fn launcher_path_env() -> str needs { std.sys.Env } {
     std.sys.Env.var("SHAREX_LAUNCHER_PATH") ?? ""

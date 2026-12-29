@@ -29,6 +29,7 @@ pub enum AboutMsg {
     RescanSuite
     CheckUpdates { force: bool }
     OpenUpdateRelease
+    RestartToUpdate
     OpenLink { which: u32 }
     LaunchIndex { index: u64 }
 }
@@ -120,7 +121,10 @@ priv struct AboutState {
     update_label: str = "Not checked yet"
     update_can_retry: bool = false
     update_release_url: str = ""
+    update_restart_ready: bool = false
+    update_staging_error: str = ""
     update_checking: bool = false
+    restarting: bool = false
     pending_check_force: Option<bool> = .None
     update_poll_ns: u64 = 0u64
     reduced_motion: bool = false
@@ -533,32 +537,327 @@ priv fn default_settings_dir() -> str needs { std.sys.Env } {
     ""
 }
 
-priv fn read_update_row(settings_dir: str) -> (str, bool, str) needs { std.sys.Fs } {
-    if settings_dir.is_empty() { return ("Check from ShareX Settings", false, "") }
+priv struct SemVer {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: str
+    is_pre: bool
+}
+
+priv fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1u64..s.len()].clone()
+    }
+    if s.is_empty() || s.starts_with("v") || s.starts_with("V") { return .None }
+    if s.contains("/") || s.contains("\\") || s.contains("..") { return .None }
+
+    let core_end = s.len()
+    let pre_start = s.len()
+    let has_pre = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' {
+            core_end = i
+            pre_start = i + 1u64
+            has_pre = true
+            break
+        } else if b == '+' {
+            core_end = i
+            break
+        }
+    }
+    let parts: [u64; 3] = [0u64, 0u64, 0u64]
+    let idx = 0u64
+    let cur = 0u64
+    let has_digit = false
+    for i in 0u64..core_end {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if cur > (18446744073709551615u64 - d) / 10u64 { return .None }
+            cur = cur * 10u64 + d
+            has_digit = true
+        } else if b == '.' {
+            if !has_digit || idx >= 2u64 { return .None }
+            parts[idx] = cur
+            idx += 1u64
+            cur = 0u64
+            has_digit = false
+        } else {
+            return .None
+        }
+    }
+    if !has_digit || idx != 2u64 { return .None }
+    parts[2u64] = cur
+
+    let pre = ""
+    if has_pre {
+        if pre_start >= s.len() { return .None }
+        let pre_end = s.len()
+        for i in pre_start..s.len() {
+            let b = s.byte(i)
+            if b == '+' {
+                pre_end = i
+                break
+            }
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || b == '.'
+                || b == '-'
+            if !ok { return .None }
+        }
+        if pre_end <= pre_start { return .None }
+        pre = s[pre_start..pre_end].clone()
+        let pre_parts = pre.split(".")
+        for part in pre_parts {
+            if part.is_empty() { return .None }
+        }
+    }
+    .Some(SemVer {
+        major: parts[0u64],
+        minor: parts[1u64],
+        patch: parts[2u64],
+        pre,
+        is_pre: has_pre,
+    })
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn trim_zeros(s: str) -> str {
+    let i = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+priv fn cmp_ascii(a: str, b: str) -> i32 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..lim {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let lim = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..lim {
+        let x = ap[i]
+        let y = bp[i]
+        if x == y { continue }
+        let xn = is_all_digits(x)
+        let yn = is_all_digits(y)
+        if xn && yn {
+            let xs = trim_zeros(x)
+            let ys = trim_zeros(y)
+            if xs.len() != ys.len() {
+                return if xs.len() < ys.len() { -1i32 } else { 1i32 }
+            }
+            return cmp_ascii(xs, ys)
+        }
+        if xn != yn {
+            return if xn { -1i32 } else { 1i32 }
+        }
+        return cmp_ascii(x, y)
+    }
+    if ap.len() < bp.len() { -1i32 } else if ap.len() > bp.len() { 1i32 } else { 0i32 }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current`.
+/// Matches `pkg/slots/version.blood` (optional leading `v`/`V`, SemVer 2.0.0 pre-release ordering,
+/// overflow guard, and non-semver `candidate != current` fallback) without linking `pkg/updater`.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (.Some(c), .Some(cur)) => {
+            if c.major != cur.major { return c.major > cur.major }
+            if c.minor != cur.minor { return c.minor > cur.minor }
+            if c.patch != cur.patch { return c.patch > cur.patch }
+            if c.is_pre != cur.is_pre { return !c.is_pre && cur.is_pre }
+            if c.is_pre && cur.is_pre { return cmp_prerelease(c.pre, cur.pre) > 0i32 }
+            false
+        },
+        _ => candidate != current,
+    }
+}
+
+priv const MAX_STAGING_ERROR_CHARS: u64 = 300u64
+
+priv fn is_invisible_or_bidi(ch: u32) -> bool {
+    if ch == 0x061Cu32 || ch == 0xFEFFu32 { return true }
+    if ch >= 0x200Bu32 && ch <= 0x200Fu32 { return true }
+    if ch >= 0x202Au32 && ch <= 0x202Eu32 { return true }
+    if ch >= 0x2060u32 && ch <= 0x2064u32 { return true }
+    if ch >= 0x2066u32 && ch <= 0x206Fu32 { return true }
+    false
+}
+
+priv fn is_unicode_whitespace(ch: u32) -> bool {
+    if ch == 0x20u32 || (ch >= 0x09u32 && ch <= 0x0Du32) { return true }
+    if ch == 0x85u32 || ch == 0xA0u32 || ch == 0x1680u32 { return true }
+    if ch >= 0x2000u32 && ch <= 0x200Au32 { return true }
+    if ch == 0x2028u32 || ch == 0x2029u32 || ch == 0x202Fu32 || ch == 0x205Fu32 || ch == 0x3000u32 { return true }
+    false
+}
+
+/// Defensively sanitizes `staging_error` from `update-status.json` for display:
+/// strips control/bidi/invisible scalars, collapses whitespace runs, trims, and caps at 300 scalars.
+pub fn sanitize_staging_error(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(if raw.len() < 320u64 { raw.len() } else { 320u64 })
+    let count: u64 = 0u64
+    let pending_space = false
+    let truncated = false
+    let it = raw.chars()
+    for ch in it {
+        if is_invisible_or_bidi(ch) { continue }
+        if is_unicode_whitespace(ch) {
+            if count > 0u64 {
+                pending_space = true
+            }
+            continue
+        }
+        if ch < 32u32 || ch == 127u32 || (ch >= 0x80u32 && ch <= 0x9Fu32) { continue }
+        if pending_space {
+            if count >= MAX_STAGING_ERROR_CHARS {
+                truncated = true
+                break
+            }
+            out.push_byte(' ')
+            count += 1u64
+            pending_space = false
+        }
+        if count >= MAX_STAGING_ERROR_CHARS {
+            truncated = true
+            break
+        }
+        out.push_str(std.text.from_scalar(ch))
+        count += 1u64
+    }
+    let clean = (out.to_str() ?? "").trim()
+    if clean.is_empty() { return "" }
+    if truncated { "$clean..." } else { clean }
+}
+
+pub struct UpdateRow {
+    pub label: str = "Not checked yet"
+    pub can_retry: bool = false
+    pub release_url: str = ""
+    pub restart_ready: bool = false
+    pub staging_error: str = ""
+    pub target_version: str = ""
+}
+
+/// Reads and interprets `update-status.json` against `current_version`, suppressing stale or
+/// self-pending `restart_ready` / `available` states that are not strictly newer.
+pub fn read_update_row_for(settings_dir: str, current_version: str) -> UpdateRow needs { std.sys.Fs } {
+    if settings_dir.is_empty() { return UpdateRow { label: "Check from ShareX Settings" } }
     let sep = if std.os.windows() { "\\" } else { "/" }
     let path = "$settings_dir${sep}update-status.json"
     let opt_text: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(text) = opt_text else { return ("Not checked yet", false, "") }
+    let .Some(text) = opt_text else { return UpdateRow { label: "Not checked yet" } }
     let v: std.json.Value = match try std.json.Value.parse(text) {
         .Ok(x) => x,
-        .Err(_) => return ("Status unreadable", true, ""),
+        .Err(_) => return UpdateRow { label: "Status unreadable", can_retry: true },
     }
-    if !v.is_object() { return ("Status unreadable", true, "") }
+    if !v.is_object() { return UpdateRow { label: "Status unreadable", can_retry: true } }
     let kind = match v.get_view("kind") { .Some(f) => f.as_str() ?? "", .None => "" }
     let msg = match v.get_view("message") { .Some(f) => f.as_str() ?? "", .None => "" }
-    let target = match v.get_view("target_version") { .Some(f) => f.as_str() ?? "", .None => "" }
-    let rel_url = match v.get_view("release_url") { .Some(f) => f.as_str() ?? "", .None => "" }
-    let can_retry = match v.get_view("can_retry") { .Some(f) => f.as_bool() ?? false, .None => false }
-    let label = match kind {
-        "up_to_date" => "Up to date"
-        "staged" => if target.is_empty() { "Update ready — restart ShareX" } else { "v$target ready — restart ShareX" }
-        "available" => if target.is_empty() { if msg.is_empty() { "Manual update" } else { msg } } else { "v$target available" }
-        "rate_limited" => if msg.is_empty() { "Rate limited" } else { msg }
-        "failed" => if msg.is_empty() { "Check failed" } else { msg }
-        "disabled" => "Disabled"
-        _ => "Not checked yet"
+    let target = (match v.get_view("target_version") { .Some(f) => f.as_str() ?? "", .None => "" }).trim()
+    let rel_raw = match v.get_view("release_url") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let rel_url = if rel_raw.starts_with("https://") { rel_raw } else { "" }
+    let json_can_retry = match v.get_view("can_retry") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let raw_restart_ready = match v.get_view("restart_ready") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let raw_staging_err = match v.get_view("staging_error") { .Some(f) => f.as_str() ?? "", .None => "" }
+    let staging_error = sanitize_staging_error(raw_staging_err)
+    let is_newer = !target.is_empty() && is_newer_version(target, current_version)
+
+    if raw_restart_ready || kind == "staged" {
+        if raw_restart_ready && is_newer {
+            return UpdateRow {
+                label: "v$target ready",
+                can_retry: false,
+                release_url: rel_url,
+                restart_ready: true,
+                staging_error: "",
+                target_version: target,
+            }
+        }
+        return UpdateRow {
+            label: "Up to date",
+            can_retry: false,
+            release_url: "",
+            restart_ready: false,
+            staging_error: "",
+            target_version: target,
+        }
     }
-    (label, can_retry || kind == "rate_limited" || kind == "failed", rel_url)
+
+    match kind {
+        "up_to_date" => UpdateRow { label: "Up to date", target_version: target }
+        "available" => {
+            if !target.is_empty() && !is_newer {
+                UpdateRow { label: "Up to date", target_version: target }
+            } else if !staging_error.is_empty() {
+                let lbl = if target.is_empty() {
+                    "Update available — manual download needed"
+                } else {
+                    "v$target available — manual download needed"
+                }
+                UpdateRow {
+                    label: lbl,
+                    can_retry: true,
+                    release_url: rel_url,
+                    restart_ready: false,
+                    staging_error,
+                    target_version: target,
+                }
+            } else {
+                let lbl = if target.is_empty() {
+                    if msg.is_empty() { "Manual update" } else { msg }
+                } else {
+                    "v$target available"
+                }
+                UpdateRow {
+                    label: lbl,
+                    can_retry: json_can_retry,
+                    release_url: rel_url,
+                    restart_ready: false,
+                    staging_error: "",
+                    target_version: target,
+                }
+            }
+        }
+        "rate_limited" => UpdateRow {
+            label: if msg.is_empty() { "Rate limited" } else { msg },
+            can_retry: true,
+            release_url: rel_url,
+        }
+        "failed" => UpdateRow {
+            label: if msg.is_empty() { "Check failed" } else { msg },
+            can_retry: true,
+            release_url: rel_url,
+        }
+        "disabled" => UpdateRow { label: "Disabled" }
+        _ => UpdateRow { label: "Not checked yet" }
+    }
+}
+
+priv fn read_update_row(settings_dir: str) -> UpdateRow needs { std.sys.Fs } {
+    read_update_row_for(settings_dir, about.core.APP_VERSION)
 }
 
 priv fn detach_child(move child: std.sys.IoChild) needs { std.sys.Process } {
@@ -663,7 +962,7 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
     }
 
     let settings_folder = if !opts.settings_folder.is_empty() { opts.settings_folder.clone() } else { default_settings_dir() }
-    let (update_label, update_can_retry, update_release_url) = read_update_row(settings_folder)
+    let upd = read_update_row(settings_folder)
 
     let st = AboutState {
         dark: opts.dark
@@ -675,9 +974,11 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
         exe_path
         tools_folder: opts.tools_folder.clone()
         settings_folder
-        update_label
-        update_can_retry
-        update_release_url
+        update_label: upd.label
+        update_can_retry: upd.can_retry
+        update_release_url: upd.release_url
+        update_restart_ready: upd.restart_ready
+        update_staging_error: upd.staging_error
         reduced_motion: opts.reduced_motion
         suite
         heart
@@ -877,10 +1178,12 @@ pub fn run_about_window(opts: about.cli.OpenOptions) -> u8 needs { std.sys.Fs, s
             }
             if finished {
                 st.update_checking = false
-                let (ul, ur, uu) = read_update_row(st.settings_folder)
-                st.update_label = ul
-                st.update_can_retry = ur
-                st.update_release_url = uu
+                let upd = read_update_row(st.settings_folder)
+                st.update_label = upd.label
+                st.update_can_retry = upd.can_retry
+                st.update_release_url = upd.release_url
+                st.update_restart_ready = upd.restart_ready
+                st.update_staging_error = upd.staging_error
                 set_status(mut st, "Updates: ${st.update_label}", now)
             }
         }
@@ -1189,10 +1492,12 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
             }
         }
         .RescanSuite => {
-            let (ul, ur, uu) = read_update_row(st.settings_folder)
-            st.update_label = ul
-            st.update_can_retry = ur
-            st.update_release_url = uu
+            let upd = read_update_row(st.settings_folder)
+            st.update_label = upd.label
+            st.update_can_retry = upd.can_retry
+            st.update_release_url = upd.release_url
+            st.update_restart_ready = upd.restart_ready
+            st.update_staging_error = upd.staging_error
             st.pressed_heart_hit = .None
             st.suite = scan_suite(st.exe_path, st.tools_folder)
             let count = about.core.count_installed(st.suite.view_of())
@@ -1223,6 +1528,32 @@ priv fn apply_msg(mut st: AboutState, mut win: ui.Window, msg: AboutMsg) needs {
                     .Ok(()) => set_status(mut st, "Opened release page", now)
                     .Err(e) => set_status(mut st, e, now)
                 }
+            }
+        }
+        .RestartToUpdate => {
+            if st.restarting || !st.update_restart_ready { return }
+            st.restarting = true
+            let sx = find_sharex_exe(st.exe_path, st.tools_folder)
+            if sx is .Some(sx_path) && request_sharex_restart(sx_path, st.settings_folder) {
+                set_status(mut st, "Restarting ShareX to apply update...", now)
+                st.close_requested = true
+                return
+            }
+            match resolve_launcher_path(st.exe_path, launcher_path_env()) {
+                .Some(launcher) => match launch_launcher_detached(launcher, st.settings_folder) {
+                    .Ok(()) => {
+                        set_status(mut st, "Launching updated ShareX...", now)
+                        st.close_requested = true
+                    },
+                    .Err(e) => {
+                        st.restarting = false
+                        set_status(mut st, "Could not restart to update: $e", now)
+                    },
+                },
+                .None => {
+                    st.restarting = false
+                    set_status(mut st, "Could not find running ShareX or sharex-launcher to restart", now)
+                },
             }
         }
         .OpenLink { which } => {
@@ -1497,16 +1828,47 @@ priv fn draw_overview(st: AboutState, c: AboutColors, pal: blood_sheet.Palette, 
         v.rect("vr2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         draw_version_row(mut v, 2u8, "Platform", about.core.platform_os_label(), st.copied_row == 2u8, vkey_st, vval_st, cp_st, cp_ok_st)
         v.rect("vr3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        let restart_btn_st = v.style(ui.Style {
+            bg: .Some(c.red)
+            hover_bg: .Some(c.red_bright)
+            border_w: 0.0
+            radius: 5.0
+            pad: ui.Insets.xy(10.0, 4.0)
+            font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
+            color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+        })
+        let err_reason_st = v.style(ui.Style {
+            font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left)
+            color: .Some(c.red_bright)
+        })
         v.row("vr_upd", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 10.0 }, |mut v| {
             v.text_box("vk_upd", "Updates", .Fixed { pt: 118.0 }, .Hug, vkey_st)
-            let upd_text = if compact { st.update_label.replace(" — restart ShareX", " — restart") } else { st.update_label.clone() }
+            let upd_text = if compact {
+                st.update_label.replace(" — manual download needed", " — manual")
+            } else {
+                st.update_label.clone()
+            }
             v.text("vv_upd", upd_text, vval_st)
             v.space()
-            if !st.update_release_url.is_empty() {
-                v.button_styled("vu_open", "Release", cp_st, .OpenUpdateRelease)
+            if st.update_restart_ready {
+                if !st.update_release_url.is_empty() {
+                    v.button_styled("vu_open", "Release", cp_st, .OpenUpdateRelease)
+                }
+                let rlbl = if st.restarting { "Restarting..." } else { "Restart to Update..." }
+                v.button_styled("vu_restart", rlbl, restart_btn_st, .RestartToUpdate)
+            } else {
+                if !st.update_release_url.is_empty() {
+                    v.button_styled("vu_open", "Release", cp_st, .OpenUpdateRelease)
+                }
+                v.button_styled("vu_chk", if st.update_can_retry { "Retry" } else { "Check" }, cp_st, .CheckUpdates { force: st.update_can_retry })
             }
-            v.button_styled("vu_chk", if st.update_can_retry { "Retry" } else { "Check" }, cp_st, .CheckUpdates { force: st.update_can_retry })
         })
+        if !st.update_restart_ready && !st.update_staging_error.is_empty() {
+            let err_left = if compact { 12.0 } else { 140.0 }
+            v.row("vr_upd_err", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 0.0, right: 12.0, bottom: 8.0, left: err_left }, align: .Start }, |mut v| {
+                v.text_box("vv_upd_err", "Reason: ${st.update_staging_error}", .Fill, .Hug, err_reason_st)
+            })
+        }
     })
 
     // Shared links row (28pt)

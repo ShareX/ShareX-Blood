@@ -528,3 +528,151 @@ test "scan_suite_with_launcher counts renamed root sharex.exe launcher as instal
         assert saw_launcher
     }
 }
+
+test "is_newer_version handles semver, pre-release, prefix, and non-semver cases" {
+    assert about.window.is_newer_version("0.5.2", "0.5.1")
+    assert about.window.is_newer_version("v0.5.2", "0.5.1")
+    assert about.window.is_newer_version("V1.0.0", "0.99.9")
+    assert !about.window.is_newer_version("0.5.1", "0.5.1")
+    assert !about.window.is_newer_version("v0.5.1", "0.5.1")
+    assert !about.window.is_newer_version("0.5.0", "0.5.1")
+    assert about.window.is_newer_version("0.5.2", "0.5.2-alpha.1")
+    assert !about.window.is_newer_version("0.5.2-alpha.1", "0.5.2")
+    assert about.window.is_newer_version("0.5.2-alpha.2", "0.5.2-alpha.1")
+    assert about.window.is_newer_version("0.5.2-alpha.10", "0.5.2-alpha.2")
+    assert about.window.is_newer_version("0.5.2-beta.1", "0.5.2-alpha.9")
+    assert !about.window.is_newer_version("0.5.2-alpha.1", "0.5.2-alpha.1")
+    // Non-semver fallback
+    assert about.window.is_newer_version("nightly-2", "nightly-1")
+    assert !about.window.is_newer_version("nightly-1", "nightly-1")
+    // Invalid double-v or traversal falls back to inequality check (matches pkg/slots/version.blood)
+    assert !about.window.is_newer_version("vv0.5.1", "vv0.5.1")
+}
+
+test "read_update_row_for handles staged, self-pending, notify-only, staging fallback, and errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join(base, "sharex-about-upd-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let status_path = std.path.join(dir, "update-status.json")
+
+        // Missing file
+        let r_missing = about.window.read_update_row_for(dir, "0.5.1")
+        assert r_missing.label == "Not checked yet"
+        assert !r_missing.restart_ready && !r_missing.can_retry && r_missing.staging_error.is_empty()
+
+        // Staged newer version
+        let s_staged_new = "{\"kind\":\"staged\",\"target_version\":\"0.5.2\",\"release_url\":\"https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2\",\"restart_ready\":true}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_staged_new))?
+        let r_new = about.window.read_update_row_for(dir, "0.5.1")
+        assert r_new.restart_ready
+        assert r_new.label == "v0.5.2 ready"
+        assert !r_new.can_retry
+        assert r_new.release_url == "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2"
+        assert r_new.staging_error.is_empty()
+
+        // Staged same version (first-5s self-pending) must be suppressed
+        let s_staged_same = "{\"kind\":\"staged\",\"target_version\":\"0.5.1\",\"release_url\":\"https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.1\",\"restart_ready\":true}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_staged_same))?
+        let r_same = about.window.read_update_row_for(dir, "0.5.1")
+        assert !r_same.restart_ready
+        assert r_same.label == "Up to date"
+        assert r_same.release_url.is_empty()
+
+        // Staged older version must be suppressed
+        let s_staged_old = "{\"kind\":\"staged\",\"target_version\":\"0.5.0\",\"restart_ready\":true}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_staged_old))?
+        let r_old = about.window.read_update_row_for(dir, "0.5.1")
+        assert !r_old.restart_ready && r_old.label == "Up to date"
+
+        // Notify-only available (empty staging_error, can_retry false)
+        let s_notify = "{\"kind\":\"available\",\"target_version\":\"0.5.2\",\"release_url\":\"https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2\",\"staging_error\":\"\",\"can_retry\":false}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_notify))?
+        let r_notify = about.window.read_update_row_for(dir, "0.5.1")
+        assert !r_notify.restart_ready
+        assert r_notify.label == "v0.5.2 available"
+        assert !r_notify.can_retry
+        assert r_notify.staging_error.is_empty()
+        assert r_notify.release_url.starts_with("https://")
+
+        // Stale available (same version) suppressed
+        let s_avail_same = "{\"kind\":\"available\",\"target_version\":\"0.5.1\",\"release_url\":\"https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.1\",\"staging_error\":\"old error\",\"can_retry\":true}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_avail_same))?
+        let r_avail_same = about.window.read_update_row_for(dir, "0.5.1")
+        assert !r_avail_same.restart_ready && r_avail_same.label == "Up to date" && r_avail_same.staging_error.is_empty()
+
+        // Staging-failed available (sanitized staging_error, can_retry true, non-https rejected)
+        let s_fail_stage = "{\"kind\":\"available\",\"target_version\":\"0.5.2\",\"release_url\":\"http://evil.example/x\",\"staging_error\":\"  SHA-256\\t\\nmismatch\\u202E  for bundle  \",\"can_retry\":true}"
+        std.sys.Fs.write(status_path, std.bytes.of_str(s_fail_stage))?
+        let r_fs = about.window.read_update_row_for(dir, "0.5.1")
+        assert !r_fs.restart_ready
+        assert r_fs.label == "v0.5.2 available — manual download needed"
+        assert r_fs.can_retry
+        assert r_fs.staging_error == "SHA-256 mismatch for bundle"
+        assert r_fs.release_url.is_empty()
+
+        // UpToDate
+        std.sys.Fs.write(status_path, std.bytes.of_str("{\"kind\":\"up_to_date\",\"target_version\":\"0.5.1\"}"))?
+        let r_utd = about.window.read_update_row_for(dir, "0.5.1")
+        assert r_utd.label == "Up to date" && !r_utd.can_retry && !r_utd.restart_ready
+
+        // Failed
+        std.sys.Fs.write(status_path, std.bytes.of_str("{\"kind\":\"failed\",\"message\":\"Network offline\"}"))?
+        let r_fail = about.window.read_update_row_for(dir, "0.5.1")
+        assert r_fail.label == "Network offline" && r_fail.can_retry && !r_fail.restart_ready
+
+        // RateLimited
+        std.sys.Fs.write(status_path, std.bytes.of_str("{\"kind\":\"rate_limited\",\"message\":\"Wait 5 min\"}"))?
+        let r_rl = about.window.read_update_row_for(dir, "0.5.1")
+        assert r_rl.label == "Wait 5 min" && r_rl.can_retry && !r_rl.restart_ready
+    }
+}
+
+test "resolve_launcher_path honors SHAREX_LAUNCHER_PATH, sibling/parent, and rejects relative paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = std.path.join(base, "sharex-about-rlp-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+        let app_dir = std.path.join(root, "slot_a/app")
+        std.sys.Fs.make_dir_all(app_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let lname = if std.os.windows() { "sharex-launcher.exe" } else { "sharex-launcher" }
+        let about_exe = std.path.join(app_dir, "about")
+        let env_launcher = std.path.join(root, "custom-launcher")
+        let sibling = std.path.join(app_dir, lname)
+        let parent_dir = std.path.join(root, "slot_a")
+        let parent_launcher = std.path.join(parent_dir, lname)
+
+        // Nothing present
+        assert about.window.resolve_launcher_path(about_exe, "").is_none()
+
+        // Bare PATH name or relative path refused
+        assert about.window.resolve_launcher_path("", "sharex-launcher").is_none()
+        assert about.window.resolve_launcher_path("", "../sharex-launcher").is_none()
+        assert about.window.resolve_launcher_path("about", "").is_none()
+
+        // Parent launcher discovered when env is empty or relative
+        std.sys.Fs.write(parent_launcher, std.bytes.of_str("P"))?
+        assert about.window.resolve_launcher_path(about_exe, "") == .Some(parent_launcher.clone())
+        assert about.window.resolve_launcher_path(about_exe, "sharex-launcher") == .Some(parent_launcher.clone())
+
+        // Sibling wins over parent
+        std.sys.Fs.write(sibling, std.bytes.of_str("S"))?
+        assert about.window.resolve_launcher_path(about_exe, "") == .Some(sibling.clone())
+
+        // Valid absolute SHAREX_LAUNCHER_PATH wins over sibling and parent
+        std.sys.Fs.write(env_launcher, std.bytes.of_str("E"))?
+        assert about.window.resolve_launcher_path(about_exe, env_launcher) == .Some(env_launcher.clone())
+    }
+}
+
+test "sanitize_staging_error strips controls, bidi, collapses whitespace, and caps length" {
+    assert about.window.sanitize_staging_error("   \t\n  ").is_empty()
+    assert about.window.sanitize_staging_error("a\u{202E}b\x07\tc\nd") == "ab c d"
+    let long_in = ""
+    for _ in 0u64..320u64 {
+        long_in.push("x")
+    }
+    let long_out = about.window.sanitize_staging_error(long_in)
+    assert long_out.len() == 303u64 && long_out.ends_with("...")
+}
