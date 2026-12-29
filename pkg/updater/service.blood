@@ -1,7 +1,8 @@
 /// High-level online A/B updater service: checks GitHub Releases, respects rate limits and
-/// proxy settings, downloads & verifies size + SHA-256, safely extracts into staging,
-/// verifies required files & executable modes, commits `slots.json` under `state.lock`,
-/// and persists `update-status.json` for `sharex` and `about`.
+/// proxy settings, preflights A/B slot invariants before download and again under `state.lock`,
+/// downloads & verifies size + SHA-256, safely extracts into staging, verifies required files
+/// & executable modes, commits `slots.json` under `state.lock`, and persists `update-status.json`
+/// for `sharex` and `about`.
 namespace updater
 
 pub const STATUS_FILE: str = "update-status.json"
@@ -54,6 +55,7 @@ pub struct UpdateStatus {
     pub release_url: str = ""
     pub notes: str = ""
     pub message: str = ""
+    pub staging_error: str = ""
     pub checked_at_s: i64 = 0i64
     pub rate_limit_until_s: i64 = 0i64
     pub can_retry: bool = false
@@ -68,6 +70,7 @@ pub struct UpdateConfig {
     pub channel: str = "stable"
     pub auto_check: bool = true
     pub disabled: bool = false
+    pub disable_self_update: bool = false
     pub proxy_url: str = ""
     pub proxy_auth: str = ""
     pub api_base: str = API_BASE
@@ -106,6 +109,7 @@ pub fn encode_status(s: UpdateStatus) -> str {
     o.push("release_url", .Str { value: s.release_url.clone() })
     o.push("notes", .Str { value: s.notes.clone() })
     o.push("message", .Str { value: s.message.clone() })
+    o.push("staging_error", .Str { value: s.staging_error.clone() })
     o.push("checked_at_s", std.json.Value.from_u64(if s.checked_at_s < 0i64 { 0u64 } else { s.checked_at_s.to_u64() }))
     o.push("rate_limit_until_s", std.json.Value.from_u64(if s.rate_limit_until_s < 0i64 { 0u64 } else { s.rate_limit_until_s.to_u64() }))
     o.push("can_retry", .Bool { value: s.can_retry })
@@ -151,6 +155,7 @@ pub fn decode_status(text: str) -> Result<UpdateStatus, str> {
         release_url: status_str(v, "release_url"),
         notes: status_str(v, "notes"),
         message: status_str(v, "message"),
+        staging_error: status_str(v, "staging_error"),
         checked_at_s: status_u64(v, "checked_at_s").to_i64(),
         rate_limit_until_s: status_u64(v, "rate_limit_until_s").to_i64(),
         can_retry: status_bool(v, "can_retry"),
@@ -182,6 +187,65 @@ pub fn save_status(settings_folder: str, status: UpdateStatus) -> Result<(), str
     } catch {
         std.os.Errno { code } => .Err((std.os.Errno { code }).message()),
     }
+}
+
+/// Checks A/B slot invariants before downloading or swapping an update artifact.
+/// Returns the inactive target slot when staging is allowed, or a concise reason otherwise.
+pub fn preflight_ab_slot(
+    state: slots.SlotState,
+    man: ReleaseManifest,
+    current_version: str,
+    running_slot: str,
+) -> Result<slots.Slot, str> {
+    if state.pending is .Some(_) {
+        return .Err("a pending update is already staged")
+    }
+    if man.seq <= state.last_seq {
+        return .Err("manifest seq ${man.seq} is not newer than last_seq ${state.last_seq}")
+    }
+    if !is_newer_str(man.version, current_version) {
+        return .Err("version ${man.version} is not newer than $current_version")
+    }
+    let act = state.active_version.trim()
+    if !act.is_empty() && act != "0.0.0" {
+        if parse_version(act, true) is .Some(_) && !is_newer_str(man.version, act) {
+            return .Err("version ${man.version} is not newer than active version $act")
+        }
+    }
+    if state.is_failed_version(man.version) {
+        return .Err("version ${man.version} is on the failed skiplist")
+    }
+    let target_slot = state.active.other()
+    let run = running_slot.trim()
+    let conflicts = ((run == "slot_a" || run == "slot_b") && target_slot.directory() == run)
+        || ((run == "A" || run == "B") && target_slot.as_code() == run)
+    if conflicts {
+        return .Err("refusing to overwrite currently running slot ${target_slot.directory()}")
+    }
+    .Ok(target_slot)
+}
+
+priv fn read_running_slot_file(slot_root: str) -> str needs { std.sys.Fs } {
+    let opt: Option<str> = try std.sys.Fs.read_text(slots.path_join(slot_root, "running.slot"))
+    match opt {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed == "slot_a" || trimmed == "slot_b" { trimmed } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn preflight_both_running(
+    state: slots.SlotState,
+    man: ReleaseManifest,
+    current_version: str,
+    env_running: str,
+    file_running: str,
+) -> Result<slots.Slot, str> {
+    let target = preflight_ab_slot(state, man, current_version, env_running)?
+    let _ = preflight_ab_slot(state, man, current_version, file_running)?
+    .Ok(target)
 }
 
 /// Checks whether a regular file inside `stage_dir` has executable permission on POSIX.
@@ -255,9 +319,44 @@ pub fn check_required_files_beside(extracted: [str], exe_rel: str, required: [st
     .Ok(())
 }
 
-/// Runs one full check (and silent download + staging when eligible).
-/// Never modifies the running slot or `slots.json` on any error or interruption.
-pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, Native, slots.WinSecurity } {
+priv fn staging_fallback(
+    cfg: UpdateConfig,
+    target_version: str,
+    target_tag: str,
+    release_url: str,
+    notes: str,
+    reason: str,
+    now_s: i64,
+) -> UpdateStatus needs { std.sys.Fs, std.os.Libc } {
+    let clean_err = format_staging_error(reason)
+    let msg = if clean_err.is_empty() {
+        "Version $target_tag is available; automatic update could not be staged."
+    } else {
+        "Version $target_tag is available; automatic update failed: $clean_err"
+    }
+    let st = UpdateStatus {
+        kind: .Available,
+        current_version: cfg.current_version.clone(),
+        target_version: target_version.clone(),
+        target_tag: target_tag.clone(),
+        release_url: release_url.clone(),
+        notes: notes.clone(),
+        message: msg,
+        staging_error: clean_err,
+        checked_at_s: now_s,
+        can_retry: true,
+    }
+    let _ = save_status(cfg.settings_folder, st)
+    st
+}
+
+priv fn check_and_stage_core(
+    cfg: UpdateConfig,
+    now_s: i64,
+    fetch_fn: (str, u32, u64) -> Result<(HttpMeta, Vec<u8>), str>,
+    download_fn: (str, str, u64) -> Result<HttpMeta, str>,
+    extract_fn: (str, str, bool) -> Result<Vec<str>, str>,
+) -> UpdateStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, slots.WinSecurity } {
     if cfg.disabled {
         let st = UpdateStatus {
             kind: .Disabled,
@@ -278,6 +377,8 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
             release_url: "${trim_slash(cfg.release_base)}/releases/latest",
             message: "Manual updates on this platform",
             checked_at_s: now_s,
+            staging_error: "",
+            can_retry: false,
         }
         let _ = save_status(cfg.settings_folder, st)
         return st
@@ -298,16 +399,16 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         return st
     }
 
-    let ua = "ShareX-Blood/${cfg.current_version}"
     let api_base = trim_slash(cfg.api_base)
     let api_url = "$api_base/repos/${cfg.repo}/releases?per_page=20"
-    let (api_meta, api_body) = match fetch_bytes(api_url, cfg.proxy_url, cfg.proxy_auth, ua, 20u32, MAX_MANIFEST_BYTES, cfg.allow_loopback_http) {
+    let (api_meta, api_body) = match fetch_fn(api_url, 20u32, MAX_MANIFEST_BYTES) {
         .Ok(r) => r,
         .Err(e) => {
             let st = UpdateStatus {
                 kind: .Failed,
                 current_version: cfg.current_version.clone(),
                 message: "Could not check for updates: $e",
+                staging_error: "",
                 checked_at_s: now_s,
                 can_retry: true,
             }
@@ -335,6 +436,7 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
             kind: .Failed,
             current_version: cfg.current_version.clone(),
             message: "GitHub returned HTTP ${api_meta.status} while checking releases.",
+            staging_error: "",
             checked_at_s: now_s,
             can_retry: true,
         }
@@ -349,6 +451,7 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
                 kind: .Failed,
                 current_version: cfg.current_version.clone(),
                 message: e,
+                staging_error: "",
                 checked_at_s: now_s,
                 can_retry: true,
             }
@@ -375,6 +478,23 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
         .None => rel.tag_name.clone(),
     }
 
+    if cfg.disable_self_update {
+        let st = UpdateStatus {
+            kind: .Available,
+            current_version: cfg.current_version.clone(),
+            target_version: target_ver,
+            target_tag: rel.tag_name.clone(),
+            release_url: rel_url,
+            notes,
+            message: "Version ${rel.tag_name} is available (self-update is disabled).",
+            staging_error: "",
+            checked_at_s: now_s,
+            can_retry: false,
+        }
+        let _ = save_status(cfg.settings_folder, st)
+        return st
+    }
+
     let mode = detect_install_mode(current_install_context(cfg.exe_path, cfg.slot_root))
     let slot_root: str = match mode {
         .AbSlot { root } => root,
@@ -387,106 +507,79 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
                 release_url: rel_url,
                 notes,
                 message: "Version ${rel.tag_name} is available ($reason).",
+                staging_error: "",
                 checked_at_s: now_s,
+                can_retry: false,
             }
             let _ = save_status(cfg.settings_folder, st)
             return st
         },
-    }
-
-    // Download and verify schema-1 manifest from the fixed release base URL.
-    let man_url = release_file_url(cfg.release_base, rel.tag_name, MANIFEST_FILE)
-    let (man_meta, man_bytes) = match fetch_bytes(man_url, cfg.proxy_url, cfg.proxy_auth, ua, 30u32, MAX_MANIFEST_BYTES, cfg.allow_loopback_http) {
-        .Ok(r) => r,
-        .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: target_ver,
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: "Could not download $MANIFEST_FILE: $e",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
-        },
-    }
-    if man_meta.status != 200u32 {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: target_ver,
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "Manifest download returned HTTP ${man_meta.status}.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
     }
 
     let store = slots.SlotStore.new(slot_root)
     let ensure_res = try { slots.create_dir_all_with_mode(slot_root, slots.PRIVATE_DIR)? }
     if ensure_res is .Err(e) {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: target_ver,
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            message: "Cannot prepare slot folder: ${e.message()}",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, target_ver, rel.tag_name, rel_url, notes, "Cannot prepare slot folder: ${e.message()}", now_s)
     }
     let state = match try store.load() {
         .Ok(s) => s,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: target_ver,
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Cannot read slots.json: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, target_ver, rel.tag_name, rel_url, notes, "Cannot read slots.json: ${e.message()}", now_s)
         },
     }
 
-    // If this exact version is already staged in pending, report ready cleanly.
+    // Check existing pending update before fetching manifest or downloading artifact bytes.
+    // Never overwrite pending, and never mix the newer release's tag/notes with an older pending slot.
     if state.pending is .Some(p) {
-        let st = UpdateStatus {
-            kind: .Staged,
-            current_version: cfg.current_version.clone(),
-            target_version: p.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            target_seq: p.seq,
-            release_url: rel_url,
-            notes,
-            message: "Update v${p.version} is ready. Restart to update.",
-            checked_at_s: now_s,
-            restart_ready: true,
+        let st = if p.version == target_ver {
+            UpdateStatus {
+                kind: .Staged,
+                current_version: cfg.current_version.clone(),
+                target_version: p.version.clone(),
+                target_tag: rel.tag_name.clone(),
+                target_seq: p.seq,
+                release_url: rel_url,
+                notes,
+                message: "Update v${p.version} is ready. Restart to update.",
+                checked_at_s: now_s,
+                restart_ready: true,
+            }
+        } else {
+            let ptag = "v${p.version}"
+            UpdateStatus {
+                kind: .Staged,
+                current_version: cfg.current_version.clone(),
+                target_version: p.version.clone(),
+                target_tag: ptag.clone(),
+                target_seq: p.seq,
+                release_url: release_page_url(cfg.release_base, ptag),
+                notes: "",
+                message: "Update v${p.version} is ready. Restart to update.",
+                checked_at_s: now_s,
+                restart_ready: true,
+            }
         }
         let _ = save_status(cfg.settings_folder, st)
         return st
+    }
+
+    // Download and verify schema-1 manifest from the fixed release base URL.
+    let man_url = release_file_url(cfg.release_base, rel.tag_name, MANIFEST_FILE)
+    let (man_meta, man_bytes) = match fetch_fn(man_url, 30u32, MAX_MANIFEST_BYTES) {
+        .Ok(r) => r,
+        .Err(e) => {
+            return staging_fallback(cfg, target_ver, rel.tag_name, rel_url, notes, "Could not download $MANIFEST_FILE: $e", now_s)
+        },
+    }
+    if man_meta.status != 200u32 {
+        return staging_fallback(cfg, target_ver, rel.tag_name, rel_url, notes, "Manifest download returned HTTP ${man_meta.status}.", now_s)
     }
 
     let check = ManifestCheck {
         current_version: cfg.current_version.clone(),
         current_updater_version: cfg.current_version.clone(),
         last_seq: state.last_seq,
-        failed_versions: state.failed_versions,
+        failed_versions: state.failed_versions.clone(),
         want_channel: cfg.channel.clone(),
         want_os: cfg.want_os.clone(),
         want_arch: cfg.want_arch.clone(),
@@ -497,20 +590,15 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     let (man, art) = match verify_manifest_trust(man_bytes.view_of(), check) {
         .Ok(pair) => pair,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: target_ver,
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: "Manifest rejected: $e",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, target_ver, rel.tag_name, rel_url, notes, "Manifest rejected: $e", now_s)
         },
+    }
+
+    // Preflight A/B slot invariants before downloading artifact bytes.
+    let pre_env_running = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
+    let pre_file_running = read_running_slot_file(slot_root)
+    if preflight_both_running(state, man, cfg.current_version, pre_env_running, pre_file_running) is .Err(e) {
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, e, now_s)
     }
 
     // Download artifact to a private temp file inside slot_root (bounded size).
@@ -527,210 +615,67 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
 
     let art_url = release_file_url(cfg.release_base, rel.tag_name, art.file)
     let dl_cap = if art.size < cfg.max_artifact_bytes { art.size } else { cfg.max_artifact_bytes }
-    let dl_meta = match download_file(art_url, tmp_arch, cfg.proxy_url, cfg.proxy_auth, ua, DOWNLOAD_TIMEOUT_S, dl_cap, cfg.allow_loopback_http) {
+    let dl_meta = match download_fn(art_url, tmp_arch, dl_cap) {
         .Ok(m) => m,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: "Download failed: $e",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Download failed: $e", now_s)
         },
     }
     if dl_meta.status != 200u32 {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "Artifact download returned HTTP ${dl_meta.status}.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Artifact download returned HTTP ${dl_meta.status}.", now_s)
     }
     if dl_meta.body_len != art.size {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "Downloaded size (${dl_meta.body_len}) does not match manifest (${art.size}).",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Downloaded size (${dl_meta.body_len}) does not match manifest (${art.size}).", now_s)
     }
 
     let got_digest = match try slots.digest_of_file(tmp_arch) {
         .Ok(d) => d,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Could not verify archive hash: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Could not verify archive hash: ${e.message()}", now_s)
         },
     }
     if got_digest.to_hex() != art.sha256 {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "SHA-256 mismatch for ${art.file}; update discarded.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "SHA-256 mismatch for ${art.file}; update discarded.", now_s)
     }
 
     // Safely unpack into temp stage dir inside slot_root (bounded decompression, no symlinks/traversal).
     let mk_res = try { slots.create_dir_all_with_mode(tmp_stage, slots.PRIVATE_DIR)? }
     if mk_res is .Err(e) {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            message: "Cannot create staging directory: ${e.message()}",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Cannot create staging directory: ${e.message()}", now_s)
     }
 
-    let ext_res: Result<Vec<str>, str> = if is_zip {
-        extract_zip_safe(
-            tmp_arch,
-            tmp_stage,
-            cfg.max_extract_total_bytes,
-            cfg.max_extract_entry_bytes,
-            cfg.max_extract_entries,
-        )
-    } else if art.file.ends_with(".tar.gz") {
-        extract_tar_gz_safe(
-            tmp_arch,
-            tmp_stage,
-            cfg.max_extract_total_bytes,
-            cfg.max_extract_entry_bytes,
-            cfg.max_extract_entries,
-        )
+    let ext_res: Result<Vec<str>, str> = if is_zip || art.file.ends_with(".tar.gz") {
+        extract_fn(tmp_arch, tmp_stage, is_zip)
     } else {
         .Err("unsupported archive format '${art.file}'")
     }
     let extracted = match ext_res {
         .Ok(files) => files,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: "Unsafe or corrupt update archive: $e",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Unsafe or corrupt update archive: $e", now_s)
         },
     }
 
     let exe_name = slots.slot_executable_name()
     let .Some(exe_rel) = locate_staged_executable(extracted.view_of(), exe_name) else {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "Archive is missing executable '$exe_name'.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Archive is missing executable '$exe_name'.", now_s)
     }
 
     if !cfg.required_files.is_empty() {
         if check_required_files_beside(extracted.view_of(), exe_rel, cfg.required_files.view_of()) is .Err(e) {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                notes,
-                message: e,
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, e, now_s)
         }
     }
 
     let staged_exe = slots.path_join(tmp_stage, exe_rel)
     if !is_safe_executable(staged_exe) {
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            notes,
-            message: "Staged executable '$exe_rel' is missing safe executable permissions.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Staged executable '$exe_rel' is missing safe executable permissions.", now_s)
     }
 
     let exe_digest = match try slots.digest_of_file(staged_exe) {
         .Ok(d) => d,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Cannot hash staged executable: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Cannot hash staged executable: ${e.message()}", now_s)
         },
     }
 
@@ -740,61 +685,28 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     let lock_fd = match move lock_res {
         .Ok(fd) => fd,
         .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Could not lock slot state: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Could not lock slot state: ${e.message()}", now_s)
         },
     }
     let cur_state = match try store.load_unlocked() {
         .Ok(s) => s,
         .Err(e) => {
             slots.release_state_lock(move lock_fd)
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Could not reload slots.json: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            return st
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Could not reload slots.json: ${e.message()}", now_s)
         },
     }
-    let target_slot = cur_state.active.other()
     let env_running = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
-    let file_running_opt: Option<str> = try std.sys.Fs.read_text(slots.path_join(slot_root, "running.slot"))
-    let file_running = match file_running_opt {
-        .Some(t) => t.trim(),
-        .None => "",
+    let file_running = read_running_slot_file(slot_root)
+    let target_slot = match preflight_both_running(cur_state, man, cfg.current_version, env_running, file_running) {
+        .Ok(s) => s,
+        .Err(e) => {
+            slots.release_state_lock(move lock_fd)
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Slot state changed while staging update: $e", now_s)
+        },
     }
-    let conflicts_running = (!env_running.is_empty() && target_slot.directory() == env_running)
-        || ((file_running == "slot_a" || file_running == "slot_b") && target_slot.directory() == file_running)
-    if cur_state.active != state.active || cur_state.pending is .Some(_) || man.seq <= cur_state.last_seq || cur_state.is_failed_version(man.version) || conflicts_running {
+    if cur_state.active != state.active {
         slots.release_state_lock(move lock_fd)
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            message: "Slot state changed while staging update; retry later.",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Active slot changed while staging update; retry later.", now_s)
     }
 
     // Move staged tree into the inactive slot directory (without touching active slot).
@@ -806,34 +718,12 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     }
     if slot_exists {
         slots.release_state_lock(move lock_fd)
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            message: "Inactive slot folder could not be cleared safely (foreign files present).",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Inactive slot folder could not be cleared safely (foreign files present).", now_s)
     }
     let mv_res = try { slots.rename_path(tmp_stage, slot_dir)? }
     if mv_res is .Err(e) {
         slots.release_state_lock(move lock_fd)
-        let st = UpdateStatus {
-            kind: .Failed,
-            current_version: cfg.current_version.clone(),
-            target_version: man.version.clone(),
-            target_tag: rel.tag_name.clone(),
-            release_url: rel_url,
-            message: "Could not move staged update into inactive slot: ${e.message()}",
-            checked_at_s: now_s,
-            can_retry: true,
-        }
-        let _ = save_status(cfg.settings_folder, st)
-        return st
+        return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Could not move staged update into inactive slot: ${e.message()}", now_s)
     }
 
     cur_state.pending = .Some(slots.PendingSlot {
@@ -852,20 +742,7 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
     }
     slots.release_state_lock(move lock_fd)
     match save_res {
-        .Err(e) => {
-            let st = UpdateStatus {
-                kind: .Failed,
-                current_version: cfg.current_version.clone(),
-                target_version: man.version.clone(),
-                target_tag: rel.tag_name.clone(),
-                release_url: rel_url,
-                message: "Could not commit pending update: ${e.message()}",
-                checked_at_s: now_s,
-                can_retry: true,
-            }
-            let _ = save_status(cfg.settings_folder, st)
-            st
-        },
+        .Err(e) => staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, "Could not commit pending update: ${e.message()}", now_s),
         .Ok(_) => {
             let st = UpdateStatus {
                 kind: .Staged,
@@ -883,6 +760,25 @@ pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { st
             st
         },
     }
+}
+
+/// Runs one full check (and silent download + staging when eligible).
+/// Never modifies the running slot or `slots.json` on any error or interruption.
+pub fn check_and_stage(cfg: UpdateConfig, now_s: i64) -> UpdateStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, Native, slots.WinSecurity } {
+    let ua = "ShareX-Blood/${cfg.current_version}"
+    check_and_stage_core(
+        cfg,
+        now_s,
+        { url, timeout_s, max_bytes => fetch_bytes(url, cfg.proxy_url, cfg.proxy_auth, ua, timeout_s, max_bytes, cfg.allow_loopback_http) },
+        { url, dest, dl_cap => download_file(url, dest, cfg.proxy_url, cfg.proxy_auth, ua, DOWNLOAD_TIMEOUT_S, dl_cap, cfg.allow_loopback_http) },
+        { arch, dest, is_zip =>
+            if is_zip {
+                extract_zip_safe(arch, dest, cfg.max_extract_total_bytes, cfg.max_extract_entry_bytes, cfg.max_extract_entries)
+            } else {
+                extract_tar_gz_safe(arch, dest, cfg.max_extract_total_bytes, cfg.max_extract_entry_bytes, cfg.max_extract_entries)
+            }
+        },
+    )
 }
 
 priv fn trim_slash(s: str) -> str {

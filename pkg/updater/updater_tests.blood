@@ -159,6 +159,7 @@ test "update-status.json encodes and decodes cleanly" {
         release_url: "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.0",
         notes: "Fixes",
         message: "Ready",
+        staging_error: "manifest rejected",
         checked_at_s: 12345i64,
         rate_limit_until_s: 0i64,
         can_retry: false,
@@ -171,7 +172,151 @@ test "update-status.json encodes and decodes cleanly" {
     assert decoded.kind == .Staged
     assert decoded.target_version == "0.5.0"
     assert decoded.target_seq == 9u64
+    assert decoded.staging_error == "manifest rejected"
     assert decoded.restart_ready
+
+    // Older status JSON without staging_error defaults cleanly to "".
+    let legacy = "{\"kind\":\"available\",\"current_version\":\"0.4.0\",\"target_version\":\"0.5.0\"}"
+    let legacy_dec = match decode_status(legacy) {
+        .Ok(d) => d,
+        .Err(e) => fail slots.state_err(e),
+    }
+    assert legacy_dec.kind == .Available
+    assert legacy_dec.staging_error == ""
+}
+
+test "format_staging_error sanitizes controls, collapses whitespace, and caps at 300 scalars" {
+    assert format_staging_error("") == ""
+    assert format_staging_error("  \r\n\t\u{202E}\u{200B}\u{00A0}\u{3000}  ") == ""
+    assert format_staging_error("  manifest\u{202E} seq 9\n  is not\tnewer than 9  ") == "manifest seq 9 is not newer than 9"
+    assert format_staging_error("a\u{00A0}\u{3000}b\u{0007}c") == "a bc"
+
+    let exact_buf = std.bytes.Bytes.new()
+    for _ in 0u64..MAX_STAGING_ERROR_CHARS {
+        exact_buf.push_byte('x')
+    }
+    let exact = exact_buf.to_str() ?? ""
+    assert format_staging_error(exact) == exact
+
+    let long_buf = std.bytes.Bytes.new()
+    for _ in 0u64..MAX_STAGING_ERROR_CHARS + 25u64 {
+        long_buf.push_byte('x')
+    }
+    let formatted = format_staging_error(long_buf.to_str() ?? "")
+    assert formatted.len() == MAX_STAGING_ERROR_CHARS + 3u64
+    assert formatted.ends_with("...")
+    assert formatted == "$exact..."
+
+    // Boundary space before ellipsis is trimmed.
+    let space_edge = std.bytes.Bytes.new()
+    for _ in 0u64..MAX_STAGING_ERROR_CHARS - 1u64 {
+        space_edge.push_byte('a')
+    }
+    space_edge.push_str(" bb")
+    let trimmed_edge = format_staging_error(space_edge.to_str() ?? "")
+    assert trimmed_edge.len() == MAX_STAGING_ERROR_CHARS - 1u64 + 3u64
+    assert trimmed_edge.ends_with("...")
+    assert !trimmed_edge.contains(" ")
+}
+
+test "preflight_ab_slot checks pending, seq, current/active versions, skiplist, and running slot" {
+    let man = ReleaseManifest {
+        schema: 1u64,
+        product: PRODUCT,
+        repo: REPO,
+        seq: 10u64,
+        version: "0.5.0",
+        channel: "stable",
+        min_updater_version: "0.1.0",
+        issued_at: "",
+        artifacts: [],
+    }
+    let ok_state = slots.SlotState {
+        active: .A,
+        active_version: "0.4.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 5u64,
+        pending: .None,
+        failed_versions: ["0.4.9"],
+    }
+    assert (match preflight_ab_slot(ok_state, man, "0.4.0", "slot_a") { .Ok(s) => s == .B, .Err(_) => false })
+    assert (match preflight_ab_slot(ok_state, man, "0.4.0", "") { .Ok(s) => s == .B, .Err(_) => false })
+
+    // Running slot conflicts with inactive target slot (.B).
+    assert preflight_ab_slot(ok_state, man, "0.4.0", "slot_b") is .Err(_)
+    assert preflight_ab_slot(ok_state, man, "0.4.0", "B") is .Err(_)
+
+    // Non-newer than current_version.
+    assert preflight_ab_slot(ok_state, man, "0.5.0", "slot_a") is .Err(_)
+
+    // Non-newer than active_version (when valid and not 0.0.0).
+    let newer_active = slots.SlotState {
+        active: .A,
+        active_version: "0.5.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 5u64,
+        pending: .None,
+        failed_versions: [],
+    }
+    assert preflight_ab_slot(newer_active, man, "0.4.0", "slot_a") is .Err(_)
+
+    // Default active_version "0.0.0" is ignored.
+    let zero_active = slots.SlotState {
+        active: .A,
+        active_version: "0.0.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 5u64,
+        pending: .None,
+        failed_versions: [],
+    }
+    assert preflight_ab_slot(zero_active, man, "0.4.0", "slot_a") is .Ok(_)
+
+    // Stale/equal seq.
+    let stale_seq = slots.SlotState {
+        active: .A,
+        active_version: "0.4.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 10u64,
+        pending: .None,
+        failed_versions: [],
+    }
+    assert preflight_ab_slot(stale_seq, man, "0.4.0", "slot_a") is .Err(_)
+
+    // Failed skiplist.
+    let failed = slots.SlotState {
+        active: .A,
+        active_version: "0.4.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 5u64,
+        pending: .None,
+        failed_versions: ["0.5.0"],
+    }
+    assert preflight_ab_slot(failed, man, "0.4.0", "slot_a") is .Err(_)
+
+    // Already pending.
+    let pend = slots.SlotState {
+        active: .A,
+        active_version: "0.4.0",
+        active_sha256: .None,
+        active_exe_rel_path: .None,
+        last_seq: 5u64,
+        pending: .Some(slots.PendingSlot {
+            slot: .B,
+            version: "0.4.8",
+            seq: 6u64,
+            attempts: 0u32,
+            max_attempts: 2u32,
+            exe_sha256: slots.Digest.of(std.bytes.of_str("p").view_of()),
+            exe_rel_path: .None,
+        }),
+        failed_versions: [],
+    }
+    assert preflight_ab_slot(pend, man, "0.4.0", "slot_a") is .Err(_)
 }
 
 priv fn make_tmp(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { slots.Error } {
@@ -369,4 +514,358 @@ test "detect_install_mode enables A/B slots on Windows only with launcher and sl
 
 test "download timeout allows slow links up to 30 minutes" {
     assert DOWNLOAD_TIMEOUT_S == 1800u32
+}
+
+priv fn test_ab_cfg(settings: str, slot_root: str) -> UpdateConfig {
+    UpdateConfig {
+        settings_folder: settings.clone(),
+        slot_root: slot_root.clone(),
+        exe_path: slots.path_join(slot_root, "slot_a/app/sharex"),
+        current_version: "0.4.0",
+        channel: "stable",
+        auto_check: true,
+        disabled: false,
+        disable_self_update: false,
+        want_os: "linux",
+        want_arch: "x86_64",
+        want_kind: "slot",
+    }
+}
+
+priv fn test_releases_json(tag: str, body: str) -> Vec<u8> {
+    std.bytes.of_str("[{\"tag_name\":\"$tag\",\"draft\":false,\"prerelease\":false,\"body\":\"$body\"}]")
+}
+
+priv fn ok_meta(len: u64) -> HttpMeta {
+    HttpMeta { status: 200u32, body_len: len }
+}
+
+priv fn make_fake_exe(dest: str, exe_name: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.os.Libc } {
+    let app_dir = slots.path_join(dest, "app")
+    let _ = try { slots.create_dir_all_with_mode(app_dir, slots.PRIVATE_DIR)? }
+    let exe_path = slots.path_join(app_dir, exe_name)
+    try {
+        std.sys.Fs.write(exe_path, std.bytes.of_str("FAKE-BIN"))?
+        if !std.os.windows() {
+            let fd = std.sys.Fs.open(exe_path, std.sys.OpenHow.Read)?
+            let _ = try std.sys.set_file_mode(fd, 0o755u32)
+            std.sys.Fs.close_quiet(move fd)
+        }
+    } catch {
+        std.sys.IoError { .. } => return .Err("write failed"),
+    }
+    .Ok(["app/$exe_name"])
+}
+
+test "check_and_stage_core enforces preflight before download and preserves notes on staging fallback" {
+    if !std.os.linux() { return }
+    let now_s = parse_rfc3339_utc("2026-12-27T05:00:00Z") ?? 0i64
+    let payload: Vec<u8> = std.bytes.of_str("ARCHIVE-BYTES")
+    let sha = slots.Digest.of(payload.view_of()).to_hex()
+    let man_bytes = std.bytes.of_str(sample_manifest("0.5.0", 10u64, "stable", "ShareX-Blood-0.5.0-linux-x64.tar.gz", payload.len(), sha, "2026-12-27T04:00:00Z"))
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("SHAREX_LAUNCHER_PATH", "/home/tester/.local/lib/sharex-blood/sharex-launcher"),
+        ("SHAREX_ACTIVE_SLOT", "slot_a"),
+    ])?
+
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, Native, slots.WinSecurity } {
+        let root = make_tmp("preflight-core")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let settings = slots.path_join(root, "settings")
+        let slot_root = slots.path_join(root, "slots")
+        slots.create_dir_all_with_mode(slot_root, slots.PRIVATE_DIR)?
+        let store = slots.SlotStore.new(slot_root)
+        let cfg = test_ab_cfg(settings, slot_root)
+        let rel_json = test_releases_json("v0.5.0", "Release notes\\u202E kept")
+
+        // Case 1: active_version already >= candidate -> rejected BEFORE download.
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.5.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: [],
+        })?
+        let dl1: u32 = 0u32
+        let st1 = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl1 += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl1 == 0u32
+        assert st1.kind == .Available
+        assert st1.can_retry
+        assert !st1.staging_error.is_empty()
+        assert st1.notes == "Release notes kept"
+        assert st1.target_tag == "v0.5.0"
+
+        // Case 2: running.slot on disk conflicts with inactive target slot (.B) -> rejected BEFORE download.
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: [],
+        })?
+        std.sys.Fs.write(slots.path_join(slot_root, "running.slot"), std.bytes.of_str("slot_b"))?
+        let dl2: u32 = 0u32
+        let st2 = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl2 += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl2 == 0u32
+        assert st2.kind == .Available
+        assert st2.can_retry
+        assert st2.staging_error.contains("slot_b")
+        assert st2.notes == "Release notes kept"
+        std.sys.Fs.remove(slots.path_join(slot_root, "running.slot"))?
+
+        // Case 3: SHAREX_ACTIVE_SLOT=slot_b conflicts with target (.B) -> rejected BEFORE download.
+        let env_b = std.sys.EnvMap.from_in(.Exact, [
+            ("SHAREX_LAUNCHER_PATH", "/home/tester/.local/lib/sharex-blood/sharex-launcher"),
+            ("SHAREX_ACTIVE_SLOT", "slot_b"),
+        ])?
+        let dl3: u32 = 0u32
+        provide { std.sys.Env.Fixed(move env_b) } {
+            let st3 = check_and_stage_core(
+                cfg,
+                now_s,
+                { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+                { _, _, _ => { dl3 += 1u32; .Err("should not download") } },
+                { _, _, _ => .Err("should not extract") },
+            )
+            assert dl3 == 0u32
+            assert st3.kind == .Available
+            assert st3.can_retry
+            assert st3.staging_error.contains("slot_b")
+            assert st3.notes == "Release notes kept"
+        }
+
+        // Case 4: manifest fetch error falls back to .Available + sanitized staging_error + notes.
+        let st4 = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((HttpMeta { status: 502u32 }, [])) } },
+            { _, _, _ => .Err("should not download") },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert st4.kind == .Available
+        assert st4.can_retry
+        assert st4.staging_error.contains("502")
+        assert st4.notes == "Release notes kept"
+
+        // Case 5: initial releases fetch error -> .Failed, empty staging_error, can_retry=true.
+        let st5 = check_and_stage_core(
+            cfg,
+            now_s,
+            { _, _, _ => .Err("network down") },
+            { _, _, _ => .Err("should not download") },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert st5.kind == .Failed
+        assert st5.staging_error == ""
+        assert st5.can_retry
+
+        // Case 6: rate limit -> .RateLimited, can_retry=true.
+        let st6 = check_and_stage_core(
+            cfg,
+            now_s,
+            { _, _, _ => .Ok((HttpMeta { status: 429u32, has_retry_after: true, retry_after_s: 60i64 }, [])) },
+            { _, _, _ => .Err("should not download") },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert st6.kind == .RateLimited
+        assert st6.can_retry
+    }
+}
+
+test "check_and_stage_core rechecks under lock, isolates mismatched pending metadata, and handles disable_self_update" {
+    if !std.os.linux() { return }
+    let now_s = parse_rfc3339_utc("2026-12-27T05:00:00Z") ?? 0i64
+    let payload: Vec<u8> = std.bytes.of_str("ARCHIVE-BYTES")
+    let sha = slots.Digest.of(payload.view_of()).to_hex()
+    let man_bytes = std.bytes.of_str(sample_manifest("0.5.0", 10u64, "stable", "ShareX-Blood-0.5.0-linux-x64.tar.gz", payload.len(), sha, "2026-12-27T04:00:00Z"))
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("SHAREX_LAUNCHER_PATH", "/home/tester/.local/lib/sharex-blood/sharex-launcher"),
+        ("SHAREX_ACTIVE_SLOT", "slot_a"),
+    ])?
+
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, Native, slots.WinSecurity } {
+        let root = make_tmp("lock-pending")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let settings = slots.path_join(root, "settings")
+        let slot_root = slots.path_join(root, "slots")
+        slots.create_dir_all_with_mode(slot_root, slots.PRIVATE_DIR)?
+        let store = slots.SlotStore.new(slot_root)
+        let cfg = test_ab_cfg(settings, slot_root)
+        let rel_json = test_releases_json("v0.5.0", "New 0.5 notes")
+        let exe_name = slots.slot_executable_name()
+
+        // 1. disable_self_update returns notify-only .Available with can_retry=false and empty staging_error.
+        let disabled_cfg = test_ab_cfg(settings, slot_root)
+        disabled_cfg.disable_self_update = true
+        let man_calls_dis: u32 = 0u32
+        let st_dis = check_and_stage_core(
+            disabled_cfg,
+            now_s,
+            { url, _, _ => { if !url.contains("/releases?") { man_calls_dis += 1u32 }; .Ok((ok_meta(rel_json.len()), rel_json.clone())) } },
+            { _, _, _ => .Err("should not download") },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert man_calls_dis == 0u32
+        assert st_dis.kind == .Available
+        assert st_dis.staging_error == ""
+        assert !st_dis.can_retry
+        assert st_dis.notes == "New 0.5 notes"
+        assert st_dis.target_version == "0.5.0"
+
+        // 2. Existing pending matching release version: zero manifest/download, preserves release tag/notes.
+        let fake_sha = slots.Digest.of(std.bytes.of_str("p").view_of())
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .Some(slots.PendingSlot {
+                slot: .B,
+                version: "0.5.0",
+                seq: 10u64,
+                attempts: 0u32,
+                max_attempts: 2u32,
+                exe_sha256: fake_sha,
+                exe_rel_path: .Some("app/$exe_name"),
+            }),
+            failed_versions: [],
+        })?
+        let man_same: u32 = 0u32
+        let dl_same: u32 = 0u32
+        let st_same = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { man_same += 1u32; .Err("should not fetch manifest") } },
+            { _, _, _ => { dl_same += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert man_same == 0u32 && dl_same == 0u32
+        assert st_same.kind == .Staged
+        assert st_same.restart_ready
+        assert st_same.target_version == "0.5.0"
+        assert st_same.target_tag == "v0.5.0"
+        assert st_same.target_seq == 10u64
+        assert st_same.notes == "New 0.5 notes"
+
+        // 3. Existing pending for older version (0.4.5 != 0.5.0): preserves 0.4.5, isolates metadata (no v0.5.0 notes/tag).
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .Some(slots.PendingSlot {
+                slot: .B,
+                version: "0.4.5",
+                seq: 7u64,
+                attempts: 0u32,
+                max_attempts: 2u32,
+                exe_sha256: fake_sha,
+                exe_rel_path: .Some("app/$exe_name"),
+            }),
+            failed_versions: [],
+        })?
+        let man_diff: u32 = 0u32
+        let dl_diff: u32 = 0u32
+        let st_diff = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { man_diff += 1u32; .Err("should not fetch manifest") } },
+            { _, _, _ => { dl_diff += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert man_diff == 0u32 && dl_diff == 0u32
+        assert st_diff.kind == .Staged
+        assert st_diff.restart_ready
+        assert st_diff.target_version == "0.4.5"
+        assert st_diff.target_tag == "v0.4.5"
+        assert st_diff.target_seq == 7u64
+        assert st_diff.release_url == "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.4.5"
+        assert st_diff.notes == ""
+        let kept = store.load()?
+        assert kept.pending is .Some(slots.PendingSlot { version: "0.4.5", seq: 7u64, .. })
+
+        // 4. Re-check under lock catches state drift (last_seq bumped during download) before committing.
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: [],
+        })?
+        let st_race = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, dest, _ => {
+                let _ = try std.sys.Fs.write(dest, payload.clone())
+                // Simulate a racing promotion advancing last_seq past manifest seq 10.
+                let _ = try store.save(slots.SlotState {
+                    active: .A,
+                    active_version: "0.4.0",
+                    active_sha256: .None,
+                    active_exe_rel_path: .None,
+                    last_seq: 12u64,
+                    pending: .None,
+                    failed_versions: [],
+                })
+                .Ok(ok_meta(payload.len()))
+            } },
+            { _, dest, _ => make_fake_exe(dest, exe_name) },
+        )
+        assert st_race.kind == .Available
+        assert st_race.can_retry
+        assert !st_race.staging_error.is_empty()
+        assert st_race.notes == "New 0.5 notes"
+        let after_race = store.load()?
+        assert after_race.pending is .None
+
+        // 5. Happy path stages into slot_b and persists .Staged with restart_ready=true.
+        store.save(slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: [],
+        })?
+        let st_ok = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, dest, _ => {
+                let _ = try std.sys.Fs.write(dest, payload.clone())
+                .Ok(ok_meta(payload.len()))
+            } },
+            { _, dest, _ => make_fake_exe(dest, exe_name) },
+        )
+        assert st_ok.kind == .Staged
+        assert st_ok.restart_ready
+        assert st_ok.staging_error == ""
+        assert !st_ok.can_retry
+        assert st_ok.target_version == "0.5.0"
+        assert st_ok.target_seq == 10u64
+        let committed = store.load()?
+        assert committed.pending is .Some(slots.PendingSlot { slot: .B, version: "0.5.0", seq: 10u64, .. })
+    }
 }
