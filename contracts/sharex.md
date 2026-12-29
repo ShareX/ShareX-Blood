@@ -206,16 +206,19 @@ ExitShareX are sent to the running program. Failures are
     tray state.
   - **Header bar, tray menu, and Update modal:**
     - When staged (`update_restart_ready`): burgundy header pill **Restart to Update...** and tray
-      top item **Restart to Update...**.
+      top item **Restart to Update...**. Clicking either triggers `restart_to_update` directly (it
+      does not open the Update modal).
     - When available (notify-only or staging failed, not staged, newer version): secondary header
       pill **Update available** and tray top item **New version available...**.
-    - Clicking either affordance (or completing a manual check that finds an update) opens the
-      in-window Blood Sheet Update modal (scrim blocks background clicks; `Escape` and **Close**
-      dismiss) showing current vs latest version, scrollable release notes, a red-tinted
-      `Reason: <staging_error>` notice when automatic staging fell back to manual download, and
-      visible actions: **Restart to Update...** + **Open release page** + **Close** (staged),
-      **Open release page** + **Close** (notify-only), or **Retry** (`--force-retry`) +
-      **Open release page** + **Close** (staging failed). **Open release page** enforces `https://`.
+    - The in-window Blood Sheet Update modal opens when clicking **Update available** (header pill)
+      or **New version available...** (tray), or when a manual check / visible transition finds
+      `.Available` (notify-only or staging failed); it does not auto-open on `.Staged`. The modal
+      (scrim blocks background clicks; `Escape` and **Close** dismiss) shows current vs latest
+      version, scrollable release notes, a red-tinted `Reason: <staging_error>` notice when
+      automatic staging fell back to manual download, and visible actions: **Restart to Update...**
+      + **Open release page** + **Close** (staged), **Open release page** + **Close** (notify-only),
+      or **Retry** (`--force-retry`) + **Open release page** + **Close** (staging failed).
+      **Open release page** enforces `https://`.
   - **Cross-process restart:** `--restart-to-update` forwards via `pkg/instance` single-instance
     IPC to the running `sharex` window, which guards against duplicate triggers, confirms a genuine
     newer staged slot is pending (no-oping otherwise), spawns `sharex-launcher -restart-after <pid>`,
