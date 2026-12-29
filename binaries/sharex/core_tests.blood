@@ -647,3 +647,165 @@ test "AfterCaptureAddImageEffects persists in state options and defaults to fals
         assert back.after_capture_effects
     }
 }
+
+test "DisableSelfUpdate persists independently from DisableUpdateCheck" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td = try { std.test.TempDir.with_prefix("sxb-dsu-")? } catch { _ => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let opts = host.load_options(dir)
+        assert !opts.disable_self_update
+        assert !opts.disable_update_check
+        opts.disable_self_update = true
+        assert host.save_options(dir, opts) is .Ok(())
+        let back = host.load_options(dir)
+        assert back.disable_self_update
+        assert !back.disable_update_check
+    }
+}
+
+test "boot health confirmation timer deadline and stale update-status clearing" {
+    let start: u64 = 10_000_000_000u64
+    let deadline: u64 = window.health_confirm_deadline(start)
+    assert deadline == 15_000_000_000u64
+    assert !window.health_confirm_due(false, deadline, deadline + 1_000u64)
+    assert !window.health_confirm_due(true, deadline, deadline - 1u64)
+    assert window.health_confirm_due(true, deadline, deadline)
+    assert window.health_confirm_due(true, deadline, deadline + 500_000_000u64)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td = try { std.test.TempDir.with_prefix("sxb-upd-clr-")? } catch { _ => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // Staged restart_ready status is cleared to UpToDate after promotion.
+        let staged = updater.UpdateStatus {
+            kind: .Staged
+            current_version: "0.5.0"
+            target_version: "0.5.1"
+            target_tag: "v0.5.1"
+            restart_ready: true
+        }
+        assert updater.save_status(dir, staged) is .Ok(())
+        let cleared = window.clear_stale_update_status(dir, "0.5.1", 1234i64)
+        let .Some(fresh) = cleared else { assert false; return }
+        assert fresh.kind == .UpToDate
+        assert !fresh.restart_ready
+        assert fresh.current_version == "0.5.1"
+        let reloaded = updater.load_status(dir)
+        assert reloaded.kind == .UpToDate
+        assert !reloaded.restart_ready
+
+        // Available status matching promoted version is also cleared.
+        let same_avail = updater.UpdateStatus {
+            kind: .Available
+            current_version: "0.5.0"
+            target_version: "0.5.1"
+            restart_ready: false
+        }
+        assert updater.save_status(dir, same_avail) is .Ok(())
+        assert window.clear_stale_update_status(dir, "0.5.1", 1235i64) is .Some(_)
+
+        // Available status for a strictly newer version is preserved.
+        let newer_avail = updater.UpdateStatus {
+            kind: .Available
+            current_version: "0.5.1"
+            target_version: "0.5.2"
+            restart_ready: false
+        }
+        assert updater.save_status(dir, newer_avail) is .Ok(())
+        assert window.clear_stale_update_status(dir, "0.5.1", 1236i64) is .None
+        assert updater.load_status(dir).target_version == "0.5.2"
+    }
+}
+
+test "first-5s self-pending suppression and header/tray update affordances" {
+    // Primary boot with pending slot matching active slot is suppressed.
+    assert window.is_self_pending_boot(window.BootCheck { primary_boot: true, pending_slot_env: "slot_b", active_slot_env: "slot_b", pending_version: "0.5.2", current_version: "0.5.1" })
+    // Pending version equal to or older than running version is suppressed.
+    assert window.is_self_pending_boot(window.BootCheck { pending_version: "0.5.1", current_version: "0.5.1" })
+    assert window.is_self_pending_boot(window.BootCheck { pending_version: "v0.5.1", current_version: "0.5.1" })
+    assert window.is_self_pending_boot(window.BootCheck { pending_version: "0.5.0", current_version: "0.5.1" })
+    // Genuine newer slot on a different pending slot is allowed.
+    assert !window.is_self_pending_boot(window.BootCheck { primary_boot: true, pending_slot_env: "slot_b", active_slot_env: "slot_a", pending_version: "0.5.2", current_version: "0.5.1" })
+    assert !window.is_self_pending_boot(window.BootCheck { pending_version: "0.5.2", current_version: "0.5.1" })
+
+    // Tray menu: hidden while idle/checking/up-to-date or stale available.
+    let st = window.State { config: core.default_config(1u64) }
+    assert window.tray_menu_items(st)[0u64].id != window.TRAY_RESTART_UPDATE
+    assert window.tray_menu_items(st)[0u64].id != window.TRAY_UPDATE_AVAILABLE
+    st.update_status_obj = updater.UpdateStatus { kind: .Available, target_version: "0.5.1" }
+    assert !window.update_available_visible(st.update_status_obj, false, "0.5.1")
+    assert window.tray_menu_items(st)[0u64].id != window.TRAY_UPDATE_AVAILABLE
+
+    // Tray menu: shows New version available... for strictly newer Available.
+    st.update_status_obj = updater.UpdateStatus { kind: .Available, target_version: "0.5.2" }
+    assert window.update_available_visible(st.update_status_obj, false, "0.5.1")
+    assert window.tray_menu_items(st)[0u64].id == window.TRAY_UPDATE_AVAILABLE
+    assert window.tray_menu_items(st)[0u64].label == "New version available..."
+
+    // Tray menu: Restart to Update... takes precedence when staged.
+    st.update_restart_ready = true
+    assert window.tray_menu_items(st)[0u64].id == window.TRAY_RESTART_UPDATE
+    assert window.tray_menu_items(st)[0u64].label == "Restart to Update..."
+}
+
+test "update modal mode, auto-open rules, and HTTPS release validation" {
+    let st = window.State { config: core.default_config(1u64) }
+    st.update_status_obj = updater.UpdateStatus {
+        kind: .Available
+        target_version: "0.5.2"
+        target_tag: "v0.5.2"
+        release_url: "https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2"
+        staging_error: ""
+    }
+    assert window.update_modal_mode(st) == .NotifyOnly
+    assert window.update_modal_target_version(st) == "v0.5.2"
+
+    st.update_status_obj.staging_error = "SHA-256 mismatch"
+    assert window.update_modal_mode(st) == .StagingFailed
+
+    st.update_restart_ready = true
+    st.update_pending_version = "0.5.2"
+    assert window.update_modal_mode(st) == .Staged
+    assert window.update_modal_target_version(st) == "0.5.2"
+
+    // Auto-open policy: manual always opens; background only opens when visible and newly available.
+    assert window.should_open_update_modal(window.ModalOpenCheck { now_avail: true, was_avail: true, manual: true, visible: false })
+    assert window.should_open_update_modal(window.ModalOpenCheck { now_avail: true, was_avail: false, manual: false, visible: true })
+    assert !window.should_open_update_modal(window.ModalOpenCheck { now_avail: true, was_avail: false, manual: false, visible: false })
+    assert !window.should_open_update_modal(window.ModalOpenCheck { now_avail: true, was_avail: true, manual: false, visible: true })
+    assert !window.should_open_update_modal(window.ModalOpenCheck { now_avail: false, was_avail: true, manual: true, visible: true })
+
+    // Strict HTTPS validation for Open release page.
+    assert host.validate_https_url("https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2") is .Ok(_)
+    assert host.validate_https_url("http://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.2") is .Err(_)
+    assert host.validate_https_url("javascript:alert(1)") is .Err(_)
+    assert host.validate_https_url("https://") is .Err(_)
+}
+
+test "restart-to-update CLI parsing, idempotency, and unstaged no-op guard" {
+    match cli.parse_line(["--restart-to-update"]) {
+        .Ok(l) => {
+            assert l.mode == .RestartToUpdate
+            assert l.folder == ""
+        },
+        .Err(_) => assert false,
+    }
+    match cli.parse_line(["--folder", "/tmp/sxb-cfg", "--restart-to-update"]) {
+        .Ok(l) => {
+            assert l.mode == .RestartToUpdate
+            assert l.folder == "/tmp/sxb-cfg"
+        },
+        .Err(_) => assert false,
+    }
+    assert cli.parse_line(["--restart-to-update", "--force-retry"]) is .Err(_)
+
+    // Idempotency and no-op when unstaged or self-pending.
+    assert !window.can_restart_to_update(false, window.BootCheck { current_version: "0.5.1" })
+    assert !window.can_restart_to_update(true, window.BootCheck { pending_version: "0.5.2", current_version: "0.5.1" })
+    assert !window.can_restart_to_update(false, window.BootCheck { pending_version: "0.5.1", current_version: "0.5.1" })
+    assert !window.can_restart_to_update(false, window.BootCheck { primary_boot: true, pending_slot_env: "slot_b", active_slot_env: "slot_b", pending_version: "0.5.2", current_version: "0.5.1" })
+    assert window.can_restart_to_update(false, window.BootCheck { pending_version: "0.5.2", current_version: "0.5.1" })
+    assert window.can_restart_to_update(false, window.BootCheck { primary_boot: true, pending_slot_env: "slot_b", active_slot_env: "slot_a", pending_version: "0.5.2", current_version: "0.5.1" })
+}

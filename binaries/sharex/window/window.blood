@@ -36,9 +36,12 @@ priv const TRAY_TOGGLE_UPLOAD: u32 = 31u32
 priv const TRAY_OPEN_SS: u32 = 40u32
 priv const TRAY_OPEN_MAIN: u32 = 41u32
 priv const TRAY_ABOUT: u32 = 42u32
-priv const TRAY_RESTART_UPDATE: u32 = 43u32
+pub const TRAY_RESTART_UPDATE: u32 = 43u32
+pub const TRAY_UPDATE_AVAILABLE: u32 = 44u32
 priv const TRAY_EXIT: u32 = 99u32
 priv const UPDATE_TICK_NS: i64 = 5_000_000_000i64
+priv const HEALTH_CONFIRM_DELAY_NS: u64 = 5_000_000_000u64
+priv const HEALTH_CONFIRM_TICK_NS: i64 = 500_000_000i64
 
 /// What `main` hands over.
 pub struct Start {
@@ -94,6 +97,13 @@ pub struct Runtime {
     priv recordings: Vec<InFlightRecording> = []
     /// Background `sharex --update-worker` process (non-blocking).
     pub update_worker: Vec<std.sys.IoChild> = []
+    /// True when the in-flight update worker was triggered by user action (Check now / Retry).
+    pub update_manual_check: bool = false
+    /// Guards against duplicate/re-entrant `--restart-to-update` invocations.
+    pub restarting_to_update: bool = false
+    /// Armed for 5s on clean startup when `SHAREX_PRIMARY_BOOT=1` and pending env vars exist.
+    pub health_confirm_pending: bool = false
+    pub health_confirm_at_ns: u64 = 0u64
     /// Other started programs, kept until they end.
     pub children: Vec<std.sys.IoChild> = []
     /// The setup of FFmpeg, when this computer has none.
@@ -221,18 +231,34 @@ priv fn open_runtime(move start: Start) -> Runtime needs { std.sys.Fs, std.sys.E
     state.proxy_url.set(options.proxy_url.clone())
     state.auto_check_update = options.auto_check_update
     state.disable_update_check = options.disable_update_check
+    state.disable_self_update = options.disable_self_update
     state.update_channel = options.update_channel.clone()
     let upd_st = updater.load_status(folder)
+    if upd_st.restart_ready && (upd_st.target_version.is_empty() || !updater.is_newer_str(upd_st.target_version, sharex.VERSION)) {
+        upd_st.restart_ready = false
+    }
     state.update_status_obj = upd_st
     state.wf_filter_input.set("*.*")
     state.status = options.problem.clone()
     sync_selected_fields(mut state)
+    let primary_boot = (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") == "1"
+    let pslot_env = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
+    let active_slot_env = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
     let eff_root = effective_slot_root(options.slot_root, state.program)
     if eff_root.len() > 0u64 {
         if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
             if ab.pending is .Some(p) {
-                state.update_restart_ready = true
-                state.update_pending_version = p.version.clone()
+                let bc = BootCheck {
+                    primary_boot,
+                    pending_slot_env: pslot_env.clone(),
+                    active_slot_env: active_slot_env.clone(),
+                    pending_version: p.version.clone(),
+                    current_version: sharex.VERSION,
+                }
+                if !is_self_pending_boot(bc) {
+                    state.update_restart_ready = true
+                    state.update_pending_version = p.version.clone()
+                }
             }
             state.ab_state = ab
         }
@@ -258,8 +284,62 @@ priv fn effective_slot_root(configured: str, exe_path: str) -> str needs { std.s
     }
 }
 
-/// Only the matching primary app confirms a pending A/B boot once the window opens cleanly.
-priv fn confirm_boot_health(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, slots.WinSecurity } {
+priv fn has_boot_health_env() -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") != "1" { return false }
+    let root = std.sys.Env.var(slots.SLOT_ROOT_ENV) ?? ""
+    let pslot_str = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
+    let pver = std.sys.Env.var(slots.PENDING_VERSION_ENV) ?? ""
+    let pseq_str = std.sys.Env.var(slots.PENDING_SEQ_ENV) ?? ""
+    !root.is_empty() && !pslot_str.is_empty() && !pver.is_empty() && !pseq_str.is_empty()
+}
+
+/// Computes the boot health confirmation deadline (`now_ns + 5s`, saturating).
+pub fn health_confirm_deadline(now_ns: u64) -> u64 {
+    now_ns.saturating_add(HEALTH_CONFIRM_DELAY_NS)
+}
+
+/// Returns `true` when the armed boot health confirmation timer has reached its deadline.
+pub fn health_confirm_due(pending: bool, at_ns: u64, now_ns: u64) -> bool {
+    pending && now_ns >= at_ns
+}
+
+/// Arms the 5-second startup boot health confirmation timer when booted as the primary app
+/// for a pending A/B slot update.
+pub fn arm_health_confirm(mut rt: Runtime) needs { std.sys.Env, std.sys.Clock } {
+    if !has_boot_health_env() { return }
+    rt.health_confirm_pending = true
+    rt.health_confirm_at_ns = health_confirm_deadline(std.sys.Clock.now())
+}
+
+/// Clears stale `update-status.json` to `.UpToDate` for `current_version` when the saved status
+/// had `restart_ready == true` or `target_version == current_version`.
+pub fn clear_stale_update_status(folder: str, current_version: str, now_s: i64) -> Option<updater.UpdateStatus> needs { std.sys.Fs, std.os.Libc } {
+    let existing = updater.load_status(folder)
+    if !is_stale_status_after_promotion(existing, current_version) {
+        return .None
+    }
+    let fresh = updater.UpdateStatus {
+        kind: .UpToDate
+        current_version: current_version.clone()
+        message: "ShareX Blood $current_version is up to date."
+        checked_at_s: now_s
+    }
+    let _ = updater.save_status(folder, fresh)
+    .Some(fresh)
+}
+
+priv fn poll_health_confirm(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.TrayHost, slots.WinSecurity } {
+    if !health_confirm_due(rt.health_confirm_pending, rt.health_confirm_at_ns, std.sys.Clock.now()) {
+        return false
+    }
+    rt.health_confirm_pending = false
+    rt.health_confirm_at_ns = 0u64
+    confirm_boot_health(mut rt)
+    true
+}
+
+/// Only the matching primary app confirms a pending A/B boot after staying healthy for 5 seconds.
+priv fn confirm_boot_health(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.TrayHost, slots.WinSecurity } {
     if (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") != "1" { return }
     let root = std.sys.Env.var(slots.SLOT_ROOT_ENV) ?? ""
     let pslot_str = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
@@ -280,6 +360,13 @@ priv fn confirm_boot_health(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, st
             log_msg(mut rt, "INFO", "Confirmed healthy boot for v$pver in $pslot_str (seq $pseq, rollback kept in ${old_slot.directory()})")
             rt.state.update_restart_ready = false
             rt.state.update_pending_version = ""
+            if clear_stale_update_status(rt.folder, sharex.VERSION, now_epoch_s()) is .Some(fresh) {
+                rt.state.update_status_obj = fresh
+            }
+            if sharex.host.load_ab_slots(root) is .Ok(ab) {
+                rt.state.ab_state = ab
+            }
+            sync_tray(mut rt)
         },
         .Ok(.None) => {},
         .Err(e) => log_msg(mut rt, "WARN", "Could not confirm boot health: ${e.message()}"),
@@ -291,12 +378,10 @@ priv fn confirm_boot_health(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, st
 pub fn tray_menu_items(s: State) -> Vec<ui.TrayItem> {
     let items: Vec<ui.TrayItem> = []
     if s.update_restart_ready {
-        let lbl = if s.update_pending_version.len() > 0u64 {
-            "Restart to update (${s.update_pending_version})"
-        } else {
-            "Restart to update"
-        }
-        items.push(ui.TrayItem { id: TRAY_RESTART_UPDATE, label: lbl })
+        items.push(ui.TrayItem { id: TRAY_RESTART_UPDATE, label: "Restart to Update..." })
+        items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
+    } else if update_available_visible(s.update_status_obj, s.update_restart_ready, sharex.VERSION) {
+        items.push(ui.TrayItem { id: TRAY_UPDATE_AVAILABLE, label: "New version available..." })
         items.push(ui.TrayItem { id: 0u32, label: "", separator: true })
     }
     items.push(ui.TrayItem { id: TRAY_REGION, label: "Capture Region" })
@@ -459,7 +544,16 @@ priv fn handle_tray_menu(mut rt: Runtime, id: u32) needs { std.sys.Fs, std.sys.E
             rt.visible = true
             rt.raise_pending = true
         },
-        TRAY_RESTART_UPDATE => restart_to_update(mut rt),
+        TRAY_RESTART_UPDATE => {
+            rt.visible = true
+            rt.raise_pending = true
+            restart_to_update(mut rt)
+        },
+        TRAY_UPDATE_AVAILABLE => {
+            rt.visible = true
+            rt.raise_pending = true
+            rt.state.update_modal_open = true
+        },
         TRAY_ABOUT => open_about_window(mut rt),
         TRAY_EXIT => rt.quit = true,
         _ => {},
@@ -545,6 +639,7 @@ priv fn save_state(mut rt: Runtime) -> bool needs { std.sys.Fs, std.os.Libc } {
         update_feed_dir: rt.state.update_feed_input.value.clone()
         auto_check_update: rt.state.auto_check_update
         disable_update_check: rt.state.disable_update_check
+        disable_self_update: rt.state.disable_self_update
         update_channel: rt.state.update_channel.clone()
         proxy_url: rt.state.proxy_url.value.clone()
         screenshots_folder: rt.state.screenshots_folder.value.clone()
@@ -686,7 +781,7 @@ priv fn close_runtime(move rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.s
     log_msg(mut rt, "INFO", "ShareX Blood shutting down")
     close_tray(mut rt)
     unbind_all(mut rt)
-    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, recordings, update_worker, children, ffmpeg_setup, ffmpeg_loads: _, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
+    let Runtime { state: _, folder: _, channel: _, listener, hypr: _, events, event_rest: _, foreign: _, held: _, options_raw: _, options_problem: _, tray: _, portal_keys: _, is_x11: _, watch_tracker: _, capture, active_capture_entry: _, uploads, recordings, update_worker, update_manual_check: _, restarting_to_update: _, health_confirm_pending: _, health_confirm_at_ns: _, children, ffmpeg_setup, ffmpeg_loads: _, keys_dirty: _, keys_wanted: _, key_number: _, raise_pending: _, visible: _, quit: _ } = rt
     let _ = listener.close()
     close_events(move events)
     detach_all(move capture)
@@ -928,18 +1023,20 @@ priv fn poll(mut rt: Runtime, win_handle: u64) needs { std.sys.Fs, std.sys.Env, 
     }
 }
 
-priv fn start_update_worker(mut rt: Runtime, force_retry: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn start_update_worker(mut rt: Runtime, force_retry: bool, manual: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if rt.update_worker.len() > 0u64 { return }
+    rt.update_manual_check = manual
     let args: Vec<str> = ["--folder", rt.folder.clone(), "--update-worker"]
     if force_retry { args.push("--force-retry") }
     match sharex.host.spawn_tool(rt.state.program, args.view_of()) {
         .Ok(child) => {
             rt.update_worker.push(move child)
             rt.state.update_checking = true
-            log_msg(mut rt, "INFO", "Started background update check (force_retry=$force_retry)")
+            log_msg(mut rt, "INFO", "Started background update check (force_retry=$force_retry, manual=$manual)")
         },
         .Err(e) => {
             rt.state.update_checking = false
+            rt.update_manual_check = false
             rt.state.update_status_obj.message = "Could not start update worker: $e"
             rt.state.update_status_obj.can_retry = true
             log_msg(mut rt, "WARN", "Could not start update worker: $e")
@@ -949,6 +1046,8 @@ priv fn start_update_worker(mut rt: Runtime, force_retry: bool) needs { std.sys.
 
 priv fn finish_update_worker(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, ui.TrayHost } {
     rt.state.update_checking = false
+    let is_manual = rt.update_manual_check
+    rt.update_manual_check = false
     let now_s = now_epoch_s()
     let st = updater.load_status(rt.folder)
     if st.kind == .RateLimited && st.rate_limit_until_s > now_s {
@@ -957,29 +1056,99 @@ priv fn finish_update_worker(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, s
         rt.state.update_next_check_s = now_s + updater.AUTO_CHECK_INTERVAL_S
     }
     let was_ready = rt.state.update_restart_ready
-    if st.restart_ready && st.target_version.len() > 0u64 {
-        rt.state.update_restart_ready = true
-        rt.state.update_pending_version = st.target_version.clone()
-    } else {
-        let eff_root = effective_slot_root(rt.state.slot_root_input.value, rt.state.program)
-        if eff_root.len() > 0u64 {
-            if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
-                if ab.pending is .Some(p) {
-                    rt.state.update_restart_ready = true
-                    rt.state.update_pending_version = p.version.clone()
+    let was_avail = update_available_visible(rt.state.update_status_obj, was_ready, sharex.VERSION)
+    let primary_boot = (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") == "1"
+    let pslot_env = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
+    let active_slot_env = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
+    let eff_root = effective_slot_root(rt.state.slot_root_input.value, rt.state.program)
+    let loaded_slots = false
+    let next_ready = false
+    let next_ver = ""
+    if eff_root.len() > 0u64 {
+        if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
+            loaded_slots = true
+            if ab.pending is .Some(p) {
+                let bc = BootCheck {
+                    primary_boot,
+                    pending_slot_env: pslot_env.clone(),
+                    active_slot_env: active_slot_env.clone(),
+                    pending_version: p.version.clone(),
+                    current_version: sharex.VERSION,
                 }
-                rt.state.ab_state = ab
+                if !is_self_pending_boot(bc) {
+                    next_ready = true
+                    next_ver = p.version.clone()
+                }
             }
+            rt.state.ab_state = ab
         }
     }
+    if !loaded_slots && st.restart_ready && st.target_version.len() > 0u64 {
+        let bc = BootCheck {
+            primary_boot,
+            pending_slot_env: pslot_env.clone(),
+            active_slot_env: active_slot_env.clone(),
+            pending_version: st.target_version.clone(),
+            current_version: sharex.VERSION,
+        }
+        if !is_self_pending_boot(bc) {
+            next_ready = true
+            next_ver = st.target_version.clone()
+        }
+    }
+    if !next_ready && st.restart_ready {
+        st.restart_ready = false
+    }
+    rt.state.update_restart_ready = next_ready
+    rt.state.update_pending_version = next_ver
     rt.state.update_status_obj = st
-    if rt.state.update_restart_ready != was_ready {
+    let now_avail = update_available_visible(rt.state.update_status_obj, rt.state.update_restart_ready, sharex.VERSION)
+    if should_open_update_modal(ModalOpenCheck { now_avail, was_avail, manual: is_manual, visible: rt.visible }) {
+        rt.state.update_modal_open = true
+    }
+    if rt.state.update_restart_ready != was_ready || now_avail != was_avail {
         sync_tray(mut rt)
     }
     log_msg(mut rt, "INFO", "Update check finished: ${rt.state.update_status_obj.kind.as_str()} — ${rt.state.update_status_obj.message}")
 }
 
-priv fn restart_to_update(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost } {
+priv fn restart_to_update(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.TrayHost, ui.NotifyHost } {
+    if rt.restarting_to_update { return }
+    let primary_boot = (std.sys.Env.var(slots.PRIMARY_BOOT_ENV) ?? "") == "1"
+    let pslot_env = std.sys.Env.var(slots.PENDING_SLOT_ENV) ?? ""
+    let active_slot_env = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
+    let eff_root = effective_slot_root(rt.state.slot_root_input.value, rt.state.program)
+    let pending_ver = ""
+    let checked_disk = false
+    if eff_root.len() > 0u64 {
+        if sharex.host.load_ab_slots(eff_root) is .Ok(ab) {
+            checked_disk = true
+            match ab.pending {
+                .Some(p) => { pending_ver = p.version.clone() },
+                .None => {},
+            }
+            rt.state.ab_state = ab
+        }
+    }
+    if !checked_disk && rt.state.update_restart_ready {
+        pending_ver = rt.state.update_pending_version.clone()
+    }
+    let bc = BootCheck {
+        primary_boot,
+        pending_slot_env: pslot_env,
+        active_slot_env,
+        pending_version: pending_ver,
+        current_version: sharex.VERSION,
+    }
+    if !can_restart_to_update(rt.restarting_to_update, bc) {
+        if checked_disk && rt.state.update_restart_ready {
+            rt.state.update_restart_ready = false
+            rt.state.update_pending_version = ""
+            sync_tray(mut rt)
+        }
+        log_msg(mut rt, "INFO", "Ignoring restart-to-update request: no newer staged slot is pending")
+        return
+    }
     let .Some(launcher) = instance.launcher_path() else {
         show_toast(mut rt, ToastSpec {
             title: "Restart to update"
@@ -988,6 +1157,7 @@ priv fn restart_to_update(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.
         })
         return
     }
+    rt.restarting_to_update = true
     let pid = std.sys.Process.pid()
     let args: Vec<str> = ["-restart-after", "$pid"]
     match sharex.host.spawn_tool(launcher, args.view_of()) {
@@ -997,6 +1167,7 @@ priv fn restart_to_update(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.
             rt.quit = true
         },
         .Err(e) => {
+            rt.restarting_to_update = false
             show_toast(mut rt, ToastSpec {
                 title: "Restart to update failed"
                 body: e
@@ -1236,7 +1407,7 @@ priv fn run_hotkey(mut rt: Runtime, id: str) needs { std.sys.Fs, std.sys.Env, st
     }
 }
 
-priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.NotifyHost, ui.GlobalShortcutsHost } {
+priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
     let request: instance.Request = rt.listener.serve_one() ?? return false
     let args: Vec<str> = request.args.clone()
     if args.len() == 2u64 && args[0u64] == "--hotkey" {
@@ -1247,6 +1418,9 @@ priv fn serve(mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
         rt.visible = true
         rt.raise_pending = true
         log_msg(mut rt, "INFO", "Second instance requested show & raise")
+    } else if args.len() == 1u64 && args[0u64] == "--restart-to-update" {
+        log_msg(mut rt, "INFO", "IPC requested restart-to-update")
+        restart_to_update(mut rt)
     }
     true
 }
@@ -1292,11 +1466,12 @@ priv fn stop_recording(mut rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.o
     rebind(mut rt)
 }
 
-priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost } {
+priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.TrayHost, ui.NotifyHost, ui.GlobalShortcutsHost, slots.WinSecurity } {
     match msg {
         .Request => return serve(mut rt),
         .TrayPoll => return poll_tray_and_portal(mut rt),
         .WatchPoll => return poll_watch_folders(mut rt),
+        .HealthConfirmTick => return poll_health_confirm(mut rt),
         .KeyPressed { id } => run_hotkey(mut rt, id),
         .Desktop => {
             if rt.events is .Some(fd) {
@@ -1614,9 +1789,20 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
                 },
             }
         },
-        .UpdateCheckNow => start_update_worker(mut rt, false),
-        .UpdateRetry => start_update_worker(mut rt, true),
+        .UpdateCheckNow => start_update_worker(mut rt, false, true),
+        .UpdateRetry => {
+            rt.state.update_modal_open = false
+            start_update_worker(mut rt, true, true)
+        },
         .RestartToUpdate => restart_to_update(mut rt),
+        .OpenUpdateModal => {
+            rt.state.update_modal_open = true
+            rt.visible = true
+            rt.raise_pending = true
+        },
+        .CloseUpdateModal => {
+            rt.state.update_modal_open = false
+        },
         .ToggleAutoCheckUpdate => {
             rt.state.auto_check_update = !rt.state.auto_check_update
             let _ = save_state(mut rt)
@@ -1628,11 +1814,15 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
             rt.state.disable_update_check = !rt.state.disable_update_check
             let _ = save_state(mut rt)
         },
+        .ToggleDisableSelfUpdate => {
+            rt.state.disable_self_update = !rt.state.disable_self_update
+            let _ = save_state(mut rt)
+        },
         .SetUpdateChannel { channel } => {
             rt.state.update_channel = channel
             let _ = save_state(mut rt)
             if rt.state.auto_check_update && !rt.state.disable_update_check {
-                start_update_worker(mut rt, false)
+                start_update_worker(mut rt, false, false)
             }
         },
         .ProxyUrlChanged { change } => { let _ = rt.state.proxy_url.apply_change(change) },
@@ -1640,14 +1830,17 @@ priv fn handle(mut rt: Runtime, move msg: Msg, win_handle: u64) -> bool needs { 
             if save_state(mut rt) { rt.state.status = "Update proxy saved." }
         },
         .UpdateOpenRelease => {
-            if rt.state.update_status_obj.release_url.len() > 0u64 {
-                let _ = keep(mut rt, sharex.host.open_url(rt.state.update_status_obj.release_url))
+            let url = rt.state.update_status_obj.release_url.clone()
+            if sharex.host.validate_https_url(url) is .Ok(safe_url) {
+                let _ = keep(mut rt, sharex.host.open_url(safe_url))
+            } else if url.len() > 0u64 {
+                rt.state.status = "Refused to open non-HTTPS release URL."
             }
         },
         .UpdateTick => {
             let now_s = now_epoch_s()
             if rt.state.auto_check_update && !rt.state.disable_update_check && !rt.state.update_checking && rt.state.update_next_check_s > 0i64 && now_s >= rt.state.update_next_check_s {
-                start_update_worker(mut rt, false)
+                start_update_worker(mut rt, false, false)
             }
         },
         other => {
@@ -1678,6 +1871,9 @@ priv fn declare_window(rt: Runtime, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if rt.events is .Some(fd) { sh.fd(fd.borrow().raw_fd(), .Desktop) }
     if rt.capture.len() > 0u64 || rt.uploads.len() > 0u64 || rt.recordings.len() > 0u64 || rt.update_worker.len() > 0u64 || rt.children.len() > 0u64 || rt.ffmpeg_setup.running() {
         sh.every("poll", std.time.Duration { ns: POLL_NS }, .Poll)
+    }
+    if rt.health_confirm_pending {
+        sh.every("health_confirm", std.time.Duration { ns: HEALTH_CONFIRM_TICK_NS }, .HealthConfirmTick)
     }
     if rt.state.auto_check_update && !rt.state.disable_update_check {
         sh.every("update_tick", std.time.Duration { ns: UPDATE_TICK_NS }, .UpdateTick)
@@ -1745,7 +1941,7 @@ priv fn event_loop(mut rt: Runtime) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 return 1u8
             }
             opened = true
-            confirm_boot_health(mut rt)
+            arm_health_confirm(mut rt)
             // Probe whether the native Linux window is X11 (Patch 29) before initial hotkey rebind
             // so X11 sessions never open a stray Wayland GlobalShortcuts portal session.
             let h = r.window_handle(ui.app.MAIN)
