@@ -869,3 +869,132 @@ test "check_and_stage_core rechecks under lock, isolates mismatched pending meta
         assert committed.pending is .Some(slots.PendingSlot { slot: .B, version: "0.5.0", seq: 10u64, .. })
     }
 }
+
+test "running.slot rejects symlinks, oversized files, and invalid values while accepting A and B" {
+    if !std.os.linux() { return }
+    let now_s = parse_rfc3339_utc("2026-12-27T05:00:00Z") ?? 0i64
+    let payload: Vec<u8> = std.bytes.of_str("ARCHIVE-BYTES")
+    let sha = slots.Digest.of(payload.view_of()).to_hex()
+    let man_bytes = std.bytes.of_str(sample_manifest("0.5.0", 10u64, "stable", "ShareX-Blood-0.5.0-linux-x64.tar.gz", payload.len(), sha, "2026-12-27T04:00:00Z"))
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("SHAREX_LAUNCHER_PATH", "/home/tester/.local/lib/sharex-blood/sharex-launcher"),
+        ("SHAREX_ACTIVE_SLOT", "slot_a"),
+    ])?
+
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, Native, slots.WinSecurity } {
+        let root = make_tmp("running-slot-sec")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let settings = slots.path_join(root, "settings")
+        let slot_root = slots.path_join(root, "slots")
+        slots.create_dir_all_with_mode(slot_root, slots.PRIVATE_DIR)?
+        let store = slots.SlotStore.new(slot_root)
+        let cfg = test_ab_cfg(settings, slot_root)
+        let rel_json = test_releases_json("v0.5.0", "Security notes")
+        let exe_name = slots.slot_executable_name()
+        let run_path = slots.path_join(slot_root, "running.slot")
+        let target_file = slots.path_join(root, "real-slot.txt")
+        std.sys.Fs.write(target_file, std.bytes.of_str("slot_a"))?
+
+        let reset_state = slots.SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .None,
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .None,
+            failed_versions: [],
+        }
+        store.save(reset_state)?
+
+        // 1. Symlinked running.slot fails closed before download.
+        std.sys.Fs.symlink(target_file, run_path)?
+        let dl_sym: u32 = 0u32
+        let st_sym = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl_sym += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl_sym == 0u32
+        assert st_sym.kind == .Available
+        assert st_sym.can_retry
+        assert st_sym.staging_error.contains("regular file")
+        std.sys.Fs.remove(run_path)?
+
+        // 2. Oversized running.slot fails closed before download.
+        let big = std.bytes.Bytes.new()
+        for _ in 0u64..80u64 { big.push_byte('a') }
+        std.sys.Fs.write(run_path, std.bytes.Bytes.into_vec(move big))?
+        let dl_big: u32 = 0u32
+        let st_big = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl_big += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl_big == 0u32
+        assert st_big.kind == .Available
+        assert st_big.can_retry
+        assert st_big.staging_error.contains("size limit")
+
+        // 3. Unrecognized non-empty running.slot fails closed before download.
+        std.sys.Fs.write(run_path, std.bytes.of_str("slot_z\n"))?
+        let dl_bad: u32 = 0u32
+        let st_bad = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl_bad += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl_bad == 0u32
+        assert st_bad.kind == .Available
+        assert st_bad.can_retry
+        assert st_bad.staging_error.contains("unrecognized")
+
+        // 4. Short code "B" is recognized as running slot_b and blocks staging into slot_b.
+        std.sys.Fs.write(run_path, std.bytes.of_str("B\n"))?
+        let dl_code_b: u32 = 0u32
+        let st_code_b = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, _, _ => { dl_code_b += 1u32; .Err("should not download") } },
+            { _, _, _ => .Err("should not extract") },
+        )
+        assert dl_code_b == 0u32
+        assert st_code_b.kind == .Available
+        assert st_code_b.can_retry
+        assert st_code_b.staging_error.contains("slot_b")
+
+        // 5. Short code "A" is recognized as active slot_a and allows staging into slot_b.
+        std.sys.Fs.write(run_path, std.bytes.of_str("A\n"))?
+        let st_code_a = check_and_stage_core(
+            cfg,
+            now_s,
+            { url, _, _ => if url.contains("/releases?") { .Ok((ok_meta(rel_json.len()), rel_json.clone())) } else { .Ok((ok_meta(man_bytes.len()), man_bytes.clone())) } },
+            { _, dest, _ => {
+                let _ = try std.sys.Fs.write(dest, payload.clone())
+                .Ok(ok_meta(payload.len()))
+            } },
+            { _, dest, _ => make_fake_exe(dest, exe_name) },
+        )
+        assert st_code_a.kind == .Staged
+        assert st_code_a.restart_ready
+        std.sys.Fs.remove(run_path)?
+    }
+}
+
+test "sanitize_notes strips C1 controls and decode_status sanitizes notes and staging_error on read" {
+    assert sanitize_notes("Line 1\u{0085}clean\u{009B}[31m\u{0080}\u{009F}\r\nLine 2\u{202E}!") == "Line 1clean[31m\nLine 2!"
+
+    let dirty_json = "{\"kind\":\"available\",\"current_version\":\"0.4.0\",\"target_version\":\"0.5.0\",\"notes\":\"hi\\u009b\\u0085\\u202Ethere\\r\\nnext\",\"staging_error\":\"  bad\\u009b\\u202E\\n  reason\\u0080\\tnow  \"}"
+    let decoded = match decode_status(dirty_json) {
+        .Ok(d) => d,
+        .Err(e) => fail slots.state_err(e),
+    }
+    assert decoded.notes == "hithere\nnext"
+    assert decoded.staging_error == "bad reason now"
+}

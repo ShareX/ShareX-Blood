@@ -7,6 +7,7 @@ namespace updater
 
 pub const STATUS_FILE: str = "update-status.json"
 pub const DOWNLOAD_TIMEOUT_S: u32 = 1800u32
+priv const MAX_RUNNING_SLOT_BYTES: u64 = 64u64
 
 @derive(Copy, std.Eq, std.Show)
 pub enum UpdateKind {
@@ -153,9 +154,9 @@ pub fn decode_status(text: str) -> Result<UpdateStatus, str> {
         target_tag: status_str(v, "target_tag"),
         target_seq: status_u64(v, "target_seq"),
         release_url: status_str(v, "release_url"),
-        notes: status_str(v, "notes"),
+        notes: sanitize_notes(status_str(v, "notes")),
         message: status_str(v, "message"),
-        staging_error: status_str(v, "staging_error"),
+        staging_error: format_staging_error(status_str(v, "staging_error")),
         checked_at_s: status_u64(v, "checked_at_s").to_i64(),
         rate_limit_until_s: status_u64(v, "rate_limit_until_s").to_i64(),
         can_retry: status_bool(v, "can_retry"),
@@ -225,14 +226,41 @@ pub fn preflight_ab_slot(
     .Ok(target_slot)
 }
 
-priv fn read_running_slot_file(slot_root: str) -> str needs { std.sys.Fs } {
-    let opt: Option<str> = try std.sys.Fs.read_text(slots.path_join(slot_root, "running.slot"))
-    match opt {
-        .Some(t) => {
-            let trimmed = t.trim()
-            if trimmed == "slot_a" || trimmed == "slot_b" { trimmed } else { "" }
-        },
-        .None => "",
+priv fn read_running_slot_file(slot_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let rpath = slots.path_join(slot_root, "running.slot")
+    let st = match try slots.symlink_metadata_or_none(rpath) {
+        .Ok(.None) => return .Ok(""),
+        .Ok(.Some(s)) => s,
+        .Err(e) => return .Err("Cannot inspect running.slot: ${e.message()}"),
+    }
+    if !(st.kind is .File) {
+        return .Err("running.slot is not a regular file")
+    }
+    if st.len > MAX_RUNNING_SLOT_BYTES {
+        return .Err("running.slot exceeds size limit ($MAX_RUNNING_SLOT_BYTES bytes)")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(rpath)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("Cannot read running.slot: ${kind.message()}"),
+    }
+    if bytes.len() > MAX_RUNNING_SLOT_BYTES {
+        return .Err("running.slot exceeds size limit ($MAX_RUNNING_SLOT_BYTES bytes)")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("running.slot is not valid UTF-8"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .Ok("")
+    } else if trimmed == "slot_a" || trimmed == "A" {
+        .Ok("slot_a")
+    } else if trimmed == "slot_b" || trimmed == "B" {
+        .Ok("slot_b")
+    } else {
+        .Err("running.slot contains an unrecognized slot value")
     }
 }
 
@@ -596,7 +624,10 @@ priv fn check_and_stage_core(
 
     // Preflight A/B slot invariants before downloading artifact bytes.
     let pre_env_running = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
-    let pre_file_running = read_running_slot_file(slot_root)
+    let pre_file_running = match read_running_slot_file(slot_root) {
+        .Ok(s) => s,
+        .Err(e) => return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, e, now_s),
+    }
     if preflight_both_running(state, man, cfg.current_version, pre_env_running, pre_file_running) is .Err(e) {
         return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, e, now_s)
     }
@@ -696,7 +727,13 @@ priv fn check_and_stage_core(
         },
     }
     let env_running = std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? ""
-    let file_running = read_running_slot_file(slot_root)
+    let file_running = match read_running_slot_file(slot_root) {
+        .Ok(s) => s,
+        .Err(e) => {
+            slots.release_state_lock(move lock_fd)
+            return staging_fallback(cfg, man.version, rel.tag_name, rel_url, notes, e, now_s)
+        },
+    }
     let target_slot = match preflight_both_running(cur_state, man, cfg.current_version, env_running, file_running) {
         .Ok(s) => s,
         .Err(e) => {
