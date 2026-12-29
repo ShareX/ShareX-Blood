@@ -101,13 +101,13 @@ Run the release steps in strict order.
      git push origin "vX.Y.Z"
      ```
 
-6. **Step 6: Monitor CI or upload verified local artifacts to draft release**
-   - Tag pushes trigger `.github/workflows/release.yml` (`name: Release`). Check run status with:
+6. **Step 6: Monitor CI, build macOS ARM64 on `meepbook-macos`, and attach to the draft release**
+   - Tag pushes trigger `.github/workflows/release.yml` (`name: Release`), which builds Linux and Windows (including `windows-arm64-smoke`) and creates the GitHub Release as **`draft: true`**. Check run status with:
      ```sh
      gh run list --repo ShareX/ShareX-Blood --workflow Release --limit 5
      gh run view <run-id> --repo ShareX/ShareX-Blood --json status,conclusion,jobs,url
      ```
-   - **While automated Blood toolchain provisioning is not yet wired in `release.yml`:** create or update draft release `vX.Y.Z` directly from the verified `Output/` directory and `RELEASE_BODY.md`:
+   - **If uploading verified local Linux/Windows artifacts manually:** create the draft release `vX.Y.Z` directly from `Output/` and `RELEASE_BODY.md` (still as `--draft` so macOS ARM64 can be attached before publishing):
      ```sh
      gh release create "vX.Y.Z" \
        --repo ShareX/ShareX-Blood \
@@ -116,9 +116,24 @@ Run the release steps in strict order.
        --draft \
        Output/*
      ```
-   - **Failure recovery:** If a CI workflow fails, inspect the failing job log and do not publish the failed draft.
-     - **Optional macOS runner outage or failure:** On full releases, macOS builds (`macos-arm64` and `macos-x64` + `macos-x64-smoke`) are optional. If a macOS runner cannot be acquired or a macOS build/smoke fails while Linux, Windows, and Windows ARM64 smoke pass, proceed with whichever verified macOS architectures completed (or without macOS) and note omitted macOS builds in the release body. Do not bump the patch version just for a macOS runner outage.
-     - **Required-platform failure or transient outage:** If Linux, Windows, or Windows ARM64 smoke fails or cannot acquire runners and nothing has been published, fix the root cause (or retry at the next patch version for a runner outage under existing maintainer approval). Never reuse or force-move a failed tag.
+   - **Required draft-stage macOS ARM64 build and transfer (`ShareX/macos-builder`):**
+     1. Dispatch **ShareX-Blood macOS CI** (`.github/workflows/sharex-blood-macos.yml`) in `ShareX/macos-builder` on the private `meepbook-macos` runner:
+        - `sha`: exact 40-hex commit SHA for tag `vX.Y.Z` on `ShareX/ShareX-Blood` `main`
+        - `version`: `X.Y.Z`
+        - `is_release`: `true`
+        - `run_tests`: `true`
+        - `sign_mode`: `auto` (uses Developer ID + notarization when configured, else ad hoc)
+     2. Wait for that workflow run to succeed and upload the private draft staging release `staging-sharex-blood-X.Y.Z-run-<macos-run-id>` (containing `ShareX-Blood-X.Y.Z-macos-arm64.dmg`, `ShareX-Blood-X.Y.Z-macos-arm64.zip`, `SHA256SUMS.txt`, and `metadata.json`).
+     3. Transfer and verify the staged macOS ARM64 assets onto the `ShareX/ShareX-Blood` draft release with `release-packager attach-macos`:
+        ```sh
+        release-packager attach-macos \
+          --tag "vX.Y.Z" \
+          --run-id "<macos-run-id>"
+        ```
+        This verifies the workflow run, staging draft, commit lineage, strict 4-file set, `metadata.json`, and SHA-256 checksums, uploads `.dmg`, `.zip`, and the updated `sharex-release.json` (preserving `seq`, `channel`, `issued_at`, and existing Linux/Windows entries), updates the release body `### Checksums (SHA-256)` table, and verifies the uploaded digests and body.
+   - **Failure recovery:** If a workflow fails, inspect the failing job log and do not publish the draft.
+     - **macOS ARM64 failure:** Fix the issue in `ShareX/macos-builder` or `ShareX/ShareX-Blood`, re-run **ShareX-Blood macOS CI**, and attach the passing run with `release-packager attach-macos` before publishing. Do not publish a release without macOS ARM64 unless the maintainer explicitly approves omitting it.
+     - **Required Linux/Windows failure or transient outage:** If Linux, Windows, or Windows ARM64 smoke fails or cannot acquire runners and nothing has been published, fix the root cause (or retry at the next patch version for a runner outage under existing maintainer approval). Never reuse or force-move a failed tag.
 
 7. **Step 7: Verify release assets, manifest, body, and apply channel policy**
    - Inspect the draft release with `gh release view "vX.Y.Z" --repo ShareX/ShareX-Blood --json url,isDraft,isPrerelease,name,assets,body`.
@@ -144,7 +159,7 @@ Run the release steps in strict order.
 - Never link ShareX Blood releases to `https://getsharex.com/changelog` or push entries to `sharex.github.io`.
 - Never use bare `gh repo view` without `--repo ShareX/ShareX-Blood`.
 - Never force-push branches or overwrite/reuse an existing `vX.Y.Z` tag.
-- Never publish without `sharex-release.json` attached.
+- Never publish without `sharex-release.json` attached and macOS ARM64 attached via `release-packager attach-macos` from `ShareX/macos-builder` (unless the maintainer explicitly approves omitting macOS).
 - Abort on detached HEAD, non-SemVer version strings, missing binaries (fewer than 35), failed `verify` checks, or missing `CHANGELOG.md` entry for `X.Y.Z`.
 
 ## Known Foot-Guns
