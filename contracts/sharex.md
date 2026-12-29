@@ -10,6 +10,8 @@ Behaviour reference: ShareX Canary.
 | `sharex` | Starts the program and shows the window. A second start shows the running window. |
 | `sharex --background` | Starts with the window hidden. |
 | `sharex --hotkey ID` | Used by the key bindings. Hands the ID to the running program and exits. No window, no graphics. Unknown IDs do nothing. |
+| `sharex --restart-to-update` | Single-instance IPC flag. Asks the running `sharex` instance to trigger its staged A/B update restart via `sharex-launcher -restart-after <pid>` and exit cleanly. Exits `0` when handed over, non-zero if `sharex` is not running (never opens a new GUI window). |
+| `sharex --update-worker [--force-retry]` | Runs one background online update check and optional silent staging pass. Exits `0` for up-to-date, staged, rate-limited, disabled, or fallback `.Available` (notify-only or staging failure with `staging_error`), and `1` only for initial `.Failed`. |
 | `sharex --job` | One JSON request on standard input, one answer on standard output. |
 | `sharex --help`, `--version` | `sharex 0.1.0 contract 1` |
 
@@ -33,8 +35,9 @@ other. ShareX's own folder is never read or written.
   digits), which the key binding names. Written with a temporary file and a rename. A file that
   cannot be read is reported and never overwritten; until it is fixed or removed, changes are not
   saved.
-- `state.json`: `{ "HotkeysDisabled": bool, "ToolsFolder": string }`. Other fields are kept. A file
-  that cannot be read is reported and never overwritten.
+- `state.json`: `{ "HotkeysDisabled": bool, "ToolsFolder": string, "AutoCheckUpdate": bool, "DisableUpdateCheck": bool, "DisableSelfUpdate": bool, "UpdateChannel": "stable"|"prerelease", "UpdateProxyUrl": string }`. Other fields are kept. A file that cannot be read is reported and never overwritten.
+  - `DisableUpdateCheck` skips checks completely; `DisableSelfUpdate` still checks and reports
+    `.Available` (notify-only, empty `staging_error`) without downloading or staging.
 
 ## Keys on Hyprland
 
@@ -184,15 +187,41 @@ ExitShareX are sent to the running program. Failures are
 - **Debug Log:** Ring-buffered viewer (filter, copy, clear, open log file) appending timestamped
   single-line entries (stripping CR/LF and URL query strings) to `Logs/ShareX-Log-YYYY-MM.txt`
   inside the settings folder.
-- **Online A/B updater (`contracts/sharex-updater.md`):** On Linux user installs, checks GitHub
-  Releases of `ShareX/ShareX-Blood` 15 seconds after start, every 5 hours, and on demand via
-  `sharex --update-worker` (also accessible through `--job` `CheckUpdate` and `UpdateStatus`).
-  Honors `AutoCheckUpdate`, `DisableUpdateCheck`, `UpdateChannel`, `UpdateProxyUrl`, and GitHub
-  rate limits, downloads over maintained HTTPS (`libcurl`), validates schema-1 manifest, size, and
-  SHA-256, unpacks safely via bounded `libarchive`, commits `slots.json` under `state.lock`, and
-  surfaces **Restart to update** in the main title bar and top of the tray menu with no modal
-  popups. About displays live update status with **Check** / **Retry** and **Release**. The
-  primary app confirms boot health once its window opens cleanly.
+- **Online A/B updater (`contracts/sharex-updater.md`):** On Windows and Linux user installs,
+  checks GitHub Releases of `ShareX/ShareX-Blood` 15 seconds after start, every 5 hours, and on
+  demand via `sharex --update-worker` (also accessible through `--job` `CheckUpdate` and
+  `UpdateStatus`). Honors `AutoCheckUpdate`, `DisableUpdateCheck`, `DisableSelfUpdate`,
+  `UpdateChannel`, `UpdateProxyUrl`, and GitHub rate limits, downloads over maintained HTTPS
+  (`libcurl`/WinHTTP), preflights A/B slots before download and again under `state.lock`, validates
+  schema-1 manifest, size, and SHA-256, unpacks safely, commits `slots.json` under `state.lock`, and
+  surfaces **Restart to Update...** without unexpected modal popups.
+  - **5-second startup health confirmation & self-pending suppression:** When booted by
+    `sharex-launcher` on a pending slot (`SHAREX_PRIMARY_BOOT=1` with pending env vars), `sharex`
+    arms a 5-second health timer (polling at 500 ms only while armed, zero idle timer overhead
+    afterwards). While booting a pending slot matching the running slot/version (or when
+    `update-status.json`'s `target_version` is not strictly newer than `sharex.VERSION`), the UI
+    suppresses `update_restart_ready` so no false **Restart to Update...** pill appears. After 5
+    seconds, `sharex` promotes the slot via `SlotStore.confirm_healthy`, clears stale
+    `update-status.json` entries (writing `.UpToDate` for the running version), and refreshes UI and
+    tray state.
+  - **Header bar, tray menu, and Update modal:**
+    - When staged (`update_restart_ready`): burgundy header pill **Restart to Update...** and tray
+      top item **Restart to Update...**.
+    - When available (notify-only or staging failed, not staged, newer version): secondary header
+      pill **Update available** and tray top item **New version available...**.
+    - Clicking either affordance (or completing a manual check that finds an update) opens the
+      in-window Blood Sheet Update modal (scrim blocks background clicks; `Escape` and **Close**
+      dismiss) showing current vs latest version, scrollable release notes, a red-tinted
+      `Reason: <staging_error>` notice when automatic staging fell back to manual download, and
+      visible actions: **Restart to Update...** + **Open release page** + **Close** (staged),
+      **Open release page** + **Close** (notify-only), or **Retry** (`--force-retry`) +
+      **Open release page** + **Close** (staging failed). **Open release page** enforces `https://`.
+  - **Cross-process restart:** `--restart-to-update` forwards via `pkg/instance` single-instance
+    IPC to the running `sharex` window, which guards against duplicate triggers, confirms a genuine
+    newer staged slot is pending (no-oping otherwise), spawns `sharex-launcher -restart-after <pid>`,
+    and exits cleanly.
+  - **About window:** Displays live update status with clickable **Restart to Update...**,
+    `Reason: <staging_error>` + **Retry** (`--force-retry`), and **Release**.
 - **Background A/B update UI (local feed):** Also retains local-folder `slots.json` inspection,
   checks a local release folder's `sharex-release.json`, enforces `lstat` non-symlink checks, a
   256 MiB payload size cap, pending-slot and `SHAREX_ACTIVE_SLOT` guards, verifies payload SHA-256,
@@ -212,7 +241,6 @@ ExitShareX are sent to the running program. Failures are
 
 ## Not here yet
 
-- Windows A/B launcher/installer rollout (pending Windows 0.4.0 upgrade test), Linux AppImage
-  self-swap, macOS `.app` bundle self-swap, and release manifest signing (deferred while awaiting
-  Microsoft approval for ShareX Team signing; Linux online A/B updater matches ShareX Canary's
-  trust model).
+- Linux AppImage self-swap, macOS `.app` bundle self-swap, and release manifest signing (deferred
+  while awaiting Microsoft approval for ShareX Team signing; online A/B updater matches ShareX
+  Canary's trust model).

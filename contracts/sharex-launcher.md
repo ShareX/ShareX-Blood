@@ -2,13 +2,16 @@
 
 `sharex-launcher` is the small, stable program the user starts to launch ShareX. It picks the right
 version from two folders (`slot_a`, `slot_b`), verifies its SHA-256 digest right before launch,
-runs it, promotes a waiting update after a clean exit, and rolls back to the previous slot when a
-new version fails twice. It stays separate from `sharex` so `sharex` can be replaced safely.
+runs it, waits for the primary app to confirm boot health (promoting a waiting update only once
+the app reports healthy), and rolls back to the previous slot when a new version fails twice. It
+stays separate from `sharex` so `sharex` can be replaced safely.
 
 ## Modes
 
 | Started with | What it does |
 |---|---|
+| `--install [--prefix <dir>]` | **New (Linux non-root only).** Installs the extracted bundle as a user-level A/B slot installation under `<prefix>` (default `$HOME/.local`) using `sharex-blood` names so it coexists with ShareX Canary. Does not count as a boot attempt. |
+| `--uninstall [--prefix <dir>] [--purge-data]` | **New (Linux non-root only).** Removes the user-level A/B slot installation, launcher links, desktop entry, and icon. Keeps user settings (`<xdg_data_home>/sharex-blood/sharex`) unless `--purge-data` is passed. Does not count as a boot attempt. |
 | `--sharex-launcher-info` (sole argument) | **New.** Prints the launcher version and read-only JSON status of the resolved slot root and slots, then exits `0`. Creates no folders, takes no locks, writes no state, and starts no program. |
 | `--tool <id> [args...]` | **New.** Launches an allowlisted sibling ShareX Blood binary (`capture`, `uploader`, `about`, etc., excluding `sharex` and `sharex-launcher`) from the active slot with read-only slot lookup so Windows `Tools\` shortcuts, `SendTo`, and context-menu entries stay on the active slot after updates. Leaves `slots.json`, `running.lock`, and `restart.lock` untouched. Passes remaining bytes through unchanged. |
 | Any other arguments (including none, `--version`, `--job`, `-restart-after <pid>`, or non-UTF-8 bytes) | Runs ShareX from the resolved slots. Consumes `-restart-after` (and an optional numeric PID operand) and passes all remaining argument bytes through unchanged. |
@@ -122,9 +125,10 @@ directory. On failure, the temporary file is removed.
      with `--folder <abs>`): if `pending.attempts >= pending.max_attempts`, push `pending.version`
      to `failed_versions` (if absent), clear `pending`, save state, and fall back to `active`.
      Otherwise validate `exe_rel_path`, increment `pending.attempts`, and save state before launch.
-     Non-window runs (`--version`, `--help`, `--job`, `--update-worker`, `--hotkey`, or invalid
-     arguments) run the active slot without incrementing `pending.attempts`, clearing `pending`, or
-     setting `SHAREX_PRIMARY_BOOT` / `SHAREX_PENDING_*`.
+     Non-window runs (`--version`, `--help`, `--job`, `--update-worker`, `--hotkey`,
+     `--restart-to-update`, or invalid arguments) run the active slot without incrementing
+     `pending.attempts`, clearing `pending`, or setting `SHAREX_PRIMARY_BOOT` / `SHAREX_PENDING_*`.
+     `--restart-to-update` is therefore never counted as a boot attempt.
   3. Determine expected SHA-256. In non-portable mode with no recorded digest, hash the resolved
      executable and persist `active_sha256` (first-start rule). In portable mode with no recorded
      digest, refuse with `there is no ShareX under <root> that can be checked; unzip the ShareX zip over this folder again`.
@@ -177,6 +181,39 @@ redirect `--tool` into another folder. When falling back, `launch_without_slots`
 (never guessing an unrecorded slot), and sets `SHAREX_SLOT_ROOT=""`, `SHAREX_ACTIVE_SLOT=""`, and
 `SHAREX_LAUNCHER_NO_UPDATES="1"`.
 
+## Linux user install & uninstall (`--install` / `--uninstall`)
+
+Implemented in Blood inside `binaries/sharex-launcher/install.blood` (Linux non-root only; no
+shell installer script). All names use `sharex-blood` so it coexists cleanly with ShareX Canary's
+`~/.local/bin/sharex`:
+
+- **Paths** (`prefix` defaults to `$HOME/.local`, `xdg_data_home` defaults to
+  `${XDG_DATA_HOME:-$HOME/.local/share}`):
+  - `<prefix>/lib/sharex-blood/{sharex-launcher, sharex -> sharex-launcher, sharex-trigger, sharex-native-messaging-host, sharex.png, BloodMono.ttf, LICENSE.txt, slot-root}`
+  - `<prefix>/bin/sharex-blood -> <prefix>/lib/sharex-blood/sharex-launcher`
+  - `<prefix>/bin/sharex-blood-trigger -> <prefix>/lib/sharex-blood/sharex-trigger` (when present)
+  - `<xdg_data_home>/sharex-blood/updater/` (private mode `0700`): `slot_a/`, `slot_b/`,
+    `slots.json`, `launcher-path`
+  - `<xdg_data_home>/applications/sharex-blood.desktop` (`Exec=<prefix>/bin/sharex-blood %F`,
+    `Icon=sharex-blood`, `StartupWMClass=sharex`)
+  - `<xdg_data_home>/icons/hicolor/256x256/apps/sharex-blood.png` (when `sharex.png` is present)
+- **Safety refusals:**
+  - Refuses non-Linux platforms and refuses root (`euid == 0`, directing users to system `.deb` /
+    `.rpm` packages).
+  - Refuses unsafe `--prefix` values (relative, empty, `/`, `..`, control characters).
+  - Refuses self-reinstall when run from `<prefix>/lib/sharex-blood`.
+  - Refuses symlink traps along target directories/files and inside the source `app/` bundle tree
+    (and refuses special non-regular files in `app/`).
+  - Refuses `--install` and `--uninstall` when `<slot_root>/running.lock` is held.
+  - Fails closed if an existing `slots.json` is corrupt.
+- **Reinstall & anti-rollback:** Loads existing `slots.json` under `state.lock`, swaps the new
+  bundle atomically into `slot_a` (restoring the previous `slot_a` on rename failure), clears stale
+  `slot_b`, verifies `slot_a/app/sharex` with `SlotStore.verify_executable_at`, resets `pending` to
+  `null`, and **preserves** existing `last_seq` and `failed_versions`.
+- **Uninstall & `--purge-data`:** Removes bin symlinks, `lib/sharex-blood/`, `slot_root/`, desktop
+  entry, and icon without following symlinks (refuses unexpected directories at single-file entries).
+  Preserves `<xdg_data_home>/sharex-blood/sharex` unless `--purge-data` is passed.
+
 ## Reference and provenance
 
 Reference: `ShareX/ShareX-Canary` commit `eeed78a2729cb8668c70b5257b222263434f28da`:
@@ -215,5 +252,7 @@ Golden fixtures in `fixtures/sharex-launcher/` were captured directly from Canar
 - **No Windows or macOS build/runtime test** was performed on this Linux host (no
   `x86_64-w64-mingw32-gcc` or `iscc` installed).
 - **Resource/icon metadata:** `binaries/sharex-launcher/app.rc` embeds `ShareX.ico` via
-  `ShareX.rc` for Windows builds (per `docs/releases.md`). On Linux, `.desktop` packaging is not
-  yet built in this repo.
+  `ShareX.rc` for Windows builds (per `docs/releases.md`). On Linux, `sharex-launcher --install`
+  installs `sharex-blood.desktop` and `sharex-blood.png` into the user's XDG folders; tarball
+  packaging copies `sharex.png` and `BloodMono.ttf` into both bundle root and `app/` so slots are
+  self-contained.
