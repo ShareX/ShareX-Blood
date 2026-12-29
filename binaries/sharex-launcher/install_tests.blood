@@ -1,0 +1,396 @@
+/// Hermetic unit tests for Linux user A/B slot `--install` and `--uninstall`.
+namespace sharex_launcher
+
+priv struct FakeEnvData {
+    home: str
+    xdg_data_home: str
+}
+
+priv shareable service FakeEnvCtrl {
+    fn set(home: str, xdg_data_home: str)
+}
+
+priv layer FakeEnv: std.sys.Env, FakeEnvCtrl {
+    let cell: std.sync.Shared<std.sync.Mutex<FakeEnvData>> =
+        std.sync.Shared.new_mutex(FakeEnvData { home: "", xdg_data_home: "" })
+
+    fn set(home: str, xdg_data_home: str) {
+        cell.with_mutex { mut s =>
+            s = FakeEnvData { home: home.clone(), xdg_data_home: xdg_data_home.clone() }
+        }
+    }
+
+    fn var(name: str) -> Option<str> {
+        cell.with_mutex { mut s =>
+            if name == "HOME" {
+                if s.home.is_empty() { .None } else { .Some(s.home.clone()) }
+            } else if name == "XDG_DATA_HOME" {
+                if s.xdg_data_home.is_empty() { .None } else { .Some(s.xdg_data_home.clone()) }
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        let val: Option<str> = cell.with_mutex { mut s =>
+            if name == "HOME" {
+                if s.home.is_empty() { .None } else { .Some(s.home.clone()) }
+            } else if name == "XDG_DATA_HOME" {
+                if s.xdg_data_home.is_empty() { .None } else { .Some(s.xdg_data_home.clone()) }
+            } else {
+                .None
+            }
+        }
+        match val {
+            .Some(v) => .Some(bytes_of(v)),
+            .None => .None,
+        }
+    }
+
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn make_raw_args(items: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0u64..items.len() {
+        out.push(bytes_of(items[i]))
+    }
+    out
+}
+
+priv fn write_file_mode(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn create_fake_bundle(base: str, sharex_content: str) -> str needs { std.sys.Fs, slots.WinSecurity } fails { std.sys.IoError, slots.Error } {
+    let bundle: str = slots.path_join(base, "bundle")
+    let app: str = slots.path_join(bundle, "app")
+    let sub: str = slots.path_join(app, "Licenses")
+    slots.create_dir_all_with_mode(sub, 0o755u32)?
+    let launcher: str = slots.path_join(bundle, "sharex-launcher")
+    write_file_mode(launcher, "launcher-bin", 0o755u32)?
+    write_file_mode(slots.path_join(bundle, "sharex.png"), "png-bytes", 0o644u32)?
+    write_file_mode(slots.path_join(bundle, "BloodMono.ttf"), "font-bytes", 0o644u32)?
+    write_file_mode(slots.path_join(bundle, "LICENSE.txt"), "gpl-text", 0o644u32)?
+    write_file_mode(slots.path_join(app, "sharex"), sharex_content, 0o755u32)?
+    write_file_mode(slots.path_join(app, "sharex-trigger"), "trigger-bin", 0o755u32)?
+    write_file_mode(slots.path_join(app, "sharex-native-messaging-host"), "nmh-bin", 0o755u32)?
+    write_file_mode(slots.path_join(app, "sharex.png"), "png-bytes", 0o644u32)?
+    write_file_mode(slots.path_join(app, "BloodMono.ttf"), "font-bytes", 0o644u32)?
+    write_file_mode(slots.path_join(sub, "notice.txt"), "notice", 0o644u32)?
+    launcher
+}
+
+test "parse_install_args accepts install and uninstall flags and forwards sharex flags" {
+    assert parse_install_args(make_raw_args([]).view_of()) is .None
+    assert parse_install_args(make_raw_args(["--version"]).view_of()) is .None
+    assert parse_install_args(make_raw_args(["--help"]).view_of()) is .None
+    assert parse_install_args(make_raw_args(["--background"]).view_of()) is .None
+    assert parse_install_args(make_raw_args(["--sharex-launcher-info"]).view_of()) is .None
+
+    assert parse_install_args(make_raw_args(["--install"]).view_of()) == .Some(.Ok(.Install { prefix: .None }))
+    assert parse_install_args(make_raw_args(["--install", "--prefix", "/opt/sxb"]).view_of()) == .Some(.Ok(.Install { prefix: .Some("/opt/sxb") }))
+    assert parse_install_args(make_raw_args(["--install", "--help"]).view_of()) == .Some(.Ok(.Help))
+    assert parse_install_args(make_raw_args(["--install", "--purge-data"]).view_of()) is .Some(.Err(_))
+    assert parse_install_args(make_raw_args(["--install", "--prefix"]).view_of()) is .Some(.Err(_))
+    assert parse_install_args(make_raw_args(["--install", "--bogus"]).view_of()) is .Some(.Err(_))
+    assert parse_install_args(make_raw_args(["--install", "--prefix", "/a", "--prefix", "/b"]).view_of()) is .Some(.Err(_))
+
+    assert parse_install_args(make_raw_args(["--uninstall"]).view_of()) == .Some(.Ok(.Uninstall { prefix: .None, purge_data: false }))
+    assert parse_install_args(make_raw_args(["--uninstall", "--prefix", "/opt/sxb", "--purge-data"]).view_of()) == .Some(.Ok(.Uninstall { prefix: .Some("/opt/sxb"), purge_data: true }))
+    assert parse_install_args(make_raw_args(["--uninstall", "-h"]).view_of()) == .Some(.Ok(.Help))
+}
+
+test "normalize_safe_abs_dir rejects unsafe prefixes and normalizes slashes" {
+    assert normalize_safe_abs_dir("/home/user/.local///", "--prefix") == .Ok("/home/user/.local")
+    assert normalize_safe_abs_dir("/tmp/./sxb/", "--prefix") == .Ok("/tmp/sxb")
+    assert normalize_safe_abs_dir("", "--prefix") is .Err(_)
+    assert normalize_safe_abs_dir("relative/path", "--prefix") is .Err(_)
+    assert normalize_safe_abs_dir("/", "--prefix") is .Err(_)
+    assert normalize_safe_abs_dir("/tmp/../etc", "--prefix") is .Err(_)
+    assert normalize_safe_abs_dir("/tmp/bad\nname", "--prefix") is .Err(_)
+}
+
+test "install_user creates full Linux A/B slot layout and coexists with ShareX Canary" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("install-fresh")?
+        defer cleanup_dir(root)
+        let home: str = slots.path_join(root, "home")
+        let xdg: str = slots.path_join(root, "xdg-data")
+        let prefix: str = slots.path_join(root, "prefix")
+        let canary_bin: str = slots.path_join(slots.path_join(prefix, "bin"), "sharex")
+        slots.create_dir_all_with_mode(home, 0o755u32)?
+        slots.create_dir_all_with_mode(slots.path_join(prefix, "bin"), 0o755u32)?
+        write_file_mode(canary_bin, "canary-sharex", 0o755u32)?
+        let launcher: str = create_fake_bundle(root, "sharex-v1")?
+
+        let paths: InstallPaths = provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            match install_user(launcher, .Some(prefix)) {
+                .Ok(p) => p,
+                .Err(m) => { assert false; return },
+            }
+        }
+
+        // Canary binary untouched.
+        assert std.sys.Fs.read_text(canary_bin)? == "canary-sharex"
+
+        // lib/sharex-blood contents & symlinks.
+        assert std.sys.Fs.read_text(paths.installed_launcher)? == "launcher-bin"
+        assert std.sys.Fs.read_link(slots.path_join(paths.lib_dir, "sharex"))? == "sharex-launcher"
+        assert std.sys.Fs.read_text(paths.installed_trigger)? == "trigger-bin"
+        assert std.sys.Fs.read_text(slots.path_join(paths.lib_dir, "sharex-native-messaging-host"))? == "nmh-bin"
+        assert std.sys.Fs.read_text(slots.path_join(paths.lib_dir, "sharex.png"))? == "png-bytes"
+        assert std.sys.Fs.read_text(slots.path_join(paths.lib_dir, "BloodMono.ttf"))? == "font-bytes"
+        assert std.sys.Fs.read_text(slots.path_join(paths.lib_dir, "LICENSE.txt"))? == "gpl-text"
+        assert std.sys.Fs.read_text(paths.slot_root_file)? == "${paths.slot_root}\n"
+        assert slot_root(paths.installed_launcher) == paths.slot_root
+
+        // bin symlinks.
+        assert std.sys.Fs.read_link(paths.bin_link)? == paths.installed_launcher
+        assert std.sys.Fs.read_link(paths.trigger_link)? == paths.installed_trigger
+
+        // slot_root permissions (0700), launcher-path, slot_a contents & modes.
+        let sr_stat: std.sys.CStat = std.os.lstat(paths.slot_root)?
+        assert (std.sys.stat_mode(sr_stat) & 0o777u16) == 0o700u16
+        assert std.sys.Fs.read_text(paths.launcher_path_file)? == "${paths.installed_launcher}\n"
+        let slot_a_exe: str = slots.path_join(paths.slot_root, "slot_a/app/sharex")
+        let exe_stat: std.sys.CStat = std.os.lstat(slot_a_exe)?
+        assert (std.sys.stat_mode(exe_stat) & 0o777u16) == 0o755u16
+        let notice_path: str = slots.path_join(paths.slot_root, "slot_a/app/Licenses/notice.txt")
+        let notice_stat: std.sys.CStat = std.os.lstat(notice_path)?
+        assert (std.sys.stat_mode(notice_stat) & 0o777u16) == 0o644u16
+        assert std.sys.Fs.read_text(slots.path_join(paths.slot_root, "slot_a/app/sharex.png"))? == "png-bytes"
+        assert std.sys.Fs.read_text(slots.path_join(paths.slot_root, "slot_a/app/BloodMono.ttf"))? == "font-bytes"
+
+        // slots.json verified against actual SHA-256 of slot_a/app/sharex.
+        let store: slots.SlotStore = slots.SlotStore.new(paths.slot_root)
+        let st: slots.SlotState = store.load()?
+        let expected_digest: slots.Digest = slots.Digest.of(std.bytes.of_str("sharex-v1").view_of())
+        assert st.active == .A
+        assert st.active_version == VERSION
+        assert st.active_sha256 == .Some(expected_digest)
+        assert st.active_exe_rel_path == .Some("app/sharex")
+        assert st.pending is .None
+        assert st.last_seq == 0u64
+        let _ = store.verify_executable_at(.A, .Some("app/sharex"), expected_digest)?
+
+        // Desktop entry & icon.
+        let desktop: str = std.sys.Fs.read_text(paths.desktop_file)?
+        assert desktop.contains("Exec=${paths.bin_link} %F\n")
+        assert desktop.contains("Icon=sharex-blood\n")
+        assert desktop.contains("StartupWMClass=sharex\n")
+        assert std.sys.Fs.read_text(paths.icon_file)? == "png-bytes"
+    }
+}
+
+test "reinstall preserves last_seq and failed_versions while clearing slot_b and pending" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("install-reinstall")?
+        defer cleanup_dir(root)
+        let home: str = slots.path_join(root, "home")
+        let xdg: str = slots.path_join(root, "xdg-data")
+        let prefix: str = slots.path_join(root, "prefix")
+        slots.create_dir_all_with_mode(home, 0o755u32)?
+        let b1: str = slots.path_join(root, "b1")
+        let b2: str = slots.path_join(root, "b2")
+        let l1: str = create_fake_bundle(b1, "sharex-v1")?
+        let l2: str = create_fake_bundle(b2, "sharex-v2")?
+
+        let paths: InstallPaths = provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            match install_user(l1, .Some(prefix.clone())) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return },
+            }
+        }
+
+        // Seed anti-rollback state, a stale slot_b, and a pending update.
+        let store: slots.SlotStore = slots.SlotStore.new(paths.slot_root)
+        let stale_b: str = slots.path_join(store.slot_dir(.B), "app")
+        slots.create_dir_all_with_mode(stale_b, 0o755u32)?
+        write_file_mode(slots.path_join(stale_b, "sharex"), "stale-b", 0o755u32)?
+        let d_b: slots.Digest = slots.Digest.of(std.bytes.of_str("stale-b").view_of())
+        let seeded: slots.SlotState = slots.SlotState {
+            active: .A,
+            active_version: "0.5.0",
+            active_sha256: .Some(slots.Digest.of(std.bytes.of_str("sharex-v1").view_of())),
+            active_exe_rel_path: .Some("app/sharex"),
+            last_seq: 1798444046628u64,
+            pending: .Some(slots.PendingSlot {
+                slot: .B,
+                version: "0.5.2",
+                seq: 1798444999999u64,
+                attempts: 0u32,
+                max_attempts: 2u32,
+                exe_sha256: d_b,
+                exe_rel_path: .Some("app/sharex"),
+            }),
+            failed_versions: ["0.4.9"],
+        }
+        store.save(seeded)?
+
+        // Reinstall from b2.
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert install_user(l2, .Some(prefix.clone())) is .Ok(_)
+        }
+
+        let after: slots.SlotState = store.load()?
+        assert after.active == .A
+        assert after.active_version == VERSION
+        assert after.active_sha256 == .Some(slots.Digest.of(std.bytes.of_str("sharex-v2").view_of()))
+        assert after.pending is .None
+        assert after.last_seq == 1798444046628u64
+        assert after.failed_versions.len() == 1u64 && after.failed_versions[0] == "0.4.9"
+        assert !std.sys.Fs.exists(store.slot_dir(.B))?
+    }
+}
+
+test "install and uninstall refuse live running.lock and symlink targets" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("install-guards")?
+        defer cleanup_dir(root)
+        let home: str = slots.path_join(root, "home")
+        let xdg: str = slots.path_join(root, "xdg-data")
+        let prefix: str = slots.path_join(root, "prefix")
+        slots.create_dir_all_with_mode(home, 0o755u32)?
+        let launcher: str = create_fake_bundle(root, "sharex-v1")?
+
+        let paths: InstallPaths = provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            match install_user(launcher, .Some(prefix.clone())) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return },
+            }
+        }
+
+        // Self-reinstall from inside lib/sharex-blood is refused.
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert install_user(paths.installed_launcher, .Some(prefix.clone())) is .Err(_)
+        }
+
+        // Hold running.lock exclusively: both install and uninstall must refuse.
+        let lock_fd: std.os.Fd = std.sys.Fs.open(slots.path_join(paths.slot_root, RUNNING_LOCK), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            let inst_err = install_user(launcher, .Some(prefix.clone()))
+            assert inst_err is .Err(m) && m.contains("running")
+            let uninst_err = uninstall_user(.Some(prefix.clone()), false)
+            assert uninst_err is .Err(m) && m.contains("running")
+        }
+
+        // Symlink prefix is refused.
+        let sym_prefix: str = slots.path_join(root, "sym-prefix")
+        std.sys.Fs.symlink(prefix, sym_prefix)?
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert install_user(launcher, .Some(sym_prefix.clone())) is .Err(_)
+            assert uninstall_user(.Some(sym_prefix.clone()), false) is .Err(_)
+        }
+
+        // Symlink inside bundle app/ is refused.
+        let bad_root: str = slots.path_join(root, "bad-bundle-root")
+        let bad_prefix: str = slots.path_join(root, "bad-prefix")
+        let bad_launcher: str = create_fake_bundle(bad_root, "sharex-bad")?
+        let bad_link: str = slots.path_join(slots.path_join(slots.path_join(bad_root, "bundle"), "app"), "evil-link")
+        std.sys.Fs.symlink("/etc/passwd", bad_link)?
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, slots.path_join(root, "bad-xdg"))
+            assert install_user(bad_launcher, .Some(bad_prefix)) is .Err(_)
+        }
+    }
+}
+
+test "uninstall removes slot install while preserving settings unless --purge-data is passed" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("uninstall")?
+        defer cleanup_dir(root)
+        let home: str = slots.path_join(root, "home")
+        let xdg: str = slots.path_join(root, "xdg-data")
+        let prefix: str = slots.path_join(root, "prefix")
+        let canary_bin: str = slots.path_join(slots.path_join(prefix, "bin"), "sharex")
+        slots.create_dir_all_with_mode(home, 0o755u32)?
+        slots.create_dir_all_with_mode(slots.path_join(prefix, "bin"), 0o755u32)?
+        write_file_mode(canary_bin, "canary-sharex", 0o755u32)?
+        let launcher: str = create_fake_bundle(root, "sharex-v1")?
+
+        let paths: InstallPaths = provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            match install_user(launcher, .Some(prefix.clone())) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return },
+            }
+        }
+        slots.create_dir_all_with_mode(paths.settings_dir, 0o700u32)?
+        let settings_file: str = slots.path_join(paths.settings_dir, "HotkeysConfig.json")
+        write_file_mode(settings_file, "{\"keep\":true}", 0o600u32)?
+
+        // Uninstall without --purge-data keeps settings and Canary.
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert uninstall_user(.Some(prefix.clone()), false) == .Ok(false)
+        }
+        assert !std.sys.Fs.exists(paths.bin_link)?
+        assert !std.sys.Fs.exists(paths.trigger_link)?
+        assert !std.sys.Fs.exists(paths.lib_dir)?
+        assert !std.sys.Fs.exists(paths.slot_root)?
+        assert !std.sys.Fs.exists(paths.desktop_file)?
+        assert !std.sys.Fs.exists(paths.icon_file)?
+        assert std.sys.Fs.read_text(settings_file)? == "{\"keep\":true}"
+        assert std.sys.Fs.read_text(canary_bin)? == "canary-sharex"
+
+        // Reinstall and uninstall with --purge-data removes settings too.
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert install_user(launcher, .Some(prefix.clone())) is .Ok(_)
+            assert uninstall_user(.Some(prefix.clone()), true) == .Ok(true)
+        }
+        assert !std.sys.Fs.exists(paths.settings_dir)?
+        assert !std.sys.Fs.exists(paths.data_app_dir)?
+        assert std.sys.Fs.read_text(canary_bin)? == "canary-sharex"
+    }
+}
+
+test "reinstall fails closed when existing slots.json is corrupt" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, slots.WinSecurity } {
+        let root: str = make_test_dir("install-corrupt")?
+        defer cleanup_dir(root)
+        let home: str = slots.path_join(root, "home")
+        let xdg: str = slots.path_join(root, "xdg-data")
+        let prefix: str = slots.path_join(root, "prefix")
+        slots.create_dir_all_with_mode(home, 0o755u32)?
+        let launcher: str = create_fake_bundle(root, "sharex-v1")?
+
+        let paths: InstallPaths = provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            match install_user(launcher, .Some(prefix.clone())) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return },
+            }
+        }
+        let state_path: str = slots.path_join(paths.slot_root, slots.STATE_FILE)
+        std.sys.Fs.write(state_path, std.bytes.of_str("{not json"))?
+        provide { FakeEnv } {
+            FakeEnvCtrl.set(home, xdg)
+            assert install_user(launcher, .Some(prefix)) is .Err(_)
+        }
+        // Corrupt state file left untouched instead of reset to last_seq=0.
+        assert std.sys.Fs.read_text(state_path)? == "{not json"
+    }
+}

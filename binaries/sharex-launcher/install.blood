@@ -1,0 +1,878 @@
+/// Linux user-level A/B slot installer and uninstaller (`--install` / `--uninstall`).
+/// Keeps ShareX Blood isolated under `sharex-blood` names so it coexists with ShareX Canary.
+namespace sharex_launcher
+
+pub const INSTALL_FLAG: str = "--install"
+pub const UNINSTALL_FLAG: str = "--uninstall"
+pub const PREFIX_FLAG: str = "--prefix"
+pub const PURGE_DATA_FLAG: str = "--purge-data"
+pub const INSTALL_APP_NAME: str = "sharex-blood"
+pub const INSTALL_TRIGGER_NAME: str = "sharex-blood-trigger"
+pub const INSTALL_DESKTOP_FILE: str = "sharex-blood.desktop"
+pub const INSTALL_ICON_FILE: str = "sharex-blood.png"
+pub const LAUNCHER_PATH_FILE: str = "launcher-path"
+pub const INSTALL_LIB_DIR_MODE: u32 = 0o755u32
+
+@derive(std.Eq)
+pub enum InstallCmd {
+    Install { prefix: Option<str> }
+    Uninstall { prefix: Option<str>, purge_data: bool }
+    Help
+}
+
+pub struct InstallPaths {
+    pub prefix: str
+    pub xdg_data_home: str
+    pub lib_dir: str
+    pub bin_dir: str
+    pub bin_link: str
+    pub trigger_link: str
+    pub data_app_dir: str
+    pub slot_root: str
+    pub settings_dir: str
+    pub apps_dir: str
+    pub desktop_file: str
+    pub icons_dir: str
+    pub icon_file: str
+    pub slot_root_file: str
+    pub launcher_path_file: str
+    pub installed_launcher: str
+    pub installed_trigger: str
+}
+
+pub fn install_usage() -> str {
+    "Usage:\n  sharex-launcher --install [--prefix <dir>]\n  sharex-launcher --uninstall [--prefix <dir>] [--purge-data]\n  sharex-launcher --sharex-launcher-info\n"
+}
+
+/// Parses `--install` or `--uninstall` when it is the sole leading flag.
+/// Returns `.None` when arguments belong to `sharex` so normal flags (`--help`, `--version`)
+/// continue to be forwarded unchanged.
+pub fn parse_install_args(raw_args: [std.bytes.Bytes]) -> Option<Result<InstallCmd, str>> {
+    if raw_args.len() == 0u64 {
+        return .None
+    }
+    let first: str = match try std.text.from_utf8_slice(raw_args[0u64].view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if first != INSTALL_FLAG && first != UNINSTALL_FLAG {
+        return .None
+    }
+    let is_uninstall: bool = first == UNINSTALL_FLAG
+    let prefix: Option<str> = .None
+    let purge_data: bool = false
+    let i: u64 = 1u64
+    while i < raw_args.len() {
+        let arg: str = match try std.text.from_utf8_slice(raw_args[i].view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return .Some(.Err("argument is not valid UTF-8")),
+        }
+        if arg == "--help" || arg == "-h" {
+            return .Some(.Ok(.Help))
+        }
+        if arg == PREFIX_FLAG {
+            if prefix is .Some(_) {
+                return .Some(.Err("duplicate --prefix option"))
+            }
+            if i + 1u64 >= raw_args.len() {
+                return .Some(.Err("--prefix requires a directory path"))
+            }
+            let val: str = match try std.text.from_utf8_slice(raw_args[i + 1u64].view_of()) {
+                .Ok(s) => s,
+                .Err(_) => return .Some(.Err("--prefix path is not valid UTF-8")),
+            }
+            prefix = .Some(val)
+            i += 2u64
+            continue
+        }
+        if arg == PURGE_DATA_FLAG {
+            if !is_uninstall {
+                return .Some(.Err("--purge-data is only valid with --uninstall"))
+            }
+            purge_data = true
+            i += 1u64
+            continue
+        }
+        return .Some(.Err("unknown option '$arg'"))
+    }
+    if is_uninstall {
+        .Some(.Ok(.Uninstall { prefix, purge_data }))
+    } else {
+        .Some(.Ok(.Install { prefix }))
+    }
+}
+
+/// Validates and normalizes an absolute POSIX directory prefix (rejects relative, empty, `/`,
+/// NUL/newline characters, and `..` segments).
+pub fn normalize_safe_abs_dir(raw: str, label: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("$label cannot be empty")
+    }
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            return .Err("$label contains control characters")
+        }
+    }
+    if !slots.is_absolute_path(raw) {
+        return .Err("$label must be an absolute path: '$raw'")
+    }
+    let parts: Vec<str> = raw.split("/")
+    let clean: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            return .Err("$label must not contain '..': '$raw'")
+        }
+        clean.push(p.clone())
+    }
+    if clean.len() == 0u64 {
+        return .Err("$label cannot be '/'")
+    }
+    let out: str = ""
+    for i in 0u64..clean.len() {
+        out.push("/")
+        out.push(clean[i])
+    }
+    .Ok(out)
+}
+
+/// Resolves all user-level install paths for `prefix_opt`, honoring `HOME` and `XDG_DATA_HOME`.
+pub fn resolve_install_paths(prefix_opt: Option<str>) -> Result<InstallPaths, str> needs { std.sys.Env } {
+    let home_raw: Option<str> = std.sys.Env.var("HOME")
+    let home_opt: Option<str> = match home_raw {
+        .Some(v) if !v.is_empty() => .Some(normalize_safe_abs_dir(v, "HOME")?),
+        _ => .None,
+    }
+    let prefix: str = match prefix_opt {
+        .Some(p) => normalize_safe_abs_dir(p, "--prefix")?,
+        .None => match home_opt {
+            .Some(h) => slots.path_join(h, ".local"),
+            .None => return .Err("HOME is not set; pass --prefix <dir>"),
+        },
+    }
+    let xdg_data_home: str = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) if !v.is_empty() && slots.is_absolute_path(v) => normalize_safe_abs_dir(v, "XDG_DATA_HOME")?,
+        _ => match home_opt {
+            .Some(h) => slots.path_join(slots.path_join(h, ".local"), "share"),
+            .None => return .Err("XDG_DATA_HOME or HOME must be set"),
+        },
+    }
+    let lib_dir: str = slots.path_join(slots.path_join(prefix, "lib"), INSTALL_APP_NAME)
+    let bin_dir: str = slots.path_join(prefix, "bin")
+    let data_app_dir: str = slots.path_join(xdg_data_home, INSTALL_APP_NAME)
+    let slot_root: str = slots.path_join(data_app_dir, "updater")
+    let settings_dir: str = slots.path_join(data_app_dir, "sharex")
+    let apps_dir: str = slots.path_join(xdg_data_home, "applications")
+    let icons_dir: str = slots.path_join(slots.path_join(slots.path_join(slots.path_join(xdg_data_home, "icons"), "hicolor"), "256x256"), "apps")
+    .Ok(InstallPaths {
+        prefix,
+        xdg_data_home,
+        lib_dir: lib_dir.clone(),
+        bin_dir: bin_dir.clone(),
+        bin_link: slots.path_join(bin_dir, INSTALL_APP_NAME),
+        trigger_link: slots.path_join(bin_dir, INSTALL_TRIGGER_NAME),
+        data_app_dir,
+        slot_root: slot_root.clone(),
+        settings_dir,
+        apps_dir: apps_dir.clone(),
+        desktop_file: slots.path_join(apps_dir, INSTALL_DESKTOP_FILE),
+        icons_dir: icons_dir.clone(),
+        icon_file: slots.path_join(icons_dir, INSTALL_ICON_FILE),
+        slot_root_file: slots.path_join(lib_dir, SLOT_ROOT_FILE),
+        launcher_path_file: slots.path_join(slot_root, LAUNCHER_PATH_FILE),
+        installed_launcher: slots.path_join(lib_dir, "sharex-launcher"),
+        installed_trigger: slots.path_join(lib_dir, "sharex-trigger"),
+    })
+}
+
+/// Renders the Linux user desktop entry for ShareX Blood coexisting with ShareX Canary.
+pub fn render_user_desktop_entry(paths: InstallPaths) -> str {
+    let exec_main: str = paths.bin_link
+    let exec_trigger: str = paths.trigger_link
+    "[Desktop Entry]\nType=Application\nName=ShareX Blood\nGenericName=Screenshot and upload tool\nComment=Capture, annotate and share screenshots using standalone Blood tools\nExec=${exec_main} %F\nIcon=sharex-blood\nTerminal=false\nStartupWMClass=sharex\nCategories=Graphics;Utility;\nActions=Region;FullScreen;Window;\n\n[Desktop Action Region]\nName=ShareX Blood: Capture region\nExec=${exec_trigger} -RectangleRegion\n\n[Desktop Action FullScreen]\nName=ShareX Blood: Capture full screen\nExec=${exec_trigger} -PrintScreen\n\n[Desktop Action Window]\nName=ShareX Blood: Capture active window\nExec=${exec_trigger} -ActiveWindow\n"
+}
+
+/// Entry point called from `main.blood` before `launch()`. Never counts as a boot attempt.
+pub fn run_install_cmd(cmd: InstallCmd, launcher: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, slots.WinSecurity } {
+    match cmd {
+        .Help => {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(install_usage()).view_of())
+            0u8
+        },
+        .Install { prefix } => match install_user(launcher, prefix) {
+            .Ok(paths) => {
+                let msg: str = "Installed ShareX Blood to ${paths.lib_dir}\nRun: ${paths.bin_link}\nSlots: ${paths.slot_root}\n"
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())
+                0u8
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("sharex-launcher: $err")
+                1u8
+            },
+        },
+        .Uninstall { prefix, purge_data } => match uninstall_user(prefix, purge_data) {
+            .Ok(purged) => {
+                let msg: str = if purged {
+                    "Uninstalled ShareX Blood and removed settings.\n"
+                } else {
+                    "Uninstalled ShareX Blood. Settings were kept.\n"
+                }
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())
+                0u8
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("sharex-launcher: $err")
+                1u8
+            },
+        },
+    }
+}
+
+priv fn check_linux_non_root(action: str) -> Result<(), str> needs { std.os.Libc } {
+    if !std.os.linux() {
+        return .Err("$action is supported on Linux only")
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Err("cannot determine current user id"),
+    }
+    if euid == 0u32 {
+        return .Err("refusing to run $action as root; use the system .deb or .rpm package instead")
+    }
+    .Ok(())
+}
+
+priv fn check_no_symlinks_under(base: str, rel: str) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    try {
+        slots.assert_no_symlink_under(base, rel)?
+        .Ok(())
+    } catch {
+        err => .Err(err.message()),
+    }
+}
+
+priv fn check_not_symlink(path: str) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    try {
+        slots.assert_no_symlink_components(path)?
+        .Ok(())
+    } catch {
+        err => .Err(err.message()),
+    }
+}
+
+priv fn check_target_paths(paths: InstallPaths, check_settings: bool) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    check_no_symlinks_under(paths.prefix, "lib/$INSTALL_APP_NAME")?
+    check_no_symlinks_under(paths.prefix, "bin")?
+    check_no_symlinks_under(paths.xdg_data_home, "$INSTALL_APP_NAME/updater")?
+    check_no_symlinks_under(paths.xdg_data_home, "applications")?
+    check_no_symlinks_under(paths.xdg_data_home, "icons/hicolor/256x256/apps")?
+    check_not_symlink(paths.slot_root_file)?
+    check_not_symlink(paths.launcher_path_file)?
+    check_not_symlink(slots.path_join(paths.slot_root, slots.STATE_FILE))?
+    check_not_symlink(slots.path_join(paths.slot_root, RUNNING_LOCK))?
+    check_not_symlink(paths.desktop_file)?
+    check_not_symlink(paths.icon_file)?
+    if check_settings {
+        check_no_symlinks_under(paths.xdg_data_home, "$INSTALL_APP_NAME/sharex")?
+    }
+    .Ok(())
+}
+
+priv fn path_leaf(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let last: str = "tmp"
+    for i in 0u64..parts.len() {
+        if !parts[i].is_empty() {
+            last = parts[i].clone()
+        }
+    }
+    last
+}
+
+priv fn make_dir_mode_ok(path: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    check_not_symlink(path)?
+    try {
+        slots.create_dir_all_with_mode(path, mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err.message()),
+    }
+}
+
+priv fn write_bytes_atomic(path: str, data: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let parent: str = slots.path_parent(path) ?? "."
+    let leaf: str = path_leaf(path)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let stamp: u64 = slots.unix_nanos()
+    let temp: str = slots.path_join(parent, ".$leaf.new-$pid-$stamp-$nonce")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("creating $temp: ${kind.message()}"),
+    }
+    let write_err: Option<str> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.set_file_mode(fd, mode)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("writing $temp: ${kind.message()}"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(msg)
+    }
+    let ren_err: Option<str> = try {
+        std.sys.Fs.rename(temp, path)?
+        slots.sync_dir(parent)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("renaming $temp to $path: ${kind.message()}"),
+        err => .Some(err.message()),
+    }
+    if ren_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+priv fn copy_file_atomic(src: str, dst: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("reading $src: ${kind.message()}"),
+    }
+    if st.kind is .Symlink {
+        return .Err("refusing symlink '$src'")
+    }
+    if !(st.kind is .File) {
+        return .Err("'$src' is not a regular file")
+    }
+    let parent: str = slots.path_parent(dst) ?? "."
+    let leaf: str = path_leaf(dst)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let stamp: u64 = slots.unix_nanos()
+    let temp: str = slots.path_join(parent, ".$leaf.new-$pid-$stamp-$nonce")
+    let in_fd: std.os.Fd = try {
+        std.sys.Fs.open(src, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("opening $src: ${kind.message()}"),
+    }
+    let out_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, mode)?
+    }
+    let out_fd: std.os.Fd = match move out_res {
+        .Ok(fd) => move fd,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Fs.close_quiet(move in_fd)
+            return .Err("creating $temp: ${kind.message()}")
+        },
+    }
+    let copy_err: Option<str> = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        loop {
+            buf.clear()
+            let n: u64 = std.sys.Fs.read_some(in_fd, mut buf)?
+            if n == 0u64 {
+                break
+            }
+            std.sys.Fs.write_all(out_fd, buf.view_of())?
+        }
+        std.sys.set_file_mode(out_fd, mode)?
+        std.sys.Fs.sync(out_fd, .Stable)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("copying $src to $dst: ${kind.message()}"),
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    std.sys.Fs.close_quiet(move out_fd)
+    if copy_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(msg)
+    }
+    let ren_err: Option<str> = try {
+        std.sys.Fs.rename(temp, dst)?
+        slots.sync_dir(parent)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("renaming $temp to $dst: ${kind.message()}"),
+        err => .Some(err.message()),
+    }
+    if ren_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+priv fn symlink_atomic(target: str, link: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let existing: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(link)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    if existing is .Some(st) && st.kind is .Dir {
+        return .Err("refusing to replace directory '$link' with a symlink")
+    }
+    let parent: str = slots.path_parent(link) ?? "."
+    let leaf: str = path_leaf(link)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let stamp: u64 = slots.unix_nanos()
+    let temp: str = slots.path_join(parent, ".$leaf.link-$pid-$stamp-$nonce")
+    let sym_err: Option<str> = try {
+        std.sys.Fs.symlink(target, temp)?
+        std.sys.Fs.rename(temp, link)?
+        slots.sync_dir(parent)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("linking $link -> $target: ${kind.message()}"),
+        err => .Some(err.message()),
+    }
+    if sym_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+priv fn source_file_mode(path: str, force_exec: bool) -> Result<u32, str> needs { std.os.Libc } {
+    if force_exec {
+        return .Ok(slots.EXECUTABLE_FILE)
+    }
+    let st: std.sys.CStat = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { code } => return .Err("reading mode of $path: ${(std.os.Errno { code }).message()}"),
+    }
+    if (std.sys.stat_mode(st) & 0o111u16) != 0u16 {
+        .Ok(slots.EXECUTABLE_FILE)
+    } else {
+        .Ok(slots.DATA_FILE)
+    }
+}
+
+priv fn copy_tree_no_symlinks(src_dir: str, dst_dir: str, force_exec_name: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, slots.WinSecurity } {
+    let dir_st: std.sys.Stat = try {
+        std.sys.Fs.stat(src_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("reading $src_dir: ${kind.message()}"),
+    }
+    if dir_st.kind is .Symlink {
+        return .Err("refusing symlink directory '$src_dir'")
+    }
+    if !(dir_st.kind is .Dir) {
+        return .Err("'$src_dir' is not a directory")
+    }
+    make_dir_mode_ok(dst_dir, slots.SLOT_DIR)?
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("listing $src_dir: ${kind.message()}"),
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let src_path: str = slots.path_join(src_dir, name)
+        let dst_path: str = slots.path_join(dst_dir, name)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(src_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("reading $src_path: ${kind.message()}"),
+        }
+        match st.kind {
+            .Symlink => return .Err("refusing symlink inside bundle: '$src_path'"),
+            .Dir => copy_tree_no_symlinks(src_path, dst_path, .None)?,
+            .File => {
+                let force_exec: bool = match force_exec_name {
+                    .Some(expected) => name == expected,
+                    .None => false,
+                }
+                let mode: u32 = source_file_mode(src_path, force_exec)?
+                copy_file_atomic(src_path, dst_path, mode)?
+            },
+            _ => return .Err("refusing non-regular entry inside bundle: '$src_path'"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn remove_entry_no_follow(path: str) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    let meta: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(path)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    match meta {
+        .None => .Ok(()),
+        .Some(st) if st.kind is .Dir => try {
+            slots.remove_dir_all(path)?
+            .Ok(())
+        } catch {
+            err => .Err(err.message()),
+        },
+        .Some(_) => try {
+            std.sys.Fs.remove(path)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("removing $path: ${kind.message()}"),
+        },
+    }
+}
+
+priv fn try_lock_running_if_exists(slot_root: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.Fs, slots.WinSecurity } {
+    let run_path: str = slots.path_join(slot_root, RUNNING_LOCK)
+    let meta: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(run_path)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    let st: std.sys.Stat = match meta {
+        .None => return .Ok(.None),
+        .Some(s) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err("'$run_path' is a symlink")
+    }
+    if !(st.kind is .File) {
+        return .Err("'$run_path' is not a regular file")
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("opening $run_path: ${kind.message()}"),
+    }
+    match lock_nonblocking(slot_root, fd) {
+        .Acquired => .Ok(.Some(move fd)),
+        .Busy => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err("ShareX Blood is currently running (running.lock is held); quit it first")
+        },
+        .Failed { err } => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(err.message())
+        },
+    }
+}
+
+priv fn acquire_running_lock_create(slot_root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs, slots.WinSecurity } {
+    let run_path: str = slots.path_join(slot_root, RUNNING_LOCK)
+    check_not_symlink(run_path)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("opening $run_path: ${kind.message()}"),
+    }
+    match lock_nonblocking(slot_root, fd) {
+        .Acquired => .Ok(move fd),
+        .Busy => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err("ShareX Blood is currently running (running.lock is held); quit it first")
+        },
+        .Failed { err } => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(err.message())
+        },
+    }
+}
+
+priv fn optional_bundle_file(bundle_dir: str, app_dir: str, name: str, prefer_app: bool) -> Result<Option<str>, str> needs { std.sys.Fs, slots.WinSecurity } {
+    let first: str = if prefer_app { slots.path_join(app_dir, name) } else { slots.path_join(bundle_dir, name) }
+    let second: str = if prefer_app { slots.path_join(bundle_dir, name) } else { slots.path_join(app_dir, name) }
+    let m1: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(first)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    if m1 is .Some(st1) {
+        if st1.kind is .Symlink {
+            return .Err("refusing symlink '$first'")
+        }
+        if st1.kind is .File {
+            return .Ok(.Some(first))
+        }
+        return .Err("'$first' is not a regular file")
+    }
+    let m2: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(second)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    if m2 is .Some(st2) {
+        if st2.kind is .Symlink {
+            return .Err("refusing symlink '$second'")
+        }
+        if st2.kind is .File {
+            return .Ok(.Some(second))
+        }
+        return .Err("'$second' is not a regular file")
+    }
+    .Ok(.None)
+}
+
+priv fn is_regular_non_symlink(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        slots.symlink_metadata_or_none(path)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    match meta {
+        .None => .Ok(false),
+        .Some(st) if st.kind is .Symlink => .Err("refusing symlink '$path'"),
+        .Some(st) if st.kind is .File => .Ok(true),
+        .Some(_) => .Err("'$path' is not a regular file"),
+    }
+}
+
+priv fn ensure_slot_root_private(paths: InstallPaths) -> Result<(), str> needs { std.sys.Fs, slots.WinSecurity } {
+    make_dir_mode_ok(paths.xdg_data_home, INSTALL_LIB_DIR_MODE)?
+    make_dir_mode_ok(paths.data_app_dir, INSTALL_LIB_DIR_MODE)?
+    make_dir_mode_ok(paths.slot_root, slots.PRIVATE_DIR)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(paths.slot_root, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("opening ${paths.slot_root}: ${kind.message()}"),
+    }
+    let mode_err: Option<str> = try {
+        std.sys.set_file_mode(fd, slots.PRIVATE_DIR)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("setting mode 0700 on ${paths.slot_root}: ${kind.message()}"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if mode_err is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+/// Installs ShareX Blood from the extracted bundle containing `launcher` into the user A/B slot
+/// layout for Linux (non-root). Preserves existing `last_seq` and `failed_versions` on reinstall.
+pub fn install_user(launcher: str, prefix_opt: Option<str>) -> Result<InstallPaths, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, slots.WinSecurity } {
+    check_linux_non_root(INSTALL_FLAG)?
+    let paths: InstallPaths = resolve_install_paths(prefix_opt)?
+    check_not_symlink(launcher)?
+    let bundle_dir: str = match slots.path_parent(launcher) {
+        .Some(p) if !p.is_empty() => p,
+        _ => return .Err("cannot determine bundle folder from '$launcher'"),
+    }
+    if bundle_dir == paths.lib_dir {
+        return .Err("run --install from an extracted release bundle, not from the installed directory")
+    }
+    let src_app: str = slots.path_join(bundle_dir, SHIPPED_APP)
+    let src_sharex: str = slots.path_join(src_app, "sharex")
+    check_not_symlink(bundle_dir)?
+    check_not_symlink(src_app)?
+    if !is_regular_non_symlink(launcher)? {
+        return .Err("missing launcher binary at '$launcher'")
+    }
+    if !is_regular_non_symlink(src_sharex)? {
+        return .Err("missing required bundle binary '$src_sharex'")
+    }
+
+    // Refuse any symlink traps across destination paths before mutating anything.
+    check_target_paths(paths, false)?
+
+    // Resolve optional bundle items before touching destination directories.
+    let src_trigger: Option<str> = optional_bundle_file(bundle_dir, src_app, "sharex-trigger", true)?
+    let src_nmh: Option<str> = optional_bundle_file(bundle_dir, src_app, "sharex-native-messaging-host", true)?
+    let src_png: Option<str> = optional_bundle_file(bundle_dir, src_app, "sharex.png", false)?
+    let src_font: Option<str> = optional_bundle_file(bundle_dir, src_app, "BloodMono.ttf", false)?
+    let src_license: Option<str> = optional_bundle_file(bundle_dir, src_app, "LICENSE.txt", false)?
+
+    // Create private slot root and acquire both running.lock and state.lock before mutating slots.
+    ensure_slot_root_private(paths)?
+    let store: slots.SlotStore = slots.SlotStore.new(paths.slot_root)
+    try {
+        store.check_root()?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    let run_fd: std.os.Fd = acquire_running_lock_create(paths.slot_root)?
+    defer std.sys.Fs.close_quiet(move run_fd)
+    let state_fd: std.os.Fd = try {
+        slots.acquire_state_lock(paths.slot_root)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+    defer slots.release_state_lock(move state_fd)
+
+    // Load existing slots.json first so anti-rollback state (last_seq, failed_versions) is preserved.
+    // Fail closed if an existing slots.json is corrupt rather than resetting last_seq to 0.
+    let existing: slots.SlotState = try {
+        store.load_unlocked()?
+    } catch {
+        err => return .Err(err.message()),
+    }
+
+    // Stage bundle app/ into a temporary slot_a directory without following or copying symlinks.
+    let (pid, nonce) = std.sys.Fs.temp_seed("slot_a")
+    let stamp: u64 = slots.unix_nanos()
+    let staged_slot: str = slots.path_join(paths.slot_root, ".slot_a.new-$pid-$stamp-$nonce")
+    let staged_app: str = slots.path_join(staged_slot, SHIPPED_APP)
+    make_dir_mode_ok(staged_slot, slots.PRIVATE_DIR)?
+    let copy_res: Result<(), str> = copy_tree_no_symlinks(src_app, staged_app, .Some("sharex"))
+    if copy_res is .Err(msg) {
+        let _ = remove_entry_no_follow(staged_slot)
+        return .Err(msg)
+    }
+    let digest: slots.Digest = try {
+        slots.digest_of_file(slots.path_join(staged_app, "sharex"))?
+    } catch {
+        err => {
+            let _ = remove_entry_no_follow(staged_slot)
+            return .Err(err.message())
+        },
+    }
+
+    // Install lib/sharex-blood files and bin/ symlinks.
+    make_dir_mode_ok(paths.lib_dir, INSTALL_LIB_DIR_MODE)?
+    make_dir_mode_ok(paths.bin_dir, INSTALL_LIB_DIR_MODE)?
+    copy_file_atomic(launcher, paths.installed_launcher, slots.EXECUTABLE_FILE)?
+    symlink_atomic("sharex-launcher", slots.path_join(paths.lib_dir, "sharex"))?
+    if src_trigger is .Some(p) {
+        copy_file_atomic(p, paths.installed_trigger, slots.EXECUTABLE_FILE)?
+        symlink_atomic(paths.installed_trigger, paths.trigger_link)?
+    }
+    if src_nmh is .Some(p) {
+        copy_file_atomic(p, slots.path_join(paths.lib_dir, "sharex-native-messaging-host"), slots.EXECUTABLE_FILE)?
+    }
+    if src_png is .Some(p) {
+        copy_file_atomic(p, slots.path_join(paths.lib_dir, "sharex.png"), slots.DATA_FILE)?
+    }
+    if src_font is .Some(p) {
+        copy_file_atomic(p, slots.path_join(paths.lib_dir, "BloodMono.ttf"), slots.DATA_FILE)?
+    }
+    if src_license is .Some(p) {
+        copy_file_atomic(p, slots.path_join(paths.lib_dir, "LICENSE.txt"), slots.DATA_FILE)?
+    }
+    let slot_root_text: str = "${paths.slot_root}\n"
+    write_bytes_atomic(paths.slot_root_file, std.bytes.of_str(slot_root_text).view_of(), slots.DATA_FILE)?
+    symlink_atomic(paths.installed_launcher, paths.bin_link)?
+
+    // Swap staged slot_a into place under state.lock, restoring the old slot_a if rename fails.
+    let slot_a_dir: str = store.slot_dir(.A)
+    let old_slot_a: str = slots.path_join(paths.slot_root, ".slot_a.old-$pid-$stamp-$nonce")
+    let had_old_a: bool = match try slots.symlink_metadata_or_none(slot_a_dir) {
+        .Ok(.Some(st)) if st.kind is .Dir => true,
+        .Ok(.Some(_)) => {
+            let _ = remove_entry_no_follow(staged_slot)
+            return .Err("'$slot_a_dir' is not a directory")
+        },
+        .Ok(.None) => false,
+        .Err(err) => {
+            let _ = remove_entry_no_follow(staged_slot)
+            return .Err(err.message())
+        },
+    }
+    if had_old_a {
+        let mv_old = try { slots.rename_path(slot_a_dir, old_slot_a)? }
+        if mv_old is .Err(err) {
+            let _ = remove_entry_no_follow(staged_slot)
+            return .Err(err.message())
+        }
+    }
+    let mv_new = try {
+        slots.rename_path(staged_slot, slot_a_dir)?
+        slots.sync_dir(paths.slot_root)?
+    }
+    if mv_new is .Err(err) {
+        if had_old_a {
+            let _ = try slots.rename_path(old_slot_a, slot_a_dir)
+        }
+        let _ = remove_entry_no_follow(staged_slot)
+        return .Err(err.message())
+    }
+    if had_old_a {
+        let _ = remove_entry_no_follow(old_slot_a)
+    }
+
+    // Clear stale slot_b after slot_a is safely in place.
+    let _ = remove_entry_no_follow(store.slot_dir(.B))
+
+    // Verify slot_a/app/sharex digest before committing slots.json.
+    try {
+        let _ = store.verify_executable_at(.A, .Some("app/sharex"), digest)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+
+    let launcher_path_text: str = "${paths.installed_launcher}\n"
+    write_bytes_atomic(paths.launcher_path_file, std.bytes.of_str(launcher_path_text).view_of(), slots.PRIVATE_FILE)?
+
+    let new_state: slots.SlotState = slots.SlotState {
+        active: .A,
+        active_version: VERSION.clone(),
+        active_sha256: .Some(digest),
+        active_exe_rel_path: .Some("app/sharex"),
+        last_seq: existing.last_seq,
+        pending: .None,
+        failed_versions: existing.failed_versions,
+    }
+    try {
+        store.save_unlocked(new_state)?
+    } catch {
+        err => return .Err(err.message()),
+    }
+
+    // Desktop entry and icon theme entry.
+    make_dir_mode_ok(paths.apps_dir, INSTALL_LIB_DIR_MODE)?
+    write_bytes_atomic(paths.desktop_file, std.bytes.of_str(render_user_desktop_entry(paths)).view_of(), slots.DATA_FILE)?
+    if src_png is .Some(p) {
+        make_dir_mode_ok(paths.icons_dir, INSTALL_LIB_DIR_MODE)?
+        copy_file_atomic(p, paths.icon_file, slots.DATA_FILE)?
+    }
+
+    .Ok(paths)
+}
+
+/// Removes the user-level ShareX Blood installation, refusing root, symlink traps, and active
+/// `running.lock`. Keeps `<xdg_data_home>/sharex-blood/sharex` unless `purge_data` is true.
+pub fn uninstall_user(prefix_opt: Option<str>, purge_data: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc, slots.WinSecurity } {
+    check_linux_non_root(UNINSTALL_FLAG)?
+    let paths: InstallPaths = resolve_install_paths(prefix_opt)?
+    check_target_paths(paths, purge_data)?
+
+    // Refuse symlink or directory at single-file entries before removing them.
+    let single_files: Vec<str> = [paths.bin_link.clone(), paths.trigger_link.clone(), paths.desktop_file.clone(), paths.icon_file.clone()]
+    for i in 0u64..single_files.len() {
+        let p: str = single_files[i]
+        let meta: Option<std.sys.Stat> = try {
+            slots.symlink_metadata_or_none(p)?
+        } catch {
+            err => return .Err(err.message()),
+        }
+        if meta is .Some(st) && st.kind is .Dir {
+            return .Err("refusing to remove unexpected directory '$p'")
+        }
+    }
+
+    // Refuse if ShareX Blood is currently running.
+    let lock_opt: Option<std.os.Fd> = try_lock_running_if_exists(paths.slot_root)?
+    let res: Result<bool, str> = uninstall_locked(paths, purge_data)
+    if move lock_opt is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    res
+}
+
+priv fn uninstall_locked(paths: InstallPaths, purge_data: bool) -> Result<bool, str> needs { std.sys.Fs, slots.WinSecurity } {
+    remove_entry_no_follow(paths.bin_link)?
+    remove_entry_no_follow(paths.trigger_link)?
+    remove_entry_no_follow(paths.lib_dir)?
+    remove_entry_no_follow(paths.slot_root)?
+    remove_entry_no_follow(paths.desktop_file)?
+    remove_entry_no_follow(paths.icon_file)?
+    if purge_data {
+        remove_entry_no_follow(paths.settings_dir)?
+        let _ = try std.sys.Fs.remove(paths.data_app_dir)
+    }
+    .Ok(purge_data)
+}
