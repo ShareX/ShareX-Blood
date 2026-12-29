@@ -84,7 +84,7 @@ Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; 
 Source: "{#MyAppReleaseDirectory}\sharex-launcher.exe"; DestDir: {app}; DestName: "sharex.exe"; Flags: ignoreversion
 ; Self-contained app payload adopted into slot_b\app\ (or slot_a\app\) on first launcher start.
 Source: "{#MyAppReleaseDirectory}\*.exe"; DestDir: {app}\app; Excludes: "sharex-launcher.exe"; Flags: ignoreversion
-Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\app; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\app; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}\app; Flags: ignoreversion
 ; Explicit entries for the other 34 standalone ShareX Blood executables under bin\ so a missing binary fails the build
 ; while keeping existing Tools\, SendTo, and Explorer context menu shortcuts working unchanged on upgrade from 0.4.0.
@@ -126,11 +126,11 @@ Source: "{#MyAppReleaseDirectory}\video-tools.exe"; DestDir: {app}\bin; Flags: i
 Source: "{#MyAppReleaseDirectory}\window-tools.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\ffmpeg.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\ffplay.exe"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\bin; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyAppReleaseDirectory}\*.dll"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppIconSource}"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\sharex.png"; DestDir: {app}; Flags: ignoreversion
 Source: "{#MyAppRootDirectory}\LICENSE.txt"; DestDir: {app}; Flags: ignoreversion
-Source: "{#MyAppReleaseDirectory}\Licenses\*"; DestDir: {app}\Licenses; Flags: ignoreversion skipifsourcedoesntexist recursesubdirs createallsubdirs
+Source: "{#MyAppReleaseDirectory}\Licenses\*"; DestDir: {app}\Licenses; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppFileName}"; WorkingDir: "{app}"
