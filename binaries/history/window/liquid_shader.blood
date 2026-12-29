@@ -1,4 +1,4 @@
-/// Custom WGSL (Linux) and Metal (macOS) liquid glass shaders for History Stats.
+/// Custom WGSL (Linux), HLSL (Windows), and Metal (macOS) liquid glass shaders for History Stats.
 /// Adapted from Leech (cyriltovena/leech), MIT, Copyright (c) 2026 Cyril Tovena. See LEECH-LICENSE.txt.
 /// WGSL backend port adapted from Aravinth-Earth's Leech PR #22 (1d6882b3), MIT.
 namespace history_app.window
@@ -19,6 +19,7 @@ pub const BIT_TANK: u32 = 2048u32
 extern service LiquidSkin {
     @target(os: "macos") fn register_metal(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material"
     @target(os: "linux") fn register_wgsl(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_linux_register_material"
+    @target(os: "windows") fn register_hlsl(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_win_register_material"
 }
 
 /// Registers the vessel and halo materials on platforms that support app shaders.
@@ -28,6 +29,10 @@ pub fn register_liquid_materials(handle: u64) -> bool needs { LiquidSkin } {
     if std.os.linux() {
         return LiquidSkin.register_wgsl(handle, VESSEL_SLOT, WGSL_STATS, "vessel_fs") == VESSEL_SLOT
             && LiquidSkin.register_wgsl(handle, HALO_SLOT, WGSL_STATS, "halo_fs") == HALO_SLOT
+    }
+    if std.os.windows() {
+        return LiquidSkin.register_hlsl(handle, VESSEL_SLOT, HLSL_STATS, "vessel_fs") == VESSEL_SLOT
+            && LiquidSkin.register_hlsl(handle, HALO_SLOT, HLSL_STATS, "halo_fs") == HALO_SLOT
     }
     if std.os.target_os() == 1 {
         return LiquidSkin.register_metal(handle, VESSEL_SLOT, MSL_STATS, "vessel_fs") == VESSEL_SLOT
@@ -416,5 +421,263 @@ fragment QuadFOut halo_fs(
     if (d <= 0.0f || d >= 28.0f) discard_fragment();
     float fall = exp(-d / 10.0f) * smoothstep(28.0f, 11.0f, d);
     return QuadFOut { float4(float3(0.42f, 0.016f, 0.032f) * fall * float(q.fill.x), 0.0f), float4(0.0f) };
+}
+"""
+
+// HLSL SM 5.1 port of WGSL_STATS so Windows D3D12 has full liquid glass parity with Linux.
+priv const HLSL_STATS: str = """
+static const float SX_PI2 = 6.28318530718;
+
+float sx_hash1(float n) { return frac(sin(n * 127.1) * 43758.5453); }
+float sx_hash2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+float2 sx_grad2(float2 i) { float a = SX_PI2 * sx_hash2(i); return float2(cos(a), sin(a)); }
+float sx_noise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 k = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float low = lerp(dot(sx_grad2(i), f), dot(sx_grad2(i + float2(1.0, 0.0)), f - float2(1.0, 0.0)), k.x);
+    float high = lerp(dot(sx_grad2(i + float2(0.0, 1.0)), f - float2(0.0, 1.0)), dot(sx_grad2(i + float2(1.0, 1.0)), f - float2(1.0, 1.0)), k.x);
+    return 0.5 + 0.75 * lerp(low, high, k.y);
+}
+float2 sx_turned(float2 p) { return float2(0.8 * p.x + 0.6 * p.y, 0.8 * p.y - 0.6 * p.x); }
+float sx_back(float a, float b, float x) { return 1.0 - smoothstep(b, a, x); }
+float sx_sat(float x) { return saturate(x); }
+float sx_held(float s, float up, float down) {
+    float most = max((s < 0.0) ? up : down, 0.01);
+    return most * tanh(clamp(s / most, -20.0, 20.0));
+}
+float sx_swell(float x, float w, float3 wave, float stir, float seed, float t) {
+    float k = SX_PI2 * 0.5 * x / max(w, 1.0);
+    float s = wave.x * cos(k) + wave.y * cos(2.0 * k) + wave.z * cos(3.0 * k);
+    float a = SX_PI2 * t;
+    s += stir * (1.8 * sin(x * 0.043 + 3.0 * a + seed) + 1.1 * sin(x * 0.097 - 5.0 * a + seed * 2.3) + 0.5 * sin(x * 0.21 + 8.0 * a + seed * 4.1));
+    return s;
+}
+
+float4 vessel_fs(QuadVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float2 pt = inp.pt;
+    float aa = 0.5 / max(scale, 1.0);
+    float cover = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        uint slot = q.flags >> 16u;
+        if (slot >= clip_count) { return float4(0.0, 0.0, 0.0, 0.0); }
+        cover = clip_coverage(clips[slot], pt, aa);
+        if (cover <= 0.0005) { return float4(0.0, 0.0, 0.0, 0.0); }
+    } else if (clipped(q.clip, pt)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float4 fill = unpack_f16x4(q.fill);
+    float4 sec = unpack_f16x4(q.second_ink);
+    float4 brd = unpack_f16x4(q.border);
+    float4 rad4 = unpack_f16x4(q.radii);
+    float alpha = fill.w;
+    float level = fill.x / max(alpha, 1e-4);
+    float3 wave = float3(fill.y / max(alpha, 1e-4), fill.z / max(alpha, 1e-4), sec.x);
+    float stir = sec.y;
+    uint bits = (uint)(sec.z + 0.5);
+    float seed = (float)(bits & 31u);
+    bool hot = (bits & 32u) != 0u;
+    bool picked = (bits & 64u) != 0u;
+    bool dry_flag = (bits & 128u) != 0u;
+    bool is_other = (bits & 256u) != 0u;
+    bool is_light = (bits & 512u) != 0u;
+    bool is_leader = (bits & 1024u) != 0u;
+    bool is_tank = (bits & 2048u) != 0u;
+
+    float time = brd.x - 1.0;
+    float turn = time / 8.0;
+    bool dry = dry_flag || stir < 0.0;
+    if (dry) { level = 0.0; }
+
+    float2 size = q.rect.zw;
+    float2 half_size = size * 0.5;
+    float2 p = pt - q.rect.xy;
+    float small = min(size.x, size.y);
+    float radius = is_tank ? min(8.0, small * 0.12) : min(7.0, small * 0.18);
+    float d = sdf_rrect(p - half_size, half_size, radius, true);
+    float inside = saturate(0.5 - d / (2.0 * aa));
+    cover *= inside * alpha;
+    if (cover <= 0.001) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float inset = max(-d, 0.0);
+    float fine = smoothstep(10.0, 36.0, small);
+    float down = saturate(p.y / max(size.y, 1.0));
+
+    float3 c = float3(0.0, 0.0, 0.0);
+    if (is_light) {
+        if (is_tank) {
+            c = lerp(float3(0.865, 0.820, 0.775), float3(0.805, 0.755, 0.708), down);
+        } else if (is_other) {
+            c = lerp(float3(0.720, 0.672, 0.635), float3(0.620, 0.570, 0.535), down);
+        } else {
+            float tone = 0.96 + 0.04 * sx_hash1(seed + 3.0);
+            c = lerp(float3(0.992, 0.975, 0.955), float3(0.905, 0.865, 0.825), smoothstep(0.0, 1.0, down)) * tone;
+            c *= 0.92 + 0.08 * smoothstep(0.0, 0.18 * small + 2.0, inset);
+        }
+        if (hot && !is_tank) { c = lerp(c, float3(1.0, 0.96, 0.95), 0.35); }
+    } else {
+        if (is_tank) {
+            c = lerp(float3(0.0052, 0.0048, 0.0052), float3(0.0036, 0.0032, 0.0036), down);
+        } else if (is_other) {
+            float tone = 0.90 + 0.20 * sx_hash1(seed + 7.0);
+            c = lerp(float3(0.022, 0.017, 0.019), float3(0.011, 0.0085, 0.0095), down) * tone;
+        } else {
+            float tone = 0.88 + 0.24 * sx_hash1(seed + 3.0);
+            c = lerp(float3(0.0155, 0.0125, 0.0135), float3(0.0068, 0.0054, 0.0060), smoothstep(0.0, 1.0, down)) * tone;
+            c *= 0.68 + 0.32 * smoothstep(0.0, 0.22 * small + 2.0, inset);
+            c += fine * 0.0075 * exp(-length(p / float2(size.x * 0.55, size.y * 0.38 + 12.0)) * 1.6);
+        }
+        if (hot && !is_tank) { c *= 1.45; }
+    }
+
+    if (dry && !is_tank && stir < -1.0) {
+        float touch = sx_sat(-stir - 1.0);
+        float2 delta = p - float2(rad4.x, wave.z) * size;
+        float dist = length(delta);
+        float glow = touch * exp(-dist * 0.022);
+        float ripple = touch * exp(-abs(dist - (1.0 - touch) * 68.0) * 0.11);
+        float3 tint = is_light ? float3(0.68, 0.10, 0.16) : float3(0.88, 0.72, 0.58);
+        c += tint * ((is_light ? 0.045 : 0.060) * glow + (is_light ? 0.024 : 0.032) * ripple);
+    }
+
+    float wet = 0.0;
+    if (!is_tank && !dry && level > 0.002) {
+        float air = (size.y < 32.0) ? 0.0 : min(size.y * 0.12, 20.0);
+        bool brim = level > 0.985 && air == 0.0;
+        float top = brim ? -32.0 : (air + (size.y - air) * (1.0 - level));
+        float up = top * 0.85;
+        float below = min((size.y - top) * 0.65, 56.0);
+        float dx = (p.x - rad4.x * size.x) / clamp(size.x * 0.13, 10.0, 44.0);
+        float wake = min(14.0, size.y * 0.09) * stir * (1.0 - dx * dx) * exp(-0.5 * dx * dx);
+        float s = brim ? 0.0 : sx_held(wake + sx_swell(p.x, size.x, wave, stir, seed, turn), up, below);
+        float lip = brim ? 0.0 : min(clamp(size.x * 0.018 + 2.0, 1.0, 6.0), min(up, below));
+        float back_raw = top - lip + (brim ? 0.0 : sx_held(wake * 0.78 + sx_swell(p.x + 21.0, size.x, wave * 0.8, stir * 0.8, seed + 1.7, turn), up, below));
+        float front = top + s;
+        float back = min(back_raw, front - 0.35 * lip);
+        wet = saturate(0.5 + (p.y - front) / (2.0 * aa));
+        float face = saturate(0.5 + (p.y - back) / (2.0 * aa)) * (1.0 - wet);
+
+        float sunk = max(p.y - max(front, 0.0), 0.0);
+        float3 fresh = float3(0.84, 0.032, 0.068);
+        float3 rich = float3(0.42, 0.008, 0.024);
+        float3 deep = float3(0.085, 0.0022, 0.0085);
+        if (is_other) {
+            fresh = float3(0.24, 0.14, 0.15);
+            rich = float3(0.11, 0.062, 0.068);
+            deep = float3(0.038, 0.020, 0.024);
+        } else if (is_leader) {
+            fresh = float3(0.94, 0.042, 0.082);
+            rich = float3(0.50, 0.011, 0.030);
+            deep = float3(0.105, 0.003, 0.011);
+        }
+        if (is_light && !is_other) {
+            fresh = float3(0.76, 0.032, 0.068);
+            rich = float3(0.48, 0.012, 0.032);
+            deep = float3(0.20, 0.005, 0.016);
+        } else if (is_light && is_other) {
+            fresh = float3(0.36, 0.28, 0.27);
+            rich = float3(0.23, 0.17, 0.17);
+            deep = float3(0.13, 0.095, 0.095);
+        }
+        float reach = clamp(size.y * 0.92, 36.0, 380.0);
+        float3 blood = lerp(fresh, rich, smoothstep(0.0, reach * 0.44, sunk));
+        blood = lerp(blood, deep, smoothstep(reach * 0.24, reach, sunk));
+        float label_shade = smoothstep(0.42, 0.98, down) * (is_light ? 0.38 : 0.46);
+        blood *= 1.0 - label_shade;
+
+        float wall = exp(-inset / (3.0 + small * 0.045));
+        blood = lerp(blood, blood * (is_light ? 0.72 : 0.46), wall * 0.70);
+
+        if (fine > 0.0) {
+            float2 g = float2(p.x, sunk) * 0.030 + float2(seed, seed);
+            float drift = sin(SX_PI2 * turn) * 0.9;
+            float n1 = sx_noise2(g * float2(1.0, 1.7) + float2(drift, cos(SX_PI2 * turn) * 0.6));
+            float n2 = sx_noise2(sx_turned(g) * 2.1 + float2(-cos(SX_PI2 * turn) * 0.8, drift));
+            float ridge = saturate(1.0 - abs(n1 + n2 - 1.0) * 2.6);
+            float3 caustic_hue = is_other ? float3(0.22, 0.14, 0.13) : float3(0.58, 0.055, 0.058);
+            blood += fine * caustic_hue * (ridge * ridge * ridge) * exp(-sunk / (reach * 0.22)) * 0.56;
+            float2 h2 = sx_turned(float2(p.x, p.y * 1.4)) * 0.011 + float2(seed * 3.0 + drift * 0.25, 0.0);
+            blood *= 1.0 - fine * 0.28 * smoothstep(0.30, 0.80, 0.68 * sx_noise2(h2) + 0.32 * sx_noise2(sx_turned(h2) * 2.3));
+            [unroll]
+            for (int i = 0; i < 4; i++) {
+                if (stir > 0.03) {
+                    float h = sx_hash1(seed * 7.0 + (float)i * 13.7);
+                    float rise = frac(turn * (float)(1 + (i % 3)) + h);
+                    float2 at = float2((0.10 + 0.80 * sx_hash1(h * 91.0)) * size.x + sin(rise * 19.0 + h * 6.0) * 2.5, size.y - rise * (size.y - front));
+                    float br = 1.0 + 2.1 * sx_hash1(h * 37.0);
+                    float dist = length(p - at);
+                    float ring = sx_back(br + 0.7, br, dist) * (0.25 + 0.75 * smoothstep(br * 0.4, br, dist));
+                    blood += float3(0.82, 0.20, 0.18) * ring * smoothstep(0.03, 0.3, stir) * sx_back(1.0, 0.9, rise) * smoothstep(0.0, 0.06, rise);
+                }
+            }
+        }
+        if (!brim) {
+            float3 skin_glow = is_other ? float3(0.24, 0.18, 0.17) : float3(0.62, 0.10, 0.09);
+            blood += skin_glow * exp(-sunk / 2.2) + skin_glow * 0.32 * exp(-sunk / (8.5 + 7.0 * fine));
+            float over = max(back - p.y, 0.0);
+            float3 air_glow = is_light ? float3(0.05, 0.008, 0.010) : float3(0.11, 0.010, 0.016);
+            if (!is_other) {
+                c += air_glow * exp(-over / (7.0 + small * 0.05)) * (1.0 - wet) * smoothstep(0.0, 0.04, level);
+            }
+        }
+        float across = saturate((p.y - back) / max(front - back, 0.5));
+        float3 skin = is_other
+            ? lerp(float3(0.20, 0.14, 0.14), float3(0.55, 0.44, 0.42), across)
+            : lerp(float3(0.36, 0.020, 0.032), float3(1.0, 0.24, 0.22), across);
+        if (hot) { blood *= is_light ? 1.14 : 1.22; }
+        c = lerp(lerp(c, skin, face), blood, wet);
+        wet = max(wet, face);
+    }
+
+    if (!is_tank && fine > 0.0) {
+        float streak = smoothstep(3.0, 7.0, p.x) * sx_back(12.0 + size.x * 0.02, 7.5, p.x) * smoothstep(5.0, 26.0, p.y) * smoothstep(5.0, 48.0, size.y - p.y);
+        c += fine * streak * lerp(is_light ? 0.025 : 0.005, 0.058, wet) * float3(1.0, 0.84, 0.82);
+        c += fine * exp(-p.y / 4.5) * lerp(is_light ? 0.020 : 0.005, 0.048, wet) * float3(1.0, 0.88, 0.86);
+    }
+
+    float rim = saturate(0.5 - (d + 1.0) / (2.0 * aa));
+    float ring = saturate(inside - rim);
+    float3 edge = is_light
+        ? lerp(float3(0.58, 0.51, 0.45), float3(0.48, 0.42, 0.37), down)
+        : lerp(float3(0.042, 0.036, 0.038), float3(0.020, 0.018, 0.019), down);
+    if (!is_tank && !dry && !is_other) {
+        edge = lerp(edge, lerp(float3(0.96, 0.16, 0.18), float3(0.34, 0.010, 0.026), smoothstep(0.0, 0.9, down)), wet * 0.80);
+    }
+    if (hot && !is_tank) {
+        edge = lerp(edge, is_light ? float3(0.78, 0.06, 0.12) : float3(0.92, 0.78, 0.66), 0.78);
+    }
+    c = lerp(c, edge, ring * (0.45 + 0.55 * smoothstep(4.0, 14.0, small)));
+    if (picked && !is_tank) {
+        float band = saturate(0.5 - (d + 2.2) / (2.0 * aa));
+        c = lerp(c, is_light ? float3(0.11, 0.078, 0.082) : float3(0.82, 0.73, 0.55), saturate(inside - band));
+    }
+
+    float4 o = float4(c * cover, cover);
+    float3 rgb = ign_dither_srgb(inp.pos.xy, o);
+    return float4(rgb, o.a);
+}
+
+float4 halo_fs(QuadVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float2 pt = inp.pt;
+    float cover = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        uint slot = q.flags >> 16u;
+        if (slot >= clip_count) { return float4(0.0, 0.0, 0.0, 0.0); }
+        cover = clip_coverage(clips[slot], pt, 0.25);
+        if (cover <= 0.0005) { return float4(0.0, 0.0, 0.0, 0.0); }
+    } else if (clipped(q.clip, pt)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float4 fill = unpack_f16x4(q.fill);
+    float2 half_size = q.rect.zw * 0.5 - float2(28.0, 28.0);
+    float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5, half_size, 6.0, false);
+    if (d <= 0.0 || d >= 28.0) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float fall = (exp(-d / 4.2) * 0.55 + exp(-d / 13.0) * 0.45) * sx_back(28.0, 11.0, d);
+    float3 hue = (fill.y > 0.5) ? float3(0.22, 0.012, 0.020) : float3(0.42, 0.016, 0.032);
+    float3 c = hue * fall * fill.x * cover;
+    c = max(c + float3(ign_dither(inp.pos.xy) * 0.077, ign_dither(inp.pos.xy) * 0.077, ign_dither(inp.pos.xy) * 0.077), float3(0.0, 0.0, 0.0));
+    return float4(c, 0.0);
 }
 """
