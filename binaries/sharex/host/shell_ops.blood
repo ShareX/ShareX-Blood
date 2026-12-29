@@ -151,6 +151,44 @@ pub fn load_ab_slots(slot_root: str) -> Result<sharex.core.AbSlotState, str> nee
     }
 }
 
+priv fn normalize_slot_code(raw: str) -> str {
+    let t = raw.trim()
+    if t == "slot_a" || t == "A" {
+        "A"
+    } else if t == "slot_b" || t == "B" {
+        "B"
+    } else {
+        ""
+    }
+}
+
+priv fn read_running_slot_file(slot_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let rpath = instance.path_join(slot_root, "running.slot")
+    let exists = try { std.sys.Fs.exists(rpath)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Ok("") }
+    if check_regular_file_capped(rpath, MAX_JSON_BYTES, "running.slot") is .Err(e) { return .Err(e) }
+    match read_text(rpath) {
+        .Ok(.Some(t)) => .Ok(normalize_slot_code(t)),
+        .Ok(.None) => .Ok(""),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn check_not_running_slot(slot_root: str, target_slot: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let env_slot = normalize_slot_code(std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? "")
+    if !env_slot.is_empty() && env_slot == target_slot {
+        return .Err("refusing to overwrite currently running active slot $target_slot")
+    }
+    let file_slot = match read_running_slot_file(slot_root) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if !file_slot.is_empty() && file_slot == target_slot {
+        return .Err("refusing to overwrite currently running active slot $target_slot")
+    }
+    .Ok(())
+}
+
 /// Checks a local release feed folder (`<feed_dir>/sharex-release.json`) against `<slot_root>/slots.json`
 /// without downloading anything over the network.
 pub fn check_local_feed(slot_root: str, feed_dir: str) -> Result<(sharex.core.AbSlotState, sharex.core.LocalManifest, str), str> needs { std.sys.Fs, std.sys.Env } {
@@ -173,17 +211,22 @@ pub fn check_local_feed(slot_root: str, feed_dir: str) -> Result<(sharex.core.Ab
         .Ok(m) => m,
         .Err(e) => return .Err(e),
     }
-    let running_slot = std.sys.Env.var("SHAREX_ACTIVE_SLOT") ?? ""
+    let running_slot = normalize_slot_code(std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? "")
     let target_slot = match sharex.core.evaluate_local_update(state, manifest, running_slot) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
+    }
+    if check_not_running_slot(slot_root, target_slot) is .Err(e) {
+        return .Err(e)
     }
     .Ok((state, manifest, target_slot))
 }
 
 /// Stages a verified local release artifact into the inactive A/B slot (`slot_a` or `slot_b`) and atomically
 /// updates `slots.json` (`pending`) without touching the active slot.
-/// Enforces lstat non-symlink checks, 256 MiB payload cap, SHA-256 verification, and 0755 mode on POSIX.
+/// Keeps `last_seq` unchanged at stage time (advanced only when a strictly newer version promotes).
+/// Enforces lstat non-symlink checks, `SHAREX_ACTIVE_SLOT` and `running.slot` checks, 256 MiB payload cap,
+/// SHA-256 verification, and 0755 mode on POSIX.
 pub fn stage_local_feed(slot_root: str, feed_dir: str) -> Result<sharex.core.AbSlotState, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let (state, manifest, target_slot) = match check_local_feed(slot_root, feed_dir) {
         .Ok(v) => v,
@@ -214,10 +257,13 @@ pub fn stage_local_feed(slot_root: str, feed_dir: str) -> Result<sharex.core.AbS
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
-    let running_slot = std.sys.Env.var("SHAREX_ACTIVE_SLOT") ?? ""
+    let running_slot = normalize_slot_code(std.sys.Env.var(slots.ACTIVE_SLOT_ENV) ?? "")
     let locked_target = match sharex.core.evaluate_local_update(cur_state, manifest, running_slot) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
+    }
+    if check_not_running_slot(slot_root, locked_target) is .Err(e) {
+        return .Err(e)
     }
     if locked_target != target_slot {
         return .Err("active slot changed while staging; retry")
@@ -250,7 +296,7 @@ pub fn stage_local_feed(slot_root: str, feed_dir: str) -> Result<sharex.core.AbS
         active_version: cur_state.active_version.clone()
         active_sha256: cur_state.active_sha256.clone()
         active_exe_rel_path: cur_state.active_exe_rel_path.clone()
-        last_seq: manifest.seq
+        last_seq: cur_state.last_seq
         pending: .Some(sharex.core.PendingUpdateSlot {
             slot: target_slot
             version: manifest.version.clone()

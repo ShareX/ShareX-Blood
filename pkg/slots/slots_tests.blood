@@ -526,3 +526,102 @@ test "is_trusted_portable_marker checks owner rule, rejects missing, folder, and
         }
     }
 }
+
+test "is_newer_version handles semver, v/V prefix, prerelease ordering, overflow, and non-semver fallback" {
+    assert is_newer_version("0.5.0", "0.4.0")
+    assert is_newer_version("v0.5.0", "0.4.0")
+    assert is_newer_version("V0.5.0", "v0.4.0")
+    assert !is_newer_version("0.4.0", "0.4.0")
+    assert !is_newer_version("v0.4.0", "0.4.0")
+    assert !is_newer_version("0.3.9", "0.4.0")
+    assert !is_newer_version("0.4.0+build.1", "0.4.0+build.2")
+
+    // SemVer 2.0.0 prerelease precedence chain.
+    assert is_newer_version("1.0.0-alpha.1", "1.0.0-alpha")
+    assert is_newer_version("1.0.0-alpha.beta", "1.0.0-alpha.1")
+    assert is_newer_version("1.0.0-beta", "1.0.0-alpha.beta")
+    assert is_newer_version("1.0.0-beta.2", "1.0.0-beta")
+    assert is_newer_version("1.0.0-beta.11", "1.0.0-beta.2")
+    assert is_newer_version("1.0.0-rc.1", "1.0.0-beta.11")
+    assert is_newer_version("1.0.0", "1.0.0-rc.1")
+    assert !is_newer_version("0.4.0-alpha.1", "0.4.0")
+    assert !is_newer_version("0.4.0-alpha.02", "0.4.0-alpha.2")
+    assert is_newer_version("0.4.0-alpha.1000000000000000000000000000", "0.4.0-alpha.999999999999999999999999999")
+
+    // Non-semver fallback uses inequality (including overflow and double-v).
+    assert is_newer_version("local-dev", "0.4.0")
+    assert !is_newer_version("local-dev", "local-dev")
+    assert is_newer_version("99999999999999999999999.0.0", "0.4.0")
+    assert is_newer_version("vv0.4.0", "0.4.0")
+    assert !is_newer_version("vv0.4.0", "vv0.4.0")
+}
+
+test "confirm_healthy advances last_seq only for strictly newer promotions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, WinSecurity } {
+        let store: SlotStore = make_test_root("confirm-seq-guard")?
+        defer cleanup_root(store)
+        let d: Digest = write_slot_program(store, .B, std.bytes.of_str("bin-b").view_of())?
+        let d2: Digest = write_slot_program(store, .A, std.bytes.of_str("bin-a").view_of())?
+
+        // 1. Strictly newer promotion (0.4.0 -> 0.5.0, seq 5 -> 9) advances last_seq.
+        store.save(SlotState {
+            active: .A,
+            active_version: "0.4.0",
+            active_sha256: .Some(d2),
+            active_exe_rel_path: .None,
+            last_seq: 5u64,
+            pending: .Some(PendingSlot {
+                slot: .B,
+                version: "0.5.0",
+                seq: 9u64,
+                attempts: 1u32,
+                max_attempts: MAX_ATTEMPTS,
+                exe_sha256: d,
+                exe_rel_path: .None,
+            }),
+            failed_versions: [],
+        })?
+        assert store.confirm_healthy(.B, "0.5.0", 9u64)? == .Some(.A)
+        let after_newer: SlotState = store.load()?
+        assert after_newer.active == .B
+        assert after_newer.active_version == "0.5.0"
+        assert after_newer.last_seq == 9u64
+        assert after_newer.pending is .None
+
+        // 2. Same-version promotion (0.5.0 -> 0.5.0, seq 15 > 9) promotes pending -> active but preserves last_seq.
+        after_newer.pending = .Some(PendingSlot {
+            slot: .A,
+            version: "0.5.0",
+            seq: 15u64,
+            attempts: 1u32,
+            max_attempts: MAX_ATTEMPTS,
+            exe_sha256: d2,
+            exe_rel_path: .None,
+        })
+        store.save(after_newer)?
+        assert store.confirm_healthy(.A, "0.5.0", 15u64)? == .Some(.B)
+        let after_same: SlotState = store.load()?
+        assert after_same.active == .A
+        assert after_same.active_version == "0.5.0"
+        assert after_same.last_seq == 9u64
+        assert after_same.pending is .None
+
+        // 3. Older local promotion (0.5.0 -> 0.4.9, seq 20 > 9) promotes pending -> active but preserves last_seq.
+        after_same.pending = .Some(PendingSlot {
+            slot: .B,
+            version: "0.4.9",
+            seq: 20u64,
+            attempts: 1u32,
+            max_attempts: MAX_ATTEMPTS,
+            exe_sha256: d,
+            exe_rel_path: .None,
+        })
+        store.save(after_same)?
+        assert store.confirm_healthy(.B, "0.4.9", 20u64)? == .Some(.A)
+        let after_older: SlotState = store.load()?
+        assert after_older.active == .B
+        assert after_older.active_version == "0.4.9"
+        assert after_older.last_seq == 9u64
+        assert after_older.pending is .None
+    }
+}

@@ -1,0 +1,163 @@
+/// Self-contained semantic version comparison for `pkg/slots` (avoids depending on `pkg/updater`).
+/// Strips an optional single leading `v` or `V`, orders pre-releases before stable releases per
+/// SemVer 2.0.0, guards against `u64` overflow, and falls back to `candidate != current` when
+/// either side is not valid semver.
+namespace slots
+
+priv struct SemVer {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: str
+    is_pre: bool
+}
+
+priv fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1u64..s.len()].clone()
+    }
+    if s.is_empty() || s.starts_with("v") || s.starts_with("V") { return .None }
+    if s.contains("/") || s.contains("\\") || s.contains("..") { return .None }
+
+    let core_end = s.len()
+    let pre_start = s.len()
+    let has_pre = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' {
+            core_end = i
+            pre_start = i + 1u64
+            has_pre = true
+            break
+        } else if b == '+' {
+            core_end = i
+            break
+        }
+    }
+    let parts: [u64; 3] = [0u64, 0u64, 0u64]
+    let idx = 0u64
+    let cur = 0u64
+    let has_digit = false
+    for i in 0u64..core_end {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if cur > (18446744073709551615u64 - d) / 10u64 { return .None }
+            cur = cur * 10u64 + d
+            has_digit = true
+        } else if b == '.' {
+            if !has_digit || idx >= 2u64 { return .None }
+            parts[idx] = cur
+            idx += 1u64
+            cur = 0u64
+            has_digit = false
+        } else {
+            return .None
+        }
+    }
+    if !has_digit || idx != 2u64 { return .None }
+    parts[2u64] = cur
+
+    let pre = ""
+    if has_pre {
+        if pre_start >= s.len() { return .None }
+        let pre_end = s.len()
+        for i in pre_start..s.len() {
+            let b = s.byte(i)
+            if b == '+' {
+                pre_end = i
+                break
+            }
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || b == '.'
+                || b == '-'
+            if !ok { return .None }
+        }
+        if pre_end <= pre_start { return .None }
+        pre = s[pre_start..pre_end].clone()
+        let pre_parts = pre.split(".")
+        for part in pre_parts {
+            if part.is_empty() { return .None }
+        }
+    }
+    .Some(SemVer {
+        major: parts[0u64],
+        minor: parts[1u64],
+        patch: parts[2u64],
+        pre,
+        is_pre: has_pre,
+    })
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn trim_zeros(s: str) -> str {
+    let i = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+priv fn cmp_ascii(a: str, b: str) -> i32 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..lim {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let lim = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..lim {
+        let x = ap[i]
+        let y = bp[i]
+        if x == y { continue }
+        let xn = is_all_digits(x)
+        let yn = is_all_digits(y)
+        if xn && yn {
+            let xs = trim_zeros(x)
+            let ys = trim_zeros(y)
+            if xs.len() != ys.len() {
+                return if xs.len() < ys.len() { -1i32 } else { 1i32 }
+            }
+            return cmp_ascii(xs, ys)
+        }
+        if xn != yn {
+            return if xn { -1i32 } else { 1i32 }
+        }
+        return cmp_ascii(x, y)
+    }
+    if ap.len() < bp.len() { -1i32 } else if ap.len() > bp.len() { 1i32 } else { 0i32 }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current`.
+/// Uses SemVer 2.0.0 ordering (allowing an optional leading `v`/`V`) when both parse,
+/// and falls back to `candidate != current` for non-semver labels.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (.Some(c), .Some(cur)) => {
+            if c.major != cur.major { return c.major > cur.major }
+            if c.minor != cur.minor { return c.minor > cur.minor }
+            if c.patch != cur.patch { return c.patch > cur.patch }
+            if c.is_pre != cur.is_pre { return !c.is_pre && cur.is_pre }
+            if c.is_pre && cur.is_pre { return cmp_prerelease(c.pre, cur.pre) > 0i32 }
+            false
+        },
+        _ => candidate != current,
+    }
+}
