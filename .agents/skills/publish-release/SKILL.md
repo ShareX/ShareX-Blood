@@ -5,7 +5,7 @@ description: Publish a requested combined ShareX Blood release from ShareX/Share
 
 # ShareX Blood Publish Release
 
-Use this skill only when explicitly asked by the maintainer to publish a ShareX Blood release. Local builds, verification runs, or staging requests do not authorize bumping versions, pushing tags, or publishing GitHub Releases.
+Use this skill only when explicitly asked by the maintainer to publish a ShareX Blood release. Local builds, verification runs, or staging requests do not authorize bumping versions, pushing tags, or publishing GitHub Releases. Once the maintainer gives one clear "ship it" approval (including any known-issue disclosure already stated), treat that approval as covering the full prepare, commit, tag, CI watch, `meepbook-macos` transfer, verification, and publish loop without re-prompting unless a new defect or unexpected risk appears. Before tagging, also check whether the workflow uses any protected GitHub Environment that needs a manual approval click and warn the maintainer upfront if one applies.
 
 ShareX Blood ships as a **combined release only** containing all 37 standalone Blood binaries together (see `docs/releases.md`). Release asset names follow `ShareX-Blood-<version>-<os>-<arch>` across Windows, macOS, and Linux, distinct from other ShareX editions while keeping the manifest named `sharex-release.json`. The GitHub Release body embeds the matching section from root `CHANGELOG.md` inline above the sorted `### Checksums (SHA-256)` table and never links to `https://getsharex.com/changelog`. See [references/artifact-naming.md](references/artifact-naming.md) for the complete asset matrix, payload checklist, and CLI flow.
 
@@ -16,10 +16,20 @@ ShareX Blood ships as a **combined release only** containing all 37 standalone B
 
 Run the release steps in strict order.
 
-1. **Step 1: Maintenance, git safety, and icon freshness**
+1. **Step 1: Maintenance, git safety, storage check, target SHA lock, and icon freshness**
    - Confirm HEAD is not detached and the checkout is on `main`.
    - Confirm the working tree is clean aside from an intentional `CHANGELOG.md` edit.
-   - Fetch tags and fast-forward pull: `git fetch --tags origin && git pull --no-rebase --ff-only origin main`.
+   - Fetch tags and fast-forward pull, then lock the exact 40-character target commit SHA right before pre-checks (abort if `origin/main` moved unexpectedly since readiness prep):
+     ```sh
+     git fetch --tags origin && git pull --no-rebase --ff-only origin main
+     TARGET_SHA="$(git rev-parse HEAD)"
+     ```
+   - Run a fast pre-tag GitHub Actions artifact storage check across `ShareX/ShareX-Blood` and `ShareX` org private repos (such as `ShareX/macos-builder`, which shares the org Actions storage quota) using `--paginate --slurp` so busy repos do not undercount past 100 artifacts:
+     ```sh
+     gh api --paginate --slurp "repos/ShareX/ShareX-Blood/actions/artifacts?per_page=100" | jq '{count: (.[0].total_count // 0), active_mb: (([.[].artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) / 1048576 | floor)}'
+     gh api --paginate --slurp "repos/ShareX/macos-builder/actions/artifacts?per_page=100" | jq '{count: (.[0].total_count // 0), active_mb: (([.[].artifacts[] | select(.expired == false) | .size_in_bytes] | add // 0) / 1048576 | floor)}'
+     ```
+     Intermediate artifacts in `.github/workflows/release.yml` use `retention-days: 7`, and macOS arm64 handoffs use private draft staging releases in `ShareX/macos-builder` rather than Actions artifacts.
    - Confirm `vX.Y.Z` does not already exist locally (`git show-ref --verify --quiet "refs/tags/vX.Y.Z"`) or remotely (`git ls-remote --exit-code --tags origin "refs/tags/vX.Y.Z"`).
    - Check `docs/assets/ShareX_Logo.png` and `docs/assets/ShareX.ico`. If the PNG is newer than the `.ico`, rebuild `docs/assets/ShareX.ico` from it first. Never copy icons from ShareX Canary or reuse stale `.res` files.
 
@@ -30,16 +40,16 @@ Run the release steps in strict order.
    - `release-packager manifest --changelog CHANGELOG.md --body-out RELEASE_BODY.md` automatically incorporates this section into the GitHub Release description.
 
 3. **Step 3: Increment version number and run pre-checks**
-   - **Always increment from the latest existing tag/release — never reuse an already-published tag:**
+   - **Always increment from the latest existing tag/release; never reuse an already-published tag:**
      - Inspect existing tags and releases first:
        ```sh
        git tag --list 'v*' --sort=-v:refname | head -n 5
        gh release list --repo ShareX/ShareX-Blood --limit 5
        ```
      - Starting from the highest existing `vA.B.C` tag (or `0.1.0` if none exist), inspect `git log vA.B.C..HEAD --oneline` and increment SemVer under Conventional Commits 1.0.0:
-       - `BREAKING CHANGE:` / `!` → bump major (`(A+1).0.0`, or minor while `0.x`)
-       - `feat` → bump minor (`A.(B+1).0`, e.g. `0.1.0` → `0.2.0`)
-       - `fix` / `chore` / `docs` only → bump patch (`A.B.(C+1)`, e.g. `0.1.0` → `0.1.1`)
+       - `BREAKING CHANGE:` / `!` -> bump major (`(A+1).0.0`, or minor while `0.x`)
+       - `feat` -> bump minor (`A.(B+1).0`, e.g. `0.1.0` -> `0.2.0`)
+       - `fix` / `chore` / `docs` only -> bump patch (`A.B.(C+1)`, e.g. `0.1.0` -> `0.1.1`)
      - Never pass a version whose `vX.Y.Z` tag already exists locally or on `origin`.
    - Sync the new `X.Y.Z` across every version location in the repo:
      - All 37 Windows resource files: `binaries/*/app.rc` (`#define APP_VERSION "X.Y.Z"` and `APP_VERSION_NUMBERS X,Y,Z,0`).
@@ -53,9 +63,9 @@ Run the release steps in strict order.
      blood --db .blood/store-release-packager lint tools/release/
      blood --db .blood/store-release-packager build release_packager.main -o /tmp/release-packager
      ```
-   - Build all 35 binaries for each target platform you are shipping (one isolated `--db .blood/store-<tool>` store per parallel build; on Windows compile and link each tool's `app.rc` with fresh `docs/assets/ShareX.ico`, `ShareX.rc`, and `ShareX.manifest`).
-   - Run `release-packager verify` on each target binary directory:
-     - Linux: `release-packager verify --dir <bins> --version X.Y.Z --os linux --repo-root .` (checks all 35 binaries, `--version` / `--sharex-launcher-info`, `readelf -d` `$ORIGIN` `RUNPATH` with zero absolute host paths, icons, and all 35 `app.rc` files).
+   - Build all 37 binaries for each target platform you are shipping (one isolated `--db .blood/store-<tool>` store per parallel build; on Windows compile and link each tool's `app.rc` with fresh `docs/assets/ShareX.ico`, `ShareX.rc`, and `ShareX.manifest`).
+   - Run `release-packager verify` on each target binary directory (asserts all 37 binaries, `--version` / `--sharex-launcher-info`, OS runtime libraries such as ONNX Runtime / `libwgpu_native.so` / `ffmpeg.exe`, `LICENSE.txt`, valid `ShareX_Logo.png` and `ShareX.ico` headers, all 37 `app.rc` `APP_VERSION` + `APP_VERSION_NUMBERS`, and `packaging/windows/ShareX-setup.iss` version and asset rules):
+     - Linux: `release-packager verify --dir <bins> --version X.Y.Z --os linux --repo-root .` (also checks `readelf -d` `$ORIGIN` `RUNPATH` with zero absolute host paths).
      - Windows: `release-packager.exe verify --dir <bins> --version X.Y.Z --os windows --repo-root .`
      - macOS native (`arm64` or `x64`): `release-packager verify --dir <bins> --version X.Y.Z --os macos --arch <arm64|x64> --repo-root .`
      - macOS cross-compiled (`x64` on `arm64` without Rosetta 2): add `--cross` to validate Mach-O `x86_64` via `lipo -archs` without executing target binaries.
@@ -77,7 +87,10 @@ Run the release steps in strict order.
        release-packager stage-macos --dir <bins> --version X.Y.Z --arch <arm64|x64> --out Output --repo-root .
        ```
        Produces `ShareX-Blood-X.Y.Z-macos-<arch>.zip` and `ShareX-Blood-X.Y.Z-macos-<arch>.dmg` containing `ShareX.app` (macOS 15.0+ floor, `ShareX.icns`, `Info.plist`, ad-hoc signed unless signing identity is configured).
-   - Smoke-test the produced installer/archive on each shipped target before tagging (install or unpack, launch `sharex`, confirm version and tool launches).
+   - Each `stage-windows`, `stage-linux`, and `stage-macos` command automatically unpacks the produced archive into a temporary directory and mechanically verifies all required runtime assets (`sharex.png`, valid icons, ONNX Runtime and bundled DLLs/libraries, `LICENSE.txt` and `Licenses/`, and matching version metadata), failing the build if any required file is missing or corrupt.
+   - Smoke-test the produced installer/archive on each shipped target before tagging (install or unpack, launch `sharex`, confirm version and tool launches):
+     - **Early Windows portable smoke test:** Whenever the release includes UI, hotkey, or tray changes, run one Windows dry-run portable build on `SHAREX-NB1` before tagging to catch desktop, icon, hotkey, or tray regressions early.
+     - **Live Windows upgrade process-exit check:** When testing or performing a live Windows upgrade, verify the previous ShareX process actually exits (short grace timeout followed by a force-stop if still running) before launching the new binary.
    - Generate `sharex-release.json` and `RELEASE_BODY.md` from all staged artifacts in `Output/`:
      ```sh
      release-packager manifest \
@@ -131,6 +144,7 @@ Run the release steps in strict order.
           --run-id "<macos-run-id>"
         ```
         This verifies the workflow run, staging draft, commit lineage, strict 4-file set, `metadata.json`, and SHA-256 checksums, uploads `.dmg`, `.zip`, and the updated `sharex-release.json` (preserving `seq`, `channel`, `issued_at`, and existing Linux/Windows entries), updates the release body `### Checksums (SHA-256)` table, and verifies the uploaded digests and body.
+   - **Wedged runner sibling-job check:** While monitoring an active release run, compare sibling packaging jobs running on the same runner type (for example `Linux (x64)` vs `Linux (arm64)` or `Windows (x64)` vs `Windows (arm64)`). If one architecture's packaging job sits on `actions/checkout` or runner startup for more than 10 minutes while its sibling on the same runner type finishes in under 2 minutes, cancel and rerun that single wedged job immediately instead of waiting out a 30-minute timeout.
    - **Failure recovery:** If a workflow fails, inspect the failing job log and do not publish the draft.
      - **macOS ARM64 failure:** Fix the issue in `ShareX/macos-builder` or `ShareX/ShareX-Blood`, re-run **ShareX-Blood macOS CI**, and attach the passing run with `release-packager attach-macos` before publishing. Do not publish a release without macOS ARM64 unless the maintainer explicitly approves omitting it.
      - **Required Linux/Windows failure or transient outage:** If Linux, Windows, or Windows ARM64 smoke fails or cannot acquire runners and nothing has been published, fix the root cause (or retry at the next patch version for a runner outage under existing maintainer approval). Never reuse or force-move a failed tag.
@@ -160,13 +174,13 @@ Run the release steps in strict order.
 - Never use bare `gh repo view` without `--repo ShareX/ShareX-Blood`.
 - Never force-push branches or overwrite/reuse an existing `vX.Y.Z` tag.
 - Never publish without `sharex-release.json` attached and macOS ARM64 attached via `release-packager attach-macos` from `ShareX/macos-builder` (unless the maintainer explicitly approves omitting macOS).
-- Abort on detached HEAD, non-SemVer version strings, missing binaries (fewer than 35), failed `verify` checks, or missing `CHANGELOG.md` entry for `X.Y.Z`.
+- Abort on detached HEAD, non-SemVer version strings, missing binaries (fewer than 37), failed `verify` checks, or missing `CHANGELOG.md` entry for `X.Y.Z`.
 
 ## Known Foot-Guns
 
-- **All 35 `app.rc` files and binary `VERSION` constants must agree:** `release-packager verify` fails if any single binary's `--version` (or `sharex-launcher --sharex-launcher-info`) or `binaries/<tool>/app.rc` `APP_VERSION` does not match `--version X.Y.Z`.
+- **All 37 `app.rc` files and binary `VERSION` constants must agree:** `release-packager verify` fails if any single binary's `--version` (or `sharex-launcher --sharex-launcher-info`), `binaries/<tool>/app.rc` (`APP_VERSION` and `APP_VERSION_NUMBERS`), or `packaging/windows/ShareX-setup.iss` (`MyAppVersion`) does not match `--version X.Y.Z`.
 - **Parallel Blood builds require separate stores:** Use `blood --db .blood/store-<tool>` (and add target suffix when building multiple targets at once) to avoid `source was superseded by a newer owner` cancellations.
-- **Windows portable ships real `sharex.exe` at root:** `sharex-launcher.exe` stays under `bin/` on Windows because it fails closed until Windows Authenticode verification exists; `stage-windows` handles this automatically.
+- **Windows portable A/B slot layout:** `stage-windows` places `sharex-launcher.exe` at the portable root as `sharex.exe` (alongside `Portable`, `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `ShareX.ico`, `sharex.png`, and `LICENSE.txt`) and places the real `sharex.exe`, sibling executables, DLLs, and `sharex.png` under `app\` for slot adoption.
 - **Inno Setup relative paths:** `ISCC.exe` resolves relative `/D` paths against `packaging/windows/`; always run through `release-packager stage-windows`, which canonicalizes paths to absolute paths before invoking `ISCC.exe`.
 - **Linux `RUNPATH` hygiene:** Every Linux binary needing `libwgpu_native.so` must have `$ORIGIN` in `RUNPATH`/`RPATH` and zero absolute host paths (`/home/`, `/Users/`, `/mnt/`, `/tmp/`, `blood-toolchain`). `release-packager verify --os linux` enforces this via `readelf -d`.
 - **macOS `x64` ONNX runtime:** Microsoft stopped building ONNX Runtime for Intel Macs after 1.23.2, so that package carries 1.23.2 and the other five carry 1.24.4. Do not raise `API_VERSION` in `pkg/onnx/onnx_shim.c` above 23 while Intel Macs are supported.
