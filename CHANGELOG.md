@@ -38,6 +38,7 @@ Photo Editor is now part of Image Editor, so you annotate pictures and work with
 - **Platforms:** Windows x64 and arm64, Linux x64 and arm64, and macOS arm64 and x64. All are built on GitHub-hosted runners, with macOS on `macos-latest` and `macos-15-intel`.
 - **Ad-hoc signed and unsigned downloads:** The macOS packages are ad-hoc signed and not notarized with a Developer ID. The Windows packages are unsigned. macOS Gatekeeper and Windows SmartScreen may show a warning.
 - **Linux updates:** Self-updates need the user install. System, Flatpak, Snap and AppImage installs only tell you that a new version is out.
+- **Custom folder after an update:** If you start ShareX with `--folder`, **Restart to update** opens it without that folder. Close it and start it with `--folder` again.
 - **macOS:** Updates are manual. Screen capture and scrolling capture are not supported yet.
 - **OCR models:** Models are not included in the packages. ShareX downloads them when you ask.
 - **Uploads:** Uploading works with `img.fish` and Amazon S3 only. Other destinations are left out on purpose.
