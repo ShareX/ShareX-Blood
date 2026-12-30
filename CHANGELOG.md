@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.6.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.0) - 2026-12-30
+## [ShareX 0.6.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.1) - 2026-12-30
 
 Photo Editor is now part of Image Editor, so you annotate pictures and work with layers in one window. Linux user installs can also update themselves.
 
@@ -11,6 +11,7 @@ Photo Editor is now part of Image Editor, so you annotate pictures and work with
 - **One editor for pictures and layers:** Image Editor now has **Annotate** and **Layers** tabs.
 - **Live drawing in Layers mode:** Strokes appear while you drag the mouse.
 - **Self-updates on Linux:** Install ShareX for your user account, and it downloads new versions in the background.
+- **Animated Statistics on Windows:** The liquid in History **Statistics** now moves and splashes as you move the mouse, as it does on Linux.
 - **Restart to update from About:** When a new version is ready, restart into it from the **About** window.
 
 ### Added
@@ -28,6 +29,7 @@ Photo Editor is now part of Image Editor, so you annotate pictures and work with
 
 ### Fixed
 
+- **History Statistics on Windows:** The page no longer falls back to flat, still tiles.
 - **Windows upgrades:** Setup removes the old Photo Editor program and its shortcuts.
 - **Hyprland:** ShareX retries when the Hyprland connection is briefly busy.
 - **Updater and launcher safety:** Stricter checks of update state, lock files, release links, launcher paths and Linux desktop entries.
