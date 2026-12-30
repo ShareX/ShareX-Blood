@@ -2,6 +2,47 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## [ShareX 0.6.0](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.0) - 2026-12-30
+
+Photo Editor is now part of Image Editor, so you annotate pictures and work with layers in one window. Linux user installs can also update themselves.
+
+### Highlights
+
+- **One editor for pictures and layers:** Image Editor now has **Annotate** and **Layers** tabs.
+- **Live drawing in Layers mode:** Strokes appear while you drag the mouse.
+- **Self-updates on Linux:** Install ShareX for your user account, and it downloads new versions in the background.
+- **Restart to update from About:** When a new version is ready, restart into it from the **About** window.
+
+### Added
+
+- **Linux user install:** `sharex-launcher --install` installs ShareX for your account, keeping two copies so it can go back if an update fails. `sharex-launcher --uninstall` removes it and keeps your settings.
+- **Update window:** Select **Update available** to read the release notes and see why an update could not be prepared.
+- **Restart to Update button:** **About** shows the button when a new version is ready.
+- **Startup check after updates:** A new version is confirmed after its main window has been open for 5 seconds. If it fails twice, ShareX goes back to the previous version.
+
+### Changed
+
+- **Photo Editor merged into Image Editor:** `.sxpe` layered projects open in Image Editor and save without losing layers. Command line and `--job` actions now use `image-editor`, and the separate `photo-editor` program is gone. ShareX Blood now ships 36 programs instead of 37.
+- **Update safety checks:** ShareX checks that the update slot can be used before it downloads anything.
+- **Blood toolchain:** ShareX is built with Blood 0.0.25.
+
+### Fixed
+
+- **Windows upgrades:** Setup removes the old Photo Editor program and its shortcuts.
+- **Hyprland:** ShareX retries when the Hyprland connection is briefly busy.
+- **Updater and launcher safety:** Stricter checks of update state, lock files, release links, launcher paths and Linux desktop entries.
+- **Package checks:** Each package is unpacked and checked for missing files before release, including a fix for this check on Windows.
+
+### Known limits & platform notes
+
+- **Platforms:** Windows x64 and arm64, Linux x64 and arm64, and macOS arm64 and x64. All are built on GitHub-hosted runners, with macOS on `macos-latest` and `macos-15-intel`.
+- **Ad-hoc signed and unsigned downloads:** The macOS packages are ad-hoc signed and not notarized with a Developer ID. The Windows packages are unsigned. macOS Gatekeeper and Windows SmartScreen may show a warning.
+- **Linux updates:** Self-updates need the user install. System, Flatpak, Snap and AppImage installs only tell you that a new version is out.
+- **macOS:** Updates are manual. Screen capture and scrolling capture are not supported yet.
+- **OCR models:** Models are not included in the packages. ShareX downloads them when you ask.
+- **Uploads:** Uploading works with `img.fish` and Amazon S3 only. Other destinations are left out on purpose.
+- **Pre-alpha Blood toolchain:** Blood is still pre-alpha, and its TLS and crypto packages have not had an independent audit.
+
 ## [ShareX 0.5.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.5.1) - 2026-12-28
 
 ShareX Blood can now update itself on Windows. OCR downloads its models when you ask for them, and can read Cyrillic and Korean text.
