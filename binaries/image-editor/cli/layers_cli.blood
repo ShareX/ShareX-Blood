@@ -1,0 +1,219 @@
+/// Layered `.sxpe` CLI subcommands (`new`, `flatten`, `info`, `adjust`) and `--job` actions
+/// (`New`, `Info`, `Flatten`, `Adjust`, `Transform`) unified into `image-editor`.
+namespace image_editor.cli
+
+priv fn say_out(text: str) -> u8 needs { std.sys.Stdio } {
+    write_stdout(text)
+}
+
+priv fn refuse_layers(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("image-editor: $msg")
+    EXIT_USAGE
+}
+
+priv fn push_layer_info(mut b: std.bytes.Bytes, layers: [image_editor.layers.Layer], mut first: bool) {
+    for i in 0u64..layers.len {
+        if !first { b.push_str(",") }
+        first = false
+        let l = layers[i]
+        b.push_str("{\"Name\":"); b.push_str(std.json.encode(l.name))
+        b.push_str(",\"Kind\":"); b.push_str(std.json.encode(l.kind.id()))
+        b.push_str(",\"BlendMode\":"); b.push_str(std.json.encode(l.blend_mode.id()))
+        b.push_str(",\"Visible\":"); b.push_str(if l.visible { "true" } else { "false" })
+        b.push_str("}")
+        if !l.children.is_empty() {
+            push_layer_info(mut b, l.children.view_of(), mut first)
+        }
+    }
+}
+
+priv fn doc_info_json(doc: image_editor.layers.PhotoDocument) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"Contract\":1,\"Ok\":true,\"Action\":\"Info\",\"Width\":"); b.push_u64(doc.width.to_u64())
+    b.push_str(",\"Height\":"); b.push_u64(doc.height.to_u64())
+    b.push_str(",\"LayerCount\":"); b.push_u64(doc.total_layer_count())
+    b.push_str(",\"Layers\":[")
+    let first = true
+    push_layer_info(mut b, doc.layers.view_of(), mut first)
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+pub fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 { return refuse_layers("new requires W H") }
+    let w = std.num.parse_u64(args[1]) catch { std.Malformed { .. } => return refuse_layers("invalid width"), std.Overflow { .. } => return refuse_layers("invalid width") }
+    let h = std.num.parse_u64(args[2]) catch { std.Malformed { .. } => return refuse_layers("invalid height"), std.Overflow { .. } => return refuse_layers("invalid height") }
+    let out = ""
+    let i: u64 = 3u64
+    while i < args.len() {
+        if args[i] == "--out" && i + 1u64 < args.len() { out = args[i + 1u64].clone(); i += 2u64 }
+        else { return refuse_layers("unknown option ${args[i]}") }
+    }
+    if image_editor.layers.check_size(w, h) is .Err(e) { return refuse_layers(e) }
+    let doc = image_editor.layers.PhotoDocument.new_blank(w.to_u32(), h.to_u32(), [255u8, 255u8, 255u8, 255u8])
+    if out.is_empty() { return say_out("${doc_info_json(doc)}\n") }
+    match image_editor.layers.save_project(doc, out) {
+        .Ok(_) => say_out("$out\n")
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); EXIT_FAILED }
+    }
+}
+
+pub fn cmd_flatten(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    if args.len() != 3u64 { return refuse_layers("flatten requires INPUT OUTPUT") }
+    let doc = match image_editor.layers.open_document(args[1]) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); return EXIT_FAILED }
+    }
+    match image_editor.layers.export_flat(doc, args[2]) {
+        .Ok(_) => say_out("${args[2]}\n")
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); EXIT_FAILED }
+    }
+}
+
+pub fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file = ""; let as_json = false
+    for i in 1u64..args.len() {
+        if args[i] == "--json" { as_json = true }
+        else if file.is_empty() { file = args[i].clone() }
+        else { return refuse_layers("info takes one file") }
+    }
+    if file.is_empty() { return refuse_layers("info requires INPUT") }
+    let doc = match image_editor.layers.open_document(file) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); return EXIT_FAILED }
+    }
+    if as_json { say_out("${doc_info_json(doc)}\n") }
+    else { say_out("${doc.width}x${doc.height} (${doc.total_layer_count()} layers)\n") }
+}
+
+pub fn cmd_adjust(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, draw.TextSys } {
+    let file = ""; let kind_s = ""; let out = ""; let amount: Option<f32> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone(); i += 1u64
+        if a == "--kind" && i < args.len() { kind_s = args[i].clone(); i += 1u64 }
+        else if a == "--amount" && i < args.len() { amount = .Some((std.num.parse_f64(args[i]) catch { std.Malformed { .. } => return refuse_layers("invalid amount") }).to_f32()); i += 1u64 }
+        else if a == "--out" && i < args.len() { out = args[i].clone(); i += 1u64 }
+        else if file.is_empty() { file = a }
+        else { return refuse_layers("unknown option $a") }
+    }
+    if file.is_empty() || kind_s.is_empty() || out.is_empty() { return refuse_layers("adjust requires INPUT --kind KIND --out OUTPUT") }
+    let .Some(kind) = image_editor.layers.parse_adjustment(kind_s) else { return refuse_layers("unknown adjustment '$kind_s'") }
+    let doc = match image_editor.layers.open_document(file) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); return EXIT_FAILED }
+    }
+    let value = amount ?? image_editor.layers.param_default(kind, 0u32)
+    if doc.add_adjustment_layer(kind, value, image_editor.layers.param_default(kind, 1u32)) == 0u64 {
+        std.sys.Stdio.eprintln("image-editor: the document has too many layers")
+        return EXIT_FAILED
+    }
+    match image_editor.layers.export_flat(doc, out) {
+        .Ok(_) => say_out("$out\n")
+        .Err(e) => { std.sys.Stdio.eprintln("image-editor: $e"); EXIT_FAILED }
+    }
+}
+
+priv fn ljob_str(obj: view std.json.Value, k: str) -> str {
+    match obj.get_view(k) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn ljob_i64(obj: view std.json.Value, k: str) -> Option<i64> {
+    match obj.get_view(k) {
+        .Some(.Number { value }) => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        _ => .None
+    }
+}
+
+priv fn ljob_f32(obj: view std.json.Value, k: str, fallback: f32) -> f32 {
+    match obj.get_view(k) {
+        .Some(.Number { value }) => (std.num.parse_f64(value.text) catch { std.Malformed { .. } => return fallback }).to_f32()
+        _ => fallback
+    }
+}
+
+priv fn ljob_size(obj: view std.json.Value, fw: i64, fh: i64) -> Result<(u32, u32), str> {
+    let w = ljob_i64(obj, "Width") ?? fw
+    let h = ljob_i64(obj, "Height") ?? fh
+    if w < 1i64 || h < 1i64 { return .Err("Width and Height must be positive.") }
+    if image_editor.layers.check_size(w.to_u64(), h.to_u64()) is .Err(e) { return .Err(e) }
+    .Ok((w.to_u32(), h.to_u32()))
+}
+
+priv fn ljob_err(code: str, msg: str) -> str {
+    "{\"Contract\":1,\"Ok\":false,\"Error\":{\"Code\":${std.json.encode(code)},\"Message\":${std.json.encode(msg)}}}"
+}
+
+pub fn is_layers_job_action(action: str) -> bool {
+    action == "New" || action == "Info" || action == "Flatten" || action == "Adjust" || action == "Transform"
+}
+
+pub fn handle_layers_job_value(root: view std.json.Value) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    let action = ljob_str(root, "Action")
+    if action == "New" {
+        let (w, h) = match ljob_size(root, 800i64, 600i64) { .Ok(size) => size, .Err(e) => return (EXIT_USAGE, ljob_err("bad-request", e)) }
+        let out = ljob_str(root, "Out")
+        if out.is_empty() { return (EXIT_USAGE, ljob_err("bad-request", "New requires Out.")) }
+        let doc = image_editor.layers.PhotoDocument.new_blank(w, h, [255u8, 255u8, 255u8, 255u8])
+        return match image_editor.layers.save_project(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"New\",\"Out\":${std.json.encode(out)},\"Width\":$w,\"Height\":$h}")
+            .Err(e) => (EXIT_FAILED, ljob_err("io-error", e))
+        }
+    }
+    if action == "Info" {
+        let file = ljob_str(root, "File")
+        if file.is_empty() { return (EXIT_USAGE, ljob_err("bad-request", "Info requires File.")) }
+        return match image_editor.layers.open_document(file) {
+            .Ok(doc) => (0u8, doc_info_json(doc))
+            .Err(e) => (EXIT_FAILED, ljob_err("io-error", e))
+        }
+    }
+    if action == "Flatten" {
+        let file = ljob_str(root, "File"); let out = ljob_str(root, "Out")
+        if file.is_empty() || out.is_empty() { return (EXIT_USAGE, ljob_err("bad-request", "Flatten requires File and Out.")) }
+        let doc = match image_editor.layers.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, ljob_err("io-error", e)) }
+        return match image_editor.layers.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Flatten\",\"Out\":${std.json.encode(out)},\"Width\":${doc.width},\"Height\":${doc.height}}")
+            .Err(e) => (EXIT_FAILED, ljob_err("io-error", e))
+        }
+    }
+    if action == "Adjust" {
+        let file = ljob_str(root, "File"); let out = ljob_str(root, "Out"); let kind_s = ljob_str(root, "Kind")
+        if file.is_empty() || out.is_empty() || kind_s.is_empty() { return (EXIT_USAGE, ljob_err("bad-request", "Adjust requires File, Kind, and Out.")) }
+        let .Some(kind) = image_editor.layers.parse_adjustment(kind_s) else { return (EXIT_USAGE, ljob_err("bad-request", "Unknown adjustment '$kind_s'.")) }
+        let doc = match image_editor.layers.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, ljob_err("io-error", e)) }
+        let amount = ljob_f32(root, "Amount", image_editor.layers.param_default(kind, 0u32))
+        let secondary = ljob_f32(root, "Secondary", image_editor.layers.param_default(kind, 1u32))
+        if doc.add_adjustment_layer(kind, amount, secondary) == 0u64 { return (EXIT_FAILED, ljob_err("io-error", "The document has too many layers.")) }
+        return match image_editor.layers.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Adjust\",\"Out\":${std.json.encode(out)},\"Kind\":${std.json.encode(kind.id())}}")
+            .Err(e) => (EXIT_FAILED, ljob_err("io-error", e))
+        }
+    }
+    if action == "Transform" {
+        let file = ljob_str(root, "File"); let out = ljob_str(root, "Out"); let op = ljob_str(root, "Op")
+        if file.is_empty() || out.is_empty() || op.is_empty() { return (EXIT_USAGE, ljob_err("bad-request", "Transform requires File, Op, and Out.")) }
+        let doc = match image_editor.layers.open_document(file) { .Ok(d) => d, .Err(e) => return (EXIT_FAILED, ljob_err("io-error", e)) }
+        let size: (u32, u32) = if op == "Resize" {
+            match ljob_size(root, 0i64, 0i64) { .Ok(size) => size, .Err(e) => return (EXIT_USAGE, ljob_err("bad-request", e)) }
+        } else {
+            (0u32, 0u32)
+        }
+        let (w, h) = size
+        match doc.transform(op, w, h) { .Ok(_) => {}, .Err(e) => return (EXIT_FAILED, ljob_err("transform-error", e)) }
+        return match image_editor.layers.export_flat(doc, out) {
+            .Ok(_) => (0u8, "{\"Contract\":1,\"Ok\":true,\"Action\":\"Transform\",\"Out\":${std.json.encode(out)},\"Width\":${doc.width},\"Height\":${doc.height}}")
+            .Err(e) => (EXIT_FAILED, ljob_err("io-error", e))
+        }
+    }
+    (EXIT_USAGE, ljob_err("bad-request", "Unknown Action '$action'."))
+}
+
+pub fn handle_layers_job_text(input: str) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys } {
+    if input.len() > MAX_JOB_BYTES { return (EXIT_USAGE, ljob_err("bad-request", "Request exceeds 1 MiB.")) }
+    let root = std.json.decode<std.json.Value>(input) catch { std.json.Bad { .. } => return (EXIT_USAGE, ljob_err("bad-request", "Invalid JSON.")) }
+    if !(root is .Object { .. }) { return (EXIT_USAGE, ljob_err("bad-request", "Request must be an object.")) }
+    let .Some(contract) = ljob_i64(root, "Contract") else { return (EXIT_USAGE, ljob_err("bad-request", "Missing Contract.")) }
+    if contract != 1i64 { return (EXIT_USAGE, ljob_err("unsupported-contract", "Unsupported Contract $contract.")) }
+    handle_layers_job_value(root)
+}

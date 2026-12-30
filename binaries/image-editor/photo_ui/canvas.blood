@@ -1,0 +1,346 @@
+/// Live canvas rendering, overlay previews, viewport camera, and file dialogs for Layers mode.
+namespace image_editor.photo_ui
+
+priv const LEFT_W: f32 = 148.0
+priv const RIGHT_W: f32 = 308.0
+priv const TOP_H: f32 = 40.0 + 1.0 + 40.0 + 1.0 + 38.0 + 1.0
+priv const FOOT_H: f32 = 30.0 + 1.0
+
+/// The canvas viewport rectangle `(x, y, w, h)` in logical points.
+pub fn photo_viewport(vw: f32, vh: f32) -> (f32, f32, f32, f32) {
+    let x = LEFT_W + 1.0
+    let y = TOP_H
+    let w = std.f32.max(64.0, vw - LEFT_W - RIGHT_W - 2.0)
+    let h = std.f32.max(64.0, vh - TOP_H - FOOT_H)
+    (x, y, w, h)
+}
+
+pub fn photo_in_viewport(s: State, px: f32, py: f32) -> bool {
+    let (vx, vy, vw, vh) = photo_viewport(s.vw, s.vh)
+    px >= vx && py >= vy && px < vx + vw && py < vy + vh
+}
+
+/// Converts a window pointer coordinate `(px, py)` into document pixel coordinates `(x, y)`.
+pub fn photo_point(s: State, px: f32, py: f32) -> (i32, i32) {
+    let (vx, vy, _, _) = photo_viewport(s.vw, s.vh)
+    let z = if s.zoom > 0.01 { s.zoom } else { 1.0 }
+    let ix = std.f32.floor((px - vx - s.pan_x) / z).to_i32()
+    let iy = std.f32.floor((py - vy - s.pan_y) / z).to_i32()
+    (ix, iy)
+}
+
+/// Centers and fits the document inside the Layers viewport.
+pub fn State.fit_canvas(mut s: State) {
+    let (_, _, vw, vh) = photo_viewport(s.vw, s.vh)
+    let dw = std.f32.max(1.0, s.doc.width.to_f32())
+    let dh = std.f32.max(1.0, s.doc.height.to_f32())
+    let zx = (vw - 32.0) / dw
+    let zy = (vh - 32.0) / dh
+    let z = std.f32.min(1.0, std.f32.min(zx, zy))
+    s.zoom = if z < 0.1 { 0.1 } else if z > 16.0 { 16.0 } else { z }
+    s.pan_x = std.f32.floor((vw - dw * s.zoom) * 0.5)
+    s.pan_y = std.f32.floor((vh - dh * s.zoom) * 0.5)
+}
+
+/// Zooms around window coordinate `(px, py)` without re-uploading the canvas texture.
+pub fn State.zoom_at(mut s: State, px: f32, py: f32, factor: f32) {
+    let (vx, vy, _, _) = photo_viewport(s.vw, s.vh)
+    let old_z = if s.zoom > 0.01 { s.zoom } else { 1.0 }
+    let next_z = old_z * factor
+    let clamped = if next_z < 0.1 { 0.1 } else if next_z > 16.0 { 16.0 } else { next_z }
+    let lx = px - vx
+    let ly = py - vy
+    let doc_x = (lx - s.pan_x) / old_z
+    let doc_y = (ly - s.pan_y) / old_z
+    s.zoom = clamped
+    s.pan_x = lx - doc_x * clamped
+    s.pan_y = ly - doc_y * clamped
+}
+
+/// Places the Layers canvas quad in the framebuffer so pan and zoom upload nothing.
+pub fn place_photo_picture(s: State, mut win: ui.Window) {
+    if s.canvas_id.is_none() || s.composed.w == 0u32 { return }
+    let (vx, vy, vw, vh) = photo_viewport(s.vw, s.vh)
+    let x = vx + s.pan_x
+    let y = vy + s.pan_y
+    let w = s.composed.w.to_f32() * s.zoom
+    let h = s.composed.h.to_f32() * s.zoom
+    let clip = std.simd.f32x4.from_array([vx, vy, vw, vh])
+    for i in 0..win.core.fb.images.len() {
+        let im = win.core.fb.images[i]
+        if im.image == s.canvas_id.raw {
+            win.core.fb.images[i] = ui.engine.ImageInst {
+                rect: std.simd.f32x4.from_array([x, y, w, h]),
+                clip,
+                uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]),
+                tint: im.tint,
+                image: im.image,
+                flags: im.flags,
+            }
+        }
+    }
+}
+
+priv fn render_with_checker(comp: image.Image) -> image.Image {
+    let out = comp.clone()
+    for y in 0u32..out.h {
+        for x in 0u32..out.w {
+            let i = (y.to_u64() * out.w.to_u64() + x.to_u64()) * 4u64
+            let a = out.pixels[i + 3u64]
+            if a == 255u8 { continue }
+            let dark = ((x / 8u32) + (y / 8u32)) % 2u32 == 0u32
+            let bg: u8 = if dark { 204u8 } else { 238u8 }
+            let fa = a.to_f32() / 255.0
+            let inv = 1.0 - fa
+            out.pixels[i] = (out.pixels[i].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 1u64] = (out.pixels[i + 1u64].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 2u64] = (out.pixels[i + 2u64].to_f32() * fa + bg.to_f32() * inv + 0.5).to_u8()
+            out.pixels[i + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+priv fn mark(mut pic: image.Image, x: i32, y: i32) {
+    if x < 0i32 || y < 0i32 || x >= pic.w.to_i32() || y >= pic.h.to_i32() { return }
+    let v: u8 = if ((x + y) / 4i32) % 2i32 == 0i32 { 0u8 } else { 255u8 }
+    let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+    pic.pixels[i] = v; pic.pixels[i + 1u64] = v; pic.pixels[i + 2u64] = v; pic.pixels[i + 3u64] = 255u8
+}
+
+priv fn mark_color(mut pic: image.Image, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if x < 0i32 || y < 0i32 || x >= pic.w.to_i32() || y >= pic.h.to_i32() { return }
+    let i = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+    pic.pixels[i] = r; pic.pixels[i + 1u64] = g; pic.pixels[i + 2u64] = b; pic.pixels[i + 3u64] = 255u8
+}
+
+priv fn mark_line(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let dx = x1 - x0; let dy = y1 - y0
+    let ax = if dx < 0i32 { -dx } else { dx }
+    let ay = if dy < 0i32 { -dy } else { dy }
+    let steps = std.num.min<i32>(std.num.max<i32>(ax, ay), 65536i32)
+    if steps == 0i32 { mark(mut pic, x0, y0); return }
+    for k in 0i32..=steps {
+        let t = k.to_f32() / steps.to_f32()
+        mark(mut pic, x0 + std.f32.floor(dx.to_f32() * t + 0.5).to_i32(), y0 + std.f32.floor(dy.to_f32() * t + 0.5).to_i32())
+    }
+}
+
+priv fn mark_box(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+    mark_line(mut pic, x0, y0, x1, y0)
+    mark_line(mut pic, x1, y0, x1, y1)
+    mark_line(mut pic, x1, y1, x0, y1)
+    mark_line(mut pic, x0, y1, x0, y0)
+}
+
+priv fn mark_ellipse(mut pic: image.Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let cx = (x0 + x1).to_f32() * 0.5
+    let cy = (y0 + y1).to_f32() * 0.5
+    let rx = std.f32.abs((x1 - x0).to_f32()) * 0.5
+    let ry = std.f32.abs((y1 - y0).to_f32()) * 0.5
+    if rx < 1.0 && ry < 1.0 { mark(mut pic, x0, y0); return }
+    let segs: u32 = 64u32
+    let prev_x = (cx + rx).to_i32()
+    let prev_y = cy.to_i32()
+    for k in 1u32..=segs {
+        let a = k.to_f32() * 6.2831853 / segs.to_f32()
+        let nx = (cx + rx * std.f32.cos(a)).to_i32()
+        let ny = (cy + ry * std.f32.sin(a)).to_i32()
+        mark_line(mut pic, prev_x, prev_y, nx, ny)
+        prev_x = nx; prev_y = ny
+    }
+}
+
+priv fn mark_square(mut pic: image.Image, cx: i32, cy: i32, rad: i32, fill_r: u8, fill_g: u8, fill_b: u8) {
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            let edge = dx == -rad || dx == rad || dy == -rad || dy == rad
+            if edge { mark_color(mut pic, cx + dx, cy + dy, 255u8, 255u8, 255u8) }
+            else { mark_color(mut pic, cx + dx, cy + dy, fill_r, fill_g, fill_b) }
+        }
+    }
+}
+
+priv fn draw_subpath_overlay(mut pic: image.Image, sp: image_editor.layers.SubPath, ox: f32, oy: f32, sel_idx: Option<u64>) {
+    let n = sp.anchors.len()
+    if n == 0u64 { return }
+    let sc = sp.segment_count()
+    for s in 0u64..sc {
+        let a = sp.anchors[s]
+        let b = sp.anchors[(s + 1u64) % n]
+        let prev_x = (a.x + ox).to_i32(); let prev_y = (a.y + oy).to_i32()
+        for step in 1u32..=16u32 {
+            let t = step.to_f32() / 16.0
+            let (cx, cy) = image_editor.layers.cubic_eval((a.x, a.y), (a.out_x, a.out_y), (b.in_x, b.in_y), (b.x, b.y), t)
+            let nx = (cx + ox).to_i32(); let ny = (cy + oy).to_i32()
+            mark_line(mut pic, prev_x, prev_y, nx, ny)
+            prev_x = nx; prev_y = ny
+        }
+    }
+    for i in 0u64..n {
+        let a = sp.anchors[i]
+        let ax = (a.x + ox).to_i32(); let ay = (a.y + oy).to_i32()
+        let selected = match sel_idx { .Some(si) => si == i, .None => false }
+        if a.has_in() {
+            let hx = (a.in_x + ox).to_i32(); let hy = (a.in_y + oy).to_i32()
+            mark_line(mut pic, ax, ay, hx, hy)
+            mark_square(mut pic, hx, hy, 2i32, 40u8, 160u8, 255u8)
+        }
+        if a.has_out() {
+            let hx = (a.out_x + ox).to_i32(); let hy = (a.out_y + oy).to_i32()
+            mark_line(mut pic, ax, ay, hx, hy)
+            mark_square(mut pic, hx, hy, 2i32, 40u8, 160u8, 255u8)
+        }
+        if selected { mark_square(mut pic, ax, ay, 4i32, 217u8, 45u8, 56u8) }
+        else { mark_square(mut pic, ax, ay, 3i32, 20u8, 20u8, 24u8) }
+    }
+}
+
+/// Draws live selection, shape, gradient, and vector-path previews onto the displayed image.
+pub fn overlay(s: State, mut pic: image.Image) {
+    if s.doc.selection is .Some(sel) {
+        mark_box(mut pic, sel.x, sel.y, sel.x + sel.w.to_i32() - 1i32, sel.y + sel.h.to_i32() - 1i32)
+    }
+    if !s.pen_draft.anchors.is_empty() {
+        draw_subpath_overlay(mut pic, s.pen_draft, 0.0, 0.0, .Some(s.pen_draft.anchors.len() - 1u64))
+    }
+    if s.tool == .PathEdit {
+        if s.doc.active_layer() is .Some(al) && al.kind == .Shape {
+            if al.vector_path is .Some(vp) {
+                let ox = al.offset_x.to_f32()
+                let oy = al.offset_y.to_f32()
+                for si in 0u64..vp.sub_paths.len() {
+                    let sel_a: Option<u64> = if si == s.edit_sel_sub { .Some(s.edit_sel_idx) } else { .None }
+                    draw_subpath_overlay(mut pic, vp.sub_paths[si], ox, oy, sel_a)
+                }
+            }
+        }
+    }
+    if !s.drag_active { return }
+    let limit = 100000i32
+    let x0 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_start_x, limit))
+    let y0 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_start_y, limit))
+    let x1 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_last_x, limit))
+    let y1 = std.num.max<i32>(-limit, std.num.min<i32>(s.drag_last_y, limit))
+    match s.tool {
+        .Select | .Rect => mark_box(mut pic, x0, y0, x1, y1)
+        .Ellipse => mark_ellipse(mut pic, x0, y0, x1, y1)
+        .Gradient => {
+            mark_line(mut pic, x0, y0, x1, y1)
+            mark_square(mut pic, x0, y0, 3i32, 217u8, 45u8, 56u8)
+            mark_square(mut pic, x1, y1, 3i32, 40u8, 160u8, 255u8)
+        }
+        _ => {}
+    }
+}
+
+/// Immediately composites dirty document changes, renders live overlays, and uploads textures.
+/// Returns `true` if a texture was uploaded and the scene should be invalidated.
+pub fn State.sync_canvas(mut s: State, handle: u64) -> bool needs { std.tasks.Tasks, draw.TextSys, ui.WindowHost } {
+    let uploaded = false
+    if s.dirty_image || s.composed.w == 0u32 {
+        s.composed = s.doc.composite()
+        s.dirty_image = false
+        s.composing = false
+        s.dirty_overlay = true
+    }
+    if handle != 0u64 && s.dirty_overlay && s.composed.w != 0u32 {
+        let shown = render_with_checker(s.composed)
+        overlay(s, mut shown)
+        let raw = ui.WindowHost.image(handle, s.canvas_id.raw.to_u64(), shown.pixels.view_of(), shown.w.to_u64(), shown.h.to_u64())
+        s.canvas_id = ui.ImageId { raw: raw.to_u32() }
+        s.dirty_overlay = false
+        uploaded = true
+    }
+    if handle != 0u64 {
+        if s.grad_preview_dirty && s.panel == .GradientEditor {
+            let gp = image_editor.layers.render_gradient_preview(s.active_grad(), 420u32, 28u32)
+            let raw = ui.WindowHost.image(handle, s.grad_preview_id.raw.to_u64(), gp.pixels.view_of(), gp.w.to_u64(), gp.h.to_u64())
+            s.grad_preview_id = ui.ImageId { raw: raw.to_u32() }
+            s.grad_preview_dirty = false
+            uploaded = true
+        }
+        if s.curve_preview_dirty && s.panel == .CurvesEditor {
+            let ad = match s.doc.active_layer() {
+                .Some(al) => if al.kind == .Adjustment && al.adjust_kind == .Curves {
+                    match al.adjust_data { .Some(d) => d.clone(), .None => image_editor.layers.AdjustmentData.new(.Curves) }
+                } else { image_editor.layers.AdjustmentData.new(.Curves) }
+                .None => image_editor.layers.AdjustmentData.new(.Curves)
+            }
+            let cp = image_editor.layers.render_curves_preview(ad, s.curve_channel, 180u32, 120u32, s.dark)
+            let raw = ui.WindowHost.image(handle, s.curve_preview_id.raw.to_u64(), cp.pixels.view_of(), cp.w.to_u64(), cp.h.to_u64())
+            s.curve_preview_id = ui.ImageId { raw: raw.to_u32() }
+            s.curve_preview_dirty = false
+            uploaded = true
+        }
+    }
+    uploaded
+}
+
+pub fn State.open_path(mut s: State, path: str) needs { std.sys.Fs } {
+    match image_editor.layers.open_document(path) {
+        .Ok(d) => {
+            s.doc = move d
+            s.file = path.clone()
+            s.dirty_image = true
+            s.compose_gen += 1u64
+            s.unsaved = false
+            s.drag_active = false
+            s.pen_draft = image_editor.layers.SubPath {}
+            s.fit_canvas()
+            s.say("Opened ${host_path.file_name(path) ?? path}")
+        }
+        .Err(e) => s.wrong(e)
+    }
+}
+
+pub fn State.may_discard(mut s: State) -> bool {
+    if !s.unsaved || s.discard_asked {
+        s.discard_asked = false
+        return true
+    }
+    s.discard_asked = true
+    s.wrong("Unsaved changes. Save .sxpe first, or press New or Open again to discard them.")
+    false
+}
+
+priv fn State.save_dialog(mut s: State) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .sxpe project"), default_name: .Some("project.sxpe") })) {
+        .Ok(.Some(dest)) => match image_editor.layers.save_project(s.doc, dest) {
+            .Ok(_) => { s.file = dest.clone(); s.unsaved = false; s.say("Saved project"); true }
+            .Err(e) => { s.wrong(e); false }
+        }
+        .Ok(.None) => false
+        .Err(_) => { s.wrong("Could not open save dialog."); false }
+    }
+}
+
+pub fn State.handle(mut s: State, move msg: Msg) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
+    match move msg {
+        .NewDoc => if s.may_discard() { s.edit(.NewDoc); s.fit_canvas() }
+        .OpenFile => if s.may_discard() {
+            match move (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open image or .sxpe project"), allowed_extensions: ["sxpe", "png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff"] })) {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.open_path(paths[0]) }
+                .Ok(.None) => {}
+                .Err(_) => s.wrong("Could not open file dialog.")
+            }
+        }
+        .Dropped { paths } => if !paths.is_empty() && s.may_discard() { s.open_path(paths[0]) }
+        .SaveProject => { let _ = s.save_dialog() }
+        .SaveAndClose => {
+            if s.save_dialog() {
+                s.allow_close = true
+                s.panel = .None
+            }
+        }
+        .ExportImage => match move (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export flattened image"), default_name: .Some("photo.png") })) {
+            .Ok(.Some(dest)) => match image_editor.layers.export_flat(s.doc, dest) {
+                .Ok(_) => s.say("Exported ${host_path.file_name(dest) ?? dest}")
+                .Err(e) => s.wrong(e)
+            }
+            .Ok(.None) => {}
+            .Err(_) => s.wrong("Could not open save dialog.")
+        }
+        other => s.edit(move other)
+    }
+}

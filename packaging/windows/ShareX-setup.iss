@@ -109,7 +109,6 @@ Source: "{#MyAppReleaseDirectory}\monitor-test.exe"; DestDir: {app}\bin; Flags: 
 Source: "{#MyAppReleaseDirectory}\mouse-highlighter.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\network-monitor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\ocr.exe"; DestDir: {app}\bin; Flags: ignoreversion
-Source: "{#MyAppReleaseDirectory}\photo-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\pin-to-screen.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\qr-code.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\remote-browser.exe"; DestDir: {app}\bin; Flags: ignoreversion
@@ -161,7 +160,6 @@ Name: "{app}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileNam
 Name: "{app}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
-Name: "{app}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"
@@ -195,7 +193,6 @@ Name: "{group}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileN
 Name: "{group}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
-Name: "{group}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"
@@ -252,7 +249,7 @@ begin
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
   if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
@@ -274,7 +271,7 @@ begin
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
   if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,

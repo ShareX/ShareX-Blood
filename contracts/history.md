@@ -120,7 +120,6 @@ History stores its settings atomically in its own JSON file, `HistorySettings.js
 | 1 | `ShowImagePreview` | `image-viewer` | | Image | `image-viewer not built yet` / `Select a matching local file` |
 | 2 | `UploadFile` | `uploader` | `Ctrl+U` | Any existing file | `uploader not built yet` / `Select a matching local file` |
 | 3 | `EditImage` | `image-editor` | `Ctrl+E` | Image | `image-editor not built yet` / `Select a matching local file` |
-| 4 | `EditImageInPhotoEditor` | `photo-editor` | | Image | `photo-editor not built yet` / `Select a matching local file` |
 | 5 | `EditVideo` | `video-editor` | | Video | `video-editor not built yet` / `Select a matching local file` |
 | 6 | `EditAudio` | `audio-editor` | | Audio | `audio-editor not built yet` / `Select a matching local file` |
 | 7 | `TrimVideo` | `video-tools` | | Video | `video-tools not built yet` / `Select a matching local file` |
