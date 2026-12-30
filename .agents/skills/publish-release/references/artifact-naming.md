@@ -48,31 +48,31 @@ Ship assets only for platforms and architectures that were actually built and ve
 | --- | --- |
 | `sharex-release.json` | Schema 1 combined release manifest (`product: "sharex-blood"`, `repo: "ShareX/ShareX-Blood"`, `seq`, `version`, `channel`, and per-artifact `id`, `kind`, `os`, `arch`, `file`, `size`, lowercase `sha256`) |
 
-## 35-Binary Combined Payload Checklist
+## 36-Binary Combined Payload Checklist
 
-Every combined bundle must contain all 35 executables listed in `tools/release/pure.blood` (`all_binaries()`):
+Every combined bundle must contain all 36 executables listed in `tools/release/pure.blood` (`all_binaries()`):
 
-1. `analyze-image`
-2. `audio-editor`
-3. `background-remover`
-4. `capture`
-5. `clipboard-viewer`
-6. `color-picker`
-7. `folder-indexer`
-8. `gif-tools`
-9. `hash-checker`
-10. `history`
-11. `image-comparer`
-12. `image-editor`
-13. `image-effects`
-14. `image-tools`
-15. `image-viewer`
-16. `metadata`
-17. `monitor-test`
-18. `mouse-highlighter`
-19. `network-monitor`
-20. `ocr`
-21. `photo-editor`
+1. `about`
+2. `analyze-image`
+3. `audio-editor`
+4. `background-remover`
+5. `capture`
+6. `clipboard-viewer`
+7. `color-picker`
+8. `folder-indexer`
+9. `gif-tools`
+10. `hash-checker`
+11. `history`
+12. `image-comparer`
+13. `image-editor`
+14. `image-effects`
+15. `image-tools`
+16. `image-viewer`
+17. `metadata`
+18. `monitor-test`
+19. `mouse-highlighter`
+20. `network-monitor`
+21. `ocr`
 22. `pin-to-screen`
 23. `qr-code`
 24. `remote-browser`
@@ -83,18 +83,19 @@ Every combined bundle must contain all 35 executables listed in `tools/release/p
 29. `sharex-launcher`
 30. `sharex-native-messaging-host`
 31. `sharex-trigger`
-32. `uploader`
-33. `video-editor`
-34. `video-tools`
-35. `window-tools`
+32. `toast`
+33. `uploader`
+34. `video-editor`
+35. `video-tools`
+36. `window-tools`
 
 ### Per-Platform Bundle Layout
 
-- **Windows installer (`ShareX-setup.iss`):** Installs to `{autopf}\ShareX Blood` (defaults to per-user `%LOCALAPPDATA%\Programs\ShareX Blood` via `PrivilegesRequired=lowest`, or `Program Files` via mode dialog / `/ALLUSERS`). Places `sharex.exe`, `ShareX.ico`, and `LICENSE.txt` at root; 31 user-facing GUI tool shortcuts in `Tools\` (mirrored in Start Menu `ShareX Blood\Tools\`); the other 34 executables and optional DLLs under `bin\`; third-party notices under `Licenses\`.
-- **Windows portable (`.zip`):** Places real `sharex.exe`, `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `ShareX.ico`, `LICENSE.txt`, `Licenses\`, and an empty `Portable` marker file at root, with the remaining 32 executables (including `sharex-launcher.exe`) and optional DLLs under `bin\`.
-- **Linux tarball (`.tar.gz`):** Top-level `ShareX-Blood-X.Y.Z-linux-<arch>/` containing `sharex-launcher`, `sharex.png`, `sharex.desktop` (`StartupWMClass=sharex`, `Icon=sharex`), `LICENSE.txt`, `README.txt`, and `app/` holding all 35 binaries, `libwgpu_native.so`, `libonnxruntime.so`, and `app/Licenses/`.
+- **Windows installer (`ShareX-setup.iss`):** Installs to `{autopf}\ShareX Blood` (defaults to per-user `%LOCALAPPDATA%\Programs\ShareX Blood` via `PrivilegesRequired=lowest`, or `Program Files` via mode dialog / `/ALLUSERS`). Places `sharex.exe`, `ShareX.ico`, and `LICENSE.txt` at root; 32 user-facing GUI tool shortcuts in `Tools\` (mirrored in Start Menu `ShareX Blood\Tools\`); the app payload under `app\` and the other 35 executables and optional DLLs under `bin\`; third-party notices under `Licenses\`.
+- **Windows portable (`.zip`):** Places `sharex-launcher.exe` at root as `sharex.exe`, with `sharex-trigger.exe`, `sharex-native-messaging-host.exe`, `ShareX.ico`, `sharex.png`, `LICENSE.txt`, `Licenses\`, and an empty `Portable` marker file, and the other 33 executables (including the real `sharex.exe`) and DLLs under `app\`.
+- **Linux tarball (`.tar.gz`):** Top-level `ShareX-Blood-X.Y.Z-linux-<arch>/` containing `sharex-launcher`, `sharex.png`, `sharex.desktop` (`StartupWMClass=sharex`, `Icon=sharex`), `LICENSE.txt`, `README.txt`, and `app/` holding all 36 binaries, `libwgpu_native.so`, `libonnxruntime.so`, and `app/Licenses/`.
 - **Linux `.deb` / `.rpm`:** Installs binaries under `/usr/lib/sharex-blood/app/` with `/usr/bin/sharex-blood` and `/usr/bin/sharex-blood-trigger` symlinks (`packaging/linux/nfpm.yaml.in`).
-- **macOS (`.zip` / `.dmg`):** `ShareX.app` bundle targeting macOS 15.0+ with all 35 executables and runtime `.dylib`s under `Contents/MacOS/`, `Contents/Info.plist` rendered from `packaging/macos/Info.plist.in`, and `Contents/Resources/ShareX.icns` encoded from `docs/assets/ShareX_Logo.png` plus `LICENSE.txt`.
+- **macOS (`.zip` / `.dmg`):** `ShareX.app` bundle ad-hoc signed (not notarized), targeting macOS 15.0+ with all 36 executables and runtime `.dylib`s under `Contents/MacOS/`, `Contents/Info.plist` rendered from `packaging/macos/Info.plist.in`, and `Contents/Resources/ShareX.icns` encoded from `docs/assets/ShareX_Logo.png` plus `LICENSE.txt`.
 
 ## GitHub Release Body Format
 
