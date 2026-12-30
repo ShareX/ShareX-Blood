@@ -78,6 +78,14 @@ Name: "CreateContextMenuButton"; Description: "Show ""Upload with {#MyAppName}""
 Name: "CreateSendToIcon"; Description: "Create a send to shortcut"; GroupDescription: "Additional shortcuts:"; Check: not IsUpdating
 Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; GroupDescription: "Other tasks:"; Check: not IsUpdating
 
+[InstallDelete]
+; Photo Editor merged into Image Editor after 0.5.1. Remove its files and shortcuts on upgrade.
+; The slot_a and slot_b rollback slots are left alone.
+Type: files; Name: "{app}\bin\photo-editor.exe"
+Type: files; Name: "{app}\app\photo-editor.exe"
+Type: files; Name: "{app}\Tools\ShareX Blood - Photo Editor.lnk"
+Type: files; Name: "{group}\Tools\ShareX Blood - Photo Editor.lnk"
+
 [Files]
 ; Stable launcher sits at the install root as sharex.exe so 0.4.0 desktop, Start Menu, startup,
 ; and uninstall icon paths continue to work unchanged across upgrades.
@@ -249,7 +257,7 @@ begin
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
   if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { exit 42 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
@@ -271,7 +279,7 @@ begin
   Esc := EscapePsSingleQuoted(AddBackslash(AppDir));
   if not Exec(
     ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
+    '-NoProfile -NonInteractive -Command "try { $d=''' + Esc + '''; $rx=''^(sharex|sharex-launcher|sharex-trigger|sharex-native-messaging-host|about|analyze-image|audio-editor|background-remover|capture|clipboard-viewer|color-picker|folder-indexer|gif-tools|hash-checker|history|image-comparer|image-editor|image-effects|image-tools|image-viewer|metadata|monitor-test|mouse-highlighter|network-monitor|ocr|photo-editor|pin-to-screen|qr-code|remote-browser|ruler|screen-recorder|scrolling-capture|toast|uploader|video-editor|video-tools|window-tools|ffmpeg|ffplay)$''; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); foreach ($x in $p) { $null=$x.CloseMainWindow() }; Start-Sleep -Milliseconds 1500; $p=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($p.Count -gt 0) { $p | Stop-Process -Force -ErrorAction Stop; Start-Sleep -Milliseconds 800 }; $left=@(Get-Process -ErrorAction Stop | Where-Object { $_.Path -and $_.Path.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and ($_.ProcessName -match $rx) }); if ($left.Count -gt 0) { exit 43 } else { exit 0 } } catch { exit 99 }"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
