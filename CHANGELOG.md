@@ -2,7 +2,7 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
-## [ShareX 0.6.1](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.1) - 2026-12-30
+## [ShareX 0.6.2](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.2) - 2026-12-30
 
 Photo Editor is now part of Image Editor, so you annotate pictures and work with layers in one window. Linux user installs can also update themselves.
 
