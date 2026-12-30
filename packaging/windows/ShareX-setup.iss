@@ -85,6 +85,9 @@ Type: files; Name: "{app}\bin\photo-editor.exe"
 Type: files; Name: "{app}\app\photo-editor.exe"
 Type: files; Name: "{app}\Tools\ShareX Blood - Photo Editor.lnk"
 Type: files; Name: "{group}\Tools\ShareX Blood - Photo Editor.lnk"
+; 0.1.0 named the same shortcuts without the prefix.
+Type: files; Name: "{app}\Tools\Photo Editor.lnk"
+Type: files; Name: "{group}\Tools\Photo Editor.lnk"
 
 [Files]
 ; Stable launcher sits at the install root as sharex.exe so 0.4.0 desktop, Start Menu, startup,
