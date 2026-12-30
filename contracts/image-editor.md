@@ -1,23 +1,29 @@
 # Image editor contract 1
 
-`image-editor` opens a picture, marks it up and saves it. It is one program with its own window and needs no running ShareX.
+`image-editor` is the combined ShareX Blood image annotation and layered photo editor. It opens flat pictures and `.sxpe` layered projects in one Blood Sheet window with **Annotate** and **Layers** modes, and needs no running ShareX.
 
-Reference: ShareX Canary (`crates/sharex-annotate`, `crates/sharex-nsh-editor`, `crates/sharex-render`). Drawing is `pkg/draw`; decoding and picture work is `pkg/imaging`.
+Reference: ShareX Canary (`crates/sharex-annotate`, `crates/sharex-nsh-editor`, `crates/sharex-render`, `crates/sharex-photo-editor`, `crates/sharex-nsh-photo-editor`). Drawing is `pkg/draw`; decoding and picture work is `pkg/imaging`.
 
 ## Started with
 
 | Started with | What it does |
 |---|---|
-| No arguments | Start screen: Open image, Paste, New image, recent files |
-| `FILE` or `--file FILE` | Opens the picture |
+| No arguments | Start screen: Open image, Paste, New image, recent files (switchable to Layers mode) |
+| `FILE` or `--file FILE` | Opens the picture (`.sxpe` opens directly in Layers mode; flat images open in Annotate mode) |
 | `--clipboard` | Opens the picture on the clipboard |
+| `new W H [--out FILE.sxpe]` | Creates a blank layered `.sxpe` project (or prints JSON info if `--out` omitted) |
+| `flatten INPUT OUTPUT` | Composites all visible layers of an `.sxpe` (or flat image) and exports `OUTPUT` |
+| `info INPUT [--json]` | Reports document dimensions and layer list |
+| `adjust INPUT --kind KIND [--amount N] --out OUTPUT` | Applies a photo adjustment layer and saves `OUTPUT` |
 | `--job` | Reads one JSON job on stdin (at most 1 MiB), writes one JSON reply on stdout. Takes no other arguments |
-| `--version`, `-V` | Prints `image-editor 0.1.0 contract 1` |
+| `--version`, `-V` | Prints `image-editor 0.6.0 contract 1` |
 | `--help`, `-h` | Shows usage |
 
 Exit codes: `0` done, `1` the work failed, `2` bad arguments or a bad job.
 
 ## Job
+
+Supports both annotation actions (`Edit`, `Apply`) and layered photo actions (`New`, `Info`, `Flatten`, `Adjust`, `Transform`) under `Contract: 1`:
 
 | Field | Meaning |
 |---|---|

@@ -87,7 +87,7 @@ bind by hand in the desktop's settings.
 | `FileUpload`, `FolderUpload`, `ClipboardUpload*`, `UploadText`, `UploadURL`, `DragDropUpload` | `uploader` (img.fish & Amazon S3) |
 | Remote storage browser (via Tools Hub) | `remote-browser` (Amazon S3) |
 | `ImageEditor`, `ImageBeautifier` | `image-editor` |
-| `PhotoEditor` | `photo-editor` |
+| `PhotoEditor` | `image-editor` |
 | `VideoEditor`, `VideoTrimmer` | `video-editor` |
 | `AudioEditor` | `audio-editor` |
 | `ImageEffects`, `ImageViewer`, `BackgroundRemover`, `ImageComparer` | `image-effects`, `image-viewer`, `background-remover`, `image-comparer` |
@@ -177,7 +177,7 @@ ExitShareX are sent to the running program. Failures are
   (`UploadFile`, img.fish & Amazon S3 only) with direct clipboard link copy (`6d95df1`), plus
   Quick Task Menu trigger, Image Editor launch, Copy File Path, Open URL, and per-hotkey overrides.
 - **Quick Task Menu & Actions Toolbar:** Visible Quick Task Menu panel on the latest capture
-  (Upload, Image Editor, Photo Editor, Image Effects, OCR, Analyze Image, Pin to Screen, History,
+  (Upload, Image Editor, Image Effects, OCR, Analyze Image, Pin to Screen, History,
   Copy Path, Open Folder) and toggleable Actions Toolbar strip (`ToggleActionsToolbar` /
   `ToggleTrayMenu` hotkeys & tray) with one-click Capture, Record, History, Upload, Editor, OCR,
   Color Picker, and All Tools buttons.

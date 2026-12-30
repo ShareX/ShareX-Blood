@@ -18,7 +18,7 @@
   #define MyAppReleaseDirectory MyAppRootDirectory + "\target\dist"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.1"
+  #define MyAppVersion "0.6.0"
 #endif
 #define MyAppFileName "sharex.exe"
 #define MyAppPublisher "ShareX Team"
@@ -78,6 +78,17 @@ Name: "CreateContextMenuButton"; Description: "Show ""Upload with {#MyAppName}""
 Name: "CreateSendToIcon"; Description: "Create a send to shortcut"; GroupDescription: "Additional shortcuts:"; Check: not IsUpdating
 Name: "CreateStartupIcon"; Description: "Run {#MyAppName} when Windows starts"; GroupDescription: "Other tasks:"; Check: not IsUpdating
 
+[InstallDelete]
+; Photo Editor merged into Image Editor after 0.5.1. Remove its files and shortcuts on upgrade.
+; The slot_a and slot_b rollback slots are left alone.
+Type: files; Name: "{app}\bin\photo-editor.exe"
+Type: files; Name: "{app}\app\photo-editor.exe"
+Type: files; Name: "{app}\Tools\ShareX Blood - Photo Editor.lnk"
+Type: files; Name: "{group}\Tools\ShareX Blood - Photo Editor.lnk"
+; 0.1.0 named the same shortcuts without the prefix.
+Type: files; Name: "{app}\Tools\Photo Editor.lnk"
+Type: files; Name: "{group}\Tools\Photo Editor.lnk"
+
 [Files]
 ; Stable launcher sits at the install root as sharex.exe so 0.4.0 desktop, Start Menu, startup,
 ; and uninstall icon paths continue to work unchanged across upgrades.
@@ -109,7 +120,6 @@ Source: "{#MyAppReleaseDirectory}\monitor-test.exe"; DestDir: {app}\bin; Flags: 
 Source: "{#MyAppReleaseDirectory}\mouse-highlighter.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\network-monitor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\ocr.exe"; DestDir: {app}\bin; Flags: ignoreversion
-Source: "{#MyAppReleaseDirectory}\photo-editor.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\pin-to-screen.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\qr-code.exe"; DestDir: {app}\bin; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\remote-browser.exe"; DestDir: {app}\bin; Flags: ignoreversion
@@ -161,7 +171,6 @@ Name: "{app}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileNam
 Name: "{app}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
-Name: "{app}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
 Name: "{app}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"
@@ -195,7 +204,6 @@ Name: "{group}\Tools\ShareX Blood - Monitor Test"; Filename: "{app}\{#MyAppFileN
 Name: "{group}\Tools\ShareX Blood - Mouse Highlighter"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool mouse-highlighter"; IconFilename: "{app}\bin\mouse-highlighter.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Network Monitor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool network-monitor"; IconFilename: "{app}\bin\network-monitor.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - OCR"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool ocr"; IconFilename: "{app}\bin\ocr.exe"; WorkingDir: "{app}"
-Name: "{group}\Tools\ShareX Blood - Photo Editor"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool photo-editor"; IconFilename: "{app}\bin\photo-editor.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Pin to Screen"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool pin-to-screen"; IconFilename: "{app}\bin\pin-to-screen.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - QR Code"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool qr-code"; IconFilename: "{app}\bin\qr-code.exe"; WorkingDir: "{app}"
 Name: "{group}\Tools\ShareX Blood - Remote Browser"; Filename: "{app}\{#MyAppFileName}"; Parameters: "--tool remote-browser"; IconFilename: "{app}\bin\remote-browser.exe"; WorkingDir: "{app}"

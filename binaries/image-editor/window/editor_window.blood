@@ -168,6 +168,92 @@ pub fn dropped_path(uris: str) -> Option<str> {
     .None
 }
 
+priv fn is_sxpe_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    if b.len() < 5u64 { return false }
+    let n = b.len()
+    let c0 = b[n - 5u64]
+    let c1 = b[n - 4u64]
+    let c2 = b[n - 3u64]
+    let c3 = b[n - 2u64]
+    let c4 = b[n - 1u64]
+    c0 == '.' && (c1 == 's' || c1 == 'S') && (c2 == 'x' || c2 == 'X') && (c3 == 'p' || c3 == 'P') && (c4 == 'e' || c4 == 'E')
+}
+
+priv fn present_layers(photo: image_editor.photo_ui.State, mut win: ui.Window, mut scene: ui.Scene<image_editor.photo_ui.Msg>) -> bool needs { ui.WindowHost } {
+    scene.slab.v.vw = photo.vw
+    scene.slab.v.vh = photo.vh
+    provide { ui.engine.LiveMeasureTextHost } {
+        let ht = scene.slab.laid.begin_host(win)
+        ui.prepare_host_measure(mut scene, ht)
+        let ctx = ui.step_begin(mut scene, mut win)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut scene)
+            image_editor.photo_ui.draw_window(photo, mut scene.draft)
+            ui.swap_draw_target(mut scene)
+            ui.step_end_draw(mut scene, ctx.kind)
+        }
+        let kind = ui.engine.step_finish_host(mut scene, mut win, ht, ctx)
+        scene.slab.laid.end_host()
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) { image_editor.photo_ui.place_photo_picture(photo, mut win) }
+        if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(active) {
+            let _ = win.present(mut scene, kind, active)
+        }
+        active || win.has_pending_submit()
+    }
+}
+
+priv fn route_layers(mut photo: image_editor.photo_ui.State, mut win: ui.Window, mut scene: ui.Scene<image_editor.photo_ui.Msg>, ev: ui.engine.HostEvent) needs { std.sys.Fs, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
+    let (rd, pump) = ui.engine.RouteDriver.begin_step(mut win, ev, mut scene)
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                image_editor.photo_ui.draw_window(photo, mut scene.draft)
+                let (next_rd, next_pump) = ui.engine.RouteDriver.after_step_draw(move rd, mut win, mut scene)
+                rd = move next_rd
+                pump = move next_pump
+            }
+            .On { msg } => {
+                photo.handle(move msg)
+                pump = .Draw
+            }
+        }
+    }
+}
+
+priv fn enter_layers(mut st: Editor, mut photo: image_editor.photo_ui.State, mut layers_initialized: bool) needs { std.tasks.Tasks, draw.TextSys } {
+    photo.dark = st.settings.dark
+    photo.vw = st.vw
+    photo.vh = st.vh
+    photo.curve_preview_dirty = true
+    if st.has_doc {
+        refresh_live(mut st)
+        if !layers_initialized || st.history.dirty() || !st.doc.marks.is_empty() {
+            photo.doc = image_editor.layers.PhotoDocument.from_image(st.composite, "Background")
+            photo.file = if !st.target.is_empty() { st.target.clone() } else { st.source.clone() }
+            photo.dirty_image = true
+            photo.compose_gen += 1u64
+            photo.unsaved = st.history.dirty()
+            photo.drag_active = false
+            photo.fit_canvas()
+            layers_initialized = true
+        }
+    } else if !layers_initialized {
+        photo.fit_canvas()
+        layers_initialized = true
+    }
+}
+
+priv fn enter_annotate(mut st: Editor, mut photo: image_editor.photo_ui.State) needs { std.tasks.Tasks, draw.TextSys } {
+    st.settings.dark = photo.dark
+    let comp = photo.doc.composite()
+    let path = if is_sxpe_path(photo.file) { "" } else { photo.file.clone() }
+    show_picture(mut st, move comp, path)
+    st.redraw = true
+}
+
 /// Loads what the command line or the job asked for. Returns the failure, if any.
 priv fn load_request(mut st: Editor, request: image_editor.cli.Request) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, draw.TextSys, ui.desktop.Host } {
     if request.file is .Some(path) {
@@ -186,7 +272,7 @@ priv fn load_request(mut st: Editor, request: image_editor.cli.Request) -> Optio
 pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, draw.TextSys, ui.WindowHost, ui.desktop.Host } {
     let (settings, writable) = image_editor.core.load_settings()
     let dark = settings.dark
-    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image editor", blood_sheet.host_theme(if dark { .Dark } else { .Light }), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "ShareX - Image Editor", blood_sheet.host_theme(if dark { .Dark } else { .Light }), .Standard { min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !win.is_open() {
         return image_editor.cli.failed(request.job, image_editor.cli.EXIT_FAILED, "open-failed", "cannot open a window")
     }
@@ -201,7 +287,19 @@ pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.
     st.has_uploader = sibling_path("uploader") is .Some
     st.now_ns = std.sys.Clock.now()
 
-    if load_request(mut st, request) is .Some(message) {
+    let blank = image_editor.layers.PhotoDocument.new_blank(800u32, 600u32, [255u8, 255u8, 255u8, 255u8])
+    let photo = image_editor.photo_ui.State { doc: move blank, dark, vw: st.vw, vh: st.vh }
+    let layers_mode = false
+    let layers_initialized = false
+
+    let open_sxpe = match request.file { .Some(p) => is_sxpe_path(p), .None => false }
+    if open_sxpe {
+        if request.file is .Some(path) {
+            photo.open_path(path)
+            layers_mode = true
+            layers_initialized = true
+        }
+    } else if load_request(mut st, request) is .Some(message) {
         if request.job {
             win.close()
             return image_editor.cli.failed(true, image_editor.cli.EXIT_FAILED, "load-failed", message)
@@ -209,6 +307,7 @@ pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.
     }
 
     let scene = ui.Scene.new<Msg>(st.vw, st.vh)
+    let scene_layers = ui.Scene.new<image_editor.photo_ui.Msg>(st.vw, st.vh)
     let evs: Vec<ui.engine.HostEvent> = Vec.with_capacity(64u64)
     for _ in 0..64u64 {
         evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -218,8 +317,124 @@ pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.
     // Set IMAGE_EDITOR_TIMINGS to print how long frames and input take.
     let timings = std.sys.Env.var("IMAGE_EDITOR_TIMINGS") is .Some(_)
 
-    while !st.quit && win.is_open() {
+    while !st.quit && !photo.allow_close && win.is_open() {
         st.now_ns = std.sys.Clock.now()
+        if layers_mode {
+            photo.vw = st.vw
+            photo.vh = st.vh
+            if photo.sync_canvas(st.host) { scene_layers.invalidate() }
+            let moving = present_layers(photo, mut win, mut scene_layers)
+            let wait = if moving { 16u64 } else { IDLE_WAIT_MS }
+            let n = win.poll(wait, mut evs.slice_mut(0u64, 64u64))
+            for i in 0..n {
+                let ev = evs[i]
+                st.now_ns = std.sys.Clock.now()
+                if ev.kind == ui.engine.EV_QUIT {
+                    if photo.unsaved {
+                        photo.handle(.CloseRequested)
+                        scene_layers.invalidate()
+                    } else {
+                        photo.allow_close = true
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let w = ev.a.to_f32() / 16.0
+                    let h = ev.b.to_f32() / 16.0
+                    if w > 10.0 && h > 10.0 {
+                        st.vw = w
+                        st.vh = h
+                        photo.vw = w
+                        photo.vh = h
+                        scene_layers.invalidate()
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_FILE_DROP {
+                    if dropped_path(ui.take_file_drop(st.host)) is .Some(path) {
+                        photo.handle(.Dropped { paths: [path] })
+                        let _ = photo.sync_canvas(st.host)
+                        scene_layers.invalidate()
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_MOVE {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    st.px = px
+                    st.py = py
+                    if photo.panning {
+                        photo.pan_x += px - photo.pan_last_x
+                        photo.pan_y += py - photo.pan_last_y
+                        photo.pan_last_x = px
+                        photo.pan_last_y = py
+                        scene_layers.invalidate()
+                    } else if photo.drag_active {
+                        let (ix, iy) = image_editor.photo_ui.photo_point(photo, px, py)
+                        photo.drag(ix, iy)
+                        let _ = photo.sync_canvas(st.host)
+                        scene_layers.invalidate()
+                    } else {
+                        route_layers(mut photo, mut win, mut scene_layers, ev)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_DOWN {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    let button = ui.engine.button_from_mods(ev.mods)
+                    route_layers(mut photo, mut win, mut scene_layers, ev)
+                    if !scene_layers.pressed().is_none() || photo.panel == .UnsavedClose { continue }
+                    if image_editor.photo_ui.photo_in_viewport(photo, px, py) {
+                        if button is .Middle || space {
+                            photo.panning = true
+                            photo.pan_last_x = px
+                            photo.pan_last_y = py
+                        } else if button is .Left {
+                            let (ix, iy) = image_editor.photo_ui.photo_point(photo, px, py)
+                            photo.press(ix, iy)
+                            let _ = photo.sync_canvas(st.host)
+                            scene_layers.invalidate()
+                        }
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_UP {
+                    let px = ev.a.to_f32() / 16.0
+                    let py = ev.b.to_f32() / 16.0
+                    if photo.panning {
+                        photo.panning = false
+                    } else if photo.drag_active {
+                        let (ix, iy) = image_editor.photo_ui.photo_point(photo, px, py)
+                        photo.drag(ix, iy)
+                        photo.release()
+                        let _ = photo.sync_canvas(st.host)
+                        scene_layers.invalidate()
+                    } else {
+                        route_layers(mut photo, mut win, mut scene_layers, ev)
+                    }
+                    continue
+                }
+                if ev.kind == ui.engine.EV_SCROLL {
+                    if photo.panel == .None && image_editor.photo_ui.photo_in_viewport(photo, st.px, st.py) {
+                        let dy = ev.b.to_f32() / 16.0
+                        photo.zoom_at(st.px, st.py, if dy < 0.0 { 1.15 } else { 1.0 / 1.15 })
+                        scene_layers.invalidate()
+                    } else {
+                        route_layers(mut photo, mut win, mut scene_layers, ev)
+                    }
+                    continue
+                }
+                route_layers(mut photo, mut win, mut scene_layers, ev)
+            }
+            if photo.want_switch_annotate {
+                photo.want_switch_annotate = false
+                enter_annotate(mut st, mut photo)
+                layers_mode = false
+            }
+            continue
+        }
+
         if !st.toast.is_empty() && st.now_ns >= st.toast_until_ns {
             st.toast = ""
             st.redraw = true
@@ -263,6 +478,16 @@ pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.
             }
             if ev.kind == ui.engine.EV_FILE_DROP {
                 if dropped_path(ui.take_file_drop(st.host)) is .Some(path) {
+                    if is_sxpe_path(path) {
+                        photo.dark = st.settings.dark
+                        photo.vw = st.vw
+                        photo.vh = st.vh
+                        photo.open_path(path)
+                        layers_initialized = true
+                        layers_mode = true
+                        scene_layers.invalidate()
+                        break
+                    }
                     st.drop_path = path.clone()
                     guard(mut st, .Drop)
                 }
@@ -318,6 +543,12 @@ pub fn run_editor(move request: image_editor.cli.Request) -> u8 needs { std.sys.
                 typed(mut st, ev.b)
                 continue
             }
+        }
+        if st.want_switch_layers {
+            st.want_switch_layers = false
+            enter_layers(mut st, mut photo, mut layers_initialized)
+            layers_mode = true
+            scene_layers.invalidate()
         }
         if timings && n > 0 { std.sys.Stdio.eprintln("events us=${(std.sys.Clock.now() - t1) / 1000} n=$n") }
     }
