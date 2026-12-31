@@ -59,7 +59,7 @@ Exit codes: `0` done, `1` load/IO/window failure, `2` bad arguments or bad job r
 
 - **Side by side mode:** Added alongside Slider and Diff View.
 - **Typed path, drag/drop, Swap, Save diff, pixel counts:** Added as visible controls without removing any Canary behavior.
-- **Keyboard slider nudge:** `Left`/`Right` arrow keys move the split slider by 2% (`Shift` for 10%) when in Slider mode; `1`/`2`/`3` switch modes.
+- **Keyboard slider nudge:** `Left`/`Right` arrow keys move the split slider by 2% (`Shift` for 10%) when in Slider mode; `1`/`2`/`3` switch modes. A path field that has the keyboard, by click or `Tab`, keeps all of these keys.
 - **Window minimum size:** `740 x 540` (default `1100 x 720`); image cards stack vertically when narrow so no controls clip.
 - **Light mode identical color:** Uses Blood Sheet `sage` (`#356e43`, 5.49:1 contrast) in light mode and `#10b981` in dark mode.
 
