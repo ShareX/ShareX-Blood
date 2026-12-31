@@ -75,6 +75,13 @@ Reply:
 - Undo: 100 steps and 384 MiB.
 - File browser lists at most 2000 entries.
 
+## Switching between Annotate and Layers
+
+- Annotate shows the layered document flattened. Returning without a change keeps every layer as it was.
+- Annotations come back as a new `Annotations` layer on top. What they cover, including blurred or pixelated areas, is still in the layers below and in a saved `.sxpe`.
+- A change that a layer on top cannot hold (crop, resize, rotate, flip, effects, background) asks before merging the layers. Cancel stays in Annotate. Undo in Layers brings the layers back.
+- A document that is a single plain picture is merged without asking.
+
 ## Saving
 
 - Save writes to `Output`, or to the file that was opened. Replacing a file needs a visible choice.

@@ -303,6 +303,16 @@ pub fn PhotoDocument.from_image(pic: image.Image, name: str) -> PhotoDocument {
     PhotoDocument { width: cw, height: ch, layers: [base], active_index: 0u64, next_id: 2u64 }
 }
 
+/// True when the document is nothing but one ordinary picture the size of the canvas, so a flat
+/// copy of it holds everything.
+pub fn PhotoDocument.is_plain_picture(doc: PhotoDocument) -> bool {
+    if doc.layers.len() != 1u64 { return false }
+    let l = doc.layers[0u64]
+    l.kind == .Pixel && l.visible && !(l.opacity < 1.0) && !(l.fill_opacity < 1.0) && l.blend_mode == .Normal
+        && l.offset_x == 0i32 && l.offset_y == 0i32 && l.mask.w == 0u32 && l.style is .None
+        && l.pixels.w == doc.width && l.pixels.h == doc.height
+}
+
 priv fn layers_bytes(layers: [Layer]) -> u64 {
     let total: u64 = 0u64
     for i in 0u64..layers.len {
@@ -1332,6 +1342,79 @@ pub fn PhotoDocument.merge_down(mut doc: PhotoDocument) -> bool needs { std.task
     doc.active_path = []
     doc.edit_mask = false
     true
+}
+
+/// The pixel to lay over `under` so that it shows `over`. `.None` when nothing on top can, which is
+/// when `over` is more transparent than `under`.
+priv fn pixel_over(under: [u8; 4], over: [u8; 4]) -> Option<[u8; 4]> {
+    let da = under[3u64].to_i64()
+    let oa = over[3u64].to_i64()
+    if oa == 255i64 || da == 0i64 { return .Some(over) }
+    if oa < da { return .None }
+    let sa = ((oa - da) * 255i64 + (255i64 - da) / 2i64) / (255i64 - da)
+    if sa == 0i64 { return .Some([over[0u64], over[1u64], over[2u64], 1u8]) }
+    let out: [u8; 4] = [0u8, 0u8, 0u8, sa.to_u64().to_u8()]
+    for k in 0u64..3u64 {
+        let kept = under[k].to_i64() * da * (255i64 - sa) / 255i64
+        let c = (over[k].to_i64() * oa - kept) / sa
+        out[k] = std.num.max<i64>(0i64, std.num.min<i64>(c, 255i64)).to_u64().to_u8()
+    }
+    .Some(out)
+}
+
+/// Whether two pictures look the same, allowing the rounding of one blend.
+priv fn looks_like(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    for p in 0u64..a.w.to_u64() * a.h.to_u64() {
+        let i = p * 4u64
+        let aa = a.pixels[i + 3u64].to_i64()
+        let ba = b.pixels[i + 3u64].to_i64()
+        if aa - ba > 2i64 || ba - aa > 2i64 { return false }
+        for k in 0u64..3u64 {
+            let d = a.pixels[i + k].to_i64() * aa - b.pixels[i + k].to_i64() * ba
+            if d > 510i64 || d < -510i64 { return false }
+        }
+    }
+    true
+}
+
+/// Adds one layer on top holding what differs between `under`, this document's composite, and
+/// `over`, so the document then shows `over`. False, with the document unchanged, when a layer on
+/// top cannot do that: another size, erased transparency or no room for a layer.
+pub fn PhotoDocument.add_difference_layer(mut doc: PhotoDocument, under: image.Image, over: image.Image, name: str) -> bool needs { std.tasks.Tasks, draw.TextSys } {
+    if under.w != doc.width || under.h != doc.height || over.w != doc.width || over.h != doc.height { return false }
+    let pixels = blank_rgba(doc.width, doc.height, [0u8, 0u8, 0u8, 0u8])
+    let differs = false
+    for p in 0u64..doc.width.to_u64() * doc.height.to_u64() {
+        let i = p * 4u64
+        let was: [u8; 4] = [under.pixels[i], under.pixels[i + 1u64], under.pixels[i + 2u64], under.pixels[i + 3u64]]
+        let now: [u8; 4] = [over.pixels[i], over.pixels[i + 1u64], over.pixels[i + 2u64], over.pixels[i + 3u64]]
+        if was[0u64] == now[0u64] && was[1u64] == now[1u64] && was[2u64] == now[2u64] && was[3u64] == now[3u64] { continue }
+        if was[3u64] == 0u8 && now[3u64] == 0u8 { continue }
+        let .Some(put) = pixel_over(was, now) else { return false }
+        for k in 0u64..4u64 { pixels.pixels[i + k] = put[k] }
+        differs = true
+    }
+    if !differs { return true }
+    if doc.push_layer(Layer { id: 0u64, name: name.clone(), kind: .Pixel, pixels: move pixels }, name) == 0u64 { return false }
+    if looks_like(doc.composite(), over) { return true }
+    let _ = doc.undo()
+    doc.redo_stack.clear()
+    false
+}
+
+/// Replaces every layer with `pic` as one Background. Undo brings the layers back.
+pub fn PhotoDocument.replace_with_picture(mut doc: PhotoDocument, pic: image.Image) {
+    doc.push_history("Merge layers")
+    let id = doc.next_id
+    doc.next_id += 1u64
+    doc.width = pic.w
+    doc.height = pic.h
+    doc.layers = [Layer { id, name: "Background", kind: .Pixel, is_background: true, pixels: pic.clone() }]
+    doc.active_index = 0u64
+    doc.active_path = []
+    doc.selection = .None
+    doc.edit_mask = false
 }
 
 @derive(Copy, Eq)
