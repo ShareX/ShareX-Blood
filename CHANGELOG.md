@@ -2,6 +2,26 @@
 
 All notable changes to ShareX Blood are documented in this file.
 
+## [ShareX 0.6.3](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.3) - 2026-12-31
+
+This update fixes drawing in **Layers** mode in Image Editor.
+
+### Fixed
+
+- **Drawing in Layers mode:** The brush and shape tools paint on the canvas again. In 0.6.2, pressing on the canvas did nothing.
+- **Resize and Adjustments in Layers mode:** Both panels now open on the first click. Before, the panel could stay hidden until a second click.
+
+### Known limits & platform notes
+
+- **Platforms:** Windows x64 and arm64, Linux x64 and arm64, and macOS arm64 and x64. All are built on GitHub-hosted runners, with macOS on `macos-latest` and `macos-15-intel`.
+- **Ad-hoc signed and unsigned downloads:** The macOS packages are ad-hoc signed and not notarized with a Developer ID. The Windows packages are unsigned. macOS Gatekeeper and Windows SmartScreen may show a warning.
+- **Linux updates:** Self-updates need the user install. System, Flatpak, Snap and AppImage installs only tell you that a new version is out.
+- **Custom folder after an update:** If you start ShareX with `--folder`, **Restart to update** opens it without that folder. Close it and start it with `--folder` again.
+- **macOS:** Updates are manual. Screen capture and scrolling capture are not supported yet.
+- **OCR models:** Models are not included in the packages. ShareX downloads them when you ask.
+- **Uploads:** Uploading works with `img.fish` and Amazon S3 only. Other destinations are left out on purpose.
+- **Pre-alpha Blood toolchain:** Blood is still pre-alpha, and its TLS and crypto packages have not had an independent audit.
+
 ## [ShareX 0.6.2](https://github.com/ShareX/ShareX-Blood/releases/tag/v0.6.2) - 2026-12-30
 
 Photo Editor is now part of Image Editor, so you annotate pictures and work with layers in one window. Linux user installs can also update themselves.

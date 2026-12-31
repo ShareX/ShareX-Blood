@@ -16,7 +16,7 @@ Reference: ShareX Canary (`crates/sharex-annotate`, `crates/sharex-nsh-editor`, 
 | `info INPUT [--json]` | Reports document dimensions and layer list |
 | `adjust INPUT --kind KIND [--amount N] --out OUTPUT` | Applies a photo adjustment layer and saves `OUTPUT` |
 | `--job` | Reads one JSON job on stdin (at most 1 MiB), writes one JSON reply on stdout. Takes no other arguments |
-| `--version`, `-V` | Prints `image-editor 0.6.2 contract 1` |
+| `--version`, `-V` | Prints `image-editor 0.6.3 contract 1` |
 | `--help`, `-h` | Shows usage |
 
 Exit codes: `0` done, `1` the work failed, `2` bad arguments or a bad job.
