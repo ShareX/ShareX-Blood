@@ -85,7 +85,7 @@ Reply:
 ## Saving
 
 - Save writes to `Output`, or to the file that was opened. Replacing a file needs a visible choice.
-- Closing with unsaved work asks: Save, Do not save, Cancel.
+- Closing with unsaved work asks: Save, Do not save, Cancel. When that save fails, the close or open is dropped and must be asked for again.
 - Opening or dropping a file over unsaved work asks first, for a `.sxpe` project too. Cancel changes nothing.
 - Unsaved layers count as unsaved work in Annotate. Saving there writes a flat picture, so the question offers Go to Layers, Do not save and Cancel.
 - File drop works on Linux only; the Blood window shell delivers no drops on Windows or macOS.
