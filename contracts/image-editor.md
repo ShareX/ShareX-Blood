@@ -86,6 +86,9 @@ Reply:
 
 - Save writes to `Output`, or to the file that was opened. Replacing a file needs a visible choice.
 - Closing with unsaved work asks: Save, Do not save, Cancel.
+- Opening or dropping a file over unsaved work asks first, for a `.sxpe` project too. Cancel changes nothing.
+- Unsaved layers count as unsaved work in Annotate. Saving there writes a flat picture, so the question offers Go to Layers, Do not save and Cancel.
+- File drop works on Linux only; the Blood window shell delivers no drops on Windows or macOS.
 - Settings (theme, last tool, style per tool, 10 recent files) live in `$XDG_DATA_HOME/sharex-blood/image-editor/state.json`. A broken file is never overwritten. Unknown keys are not kept.
 
 ## Keys
