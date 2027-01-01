@@ -34,6 +34,8 @@ Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contr
 
 Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job request.
 
+A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for.
+
 ## Feature parity
 
 | Feature | Reference | Status in `video-tools` 0.1.0 |
