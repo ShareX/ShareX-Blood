@@ -36,7 +36,7 @@ Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contr
 
 Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job request.
 
-A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for.
+A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for. For a film read inside the program, a contact sheet run without `keep` writes only the sheet, so a file that has a single picture's name is left alone.
 
 ## Feature parity
 
