@@ -1,6 +1,6 @@
 name: Tests
 
-# Checks, lints, tests and builds the whole repository on Linux x64 for every pull request.
+# Checks, lints, tests and builds the whole repository on Linux x64 for every pull request, and builds it for Windows x64.
 # The full Linux, Windows and macOS build is release.yml.
 on:
   pull_request:
@@ -41,7 +41,7 @@ jobs:
           blood --db .blood/store-check check
 
       # main already has the warnings in lint-baseline.txt. Only a warning that is not listed there fails.
-      # After fixing one, delete its line. Never add lines to get a pull request through.
+      # After fixing one, delete its line: a line left behind would hide the next warning there, so it fails too. Never add lines to get a pull request through.
       - name: Lint (new warnings fail)
         shell: bash
         run: |
@@ -61,6 +61,12 @@ jobs:
           if [[ -s "$RUNNER_TEMP/new.txt" ]]; then
             grep -F -f <(sort -u "$RUNNER_TEMP/new.txt") "$RUNNER_TEMP/lint.txt"
             echo "::error::blood lint found new warnings"
+            exit 1
+          fi
+          comm -23 <(sort .github/lint-baseline.txt) "$RUNNER_TEMP/found.txt" > "$RUNNER_TEMP/fixed.txt"
+          if [[ -s "$RUNNER_TEMP/fixed.txt" ]]; then
+            cat "$RUNNER_TEMP/fixed.txt"
+            echo "::error::these warnings are gone: delete their lines from .github/lint-baseline.txt"
             exit 1
           fi
 
@@ -110,10 +116,12 @@ jobs:
 
           blood pkg fetch
           blood --db .blood/store-tests test "${paths[@]}" --all-reaching --slowest 5 2>&1 | tee "$RUNNER_TEMP/tests.txt"
-          # Blood counts what it picked. Fewer than the source holds means tests went missing without a failure.
+          # Blood counts what it picked and names each @skip test on a line of its own. Fewer than the source
+          # holds means tests went missing without a failure.
           picked="$(grep -oE 'picked=[0-9]+' "$RUNNER_TEMP/tests.txt" | tail -n 1 | cut -d= -f2)"
-          if [[ "$picked" != "$expected" ]]; then
-            echo "::error::the source has $expected tests, but Blood picked ${picked:-none}"
+          skipped="$(grep -c '^skipped ' "$RUNNER_TEMP/tests.txt" || true)"
+          if (( ${picked:-0} + skipped != expected )); then
+            echo "::error::the source has $expected tests, but Blood picked ${picked:-none} and skipped $skipped"
             exit 1
           fi
 
@@ -154,3 +162,53 @@ jobs:
         with:
           mode: save
           name: linux-x64-s${{ matrix.shard }}
+
+  # Most Windows code sits in files shared with Linux, so a path filter cannot tell when it changes.
+  build-windows:
+    name: Build Windows (${{ matrix.shard }}/4)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore Blood compiler cache
+        uses: ./.github/actions/blood-cache
+        with:
+          mode: restore
+          name: windows-x64-s${{ matrix.shard }}
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bloodDir = Join-Path $env:RUNNER_TEMP "blood"
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $bloodDir -Force
+          $bloodExe = Get-ChildItem -Path $bloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in archive" }
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        shell: pwsh
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rp = Join-Path $env:RUNNER_TEMP "release-packager.exe"
+          blood --db .blood/store-release-build build --dev release_packager.main -o $rp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $rp build-all --out dist\windows --target windows-x64 --repo-root . --shard "$($env:SHARD)/4"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save Blood compiler cache
+        uses: ./.github/actions/blood-cache
+        with:
+          mode: save
+          name: windows-x64-s${{ matrix.shard }}
