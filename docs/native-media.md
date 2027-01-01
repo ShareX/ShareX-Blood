@@ -7,7 +7,7 @@ ShareX Blood reads, converts, edits and records through the FFmpeg program today
 - No format or feature disappears without the owner's yes. The owner's decisions so far are listed below.
 - Only `pkg/media` talks to the fork. The other programs use `pkg/media`.
 
-State: 2 January 2027, fork commit `abc597fc`. Moved: file information and thumbnails in Video tools, for the files that `contracts/media.md` lists, which also names the types that they refuse. Everything else still uses FFmpeg.
+State: 2 January 2027, fork commit `1396841d`. Moved: file information and thumbnails in Video tools, for the files that `contracts/media.md` lists, which also names the types that they refuse. Everything else still uses FFmpeg.
 
 ## What each tool needs
 
