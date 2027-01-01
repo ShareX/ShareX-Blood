@@ -1,0 +1,148 @@
+/// The packets that one picture needs, put into the forms that the decoders take from memory.
+namespace media
+
+/// The most bytes that are read to make one picture. A film with one key frame in hours goes to FFmpeg.
+priv const MOST_FEED: u64 = 268_435_456
+priv const MOST_PACKET: u64 = 33_554_432
+/// A picture is not shown later than this many packets after it is decoded.
+priv const REORDER: u64 = 64
+
+/// Which packets to decode, and which of the pictures that come out is the wanted one, counted from 0.
+priv struct Feed { first: u64, places: Vec<u64>, want: u64 }
+
+/// The packets for the first picture at or after `time_ms`. `back` skips that many key frames further.
+priv fn feed_for(x: Index, time_ms: u64, back: u64) -> Option<Feed> fails { Unread } {
+    // Longer than a month is past the end of every film.
+    if time_ms > 3_000_000_000 { return .None }
+    // Half a millisecond early, since clocks of films do not hit whole milliseconds.
+    let from = x.start + time_ms.to_i64() * 1000 - 500
+    let target: Option<u64> = .None
+    for i in 0..x.samples.len() {
+        let t = x.samples[i].time
+        if t < from { continue }
+        if target is .None || t < x.samples[target ?? i].time { target = .Some(i) }
+    }
+    let .Some(goal) = target else { return .None }
+    let time = x.samples[goal].time
+    let key: Option<u64> = .None
+    let skip = back
+    let i = goal + 1
+    while i > 0 {
+        i -= 1
+        if !x.samples[i].key || x.samples[i].time > time { continue }
+        key = .Some(i)
+        if skip == 0 { break }
+        skip -= 1
+    }
+    let .Some(first) = key else { fail Unread { why: "the film does not begin with a key frame" } }
+    // Pictures shown before the key frame need the one before it, and nothing that follows needs them.
+    let begin = x.samples[first].time
+    let last = goal
+    for k in goal..std.num.min(x.samples.len(), goal + REORDER) {
+        if x.samples[k].time <= time { last = k }
+    }
+    let places: Vec<u64> = []
+    let want: u64 = 0
+    for k in first..last + 1 {
+        if x.samples[k].time < begin { continue }
+        if x.samples[k].time < time { want += 1 }
+        places.push(k)
+    }
+    .Some(Feed { first, places: move places, want })
+}
+
+/// Reads packet `s` to the end of `into`.
+priv fn read_sample(fd: std.os.Fd, s: Sample, mut into: std.bytes.Bytes, read: u64) -> u64 needs { std.sys.Fs } fails { Unread } {
+    if s.size > MOST_PACKET || s.size > MOST_FEED - read { fail Unread { why: "too much of the film would be needed for one picture" } }
+    read_exact(fd, s.pos, s.size, mut into)?
+    read + s.size
+}
+
+priv const START: [u8; 4] = [0, 0, 0, 1]
+
+/// Appends the unit of `n` bytes at `at` behind a start code, and gives the place after it.
+priv fn push_unit(d: [u8], at: u64, n: u64, mut out: std.bytes.Bytes) -> u64 fails { Unread } {
+    if at > d.len() || n > d.len() - at { fail Unread { why: "a unit of the video is longer than its packet" } }
+    out.push_bytes(START)
+    out.push_bytes(d[at..at + n])
+    at + n
+}
+
+priv fn number(d: [u8], at: u64, width: u64) -> u64 fails { Unread } {
+    if at > d.len() || width > d.len() - at { fail Unread { why: "the video ends inside a length" } }
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | d[at + i].to_u64() }
+    n
+}
+
+/// The parameter sets of avcC or hvcC with start codes, and how many bytes give a unit's length in the packets.
+priv fn parameter_sets(kind: Kind, d: [u8], mut out: std.bytes.Bytes) -> u64 fails { Unread } {
+    if kind == .H264 {
+        let width = (number(d, 4, 1)? & 3) + 1
+        let at: u64 = 5
+        // Sequence sets and then picture sets, each list behind its count.
+        for list in 0..2 {
+            let count = number(d, at, 1)?
+            if list == 0 { count = count & 31 }
+            at += 1
+            for _ in 0..count { at = push_unit(d, at + 2, number(d, at, 2)?, mut out)? }
+        }
+        return width
+    }
+    let width = (number(d, 21, 1)? & 3) + 1
+    let arrays = number(d, 22, 1)?
+    let at: u64 = 23
+    for _ in 0..arrays {
+        let count = number(d, at + 1, 2)?
+        at += 3
+        for _ in 0..count { at = push_unit(d, at + 2, number(d, at, 2)?, mut out)? }
+    }
+    width
+}
+
+/// The packets of `feed` as the decoder of `kind` takes them from memory: H.264 and H.265 with start codes, AV1 and VP9 as IVF.
+priv fn stream_of(f: Film, x: Index, feed: Feed, fd: std.os.Fd, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { std.sys.Fs } fails { Unread, Cancelled } {
+    let out = std.bytes.Bytes.new()
+    let packet = std.bytes.Bytes.new()
+    let read: u64 = 0
+    let width: u64 = 0
+    match f.kind {
+        .H264 | .Hevc => { width = parameter_sets(f.kind, f.setup.view_of(), mut out)? }
+        .Vp9 | .Av1 => {
+            out.push_str("DKIF")
+            out.push_u16_le(0)
+            out.push_u16_le(32)
+            out.push_str(if f.kind == .Vp9 { "VP90" } else { "AV01" })
+            out.push_u16_le(f.info.width.to_u16())
+            out.push_u16_le(f.info.height.to_u16())
+            // The time of a packet is its number.
+            out.push_u32_le(1)
+            out.push_u32_le(1)
+            out.push_u64_le(0)
+        }
+    }
+    for n in 0..feed.places.len() {
+        if stop.load(std.sync.Ordering.Relaxed) { fail Cancelled {} }
+        packet.clear()
+        read = read_sample(fd, x.samples[feed.places[n]], mut packet, read)?
+        let d = packet.view_of()
+        match f.kind {
+            .H264 | .Hevc => {
+                let at: u64 = 0
+                while at < d.len() {
+                    let size = number(d, at, width)?
+                    at = push_unit(d, at + width, size, mut out)?
+                }
+            }
+            .Vp9 | .Av1 => {
+                // AV1 settings that the samples do not repeat go in front of the first one.
+                let extra: u64 = if n == 0 && f.kind == .Av1 && f.setup.len() > 4 { f.setup.len() - 4 } else { 0 }
+                out.push_u32_le((extra + d.len()).to_u32())
+                out.push_u64_le(n)
+                if extra > 0 { out.push_bytes(f.setup.view_of()[4..f.setup.len()]) }
+                out.push_bytes(d)
+            }
+        }
+    }
+    out.into_vec()
+}

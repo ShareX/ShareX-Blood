@@ -1,0 +1,107 @@
+/// What a video file holds and what its picture looks like at a time, read without starting another program.
+/// Contract: `contracts/media.md`.
+namespace media
+
+/// Why a file is not read here. The caller may still give it to FFmpeg.
+@derive(Show)
+pub struct Unread { pub why: str }
+
+/// What `Film.picture` fails with when `stop` became true.
+@derive(Copy, Show)
+pub struct Cancelled {}
+
+/// What FFmpeg calls the same things.
+pub struct Info {
+    /// Rounded to hundredths of a second, as FFmpeg prints it.
+    pub duration_ms: u64 = 0
+    /// kb/s over the whole file.
+    pub bitrate: i64 = 0
+    pub video_codec: str = ""
+    /// The stored size, before a phone film is turned.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Pictures a second, rounded to hundredths.
+    pub fps: f64 = 0.0
+    /// Empty without sound.
+    pub audio_codec: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum Kind { H264, Hevc, Vp9, Av1 }
+
+/// A file that was opened. It holds the headers, and after the first picture the places of its packets.
+pub struct Film {
+    pub info: Info
+    priv path: str
+    priv kind: Kind
+    /// The decoder's configuration: avcC, hvcC or av1C without the box around it; empty for VP9.
+    priv setup: Vec<u8>
+    priv look: Look
+    priv turn: Turn
+    priv movie: Option<mp4.Movie> = .None
+    priv track: u64 = 0
+    priv index: Option<Index> = .None
+}
+
+/// The largest file whose headers are trusted to fit.
+priv const MOST_SIDE: u64 = 8192
+priv const MOST_SETUP: u64 = 65_536
+
+/// Reads the headers of `path`. The file is closed again before this returns.
+pub fn Film.open(path: str) -> Film needs { std.sys.Fs } fails { Unread } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail Unread { why: "the file cannot be read: ${kind.message()}" } }
+    // Only a regular file: a pipe would be waited for without end.
+    if stat.kind != .File && stat.kind != .Symlink { fail Unread { why: "this is not a file" } }
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { kind, .. } => fail Unread { why: "the file cannot be read: ${kind.message()}" } }
+    let head = std.bytes.Bytes.new()
+    read_exact(fd, 0, std.num.min(size, 12), mut head)?
+    if head.len() < 12 { fail Unread { why: "the file is too short to be a video" } }
+    let film = if std.bytes.load_u32_be(head.view_of(), 0) == 0x1A45DFA3 { open_mkv(path, fd, size)? } else { open_mp4(path, fd, size)? }
+    let (w, h) = (film.info.width.to_u64(), film.info.height.to_u64())
+    if w == 0 || h == 0 || w > MOST_SIDE || h > MOST_SIDE { fail Unread { why: "the picture has no usable size" } }
+    if film.setup.len() > MOST_SETUP { fail Unread { why: "the settings of the decoder are too large" } }
+    move film
+}
+
+/// The first picture shown at or after `time_ms`, counted from the start of the file, as FFmpeg's `-ss` takes it. It is made
+/// smaller to `width` (0 keeps its size). `.None` when the film has no picture there.
+pub fn Film.picture(mut f: Film, time_ms: u64, width: u32, stop: std.sync.Atomic<bool>) -> Option<image.Image> needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Cancelled } {
+    if stop.load(std.sync.Ordering.Relaxed) { fail Cancelled {} }
+    let fd = open_file(f.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if f.index is .None { f.index = .Some(read_index(f, fd)?) }
+    let .Some(found) = decode_at(f, fd, time_ms, stop)? else { return .None }
+    let picture = to_image(found, f.turn)?
+    if width == 0 || width >= picture.w { return .Some(move picture) }
+    let height = std.num.max(1u64, picture.h.to_u64() * width.to_u64() / picture.w.to_u64()).to_u32()
+    match move (try imaging.resize(picture, width, height, .Stretch, .Mitchell)) {
+        .Ok(small) => .Some(move small)
+        .Err(_) => fail Unread { why: "the picture cannot be made smaller" }
+    }
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Unread } {
+    std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind, .. } => fail Unread { why: "the file cannot be read: ${kind.message()}" } }
+}
+
+/// Appends `len` bytes from `pos` to `into`.
+priv fn read_exact(fd: std.os.Fd, pos: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Unread } {
+    let got = std.sys.Fs.read_at(fd, pos, len, mut into) catch { std.sys.IoError { kind, .. } => fail Unread { why: "the file cannot be read: ${kind.message()}" } }
+    if got != len { fail Unread { why: "the file ends too early" } }
+}
+
+/// Rounds pictures a second to hundredths.
+priv fn hundredths(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || !(x > 0.0) || x > 1_000_000.0 { return 0.0 }
+    std.f64.floor(x * 100.0 + 0.5) / 100.0
+}
+
+/// Fills in the length and the bit rate from the length in microseconds.
+priv fn set_length(mut i: Info, micros: u64, size: u64) fails { Unread } {
+    // More than a month is damage, and keeps the products below within range.
+    if micros == 0 || micros > 3_000_000_000_000 || size > 1_000_000_000_000 { fail Unread { why: "the file does not say how long it is" } }
+    i.duration_ms = (micros + 5_000) / 10_000 * 10
+    i.bitrate = ((size * 8_000_000 + micros / 2) / micros / 1000).to_i64()
+}

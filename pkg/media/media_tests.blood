@@ -1,0 +1,140 @@
+/// Tests of `pkg/media`. The films in `fixtures/media/` are 64x48, 2 seconds at 10 pictures a second, coded with little
+/// or no loss. The left half of picture N is the grey `16 + 10 N`, the right half is the grey 235.
+namespace media
+
+priv const FILMS: str = "fixtures/media/"
+
+/// The grey of picture `n` as RGB.
+priv fn grey(n: u64) -> u64 { 16 + n * 10 }
+
+priv fn about(picture: view image.Image, x: u64, y: u64, value: u64) -> bool {
+    let got = picture.pixels[(y * picture.w.to_u64() + x) * 4].to_u64()
+    got + 2 >= value && got <= value + 2
+}
+
+/// `film.picture` without a stop, for a test that expects a picture.
+priv fn at(mut film: Film, ms: u64, width: u32) -> Option<image.Image> needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    let never = std.sync.Atomic.new(false)
+    try { return film.picture(ms, width, never)? } catch {
+        Unread { why } => std.test.assert_msg(false, why.clone())
+        Cancelled {} => std.test.assert_msg(false, "cancelled")
+    }
+    .None
+}
+
+priv fn check_film(name: str, codec: str, audio: str) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    try {
+        let film = Film.open("${FILMS}${name}")?
+        std.test.assert_eq("video", film.info.video_codec, codec)
+        std.test.assert_eq("audio", film.info.audio_codec, audio)
+        assert film.info.width == 64 && film.info.height == 48
+        assert film.info.duration_ms == 2000 && film.info.fps == 10.0
+        // A time between two pictures takes the later one; frame 5 begins at 500 ms exactly.
+        for (ms, n) in [(0u64, 0u64), (500, 5), (550, 6), (1300, 13), (1900, 19)] {
+            let .Some(p) = at(mut film, ms, 0) else { std.test.assert_msg(false, "$name: no picture at $ms ms"); return }
+            std.test.assert_msg(about(p, 8, 8, grey(n)) && about(p, 56, 8, 235), "$name at $ms ms")
+        }
+        assert at(mut film, 1950, 0) is .None
+    } catch {
+        Unread { why } => std.test.assert_msg(false, "$name: $why")
+    }
+}
+
+test "H.264, H.265, VP9 and AV1 give their facts and the right pictures" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        check_film("h264.mp4", "h264", "aac")
+        check_film("hevc.mp4", "hevc", "")
+        check_film("vp9.webm", "vp9", "")
+        check_film("av1.mkv", "av1", "")
+    }
+}
+
+test "a turned phone film is turned, and a width makes the picture smaller" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        try {
+            let film = Film.open("${FILMS}turned.mp4")?
+            // The facts name the stored size, as FFmpeg does.
+            assert film.info.width == 64 && film.info.height == 48
+            let .Some(p) = at(mut film, 500, 0) else { assert false; return }
+            assert p.w == 48 && p.h == 64
+            assert about(p, 24, 8, 235) && about(p, 24, 56, grey(5))
+            let .Some(small) = at(mut film, 500, 24) else { assert false; return }
+            assert small.w == 24 && small.h == 32
+            // A larger width than the film's keeps its size.
+            let .Some(same) = at(mut film, 500, 640) else { assert false; return }
+            assert same.w == 48
+        } catch {
+            Unread { why } => std.test.assert_msg(false, why.clone())
+        }
+    }
+}
+
+test "a stop ends the work" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        try {
+            let film = Film.open("${FILMS}h264.mp4")?
+            let stopped = std.sync.Atomic.new(true)
+            let cancelled = false
+            try { let _ = film.picture(500, 0, stopped)? } catch {
+                Unread { why } => std.test.assert_msg(false, why.clone())
+                Cancelled {} => cancelled = true
+            }
+            assert cancelled
+        } catch {
+            Unread { why } => std.test.assert_msg(false, why.clone())
+        }
+    }
+}
+
+priv fn not_read(path: str) -> str needs { std.sys.Fs } {
+    try { let _ = Film.open(path)?; return "" } catch { Unread { why } => return why.clone() }
+    ""
+}
+
+test "what is not read here says why" {
+    provide { std.sys.SystemFs } {
+        assert not_read("${FILMS}mpeg4.avi") != ""
+        assert not_read("${FILMS}fragmented.mp4") == "the file is made of fragments"
+        assert not_read("${FILMS}no-such-file.mp4") != ""
+        assert not_read("pkg/media") == "this is not a file"
+        assert not_read("pkg/media/media_tests.blood") != ""
+    }
+}
+
+priv fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    try { return std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "cannot read $path") }
+    []
+}
+
+/// Opens `bytes` as a film and asks for a picture. Any answer is fine: what matters is that there is one.
+priv fn survives(path: str, bytes: [u8]) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    try { std.sys.Fs.write(path, bytes.to_vec())? } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "cannot write $path") }
+    let never = std.sync.Atomic.new(false)
+    try {
+        let film = Film.open(path)?
+        let _ = film.picture(700, 32, never)?
+    } catch {
+        Unread { why } => std.test.assert_msg(!why.is_empty(), "no reason was given")
+        Cancelled {} => std.test.assert_msg(false, "cancelled")
+    }
+}
+
+test "cut and damaged films give an error or a picture, never a crash" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let path = ".blood/media-damaged-test.bin"
+        try { std.sys.Fs.make_dir_all(".blood")? } catch { std.sys.IoError { .. } => assert false }
+        for name in ["h264.mp4", "hevc.mp4", "vp9.webm", "av1.mkv"] {
+            let good = file_bytes("${FILMS}${name}")
+            // Cut off at every seventh part.
+            for part in 1..7u64 { survives(path, good.view_of()[0..good.len() * part / 7]) }
+            // Runs of four damaged bytes, spread over the file.
+            for k in 0..24u64 {
+                let bad = good.clone()
+                let from = (k * 2_654_435_761) % (bad.len() - 4)
+                for i in from..from + 4 { bad[i] = bad[i] ^ 0xA5 }
+                survives(path, bad.view_of())
+            }
+        }
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => assert false }
+    }
+}
