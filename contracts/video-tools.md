@@ -60,6 +60,8 @@ Note on issue #1 wording: Canary's Video Converter and Video Thumbnailer operate
 
 ## Window
 
+A chosen file is read once, away from the window's thread, so the window stays usable with any file. Until the answer is there the status line says so and Create Thumbnails is off. An answer about an earlier choice is dropped.
+
 960 x 640 points, minimum 740 x 540. Persists theme, codec, rate control, quality, bitrate and thumbnailer options in `$XDG_DATA_HOME/sharex-blood/video-tools/state.json`. Damaged settings are reported and left untouched.
 
 ## Job

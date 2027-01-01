@@ -13,12 +13,26 @@ pub enum Win {
 }
 
 pub enum WorkAsk {
+    /// Reads what the chosen file holds. `seq` counts the choices; `thumbnailer` is the tab that asked. `ff` is empty
+    /// without FFmpeg: the window looks for it, since the worker cannot read the environment.
+    Open { seq: u64, path: str, thumbnailer: bool, ff: str }
     Convert { ff: str, args: Vec<str>, out: str }
     Thumbnails { ff: str, video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
     Quit
 }
 
+/// What the worker found in a chosen file.
+pub struct Opened {
+    pub seq: u64 = 0u64
+    pub thumbnailer: bool = false
+    pub refused: str = ""
+    pub summary: str = ""
+    /// Only FFmpeg can read this file, and there is none yet.
+    pub needs_ffmpeg: bool = false
+}
+
 pub enum WorkReply {
+    Opened { found: Opened }
     /// The file is not read inside this program and there is no FFmpeg yet. The request comes back to be sent again.
     NeedsFfmpeg { video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
     Done { path: str, message: str }
@@ -31,6 +45,10 @@ pub struct State {
     pub ffmpeg_bin: str = "ffmpeg"
     pub ffmpeg_state: ffmpeg.Readiness = .Ready
     pub input_file: str = ""
+    /// Counts the choices of a file, so that the answer about an earlier one is dropped.
+    pub input_seq: u64 = 0u64
+    /// The chosen file is being read.
+    pub opening: bool = false
     pub probe_summary: str = ""
     /// Why thumbnails refuse the input; the converter still takes it.
     pub refused: str = ""
@@ -85,11 +103,17 @@ priv fn worker_loop(
     replies: std.sync.Channel<WorkReply>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
+    latest: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
         match move ask {
             .Quit => return
+            .Open { seq, path, thumbnailer, ff } => {
+                // Another file was chosen meanwhile: this one is not read at all.
+                if seq != latest.load(std.sync.Ordering.Relaxed) { continue }
+                let _ = replies.try_send(.Opened { found: open_input(seq, path, thumbnailer, ff) })
+            }
             .Convert { ff, args, out } => {
                 match move ffmpeg.run_with_progress(ff, args.view_of(), stop, pct) {
                     .Succeeded { .. } => {
@@ -132,6 +156,36 @@ priv fn worker_loop(
     }
 }
 
+/// Reads the chosen file. The thumbnailer refuses a file without asking FFmpeg about it; the converter goes on as with any file.
+priv fn open_input(seq: u64, path: str, thumbnailer: bool, ff: str) -> Opened needs { std.sys.Fs, std.sys.Process } {
+    let looked = video_tools.core.look_at(path)
+    let found = Opened { seq, thumbnailer, refused: looked.refused.clone() }
+    if thumbnailer && !found.refused.is_empty() { return move found }
+    let video_tools.core.Looked { info, .. } = move looked
+    if info is .None {
+        if ff.is_empty() { found.needs_ffmpeg = true } else { info = ffmpeg.probe(ff, path) }
+    }
+    if info is .Some(i) { found.summary = i.summary() }
+    move found
+}
+
+/// Takes the worker's answer into the window. True when the file must be read again for the tab that is open now.
+pub fn apply_opened(mut s: State, found: Opened) -> bool {
+    if found.seq != s.input_seq { return false }
+    s.opening = false
+    s.refused = found.refused.clone()
+    s.probe_summary = found.summary.clone()
+    if found.needs_ffmpeg { s.want_ffmpeg = true }
+    // The tab changed while a refused file was read, and the converter has not asked FFmpeg about it.
+    if found.thumbnailer && !s.thumbnailer && !s.refused.is_empty() { return true }
+    // A job that runs keeps the status line.
+    if !s.busy {
+        s.note_bad = s.thumbnailer && !s.refused.is_empty()
+        s.note = if s.note_bad { s.refused.clone() } else { "Selected video." }
+    }
+    false
+}
+
 pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
     let s = State {
         thumbnailer: req.thumbnailer
@@ -162,8 +216,6 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
             s.note_bad = true
         }
     }
-    if !req.file.is_empty() { set_input(mut s, req.file) }
-
     // The converter always needs FFmpeg. Thumbnails need it only for files that are not read here.
     let setup = ffmpeg.SetupChild.none()
     if !s.thumbnailer { s.want_ffmpeg = true }
@@ -172,11 +224,13 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
     let replies = std.sync.Channel.unbounded<WorkReply>()
     let stop = std.sync.Atomic.new(false)
     let pct = std.sync.Atomic.new(0u64)
+    let latest = std.sync.Atomic.new(0u64)
     let exit_code = 0u8
+    if !req.file.is_empty() { set_input(mut s, req.file, asks, latest) }
 
     scope {
-        let worker = fork { worker_loop(asks, replies, stop, pct) }
-        exit_code = run_loop(mut s, mut setup, req.job, asks, replies, stop, pct)
+        let worker = fork { worker_loop(asks, replies, stop, pct, latest) }
+        exit_code = run_loop(mut s, mut setup, req.job, asks, replies, stop, pct, latest)
         stop.store(true, std.sync.Ordering.Relaxed)
         let _ = asks.try_send(.Quit)
         let _ = worker.join_ok()
@@ -196,6 +250,7 @@ priv fn run_loop(
     replies: std.sync.Channel<WorkReply>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
+    latest: std.sync.Atomic<u64>,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -206,8 +261,12 @@ priv fn run_loop(
     while !r.should_exit() {
         clean = false
         while move replies.try_recv() is .Ok(rep) {
-            s.busy = false
+            // An answer about the chosen file does not end a job.
+            if !(rep is .Opened { .. }) { s.busy = false }
             match move rep {
+                .Opened { found } => {
+                    if apply_opened(mut s, found) { set_input(mut s, s.input_file.clone(), asks, latest) }
+                }
                 .NeedsFfmpeg { video, opts, seed } => {
                     s.busy = true
                     s.waiting.clear()
@@ -254,7 +313,7 @@ priv fn run_loop(
         if news != .Quiet {
             if news is .Ready { path } {
                 s.ffmpeg_bin = path.clone()
-                if !s.input_file.is_empty() { set_input(mut s, s.input_file.clone()) }
+                if !s.input_file.is_empty() { set_input(mut s, s.input_file.clone(), asks, latest) }
             }
             s.note = news.text()
             s.note_bad = news is .Failed { .. }
@@ -276,7 +335,7 @@ priv fn run_loop(
             if job { video_tools.cli.opened() }
             opened = true
         }
-        r.set_idle_wait_ms(if s.busy || setup.running() { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.busy || s.opening || setup.running() { 80u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
         let pump = r.begin_pre_shell()
         loop {
             match move pump {
@@ -307,7 +366,7 @@ priv fn run_loop(
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    handle_msg(mut s, move msg, asks, stop, pct)
+                    handle_msg(mut s, move msg, asks, stop, pct, latest)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { slot, info } => {
@@ -362,26 +421,19 @@ priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     })
 }
 
-priv fn set_input(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Takes `path` as the input. The worker reads it, so the window stays free however long that takes.
+priv fn set_input(mut s: State, path: str, asks: std.sync.Channel<WorkAsk>, latest: std.sync.Atomic<u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.input_file = path.clone()
-    s.refused = video_tools.core.refusal(path) ?? ""
-    // The thumbnailer refuses the file without asking FFmpeg about it. The converter goes on as with any file.
-    if s.thumbnailer && !s.refused.is_empty() {
-        s.probe_summary = ""
-        s.note = s.refused.clone()
-        s.note_bad = true
-        return
+    s.input_seq += 1u64
+    latest.store(s.input_seq, std.sync.Ordering.Relaxed)
+    s.opening = true
+    s.refused = ""
+    s.probe_summary = ""
+    if !s.busy {
+        s.note = "Opening video..."
+        s.note_bad = false
     }
-    let found = video_tools.core.video_info(path)
-    if found is .None {
-        if ffmpeg.installed() is .Some(bin) { found = ffmpeg.probe(bin, path) } else { s.want_ffmpeg = true }
-    }
-    s.probe_summary = match move found {
-        .Some(info) => info.summary()
-        .None => ""
-    }
-    s.note = "Selected video."
-    s.note_bad = false
+    let _ = asks.try_send(.Open { seq: s.input_seq, path: path.clone(), thumbnailer: s.thumbnailer, ff: ffmpeg.installed() ?? "" })
 }
 
 priv fn handle_msg(
@@ -390,6 +442,7 @@ priv fn handle_msg(
     asks: std.sync.Channel<WorkAsk>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
+    latest: std.sync.Atomic<u64>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     match move msg {
         .Theme { mode } => { s.theme = mode }
@@ -401,7 +454,7 @@ priv fn handle_msg(
                     s.note = s.refused.clone()
                     s.note_bad = true
                 } else if s.probe_summary.is_empty() {
-                    set_input(mut s, s.input_file.clone())
+                    set_input(mut s, s.input_file.clone(), asks, latest)
                 }
             }
         }
@@ -429,7 +482,7 @@ priv fn handle_msg(
             if s.busy { return }
             let exts: Vec<str> = ["mp4", "mkv", "mov", "webm", "avi", "gif", "webp", "apng"]
             match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a video"), allowed_extensions: move exts })) {
-                .Ok(.Some(paths)) => if !paths.is_empty() { set_input(mut s, paths[0u64]) }
+                .Ok(.Some(paths)) => if !paths.is_empty() { set_input(mut s, paths[0u64], asks, latest) }
                 .Ok(.None) => {}
                 .Err(_) => { s.note = "Could not open file dialog."; s.note_bad = true }
             }
@@ -508,7 +561,7 @@ priv fn handle_msg(
             }
         }
         .StartThumbnails => {
-            if s.busy || s.input_file.is_empty() || !s.refused.is_empty() { return }
+            if s.busy || s.opening || s.input_file.is_empty() || !s.refused.is_empty() { return }
             let opts = video_tools.core.ThumbOptions {
                 count: s.thumb_count
                 columns: s.thumb_columns
