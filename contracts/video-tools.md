@@ -10,6 +10,8 @@ Single WebP and JPG thumbnails made inside the program are larger files than the
 
 AVI, WMV, FLV and MPEG-2 files are refused by `info` and `thumbnails` (`contracts/media.md`): the message names the type and says that it is not supported, on the command line, in the window and in the job reply, which has the code `unsupported-format`. FFmpeg is not started or downloaded for them. The Video Converter still takes them.
 
+A file that cannot be opened or read (missing, locked by another program, no permission) gives `Could not open this video: REASON` in `info`, in `thumbnails` and in the window, with the job code `io-error`. FFmpeg is not started or downloaded for it.
+
 A thumbnail run that is cancelled never starts the download of FFmpeg, also when the file turns out not to be read inside the program at that moment.
 
 Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
