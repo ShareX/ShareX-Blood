@@ -4,9 +4,11 @@
 
 Reference: ShareX Canary (`crates/sharex-tools/src/video_converter.rs`, `video_thumbnailer.rs`, `crates/sharex-nsh-app/src/tool_video_gif.rs`).
 
-File information and thumbnails are made inside the program (`contracts/media.md`), in the window, on the command line and as a job. No FFmpeg is started or downloaded for them. A file that is not read there goes to FFmpeg, with the same output.
+File information and thumbnails are made inside the program (`contracts/media.md`), in the window, on the command line and as a job. No FFmpeg is started or downloaded for them. A file that is not read there goes to FFmpeg, with the same output. If a later picture of a film is not read inside the program, the files written so far are removed and FFmpeg does the whole run.
 
-AVI, WMV, FLV and MPEG-2 files are refused by `info` and `thumbnails` (`contracts/media.md`): the message names the type and says that it is not supported, on the command line, in the window and in the job reply, which has the code `unsupported-format`. FFmpeg is not started or downloaded for them. The Video Converter still takes them. If a later picture of a film is not read inside the program, the files written so far are removed and FFmpeg does the whole run.
+Single WebP and JPG thumbnails made inside the program are larger files than the ones from FFmpeg: the WebP files are lossless, and the JPG files are written at quality 90.
+
+AVI, WMV, FLV and MPEG-2 files are refused by `info` and `thumbnails` (`contracts/media.md`): the message names the type and says that it is not supported, on the command line, in the window and in the job reply, which has the code `unsupported-format`. FFmpeg is not started or downloaded for them. The Video Converter still takes them.
 
 Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
 
