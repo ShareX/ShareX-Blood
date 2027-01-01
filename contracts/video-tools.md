@@ -4,7 +4,9 @@
 
 Reference: ShareX Canary (`crates/sharex-tools/src/video_converter.rs`, `video_thumbnailer.rs`, `crates/sharex-nsh-app/src/tool_video_gif.rs`).
 
-A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`); `ffmpeg-missing` means that this failed.
+File information and thumbnails are made inside the program (`contracts/media.md`), in the window, on the command line and as a job. No FFmpeg is started or downloaded for them. A file that is not read there goes to FFmpeg, with the same output. If a later picture of a film is not read inside the program, the files written so far are removed and FFmpeg does the whole run.
+
+Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
 
 ## Started with
 

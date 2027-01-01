@@ -19,6 +19,8 @@ pub enum WorkAsk {
 }
 
 pub enum WorkReply {
+    /// The file is not read inside this program and there is no FFmpeg yet. The request comes back to be sent again.
+    NeedsFfmpeg { video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
     Done { path: str, message: str }
     Failed { message: str, bad: bool }
 }
@@ -51,6 +53,10 @@ pub struct State {
     pub note_bad: bool = false
     pub settings_file: str = ""
     pub settings_broken: bool = false
+    /// Something needs FFmpeg now: the window starts its setup when it is missing.
+    pub want_ffmpeg: bool = false
+    /// The thumbnails that wait for that setup.
+    pub waiting: Vec<WorkAsk> = []
 }
 
 @derive(Copy)
@@ -77,7 +83,7 @@ priv fn worker_loop(
     replies: std.sync.Channel<WorkReply>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed => return }
         match move ask {
@@ -99,7 +105,17 @@ priv fn worker_loop(
                 }
             }
             .Thumbnails { ff, video, opts, seed } => {
-                match move video_tools.core.take_thumbnails(ff, video, opts, seed, stop, pct) {
+                let result = match move video_tools.core.native_thumbnails(video, opts, seed, stop, pct) {
+                    .Some(r) => move r
+                    .None => {
+                        if ff.is_empty() {
+                            let _ = replies.try_send(.NeedsFfmpeg { video: video.clone(), opts: opts.clone(), seed })
+                            continue
+                        }
+                        video_tools.core.take_thumbnails(ff, video, opts, seed, stop, pct)
+                    }
+                }
+                match move result {
                     .Ok(frames) => {
                         let path = if !frames.is_empty() { frames[0u64].path.clone() } else { "" }
                         let _ = replies.try_send(.Done { path, message: "Created ${frames.len()} thumbnail output(s)." })
@@ -146,8 +162,9 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
     }
     if !req.file.is_empty() { set_input(mut s, req.file) }
 
-    let setup = ffmpeg.SetupChild.start_if_missing(mut s.ffmpeg_state)
-    if setup.running() { s.note = ffmpeg.SETUP_STARTS.clone() }
+    // The converter always needs FFmpeg. Thumbnails need it only for files that are not read here.
+    let setup = ffmpeg.SetupChild.none()
+    if !s.thumbnailer { s.want_ffmpeg = true }
 
     let asks = std.sync.Channel.unbounded<WorkAsk>()
     let replies = std.sync.Channel.unbounded<WorkReply>()
@@ -177,7 +194,7 @@ priv fn run_loop(
     replies: std.sync.Channel<WorkReply>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
-) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     let opened = false
@@ -189,6 +206,14 @@ priv fn run_loop(
         while move replies.try_recv() is .Ok(rep) {
             s.busy = false
             match move rep {
+                .NeedsFfmpeg { video, opts, seed } => {
+                    s.busy = true
+                    s.waiting.clear()
+                    s.waiting.push(.Thumbnails { ff: "", video, opts: move opts, seed })
+                    s.want_ffmpeg = true
+                    s.note = "This video needs FFmpeg."
+                    s.note_bad = false
+                }
                 .Done { path, message } => {
                     s.last_out = path
                     s.note = message
@@ -208,6 +233,21 @@ priv fn run_loop(
                 r.invalidate(.Main)
             }
         }
+        if s.want_ffmpeg {
+            s.want_ffmpeg = false
+            if s.ffmpeg_state == .Missing {
+                s.ffmpeg_state = .Wanted
+            } else if !setup.running() {
+                ffmpeg.SetupChild.stop(std.mem.replace(mut setup, ffmpeg.SetupChild.start_if_missing(mut s.ffmpeg_state)))
+                if setup.running() { s.note = ffmpeg.SETUP_STARTS.clone() }
+                // It is there already: send what waited for it.
+                if s.ffmpeg_state == .Ready {
+                    s.ffmpeg_bin = ffmpeg.find_ffmpeg()
+                    send_waiting(mut s, asks)
+                }
+            }
+            r.invalidate(.Main)
+        }
         let news = setup.step(mut s.ffmpeg_state)
         if news != .Quiet {
             if news is .Ready { path } {
@@ -216,6 +256,11 @@ priv fn run_loop(
             }
             s.note = news.text()
             s.note_bad = news is .Failed { .. }
+            if news is .Ready { .. } { send_waiting(mut s, asks) }
+            if news is .Failed { .. } && !s.waiting.is_empty() {
+                s.waiting.clear()
+                s.busy = false
+            }
             r.invalidate(.Main)
         }
         r.sh.clear()
@@ -275,6 +320,13 @@ priv fn run_loop(
     0u8
 }
 
+priv fn send_waiting(mut s: State, asks: std.sync.Channel<WorkAsk>) {
+    if move (try s.waiting.pop()) is .Ok(.Thumbnails { video, opts, seed, .. }) {
+        s.note = "Extracting thumbnails..."
+        let _ = asks.try_send(.Thumbnails { ff: s.ffmpeg_bin.clone(), video, opts: move opts, seed })
+    }
+}
+
 priv fn persist(s: State) needs { std.sys.Fs } {
     if s.settings_broken || s.settings_file == "" { return }
     let _ = video_tools.core.save_settings(s.settings_file, video_tools.core.SavedSettings {
@@ -308,9 +360,13 @@ priv fn declare_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     })
 }
 
-priv fn set_input(mut s: State, path: str) needs { std.sys.Process } {
+priv fn set_input(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.input_file = path.clone()
-    s.probe_summary = match ffmpeg.probe(s.ffmpeg_bin, path) {
+    let found = video_tools.core.video_info(path)
+    if found is .None {
+        if ffmpeg.installed() is .Some(bin) { found = ffmpeg.probe(bin, path) } else { s.want_ffmpeg = true }
+    }
+    s.probe_summary = match move found {
         .Some(info) => info.summary()
         .None => ""
     }
@@ -324,14 +380,22 @@ priv fn handle_msg(
     asks: std.sync.Channel<WorkAsk>,
     stop: std.sync.Atomic<bool>,
     pct: std.sync.Atomic<u64>,
-) needs { std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     match move msg {
         .Theme { mode } => { s.theme = mode }
-        .Tab { thumbnailer } => { s.thumbnailer = thumbnailer }
+        .Tab { thumbnailer } => {
+            s.thumbnailer = thumbnailer
+            if !thumbnailer && s.ffmpeg_state == .Ready { s.want_ffmpeg = true }
+        }
         .Cancel => {
-            if s.busy {
+            if s.busy && !s.waiting.is_empty() {
+                s.waiting.clear()
+                s.busy = false
+                s.note = "Thumbnail generation cancelled"
+                s.note_bad = false
+            } else if s.busy {
                 stop.store(true, std.sync.Ordering.Relaxed)
-                s.note = "Stopping FFmpeg..."
+                s.note = "Stopping..."
                 s.note_bad = false
             }
         }
@@ -427,7 +491,6 @@ priv fn handle_msg(
         }
         .StartThumbnails => {
             if s.busy || s.input_file.is_empty() { return }
-            if s.ffmpeg_state.refusal() is .Some(why) { s.note = why; s.note_bad = false; return }
             let opts = video_tools.core.ThumbOptions {
                 count: s.thumb_count
                 columns: s.thumb_columns
@@ -446,7 +509,7 @@ priv fn handle_msg(
             pct.store(0u64, std.sync.Ordering.Relaxed)
             s.note = "Extracting thumbnails..."
             s.note_bad = false
-            let _ = asks.try_send(.Thumbnails { ff: s.ffmpeg_bin.clone(), video: s.input_file.clone(), opts: move opts, seed: std.sys.Clock.now() })
+            let _ = asks.try_send(.Thumbnails { ff: ffmpeg.installed() ?? "", video: s.input_file.clone(), opts: move opts, seed: std.sys.Clock.now() })
         }
     }
 }

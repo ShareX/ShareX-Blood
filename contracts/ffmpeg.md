@@ -39,7 +39,7 @@ Every local-file FFmpeg invocation prepends `-protocol_whitelist file,pipe` befo
 | Linux | 55 MB | 47 MB | `BtbN/FFmpeg-Builds`, FFmpeg 9.1, GPL, shared |
 | macOS | 69 MB | 58 MB | `ffmpeg.martin-riedl.de`, FFmpeg 9.1, `ffmpeg` and `ffplay` |
 
-- **When:** the four FFmpeg programs before a command that needs FFmpeg and when their window opens; `sharex` when it starts, through `screen-recorder --setup-ffmpeg`.
+- **When:** the four FFmpeg programs before a command that needs FFmpeg and when their window opens; `sharex` when it starts, through `screen-recorder --setup-ffmpeg`. `video-tools` is narrower: `info` and `thumbnails` need FFmpeg only for a file that `pkg/media` does not read, and its window starts the setup on the Video Converter tab or for such a file.
 - **Where:** `ffmpeg/9.1/` in `<data>/sharex-blood`, with `LICENSE.txt` when the archive has one, and `SOURCE.txt`, which names the addresses and SHA-256 values. FFmpeg stays a separate program under its own license.
 - **Safety:** addresses, sizes and SHA-256 values are fixed in `builds.blood`; other bytes are refused before anything is written. Only the known programs and libraries are taken from an archive, by plain file name, so it cannot write anywhere else. The folder gets its final name only when every file is written, so there is never half an install. A new FFmpeg that does not start is removed again.
 - **Two programs at once:** `setup.lock` lets one download; the others wait and use the same copy.

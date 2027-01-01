@@ -7,7 +7,7 @@ ShareX Blood reads, converts, edits and records through the FFmpeg program today
 - No format or feature disappears without the owner's yes. Open questions are listed below.
 - Only `pkg/media` talks to the fork. The other programs use `pkg/media`.
 
-State: 2 January 2027, fork commit `b4c3cc8d`. Nothing has moved yet.
+State: 2 January 2027, fork commit `abc597fc`. Moved: file information and thumbnails in Video tools, for the files that `contracts/media.md` lists. Everything else still uses FFmpeg.
 
 ## What each tool needs
 
@@ -68,7 +68,7 @@ Compare decoded pictures as raw frames. FFmpeg's `ssim` filter converts colours 
 
 - Pin the full commit in `package.blood`. `package.lock` records it.
 - A fetched package only gets the permissions we name. Its own dependencies need a `Grant` in `workspace.blood`, for example `Grant { via: ["thumbs", "mp4"], caps: [.Env, .Fs, .Scheduler, .Stdio] }`.
-- `blood check` without a name also checks the fetched packages and refuses those that contain a program of their own. Name our packages, or fix this in the fork.
+- `blood check` and `blood lint` without a name also check the fetched packages, so the fork keeps its programs in packages of their own.
 - Most decoders take the whole file as bytes. Read large films in parts, as `thumbs` does.
 
 ## Open questions for the owner

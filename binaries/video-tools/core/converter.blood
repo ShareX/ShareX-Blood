@@ -606,7 +606,129 @@ priv fn file_stem(path: str) -> str {
     slice.to_owned()
 }
 
-/// Runs the full thumbnail extraction + optional contact sheet pipeline using `pkg/ffmpeg` and `pkg/imaging`.
+/// The video info of `video`, read inside this program. `.None` means that FFmpeg has to read it.
+pub fn video_info(video: str) -> Option<ffmpeg.VideoInfo> needs { std.sys.Fs } {
+    let film = (try media.Film.open(video)).ok()?
+    .Some(info_of(video, film))
+}
+
+priv fn info_of(video: str, film: media.Film) -> ffmpeg.VideoInfo {
+    let i = film.info
+    ffmpeg.VideoInfo {
+        file_path: video.clone()
+        duration_ms: i.duration_ms
+        bitrate: i.bitrate
+        video_codec: i.video_codec.clone()
+        width: i.width
+        height: i.height
+        fps: i.fps
+        audio_codec: i.audio_codec.clone()
+    }
+}
+
+/// Where the files of one run go.
+priv struct Target { folder: str, stem: str, ext: str }
+
+priv fn target_of(video: str, opts: ThumbOptions) -> Result<Target, str> needs { std.sys.Fs } {
+    let folder = if opts.out_dir.trim().is_empty() {
+        match (try host_path.parent(video)) { .Ok(p) => p, .Err(_) => "." }
+    } else {
+        opts.out_dir.clone()
+    }
+    let _ = try { std.sys.Fs.make_dir_all(folder)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not create output folder: ${kind}")
+    }
+    .Ok(Target { folder: move folder, stem: file_stem(video), ext: ascii_lower(opts.extension.trim()) })
+}
+
+priv fn remove_all(frames: [ThumbFrame]) needs { std.sys.Fs } {
+    for f in frames {
+        match (try std.sys.Fs.remove(f.path)) {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+}
+
+priv const STOPPED: str = "Thumbnail generation cancelled"
+
+/// The contact sheet from the pictures that were taken, or the pictures themselves.
+priv fn finish(move frames: Vec<ThumbFrame>, imgs: Vec<image.Image>, ts_list: Vec<Option<u64>>, info: ffmpeg.VideoInfo, target: Target, opts: ThumbOptions) -> Result<Vec<ThumbFrame>, str> needs { std.sys.Fs } {
+    if !opts.combine { return .Ok(move frames) }
+    let info_opt: Option<str> = if opts.add_video_info { .Some(info.summary()) } else { .None }
+    let sheet = match move build_contact_sheet(imgs.view_of(), ts_list.view_of(), info_opt, opts) {
+        .Ok(img) => move img
+        .Err(e) => return .Err(e)
+    }
+    let sheet_path = host_path.join(target.folder, "${target.stem}${opts.suffix}.${target.ext}")
+    let fmt = imaging.format_for(sheet_path, 90u32)
+    let encoded = match move (try imaging.encode(sheet, fmt)) {
+        .Ok(bytes) => move bytes
+        .Err(_) => return .Err("Could not encode contact sheet image")
+    }
+    try { std.sys.Fs.write(sheet_path, encoded)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not write contact sheet: ${kind}")
+    }
+    if !opts.keep_screenshots { remove_all(frames.view_of()) }
+    let out: Vec<ThumbFrame> = [ThumbFrame { path: sheet_path, timestamp_s: .None }]
+    .Ok(move out)
+}
+
+/// The thumbnails of a video that is read inside this program. `.None` means that FFmpeg has to do it; nothing is left behind.
+pub fn native_thumbnails(
+    video: str,
+    opts: ThumbOptions,
+    seed: u64,
+    stop: std.sync.Atomic<bool>,
+    percent: std.sync.Atomic<u64>,
+) -> Option<Result<Vec<ThumbFrame>, str>> needs { std.sys.Fs, std.tasks.Tasks } {
+    if validate_thumb_options(opts) is .Err(e) { return .Some(.Err(e)) }
+    if stop.load(std.sync.Ordering.Relaxed) { return .Some(.Err(STOPPED.clone())) }
+    let film = (try media.Film.open(video)).ok()?
+    let info = info_of(video, film)
+    let target = match move target_of(video, opts) { .Ok(t) => move t, .Err(e) => return .Some(.Err(e)) }
+    let times = frame_times(info.duration_ms, opts.count, opts.random_frame, .None, seed)
+    let frames: Vec<ThumbFrame> = Vec.new()
+    let imgs: Vec<image.Image> = Vec.new()
+    let ts_list: Vec<Option<u64>> = Vec.new()
+
+    for i in 0..times.len() {
+        let t = times[i]
+        let picture: Option<image.Image> = .None
+        let cancelled = false
+        try {
+            picture = film.picture(t * 1000u64, 0u32, stop)?
+        } catch {
+            media.Cancelled {} => cancelled = true
+            media.Unread { .. } => {
+                remove_all(frames.view_of())
+                return .None
+            }
+        }
+        if cancelled || stop.load(std.sync.Ordering.Relaxed) {
+            if !opts.keep_screenshots { remove_all(frames.view_of()) }
+            return .Some(.Err(STOPPED.clone()))
+        }
+        // No picture at the very end of a film: skipped, as with FFmpeg.
+        if move picture is .Some(img) {
+            let out_p = host_path.join(target.folder, "${target.stem}-${t}.${target.ext}")
+            let bytes = match move (try imaging.encode(img, imaging.format_for(out_p, 90u32))) {
+                .Ok(b) => move b
+                .Err(_) => return .Some(.Err("Could not encode thumbnail image"))
+            }
+            try { std.sys.Fs.write(out_p, bytes)? } catch {
+                std.sys.IoError { kind, .. } => return .Some(.Err("Could not write thumbnail: ${kind}"))
+            }
+            frames.push(ThumbFrame { path: out_p, timestamp_s: .Some(t) })
+            imgs.push(move img)
+            ts_list.push(.Some(t))
+        }
+        percent.store(((i + 1u64) * 100u64) / std.num.max<u64>(1u64, times.len()), std.sync.Ordering.Relaxed)
+    }
+    if frames.is_empty() { return .Some(.Err("No thumbnail frame could be taken from this video")) }
+    .Some(finish(move frames, imgs, ts_list, info, target, opts))
+}
+
+/// The same pipeline with FFmpeg, for the files that are not read inside this program.
 pub fn take_thumbnails(
     ffmpeg_bin: str,
     video: str,
@@ -616,21 +738,12 @@ pub fn take_thumbnails(
     percent: std.sync.Atomic<u64>,
 ) -> Result<Vec<ThumbFrame>, str> needs { std.sys.Fs, std.sys.Process } {
     if validate_thumb_options(opts) is .Err(e) { return .Err(e) }
-    if stop.load(std.sync.Ordering.Relaxed) { return .Err("Thumbnail generation cancelled") }
+    if stop.load(std.sync.Ordering.Relaxed) { return .Err(STOPPED.clone()) }
     let .Some(info) = ffmpeg.probe(ffmpeg_bin, video) else {
         return .Err("Could not read video duration/info via FFmpeg")
     }
     if info.duration_ms == 0u64 { return .Err("Video has zero duration") }
-    let folder = if opts.out_dir.trim().is_empty() {
-        match (try host_path.parent(video)) { .Ok(p) => p, .Err(_) => "." }
-    } else {
-        opts.out_dir.clone()
-    }
-    let _ = try { std.sys.Fs.make_dir_all(folder)? } catch {
-        std.sys.IoError { kind, .. } => return .Err("Could not create output folder: ${kind}")
-    }
-    let stem = file_stem(video)
-    let ext = ascii_lower(opts.extension.trim())
+    let target = match move target_of(video, opts) { .Ok(t) => move t, .Err(e) => return .Err(e) }
     let times = frame_times(info.duration_ms, opts.count, opts.random_frame, .None, seed)
     let frames: Vec<ThumbFrame> = Vec.new()
     let imgs: Vec<image.Image> = Vec.new()
@@ -638,17 +751,11 @@ pub fn take_thumbnails(
 
     for i in 0..times.len() {
         if stop.load(std.sync.Ordering.Relaxed) {
-            if !opts.keep_screenshots {
-                for f in frames {
-                    match (try std.sys.Fs.remove(f.path)) {
-                        .Ok(_) | .Err(_) => {}
-                    }
-                }
-            }
-            return .Err("Thumbnail generation cancelled")
+            if !opts.keep_screenshots { remove_all(frames.view_of()) }
+            return .Err(STOPPED.clone())
         }
         let t = times[i]
-        let out_p = host_path.join(folder, "${stem}-${t}.${ext}")
+        let out_p = host_path.join(target.folder, "${target.stem}-${t}.${target.ext}")
         if ffmpeg.extract_frame(ffmpeg_bin, video, t, out_p) is .Ok(()) {
             if (try std.sys.Fs.read(out_p)) is .Ok(raw) {
                 if move (try imaging.decode(raw.view_of(), imaging.Options {})) is .Ok(img) {
@@ -662,39 +769,9 @@ pub fn take_thumbnails(
         percent.store(pct, std.sync.Ordering.Relaxed)
     }
     if stop.load(std.sync.Ordering.Relaxed) {
-        if !opts.keep_screenshots {
-            for f in frames {
-                match (try std.sys.Fs.remove(f.path)) {
-                    .Ok(_) | .Err(_) => {}
-                }
-            }
-        }
-        return .Err("Thumbnail generation cancelled")
+        if !opts.keep_screenshots { remove_all(frames.view_of()) }
+        return .Err(STOPPED.clone())
     }
     if frames.is_empty() { return .Err("FFmpeg did not produce any thumbnail frames") }
-    if !opts.combine { return .Ok(move frames) }
-
-    let info_opt: Option<str> = if opts.add_video_info { .Some(info.summary()) } else { .None }
-    let sheet = match move build_contact_sheet(imgs.view_of(), ts_list.view_of(), info_opt, opts) {
-        .Ok(img) => move img
-        .Err(e) => return .Err(e)
-    }
-    let sheet_path = host_path.join(folder, "${stem}${opts.suffix}.${ext}")
-    let fmt = imaging.format_for(sheet_path, 90u32)
-    let encoded = match move (try imaging.encode(sheet, fmt)) {
-        .Ok(bytes) => move bytes
-        .Err(_) => return .Err("Could not encode contact sheet image")
-    }
-    try { std.sys.Fs.write(sheet_path, encoded)? } catch {
-        std.sys.IoError { kind, .. } => return .Err("Could not write contact sheet: ${kind}")
-    }
-    if !opts.keep_screenshots {
-        for f in frames {
-            match (try std.sys.Fs.remove(f.path)) {
-                .Ok(_) | .Err(_) => {}
-            }
-        }
-    }
-    let out: Vec<ThumbFrame> = [ThumbFrame { path: sheet_path, timestamp_s: .None }]
-    .Ok(move out)
+    finish(move frames, imgs, ts_list, info, target, opts)
 }
