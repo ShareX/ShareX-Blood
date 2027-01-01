@@ -13,7 +13,7 @@
 
 - A film with a turned track header (phones) gives a turned picture. `Info` keeps the stored size, as FFmpeg does.
 - `stop` is looked at before each packet and inside the decoders before each picture that they begin, wait for or pass over, also one that is never shown. Reading the places of the packets of a Matroska file is not interrupted.
-- The colour matrix of H.264 comes from the video, else from the container; one that names none is read as BT.601. For H.265, VP9 and AV1 only the container's is read for now. When it names none, `Film.info` is still given, and `Film.picture` fails with `Unread`, so that the pictures are not given wrong colours.
+- The colour matrix and the range come from the video, else from the container. H.264 that names no matrix in either is read as BT.601. For H.265, VP9 and AV1 that name none in either, `Film.info` is still given, and `Film.picture` fails with `Unread`, so that FFmpeg makes the pictures.
 - The pictures are not equal to FFmpeg's byte for byte: the colours are converted by our own code.
 
 ## Refused types
@@ -46,7 +46,7 @@ Everything else is `Unread`, among it:
 8. Video that changes its form on the way (several sample entries)
 9. Lossless H.264, and interlaced or 4:2:2 H.264
 10. Pictures that are not 4:2:0, or with a side over 8192 pixels
-11. Pictures of H.265, VP9 or AV1 whose container names no colour matrix (the file information is read)
+11. Pictures of H.265, VP9 or AV1 that name no colour matrix, neither in the video nor in the container (the file information is read)
 12. A picture that needs more than 256 MB of packets, or a packet over 32 MB
 13. A film that does not begin with a key frame
 
