@@ -127,3 +127,121 @@ test "regression: save path normalization, option safety, Windows paths, and ful
     }
     assert black > 20u64
 }
+
+test "a file that is read here gives its facts and thumbnails without FFmpeg" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(info) = video_tools.core.video_info("fixtures/media/h264.mp4") else { assert false; return }
+        std.test.assert_eq("summary", info.video_codec, "h264")
+        assert info.width == 64u32 && info.height == 48u32 && info.duration_ms == 2000u64
+
+        let opts = video_tools.core.ThumbOptions { out_dir: ".blood/video-tools-thumbs", count: 2u32, combine: false }
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        let frames = match move video_tools.core.native_thumbnails("fixtures/media/h264.mp4", opts, 1u64, stop, percent) {
+            .Some(.Ok(f)) => move f
+            .Some(.Err(why)) => { std.test.assert_msg(false, why.clone()); return }
+            .None => { std.test.assert_msg(false, "left for FFmpeg"); return }
+        }
+        // Taken at 1 s and 2 s, and the film ends at 2 s: no picture there, as with FFmpeg.
+        assert frames.len() == 1u64 && percent.load(std.sync.Ordering.Relaxed) == 100u64
+        let raw: Vec<u8> = []
+        try { raw = std.sys.Fs.read(frames[0u64].path)? } catch { std.sys.IoError { .. } => assert false }
+        let .Ok(picture) = move (try imaging.decode(raw.view_of(), imaging.Options {})) else { assert false; return }
+        assert picture.w == 64u32 && picture.h == 48u32
+        let .Some(second) = frames[0u64].timestamp_s else { assert false; return }
+        // Picture `10 * second` is the grey 16 + 100 * second on the left.
+        let got = picture.pixels[(8u64 * 64u64 + 8u64) * 4u64].to_u64()
+        let want = 16u64 + 100u64 * second
+        assert got + 2u64 >= want && got <= want + 2u64
+        try { std.sys.Fs.remove(frames[0u64].path)? } catch { std.sys.IoError { .. } => assert false }
+
+        // A file that is not read here is left for FFmpeg.
+        assert video_tools.core.refusal("fixtures/media/fragmented.mp4") is .None
+        assert video_tools.core.video_info("fixtures/media/fragmented.mp4") is .None
+        assert video_tools.core.native_thumbnails("fixtures/media/fragmented.mp4", opts, 1u64, stop, percent) is .None
+    }
+}
+
+test "a film that names no colour matrix gives its facts here and leaves its thumbnails to FFmpeg" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let film = "fixtures/media/hevc709.mp4"
+        assert video_tools.core.video_info(film) is .Some(_)
+        let opts = video_tools.core.ThumbOptions { out_dir: ".blood/video-tools-colour" }
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        assert video_tools.core.native_thumbnails(film, opts, 1u64, stop, percent) is .None
+    }
+}
+
+test "refused types get their reason and no thumbnails" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        std.test.assert_eq("avi", video_tools.core.refusal("fixtures/media/mpeg4.avi") ?? "", "AVI files are not supported")
+        let opts = video_tools.core.ThumbOptions { out_dir: ".blood/video-tools-refused" }
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // Not `.None`, which would hand the file to FFmpeg.
+        let .Some(.Err(why)) = video_tools.core.native_thumbnails("fixtures/media/mpeg2.mkv", opts, 1u64, stop, percent) else { assert false; return }
+        std.test.assert_eq("mpeg2", why, "MPEG-2 video is not supported")
+    }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read(path)).unwrap_or([])
+    str.from_utf8_lossy(raw.view_of())
+}
+
+test "a contact sheet run leaves alone the user's files that are named like its pictures" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = ".blood/video-tools-own"
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // Pictures are taken at 3, 6 and 9 s.
+        let names = ["long-3.png", "long-6.png", "long-9.png"]
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            for name in names { std.sys.Fs.write("$folder/$name", std.bytes.of_str("the user's own"))? }
+        } catch { std.sys.IoError { .. } => assert false }
+
+        let opts = video_tools.core.ThumbOptions { out_dir: folder.clone(), count: 3u32 }
+        let .Some(.Ok(_)) = video_tools.core.native_thumbnails("fixtures/media/long.mp4", opts, 1u64, stop, percent) else { assert false; return }
+        for name in names { std.test.assert_eq(name.clone(), text_of("$folder/$name"), "the user's own") }
+        let sheet = text_of("$folder/long_Thumbnail.png")
+
+        // Nor when the run fails: a folder is in the place of the sheet.
+        try {
+            std.sys.Fs.remove("$folder/long_Thumbnail.png")?
+            std.sys.Fs.make_dir_all("$folder/long_Thumbnail.png")?
+        } catch { std.sys.IoError { .. } => assert false }
+        let .Some(.Err(_)) = video_tools.core.native_thumbnails("fixtures/media/long.mp4", opts, 1u64, stop, percent) else { assert false; return }
+        for name in names { std.test.assert_eq(name.clone(), text_of("$folder/$name"), "the user's own") }
+        try { std.sys.Fs.remove("$folder/long_Thumbnail.png")? } catch { std.sys.IoError { .. } => assert false }
+
+        // With `keep` the pictures are written, and the sheet is the same byte for byte.
+        let kept = video_tools.core.ThumbOptions { out_dir: folder.clone(), count: 3u32, keep_screenshots: true }
+        let .Some(.Ok(_)) = video_tools.core.native_thumbnails("fixtures/media/long.mp4", kept, 1u64, stop, percent) else { assert false; return }
+        for name in names { assert text_of("$folder/$name") != "the user's own" }
+        assert !sheet.is_empty() && text_of("$folder/long_Thumbnail.png") == sheet
+        try {
+            for name in names { std.sys.Fs.remove("$folder/$name")? }
+            std.sys.Fs.remove("$folder/long_Thumbnail.png")?
+        } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "a run that fails while writing leaves no pictures behind" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = ".blood/video-tools-failed"
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // Pictures are taken at 3, 6 and 9 s. A folder in the place of the second one, then of the sheet, stops the run.
+        for (blocked, combine) in [("long-6.png", false), ("long_Thumbnail.png", true)] {
+            try { std.sys.Fs.make_dir_all("$folder/$blocked")? } catch { std.sys.IoError { .. } => assert false }
+            let opts = video_tools.core.ThumbOptions { out_dir: folder.clone(), count: 3u32, combine }
+            let .Some(.Err(_)) = video_tools.core.native_thumbnails("fixtures/media/long.mp4", opts, 1u64, stop, percent) else { assert false; return }
+            for taken in ["long-3.png", "long-6.png", "long-9.png"] {
+                if taken != blocked { std.test.assert_msg(!(std.sys.Fs.exists("$folder/$taken") ?? true), "$taken is left after $blocked") }
+            }
+            try { std.sys.Fs.remove("$folder/$blocked")? } catch { std.sys.IoError { .. } => assert false }
+        }
+    }
+}

@@ -1,0 +1,203 @@
+/// Runs one of the fork's decoders over the packets of one picture.
+namespace media
+
+/// A decoded picture: the rows of Y, then of Cb and of Cr.
+priv struct Planes {
+    data: std.bytes.Bytes
+    width: u64
+    height: u64
+    depth: u64
+    look: Look
+}
+
+priv fn decode_at(f: Film, fd: std.os.Fd, time_ms: u64, stop: std.sync.Atomic<bool>) -> Option<Planes> needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Cancelled } {
+    let .Some(x) = f.index else { fail Unread { why: "the film has no picture to show" } }
+    let .Some(feed) = feed_for(x, time_ms, 0)? else { return .None }
+    let data = stream_of(f, x, feed, fd, stop)?
+    let refused = ""
+    try {
+        return .Some(run(f, data.view_of(), feed.want, stop)?)
+    } catch {
+        Unread { why } => refused = why.clone()
+        Cancelled {} => fail Cancelled {}
+    }
+    // A packet marked as a key frame may still need the key frame before it.
+    let .Some(earlier) = feed_for(x, time_ms, 1)? else { return .None }
+    if earlier.first == feed.first { fail Unread { why: refused.clone() } }
+    let more = stream_of(f, x, earlier, fd, stop)?
+    .Some(run(f, more.view_of(), earlier.want, stop)?)
+}
+
+priv fn run(f: Film, d: [u8], want: u64, stop: std.sync.Atomic<bool>) -> Planes needs { std.tasks.Tasks } fails { Unread, Cancelled } {
+    let threads = std.num.clamp(std.tasks.Tasks.width(), 1, 32)
+    match f.kind {
+        .H264 => run_h264(d, want, threads, f.look, stop)?
+        .Hevc => run_hevc(d, want, threads, f.look, stop)?
+        .Vp9 => run_vp9(d, want, threads, f.look, stop)?
+        .Av1 => run_av1(d, want, threads, f.look, stop)?
+    }
+}
+
+priv const SHORT: str = "the decoder gave fewer pictures than the file names"
+
+priv fn run_h264(d: [u8], want: u64, threads: u64, look: Look, stop: std.sync.Atomic<bool>) -> Planes needs { std.tasks.Tasks } fails { Unread, Cancelled } {
+    let units = h264.Units.plain(d) catch { h264.Bad { why } => fail Unread { why } }
+    let crew = h264.Crew.new()
+    let v = h264.Video.new(move units, h264.Options { threads, all_forms: true })
+    let seen: Result<Planes, (bool, str)> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) }
+        let out: Result<Planes, (bool, str)> = .Err((false, SHORT.clone()))
+        let n: u64 = 0
+        loop {
+            if stop.load(std.sync.Ordering.Relaxed) { out = .Err((true, "")); break }
+            match try v.next(crew, d) {
+                .Ok(.Some(p)) => {
+                    if n == want {
+                        // Two fields in two packets would make the count wrong.
+                        if p.lines != .Whole || p.tall {
+                            out = .Err((false, "interlaced and 4:2:2 video are not read here"))
+                        } else {
+                            let data = std.bytes.Bytes.new()
+                            p.write(mut data)
+                            let own = look
+                            if p.look.matrix is .Some(m) { if m != 2 { own.matrix = m } }
+                            if p.look.full is .Some(full) { own.full = full }
+                            out = .Ok(Planes { data: move data, width: p.width, height: p.height, depth: p.depth, look: own })
+                        }
+                        crew.give_back(move p)
+                        break
+                    }
+                    n += 1
+                    crew.give_back(move p)
+                }
+                .Ok(.None) => break
+                .Err(h264.Bad { why }) => { out = .Err((false, why.clone())); break }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        move out
+    }
+    v.close(crew)
+    crew.close()
+    done(move seen)?
+}
+
+priv fn done(move r: Result<Planes, (bool, str)>) -> Planes fails { Unread, Cancelled } {
+    match move r {
+        .Ok(p) => move p
+        .Err((stopped, why)) => {
+            if stopped { fail Cancelled {} }
+            fail Unread { why: why.clone() }
+        }
+    }
+}
+
+priv fn run_hevc(d: [u8], want: u64, threads: u64, look: Look, stop: std.sync.Atomic<bool>) -> Planes needs { std.tasks.Tasks } fails { Unread, Cancelled } {
+    let units = hevc.Units.plain(d) catch { hevc.Bad { why } => fail Unread { why } }
+    let crew = hevc.Crew.new()
+    let v = hevc.Video.new(move units, hevc.Options { threads })
+    let seen: Result<Planes, (bool, str)> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) }
+        let out: Result<Planes, (bool, str)> = .Err((false, SHORT.clone()))
+        let n: u64 = 0
+        loop {
+            if stop.load(std.sync.Ordering.Relaxed) { out = .Err((true, "")); break }
+            match try v.next(crew, d) {
+                .Ok(.Some(p)) => {
+                    if n == want {
+                        let data = std.bytes.Bytes.new()
+                        p.write(mut data)
+                        out = .Ok(Planes { data: move data, width: p.width, height: p.height, depth: p.depth, look })
+                        crew.give_back(move p)
+                        break
+                    }
+                    n += 1
+                    crew.give_back(move p)
+                }
+                .Ok(.None) => break
+                .Err(hevc.Bad { why }) => { out = .Err((false, why.clone())); break }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        move out
+    }
+    v.close(crew)
+    crew.close()
+    done(move seen)?
+}
+
+priv fn run_vp9(d: [u8], want: u64, threads: u64, look: Look, stop: std.sync.Atomic<bool>) -> Planes needs { std.tasks.Tasks } fails { Unread, Cancelled } {
+    let packets = vp9.Packets.of_ivf(d) catch { vp9.Bad { why } => fail Unread { why } }
+    let crew = vp9.Crew.new()
+    let v = vp9.Video.new(move packets, vp9.Options { threads })
+    let seen: Result<Planes, (bool, str)> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) }
+        let out: Result<Planes, (bool, str)> = .Err((false, SHORT.clone()))
+        let n: u64 = 0
+        loop {
+            if stop.load(std.sync.Ordering.Relaxed) { out = .Err((true, "")); break }
+            match try v.next(crew, d) {
+                .Ok(.Some(p)) => {
+                    if n == want {
+                        let data = std.bytes.Bytes.new()
+                        p.write(mut data)
+                        out = .Ok(Planes { data: move data, width: p.shape.width, height: p.shape.height, depth: p.shape.depth, look })
+                        crew.give_back(move p)
+                        break
+                    }
+                    n += 1
+                    crew.give_back(move p)
+                }
+                .Ok(.None) => break
+                .Err(vp9.Bad { why }) => { out = .Err((false, why.clone())); break }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        move out
+    }
+    v.close(crew)
+    crew.close()
+    done(move seen)?
+}
+
+priv fn run_av1(d: [u8], want: u64, threads: u64, look: Look, stop: std.sync.Atomic<bool>) -> Planes needs { std.tasks.Tasks } fails { Unread, Cancelled } {
+    let units = av1.Units.plain(d) catch { av1.Bad { why } => fail Unread { why } }
+    let crew = av1.Crew.new(std.num.min(std.tasks.Tasks.width(), threads))
+    let v = av1.Video.new(move units, av1.Options { threads })
+    let seen: Result<Planes, (bool, str)> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) }
+        let out: Result<Planes, (bool, str)> = .Err((false, SHORT.clone()))
+        let n: u64 = 0
+        loop {
+            if stop.load(std.sync.Ordering.Relaxed) { out = .Err((true, "")); break }
+            match try v.next(crew, d) {
+                .Ok(.Some(p)) => {
+                    if n == want {
+                        let data = std.bytes.Bytes.new()
+                        p.write(mut data)
+                        out = .Ok(Planes { data: move data, width: p.width, height: p.height, depth: p.depth, look })
+                        crew.give_back(move p)
+                        break
+                    }
+                    n += 1
+                    crew.give_back(move p)
+                }
+                .Ok(.None) => break
+                .Err(av1.Bad { why }) => { out = .Err((false, why.clone())); break }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        move out
+    }
+    v.close(crew)
+    crew.close()
+    done(move seen)?
+}
