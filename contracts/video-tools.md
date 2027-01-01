@@ -44,6 +44,10 @@ Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job requ
 
 A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for. A picture is written under a temporary name and renamed into place when it is whole, also the ones from FFmpeg, so a failed write (a full disk, for one) leaves no half-written picture and no older file is damaged. A contact sheet run without `keep` writes only the sheet, so a file that has a single picture's name is left alone.
 
+## Differences from Canary
+
+- The length in the video info line and on a contact sheet has two digits for the seconds (`00:00:02`, `00:01:00`). Canary writes `00:00:2` and `00:01:0`.
+
 ## Feature parity
 
 | Feature | Reference | Status in `video-tools` 0.1.0 |
