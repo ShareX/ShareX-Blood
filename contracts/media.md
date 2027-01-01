@@ -12,7 +12,7 @@
 | `Unread { why, refused }` | This file is not read here. The caller may give it to FFmpeg, unless `refused` is true |
 
 - A film with a turned track header (phones) gives a turned picture. `Info` keeps the stored size, as FFmpeg does.
-- `stop` is looked at before each packet and each picture. Reading the places of the packets of a Matroska file is not interrupted.
+- `stop` is looked at before each packet and inside the decoders before each picture that they begin, wait for or pass over, also one that is never shown. Reading the places of the packets of a Matroska file is not interrupted.
 - The colour matrix of H.264 comes from the video, else from the container; one that names none is read as BT.601. For H.265, VP9 and AV1 only the container's is read for now. When it names none, `Film.info` is still given, and `Film.picture` fails with `Unread`, so that the pictures are not given wrong colours.
 - The pictures are not equal to FFmpeg's byte for byte: the colours are converted by our own code.
 

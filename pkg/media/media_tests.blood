@@ -200,3 +200,65 @@ test "cut and damaged films give an error or a picture, never a crash" {
         try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => assert false }
     }
 }
+
+/// A VP9 stream of `count` copies of the first key picture of `vp9.webm`, each marked as never shown.
+priv fn hidden_pictures(film: Film, count: u64) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    let never = std.sync.Atomic.new(false)
+    let one: Vec<u8> = []
+    try {
+        let fd = open_file(film.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let index = read_index(film, fd)?
+        one = stream_of(film, index, Feed { first: 0, places: [0u64], want: 0 }, fd, never)?
+    } catch {
+        Unread { why } => std.test.assert_msg(false, why.clone())
+        Cancelled {} => std.test.assert_msg(false, "cancelled")
+    }
+    // The IVF header, then a length and a time, then the picture. Its first byte ends in `show_frame` and `error_resilient`.
+    std.test.assert_msg(one.len() > 44 && one[44] == 0x82, "the fixture does not begin with a shown key picture")
+    one[44] = 0x80
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(one.view_of()[0..32])
+    for n in 0..count {
+        out.push_u32_le((one.len() - 44).to_u32())
+        out.push_u64_le(n)
+        out.push_bytes(one.view_of()[44..one.len()])
+    }
+    out.into_vec()
+}
+
+/// Decodes the first picture of `data`: whether a stop ended it, and the nanoseconds that it took.
+priv fn timed_run(film: Film, data: [u8], stop: std.sync.Atomic<bool>) -> (bool, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let cancelled = false
+    try { let _ = run(film, data, 0, stop)? } catch {
+        Unread { .. } => {}
+        Cancelled {} => cancelled = true
+    }
+    (cancelled, std.sys.Clock.now() - began)
+}
+
+test "a stop ends the decoder between pictures that are never shown" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        try {
+            let film = Film.open("${FILMS}vp9.webm")?
+            let data = hidden_pictures(film, 60_000)
+            let (cancelled, whole) = timed_run(film, data.view_of(), std.sync.Atomic.new(false))
+            assert !cancelled
+            // The same again, stopped from another thread after a tenth of that time.
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let timer = fork {
+                    std.sys.Clock.sleep(std.time.Duration { ns: (whole / 10).to_i64() })
+                    stop.store(true, std.sync.Ordering.Relaxed)
+                }
+                let (stopped, took) = timed_run(film, data.view_of(), stop)
+                std.test.assert_msg(stopped, "the decoder ran to the end")
+                std.test.assert_msg(took < whole / 2, "stopped after $took ns of $whole ns")
+                let _ = timer.join_ok()
+            }
+        } catch {
+            Unread { why } => std.test.assert_msg(false, why.clone())
+        }
+    }
+}
