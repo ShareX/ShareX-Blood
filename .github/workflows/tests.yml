@@ -1,0 +1,156 @@
+name: Tests
+
+# Checks, lints, tests and builds the whole repository on Linux x64 for every pull request.
+# The full Linux, Windows and macOS build is release.yml.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  WGPU_VERSION: "v29.0.1.1"
+
+jobs:
+  check:
+    name: Check and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux UI libraries, wgpu-native, and Blood
+        uses: ./.github/actions/linux-toolchain
+        with:
+          arch: x64
+
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --db .blood/store-check check
+
+      # main already has the warnings in lint-baseline.txt. Only a warning that is not listed there fails.
+      # After fixing one, delete its line. Never add lines to get a pull request through.
+      - name: Lint (new warnings fail)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          status=0
+          blood --db .blood/store-check lint > "$RUNNER_TEMP/lint.txt" 2>&1 || status=$?
+          { grep -oE '(warning|error) lint\[[a-z_]+\] \([^)]*\)' "$RUNNER_TEMP/lint.txt" || true; } | sort > "$RUNNER_TEMP/found.txt"
+          # Exit code 1 also covers a lint that could not run, and that prints no warnings.
+          if (( status > 1 )) || { (( status == 1 )) && [[ ! -s "$RUNNER_TEMP/found.txt" ]]; }; then
+            cat "$RUNNER_TEMP/lint.txt"
+            echo "::error::blood lint did not finish (exit $status)"
+            exit 1
+          fi
+          comm -13 <(sort .github/lint-baseline.txt) "$RUNNER_TEMP/found.txt" > "$RUNNER_TEMP/new.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/found.txt") warnings, $(wc -l < "$RUNNER_TEMP/new.txt") new"
+          if [[ -s "$RUNNER_TEMP/new.txt" ]]; then
+            grep -F -f <(sort -u "$RUNNER_TEMP/new.txt") "$RUNNER_TEMP/lint.txt"
+            echo "::error::blood lint found new warnings"
+            exit 1
+          fi
+
+  test:
+    name: Test (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux UI libraries, wgpu-native, and Blood
+        uses: ./.github/actions/linux-toolchain
+        with:
+          arch: x64
+
+      # Shares the packages out by number of tests, so a new package is picked up without editing this file.
+      - name: Test
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          git grep -c '^test ' -- 'binaries/*.blood' 'pkg/*.blood' 'tools/*.blood' |
+            awk -F: '{ split($1, p, "/"); n[p[1] "/" p[2] "/"] += $2 } END { for (d in n) print n[d], d }' |
+            LC_ALL=C sort -k1,1nr -k2 |
+            awk -v want="$SHARD" '{
+              best = 1
+              for (i = 2; i <= 4; i++) if (load[i] < load[best]) best = i
+              load[best] += $1 + 12 # each package also has a fixed cost
+              if (best == want) print
+            }' > "$RUNNER_TEMP/packages.txt"
+          expected="$(awk '{ n += $1 } END { print n + 0 }' "$RUNNER_TEMP/packages.txt")"
+          mapfile -t paths < <(cut -d' ' -f2 "$RUNNER_TEMP/packages.txt")
+          if (( expected == 0 )); then
+            echo "::error::no tests found for shard $SHARD"
+            exit 1
+          fi
+          printf '%s tests in %s packages:\n' "$expected" "${#paths[@]}"
+          cat "$RUNNER_TEMP/packages.txt"
+
+          echo "Tests marked @skip in this shard:"
+          git grep -n -A3 '^@skip(' -- "${paths[@]}" || echo "none"
+
+          blood pkg fetch
+          blood --db .blood/store-tests test "${paths[@]}" --all-reaching --slowest 5 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+          # Blood counts what it picked. Fewer than the source holds means tests went missing without a failure.
+          picked="$(grep -oE 'picked=[0-9]+' "$RUNNER_TEMP/tests.txt" | tail -n 1 | cut -d= -f2)"
+          if [[ "$picked" != "$expected" ]]; then
+            echo "::error::the source has $expected tests, but Blood picked ${picked:-none}"
+            exit 1
+          fi
+
+  build:
+    name: Build (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore Blood compiler cache
+        uses: ./.github/actions/blood-cache
+        with:
+          mode: restore
+          name: linux-x64-s${{ matrix.shard }}
+
+      - name: Install Linux UI libraries, wgpu-native, and Blood
+        uses: ./.github/actions/linux-toolchain
+        with:
+          arch: x64
+
+      - name: Build
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --db .blood/store-release-build build --dev release_packager.main -o "$RUNNER_TEMP/release-packager"
+          "$RUNNER_TEMP/release-packager" build-all --out dist/linux --repo-root . --shard "${SHARD}/4"
+
+      - name: Save Blood compiler cache
+        uses: ./.github/actions/blood-cache
+        with:
+          mode: save
+          name: linux-x64-s${{ matrix.shard }}
