@@ -25,7 +25,7 @@ Every local-file FFmpeg invocation prepends `-protocol_whitelist file,pipe` befo
 | `VideoInfo.summary(summary, video, audio)` | Formats Canary's video info header line (`format_duration_summary`, `format_timestamp`, `format_fps`). One difference on purpose: the length has two digits for the seconds (`00:01:00`), where Canary writes `00:01:0` |
 | `Progress.feed(line)` | Tracks `Duration:` and `time=... bitrate=` to report `0..=100`% encode progress |
 | `probe(ffmpeg, path)` | Runs `ffmpeg -protocol_whitelist file,pipe -i <path>` (15 s timeout) |
-| `extract_frame(ffmpeg, video, time_s, out)` | Extracts one frame at `time_s` seconds (30 s timeout) |
+| `extract_frame(ffmpeg, video, time_s, out, stop)` | Extracts one frame at `time_s` seconds. FFmpeg is ended when `stop` becomes true, and after 30 s |
 | `run_with_progress(ffmpeg, args, stop, percent)` | Runs FFmpeg with piped stdin/stderr and null stdout, updates `percent` (`0..=100`), drains stderr to EOF, caps lines at 4 KiB, sends `q` then kills on `stop` |
 | `decode_audio_pcm(ffmpeg, path, rate, channels)` | Decodes audio stream to signed 16-bit little-endian PCM samples; fails closed if truncated past `MAX_PCM_BYTES` (64 MB) or timed out |
 
