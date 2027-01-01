@@ -12,6 +12,8 @@ AVI, WMV, FLV and MPEG-2 files are refused by `info` and `thumbnails` (`contract
 
 A file that cannot be opened or read (missing, locked by another program, no permission) gives `Could not open this video: REASON` in `info`, in `thumbnails` and in the window, with the job code `io-error`. FFmpeg is not started or downloaded for it.
 
+A file that neither the program nor FFmpeg can read gives `This video cannot be read: WHAT IS WRONG`, in the window as soon as the file is chosen, and in `info` and `thumbnails` (job code `ffmpeg-failed`). A file that FFmpeg reads and that is known to be incomplete is reported as such when it is chosen. No message about a damaged file names FFmpeg.
+
 A thumbnail run that is cancelled never starts the download of FFmpeg, also when the file turns out not to be read inside the program at that moment.
 
 Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
