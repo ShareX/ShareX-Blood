@@ -4,7 +4,7 @@ ShareX Blood reads, converts, edits and records through the FFmpeg program today
 
 - Starting another media program, such as `smear`, is not a replacement. Neither is linking FFmpeg's C libraries.
 - The FFmpeg route stays for everything that has not moved yet. `main` stays releasable after every step.
-- No format or feature disappears without the owner's yes. Open questions are listed below.
+- No format or feature disappears without the owner's yes. The owner's decisions so far are listed below.
 - Only `pkg/media` talks to the fork. The other programs use `pkg/media`.
 
 State: 2 January 2027, fork commit `abc597fc`. Moved: file information and thumbnails in Video tools, for the files that `contracts/media.md` lists. Everything else still uses FFmpeg.
@@ -71,17 +71,23 @@ Compare decoded pictures as raw frames. FFmpeg's `ssim` filter converts colours 
 - `blood check` and `blood lint` without a name also check the fetched packages, so the fork keeps its programs in packages of their own.
 - Most decoders take the whole file as bytes. Read large films in parts, as `thumbs` does.
 
-## Open questions for the owner
+## Decisions
 
-| Question | Recommendation |
+The owner's answers of 2 January 2027. They are final.
+
+| Subject | Decision |
 |---|---|
-| VP8 output | Drop it. VP9 makes the same kind of file, smaller |
-| Xvid in AVI output | Drop it. H.264 in MP4 plays in more places |
-| Own FFmpeg arguments in the Screen Recorder | Drop them. They cannot work without FFmpeg |
-| Rare inputs (AVI, WMV, FLV, MPEG-2) | Refuse them with a clear message |
-| Graphics card encoders | Keep them, through the system's own interfaces (Media Foundation, VideoToolbox, VA-API) |
+| VP8 output | Dropped. VP9 stays for WebM. Reading old VP8 files is still built |
+| Xvid in AVI output | Dropped. H.264 in MP4 replaces it |
+| Own FFmpeg arguments and command line in the Screen Recorder | Dropped |
+| AVI, WMV, FLV and MPEG-2 inputs | Refused, with a message that names the file type and says that it is not supported |
+| Graphics card encoders | Kept, through the system's own interfaces (Media Foundation, VideoToolbox, VA-API) |
 
-Vorbis, APNG, reading VP8, playing sound, and reading the screen and sound on Windows and macOS are not questions: we build them.
+- An option goes only in the step that moves its tool to the new packages. Until then it keeps working through FFmpeg.
+- Saved settings that use a dropped option must still load: switch to the replacement and tell the user once, never silently.
+- None of this is a yes for a release.
+
+Vorbis, APNG, reading VP8, playing sound, and reading the screen and sound on Windows and macOS are to be built.
 
 ## Order
 
