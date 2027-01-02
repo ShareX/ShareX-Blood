@@ -23,6 +23,8 @@ Converting to H.264 (`x264`), H.265 (`x265`), GIF, WebP and APNG is done inside 
 | `x264`, `x265`, `gif`, `webp`, `apng` | Inside the program; FFmpeg for a file that is not converted there |
 | `h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`, `vp8`, `vp9`, `av1`, `xvid` | FFmpeg |
 
+An output that is the input file is refused for every codec, also under another spelling or through a link.
+
 A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it, not when the window opens; `ffmpeg-missing` means that this failed.
 
 ## Started with

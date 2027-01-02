@@ -10,6 +10,7 @@
 | `Film.info` | `Info`: length, bit rate, video codec, stored size, pictures a second and audio codec, with the numbers and names that FFmpeg gives |
 | `Film.picture(time_ms, width, stop)` | The first picture shown at or after `time_ms`, as `-ss` takes it, made smaller to `width` (0 keeps its size). `.None` when the film has no picture there. Fails with `Unread`, or with `Cancelled` when `stop` became true |
 | `convert(input, output, wish, seed, stop, percent)` | The whole film as `Wish.target`: `H264`, `Hevc`, `Gif`, `Webp` or `Apng`, with `Wish.bitrate` in bits a second or else `Wish.quality`. Gives `Converted` (size on screen, bytes, length, kb/s). Fails with `Unread`, `Cancelled` or `Failed { why }` |
+| `is_same_file(a, b)` | Whether both paths name one file that exists; links are followed |
 | `Unread { why, refused, closed }` | This file is not read here. The caller may give it to FFmpeg, unless `refused` or `closed` is true. `closed`: the file could not be opened or read at all, and `why` is the reason |
 
 - A film with a turned track header (phones) gives a turned picture. `Info` keeps the stored size, as FFmpeg does.
