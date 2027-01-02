@@ -31,11 +31,13 @@
 | Pixel shape | Kept in H.264 and H.265, from MP4 `pasp` or the Matroska display size |
 | Sound | The first sound track, as AAC-LC at 128 kbit/s, at 44.1 or 48 kHz with one or two channels (others are resampled or mixed down). Read here: AAC in MP4, MOV and Matroska, and Opus in Matroska and WebM |
 | Output | Written under `.sharex-SEED.*` names next to the output and renamed when whole. A cancel or a failure leaves an older file of that name as it was. The input is never written over |
+| Length of the sound | Sound that the file puts late or long is cut 2 seconds after the end of the film. A track longer than the film by more than a tenth and 10 seconds is `Failed`, as the file is damaged. One that would need more than 8 GiB of raw samples is `Unread`. Both are worked out before it is unpacked |
+| Far times | A picture more than a month after the start of the film is `Failed`. A GIF, WebP or APNG that would have more than 1,000,000 pictures is `Unread` |
 | A killed program | Can leave its `.sharex-*` files behind |
 
 `convert` is `Unread` for everything that `What is read` leaves out, and also for other sound (MP3, Vorbis, FLAC, AC-3, E-AC-3, ALAC, Opus in MP4), 6 channels of 96 kHz AAC, and GIF, WebP or APNG from H.265, VP9 or AV1 without a named colour matrix. The refused types are `Unread` with `refused` true; the converter hands them to FFmpeg all the same.
 
-`stop` is looked at between pictures. Decoding the sound at the start is not interrupted. The run needs disk space next to the output for a copy of the video packets and for the sound as raw samples.
+`stop` is looked at between pictures and while the sound is decoded, resampled and written. The run needs disk space next to the output for a copy of the video packets and for the sound as raw samples.
 
 ## Refused types
 
