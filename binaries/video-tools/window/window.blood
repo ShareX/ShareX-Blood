@@ -16,7 +16,8 @@ pub enum WorkAsk {
     /// Reads what the chosen file holds. `seq` counts the choices; `thumbnailer` is the tab that asked. `ff` is empty
     /// without FFmpeg: the window looks for it, since the worker cannot read the environment.
     Open { seq: u64, path: str, thumbnailer: bool, ff: str }
-    Convert { ff: str, args: Vec<str>, out: str }
+    /// `ff` is empty without FFmpeg, as for `Thumbnails`.
+    Convert { ff: str, settings: video_tools.core.ConvertSettings, out: str, seed: u64 }
     Thumbnails { ff: str, video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
     Quit
 }
@@ -36,7 +37,7 @@ pub struct Opened {
 pub enum WorkReply {
     Opened { found: Opened }
     /// The file is not read inside this program and there is no FFmpeg yet. The request comes back to be sent again.
-    NeedsFfmpeg { video: str, opts: video_tools.core.ThumbOptions, seed: u64 }
+    NeedsFfmpeg { job: WorkAsk }
     Done { path: str, message: str }
     Failed { message: str, bad: bool }
 }
@@ -118,17 +119,32 @@ priv fn worker_loop(
                 if seq != latest.load(std.sync.Ordering.Relaxed) { continue }
                 let _ = replies.try_send(.Opened { found: open_input(seq, path, thumbnailer, ff) })
             }
-            .Convert { ff, args, out } => {
+            .Convert { ff, settings, out, seed } => {
+                if move video_tools.core.native_convert(settings, out, seed, stop, pct) is .Some(made) {
+                    match move made {
+                        .Ok(m) => { let _ = replies.try_send(.Done { path: out.clone(), message: converted_message(m.size, m.width, m.height, m.bitrate) }) }
+                        .Err(why) => {
+                            let bad = !stop.load(std.sync.Ordering.Relaxed)
+                            let _ = replies.try_send(.Failed { message: "$why.", bad })
+                        }
+                    }
+                    continue
+                }
+                if ff.is_empty() {
+                    let _ = replies.try_send(.NeedsFfmpeg { job: .Convert { ff: "", settings: settings.clone(), out: out.clone(), seed } })
+                    continue
+                }
+                let args = video_tools.core.build_args(settings, out)
                 match move ffmpeg.run_with_progress(ff, args.view_of(), stop, pct) {
                     .Succeeded { .. } => {
                         let size = match (try std.sys.Fs.stat(out)) { .Ok(st) => st.len, .Err(_) => 0u64 }
-                        let msg = "Converted (${size / 1024u64} KiB"
+                        let (width, height, kbps) = (0u32, 0u32, 0u64)
                         if ffmpeg.probe_output(ff, out, size) is .Some(o) {
-                            if o.width > 0u32 && o.height > 0u32 { msg.push(", ${o.width}x${o.height}") }
-                            if o.bitrate_kbps is .Some(br) { msg.push(", ${std.f64.floor(br + 0.5).to_u64()} kb/s") }
+                            width = o.width
+                            height = o.height
+                            if o.bitrate_kbps is .Some(br) { kbps = std.f64.floor(br + 0.5).to_u64() }
                         }
-                        msg.push(")")
-                        let _ = replies.try_send(.Done { path: out.clone(), message: msg })
+                        let _ = replies.try_send(.Done { path: out.clone(), message: converted_message(size, width, height, kbps) })
                     }
                     .Stopped => { let _ = replies.try_send(.Failed { message: "Conversion cancelled.", bad: false }) }
                     .Failed { message } => { let _ = replies.try_send(.Failed { message, bad: true }) }
@@ -139,7 +155,7 @@ priv fn worker_loop(
                     .Some(r) => move r
                     .None => {
                         if ff.is_empty() {
-                            let _ = replies.try_send(.NeedsFfmpeg { video: video.clone(), opts: opts.clone(), seed })
+                            let _ = replies.try_send(.NeedsFfmpeg { job: .Thumbnails { ff: "", video: video.clone(), opts: opts.clone(), seed } })
                             continue
                         }
                         video_tools.core.take_thumbnails(ff, video, opts, seed, stop, pct)
@@ -158,6 +174,14 @@ priv fn worker_loop(
             }
         }
     }
+}
+
+priv fn converted_message(size: u64, width: u32, height: u32, kbps: u64) -> str {
+    let msg = "Converted (${size / 1024u64} KiB"
+    if width > 0u32 && height > 0u32 { msg.push(", ${width}x${height}") }
+    if kbps > 0u64 { msg.push(", $kbps kb/s") }
+    msg.push(")")
+    msg
 }
 
 /// Reads the chosen file. The thumbnailer refuses a file without asking FFmpeg about it; the converter goes on as with any file.
@@ -203,15 +227,16 @@ pub fn apply_opened(mut s: State, found: Opened) -> bool {
 pub fn wait_for_ffmpeg(mut s: State, move job: WorkAsk, cancelled: bool) {
     s.waiting.clear()
     s.note_bad = false
+    let converting = job is .Convert { .. }
     if cancelled {
         s.busy = false
-        s.note = "Thumbnail generation cancelled"
+        s.note = if converting { "Conversion cancelled." } else { "Thumbnail generation cancelled" }
         return
     }
     s.busy = true
     s.waiting.push(move job)
     s.want_ffmpeg = true
-    s.note = "This video needs FFmpeg."
+    s.note = if converting { "This conversion needs FFmpeg." } else { "This video needs FFmpeg." }
 }
 
 pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
@@ -244,9 +269,8 @@ pub fn run_window(req: video_tools.cli.WindowRequest) -> u8 needs { std.sys.Fs, 
             s.note_bad = true
         }
     }
-    // The converter always needs FFmpeg. Thumbnails need it only for files that are not read here.
+    // FFmpeg is set up only when a file or a codec turns out to need it.
     let setup = ffmpeg.SetupChild.none()
-    if !s.thumbnailer { s.want_ffmpeg = true }
 
     let asks = std.sync.Channel.unbounded<WorkAsk>()
     let replies = std.sync.Channel.unbounded<WorkReply>()
@@ -297,9 +321,7 @@ priv fn run_loop(
                 .Opened { found } => {
                     if apply_opened(mut s, found) { set_input(mut s, s.input_file.clone(), asks, latest) }
                 }
-                .NeedsFfmpeg { video, opts, seed } => {
-                    wait_for_ffmpeg(mut s, .Thumbnails { ff: "", video, opts: move opts, seed }, stop.load(std.sync.Ordering.Relaxed))
-                }
+                .NeedsFfmpeg { job: waiting } => wait_for_ffmpeg(mut s, move waiting, stop.load(std.sync.Ordering.Relaxed))
                 .Done { path, message } => {
                     s.last_out = path
                     s.note = message
@@ -407,9 +429,17 @@ priv fn run_loop(
 }
 
 priv fn send_waiting(mut s: State, asks: std.sync.Channel<WorkAsk>) {
-    if move (try s.waiting.pop()) is .Ok(.Thumbnails { video, opts, seed, .. }) {
-        s.note = "Extracting thumbnails..."
-        let _ = asks.try_send(.Thumbnails { ff: s.ffmpeg_bin.clone(), video, opts: move opts, seed })
+    let .Ok(job) = move (try s.waiting.pop()) else { return }
+    match move job {
+        .Thumbnails { video, opts, seed, .. } => {
+            s.note = "Extracting thumbnails..."
+            let _ = asks.try_send(.Thumbnails { ff: s.ffmpeg_bin.clone(), video, opts: move opts, seed })
+        }
+        .Convert { settings, out, seed, .. } => {
+            s.note = "Converting with ${settings.codec.display_name()}..."
+            let _ = asks.try_send(.Convert { ff: s.ffmpeg_bin.clone(), settings: move settings, out, seed })
+        }
+        .Open { .. } | .Quit => {}
     }
 }
 
@@ -474,7 +504,6 @@ priv fn handle_msg(
         .Theme { mode } => { s.theme = mode }
         .Tab { thumbnailer } => {
             s.thumbnailer = thumbnailer
-            if !thumbnailer && s.ffmpeg_state == .Ready { s.want_ffmpeg = true }
             if !s.refused.is_empty() && !s.busy {
                 if thumbnailer {
                     s.note = s.refused.clone()
@@ -488,7 +517,7 @@ priv fn handle_msg(
             if s.busy && !s.waiting.is_empty() {
                 s.waiting.clear()
                 s.busy = false
-                s.note = "Thumbnail generation cancelled"
+                s.note = if s.thumbnailer { "Thumbnail generation cancelled" } else { "Conversion cancelled." }
                 s.note_bad = false
             } else if s.busy {
                 stop.store(true, std.sync.Ordering.Relaxed)
@@ -554,7 +583,6 @@ priv fn handle_msg(
         }
         .StartConvert => {
             if s.busy || s.input_file.is_empty() { return }
-            if s.ffmpeg_state.refusal() is .Some(why) { s.note = why; s.note_bad = false; return }
             let ext = s.codec.extension()
             let folder: Option<str> = match (try host_path.parent(s.input_file)) { .Ok(p) => .Some(p), .Err(_) => .None }
             let ask = ui.desktop.SaveFileOptions {
@@ -573,14 +601,13 @@ priv fn handle_msg(
                         quality: s.quality
                         bitrate: s.bitrate
                     }
-                    let args = video_tools.core.build_args(settings, out)
                     s.busy = true
                     s.percent = 0u64
                     stop.store(false, std.sync.Ordering.Relaxed)
                     pct.store(0u64, std.sync.Ordering.Relaxed)
                     s.note = "Converting with ${s.codec.display_name()}..."
                     s.note_bad = false
-                    let _ = asks.try_send(.Convert { ff: s.ffmpeg_bin.clone(), args: move args, out })
+                    let _ = asks.try_send(.Convert { ff: ffmpeg.installed() ?? "", settings: move settings, out, seed: std.sys.Clock.now() })
                 }
                 .Ok(.None) => {}
                 .Err(_) => { s.note = "Could not open save dialog."; s.note_bad = true }

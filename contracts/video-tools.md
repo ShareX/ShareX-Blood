@@ -16,7 +16,14 @@ A file that neither the program nor FFmpeg can read gives `This video cannot be 
 
 A thumbnail run that is cancelled never starts the download of FFmpeg, also when the file turns out not to be read inside the program at that moment.
 
-Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
+Converting to H.264 (`x264`), H.265 (`x265`), GIF, WebP and APNG is done inside the program (`contracts/media.md`, Converting), in the window, on the command line and as a job, for the files that are converted there. No FFmpeg is started or downloaded for them. A failure of this route (a full disk, for one) has the job code `io-error`.
+
+| Codec | Route |
+|---|---|
+| `x264`, `x265`, `gif`, `webp`, `apng` | Inside the program; FFmpeg for a file that is not converted there |
+| `h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`, `vp8`, `vp9`, `av1`, `xvid` | FFmpeg |
+
+A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it, not when the window opens; `ffmpeg-missing` means that this failed.
 
 ## Started with
 
@@ -25,7 +32,7 @@ Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contr
 | No arguments, or `--converter` | Opens the window on Video Converter |
 | `--thumbnailer` | Opens the window on Video Thumbnailer |
 | `FILE` | Opens the window with `FILE` preloaded in Video Converter |
-| `convert INPUT --out FILE [options]` | Converts `INPUT` with FFmpeg, no window |
+| `convert INPUT --out FILE [options]` | Converts `INPUT`, no window |
 | `thumbnails INPUT --out-dir DIR [options]` | Extracts frames and optionally builds a contact sheet, no window |
 | `info INPUT` | Prints ShareX's video info summary for `INPUT` |
 | `--job` | Reads one JSON request on stdin (max 64 KiB) and writes one JSON response on stdout |
