@@ -27,7 +27,7 @@ An output that is the input file is refused for every codec, also under another 
 
 The name of the output decides what kind of file FFmpeg makes, so its ending is looked at before anything runs: `x264`, `x265` and the graphics card codecs take `.mp4`, `.mkv`, `.mov` or `.m4v` (`x264` and `x265` into `.mkv` go to FFmpeg); `vp8` and `vp9` `.webm` or `.mkv`; `av1` `.mkv`, `.webm` or `.mp4`; `xvid` `.avi` or `.mkv`; `gif` `.gif`; `webp` `.webp`; `apng` `.apng` or `.png`. Another ending is refused with a message that names the ones that work, with the job code `bad-request` and exit code `2`.
 
-FFmpeg writes to `.sharex-SEED.part.EXT` next to the output, which is renamed when it is whole. A cancel or a failure removes it and leaves an older file of the output name as it was.
+FFmpeg writes to `.sharex-SEED.part.EXT` next to the output, which is renamed when it is whole. A cancel or a failure removes it and leaves an older file of the output name as it was. A damaged file that FFmpeg cannot open is reported as unreadable, not in FFmpeg's words.
 
 A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it, not when the window opens; `ffmpeg-missing` means that this failed.
 
