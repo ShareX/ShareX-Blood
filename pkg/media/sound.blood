@@ -20,8 +20,19 @@ fn Temps.remove(t: Temps) needs { std.sys.Fs } {
 
 priv fn unread(why: str) -> Unread { Unread { why: why.clone() } }
 
+/// The most that is unpacked next to the output: over five hours of stereo sound.
+priv const MOST_BYTES: u64 = 8_589_934_592
+
+/// Looked at before a track is unpacked, which writes all of it to the disk: `frames` samples of `channels` channels, for a
+/// film whose sound ends at `limit` microseconds. A few bytes can name hours of sound.
+priv fn fits(frames: u64, rate: u64, channels: u64, limit: u64) fails { Unread, Failed } {
+    let long = std.num.min(frames, 1_000_000_000_000) * 1_000_000 / std.num.max(rate, 1)
+    if long > limit + limit / 10 + 10_000_000 { fail Failed { why: "The sound of this film is far longer than the film: the file is damaged" } }
+    if std.num.min(frames, 1_000_000_000_000) * channels * 4 > MOST_BYTES { fail unread("the sound is too large to be unpacked here") }
+}
+
 /// AAC in an MP4 file: track `track` of `path`, without what its edit list leaves out.
-priv fn aac_samples(path: str, m: mp4.Movie, track: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+priv fn aac_samples(path: str, m: mp4.Movie, track: u64, limit: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
     let out = temps.name("wav")
     let form: Option<(u64, u64)> = .None
     let why = "this kind of AAC sound is not read here"
@@ -34,6 +45,8 @@ priv fn aac_samples(path: str, m: mp4.Movie, track: u64, mut temps: Temps) -> Pc
         mp4.Bad { why: w } => fail unread(w)
     }
     let tries: Vec<(u64, u64)> = if form is .Some(f) { [f] } else { [(48000, 6), (44100, 6)] }
+    // A packet of AAC-LC is 1024 samples.
+    fits(mp4.count(m, track) * 1024, tries[0].0, tries[0].1, limit)?
     for (rate, channels) in tries {
         let done = false
         try {
@@ -67,7 +80,7 @@ priv fn wav_of(path: str, rate: u64, channels: u64) -> Pcm needs { std.sys.Fs } 
 }
 
 /// AAC in a Matroska file: the packets go into an M4A file, which is then read like any other.
-priv fn aac_matroska(path: str, track: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+priv fn aac_matroska(path: str, track: u64, limit: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
     let fd = open_file(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let file = mkv.File.read(fd, .All) catch {
@@ -87,17 +100,17 @@ priv fn aac_matroska(path: str, track: u64, mut temps: Temps) -> Pcm needs { std
         sizes.push(size.to_u32())
     }
     let settings = file.head.view_of()[t.settings.at..t.settings.at + t.settings.len].to_vec()
+    let (rate_index, channels) = aac.read_settings(settings.view_of(), true) catch { aac.Refused { why } => fail unread(why) }
+    fits(sizes.len() * 1024, aac.RATES[rate_index], channels, limit)?
     let m4a = temps.name("m4a")
     let made = false
     try {
-        let (rate_index, channels) = aac.read_settings(settings.view_of(), true)?
         let count = sizes.len()
         if count < 2 { fail unread("the sound is too short") }
         let plan = aac.Plan.new(aac.RATES[rate_index], channels, (count - 1) * 1024, 128000, aac.Knobs.new(64000))
         aac.write_movie(plan, [aac.Made { bytes: bytes.into_vec(), sizes: move sizes }], m4a)?
         made = true
     } catch {
-        aac.Refused { why } => fail unread(why)
         mp4.Bad { why } => fail unread(why)
         std.sys.IoError { kind, .. } => fail Failed { why: "Could not write the sound: ${kind}" }
         Unread { why } => fail unread(why)
@@ -109,11 +122,11 @@ priv fn aac_matroska(path: str, track: u64, mut temps: Temps) -> Pcm needs { std
         mp4.Bad { why } => fail unread(why)
         std.sys.IoError { kind, .. } => fail Failed { why: "Could not read the sound: ${kind}" }
     }
-    aac_samples(m4a, movie, 0, mut temps)?
+    aac_samples(m4a, movie, 0, limit, mut temps)?
 }
 
 /// Opus in a Matroska or WebM file, at 48000 Hz, with at most two channels.
-priv fn opus_samples(path: str, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+priv fn opus_samples(path: str, limit: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
     let out = temps.name("pcm")
     let input = open_file(path)?
     defer std.sys.Fs.close_quiet(move input)
@@ -121,6 +134,9 @@ priv fn opus_samples(path: str, mut temps: Temps) -> Pcm needs { std.sys.Fs, std
     let frames: u64 = 0
     let channels: u64 = 2
     let why = ""
+    // What `fits` says of the length, which is known before anything is written.
+    let too_long = ""
+    let too_large = ""
     try {
         let source = opus.read_source(input)?
         if source.links.len() != 1 { why = "the sound changes its form on the way" }
@@ -128,16 +144,24 @@ priv fn opus_samples(path: str, mut temps: Temps) -> Pcm needs { std.sys.Fs, std
             if source.links[0].setup.channels == 1 { channels = 1 }
             let job = opus.Job.new(move source, channels, .F32, 0, .None)
             frames = job.total
-            let workers: Vec<opus.Worker> = []
-            for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, 16) { workers.push(opus.Worker.new(channels)) }
-            let turns = opus.Turns.new()
-            let _ = job.run(turns, input, output, mut workers)?
+            try { fits(frames, 48000, channels, limit)? } catch {
+                Failed { why: w } => too_long = w.clone()
+                Unread { why: w } => too_large = w.clone()
+            }
+            if too_long == "" && too_large == "" {
+                let workers: Vec<opus.Worker> = []
+                for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, 16) { workers.push(opus.Worker.new(channels)) }
+                let turns = opus.Turns.new()
+                let _ = job.run(turns, input, output, mut workers)?
+            }
         }
     } catch {
         opus.Bad { why: w } => why = w.clone()
         std.sys.IoError { kind, .. } => why = "${kind}"
     }
     std.sys.Fs.close_quiet(move output)
+    if too_long != "" { fail Failed { why: too_long.clone() } }
+    if too_large != "" { fail unread(too_large) }
     if why != "" { fail unread(why) }
     Pcm { path: move out, at: 0, frames, rate: 48000, channels }
 }
@@ -168,14 +192,14 @@ priv fn fitted(move p: Pcm, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tas
 }
 
 /// Decodes the sound track of `f` that the index names.
-priv fn sound_of(f: Film, track: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+priv fn sound_of(f: Film, track: u64, limit: u64, mut temps: Temps) -> Pcm needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
     let pcm = if f.movie is .Some(m) {
         if f.info.audio_codec != "aac" { fail unread("${f.info.audio_codec} sound is not converted here") }
-        aac_samples(f.path, m, track, mut temps)?
+        aac_samples(f.path, m, track, limit, mut temps)?
     } else if f.info.audio_codec == "aac" {
-        aac_matroska(f.path, track, mut temps)?
+        aac_matroska(f.path, track, limit, mut temps)?
     } else if f.info.audio_codec == "opus" {
-        opus_samples(f.path, mut temps)?
+        opus_samples(f.path, limit, mut temps)?
     } else {
         fail unread("${f.info.audio_codec} sound is not converted here")
     }
