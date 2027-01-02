@@ -77,7 +77,7 @@ Everything else is `Unread`, among it:
 
 ## Permissions
 
-`.Env`, `.Fs`, `.Process`, `.Scheduler` and `.Stdio`, because the fork's packages ask for them; `pkg/media` starts no program. A program that calls `Film.picture` or `convert` provides `std.tasks.Tasks`; the decoders use up to 32 threads.
+`.Env`, `.Fs`, `.Scheduler` and `.Stdio`, because the fork's packages ask for them. A program that calls `Film.picture` or `convert` provides `std.tasks.Tasks`; the decoders use up to 32 threads.
 
 ## The pin
 
