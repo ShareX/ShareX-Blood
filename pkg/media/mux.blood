@@ -1,0 +1,126 @@
+/// The new MP4 file: packets are written as they come, and the headers are made at the end, in front of them.
+namespace media
+
+/// A packet in the new file. `place` is the number of its picture in the order of showing.
+@derive(Copy)
+struct Unit { pos: u64, size: u64, key: bool, place: u64 }
+
+/// What the headers say about the picture track.
+struct Picture {
+    entry: Vec<u8>
+    /// The size that is coded and the width on the screen.
+    width: u64
+    height: u64
+    shown_width: u64
+    /// Units of time in a second.
+    scale: u64
+    /// When each picture is shown, in the order of showing.
+    times: Vec<i64>
+}
+
+/// What the headers say about the sound track: AAC-LC packets of 1024 samples, of which the first only prepares the second.
+struct Audio { config: [u8; 2], rate: u64, channels: u64, samples: u64 }
+
+struct Mux {
+    fd: std.os.Fd
+    pour: mp4.Pour = mp4.Pour.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    video: Vec<Unit> = []
+    sound: Vec<Unit> = []
+}
+
+priv fn written(e: std.sys.IoError) -> Failed { Failed { why: "Could not write the video: ${e.kind}" } }
+priv fn muxed(why: str) -> Failed { Failed { why: "Could not write the video: $why" } }
+
+/// Writes what will not change any more.
+fn Mux.flush(mut m: Mux) needs { std.sys.Fs } fails { Failed } {
+    let ready = m.pour.piece.len()
+    if m.pour.next(mut m.bytes, 65536 + 64 * (m.video.len() + m.sound.len()), ready) is .Some(at) {
+        mp4.write_whole(m.fd, at, m.bytes.view_of()) catch {
+            mp4.Bad { why } => fail muxed(why)
+            std.sys.IoError { kind, path } => fail written(std.sys.IoError { kind, path })
+        }
+    }
+}
+
+/// Appends one picture: a NAL unit without a start code or length.
+fn Mux.picture(mut m: Mux, unit: [u8], key: bool, place: u64) needs { std.sys.Fs } fails { Failed } {
+    if unit.len() > 0x7FFF_FFFF { fail muxed("a picture is too large") }
+    m.video.push(Unit { pos: m.pour.place(), size: unit.len() + 4, key, place })
+    m.pour.piece.push_u32_be(unit.len().to_u32())
+    m.pour.piece.push_bytes(unit)
+    m.flush()?
+}
+
+/// Appends AAC packets, whose bytes lie one after the other.
+fn Mux.packets(mut m: Mux, bytes: [u8], sizes: [u32]) needs { std.sys.Fs } fails { Failed } {
+    let at: u64 = 0
+    for n in sizes {
+        let size = n.to_u64()
+        m.sound.push(Unit { pos: m.pour.place(), size, key: true, place: 0 })
+        m.pour.piece.push_bytes(bytes[at..at + size])
+        at += size
+    }
+    m.flush()?
+}
+
+/// When each packet of the picture track is decoded and shown. Packets are decoded at the times of the pictures in order, so
+/// a picture that is coded ahead of its place is shown `delay` later, which the edit list takes back.
+priv fn timing(video: [Unit], times: [i64]) -> (Vec<mp4.Packet>, i64, u64) {
+    let n = video.len()
+    let last: i64 = if n > 1 { std.num.max(1, times[n - 1] / (n - 1).to_i64()) } else { 3000 }
+    let end = times[n - 1] + last
+    let delay: i64 = 0
+    for i in 0..n { delay = std.num.max(delay, times[i] - times[video[i].place]) }
+    let packets: Vec<mp4.Packet> = []
+    for i in 0..n {
+        let next = if i + 1 < n { times[i + 1] } else { end }
+        packets.push(mp4.Packet { dts: times[i], pts: times[video[i].place] + delay, duration: (next - times[i]).to_u64(), size: video[i].size, pos: video[i].pos, key: video[i].key, entry: 1 })
+    }
+    (move packets, delay, end.to_u64())
+}
+
+/// Writes the headers. The file is then whole.
+fn Mux.finish(move m: Mux, move p: Picture, sound: Option<Audio>) -> std.os.Fd needs { std.sys.Fs } fails { Failed } {
+    let Mux { fd, pour, video, sound: packets, .. } = move m
+    if video.len() == 0 || video.len() != p.times.len() {
+        std.sys.Fs.close_quiet(move fd)
+        fail muxed("the encoder lost pictures")
+    }
+    let Picture { entry, width, height, shown_width, scale, times } = move p
+    let (timed, delay, end) = timing(video.view_of(), times.view_of())
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: shown_width, height, entries: [move entry] }]
+    let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move timed, edits: [mp4.Edit { length: end, start: delay, rate: 0x10000 }] }]
+    if sound is .Some(a) {
+        let count = packets.len()
+        let sounds: Vec<mp4.Packet> = []
+        for i in 0..count {
+            let dts = (i * 1024).to_i64()
+            // The last packet lasts only as long as there is sound.
+            let over = if count * 1024 > a.samples + 1024 { count * 1024 - a.samples - 1024 } else { 0 }
+            let duration = if i + 1 == count && over < 1024 { 1024 - over } else { 1024 }
+            sounds.push(mp4.Packet { dts, pts: dts, duration, size: packets[i].size, pos: packets[i].pos, key: true, entry: 1 })
+        }
+        let largest: u64 = 0
+        for x in packets { largest = std.num.max(largest, x.size) }
+        let length = a.samples * scale / a.rate
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: a.rate, entries: [mp4.aac_entry(a.config, a.rate, a.channels)] })
+        takes.push(mp4.Take { track: 1, packets: move sounds, edits: [mp4.Edit { length, start: 1024, rate: 0x10000 }], more: aac.roll_groups(count) })
+    }
+    let why = ""
+    try { pour.finish(fd, mp4.Movie.made(tracks), move takes, mp4.Look { timescale: scale })? } catch {
+        mp4.Bad { why: w } => why = w.clone()
+        std.sys.IoError { kind, .. } => why = "${kind}"
+    }
+    if why != "" {
+        std.sys.Fs.close_quiet(move fd)
+        fail muxed(why)
+    }
+    move fd
+}
+
+/// Closes an unfinished file.
+fn Mux.close(move m: Mux) needs { std.sys.Fs } {
+    let Mux { fd, .. } = move m
+    std.sys.Fs.close_quiet(move fd)
+}

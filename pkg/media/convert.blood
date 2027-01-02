@@ -1,0 +1,407 @@
+/// A whole film into H.264 or H.265 with AAC in MP4, or into a GIF, an animated WebP or an animated PNG. Contract:
+/// `contracts/media.md`.
+namespace media
+
+@derive(Copy, Eq, Show)
+pub enum Target { H264, Hevc, Gif, Webp, Apng }
+
+pub struct Wish {
+    pub target: Target
+    /// Bits a second for the pictures of H.264 and H.265; without it `quality` decides.
+    pub bitrate: Option<u64> = .None
+    /// The QP of H.264 and H.265, from 0 to 51; each encoder takes the nearest that it has.
+    pub quality: u64 = 23
+}
+
+/// What came out. `bitrate` is in kb/s over the whole file.
+pub struct Converted { pub width: u32 = 0, pub height: u32 = 0, pub size: u64 = 0, pub duration_ms: u64 = 0, pub bitrate: u64 = 0 }
+
+/// The film is read here, but the new file could not be made.
+@derive(Show)
+pub struct Failed { pub why: str }
+
+/// The temporary file of the new video and the encoder that fills it.
+struct Sink {
+    wish: Target
+    bitrate: Option<u64>
+    quality: u64
+    /// RGB cannot be made without a colour matrix, and only H.264 has a default for it.
+    needs_matrix: bool
+    turn: Turn
+    /// The size of the pictures as they are shown, before one row or column is cut.
+    width: u64
+    height: u64
+    pixel: (u64, u64)
+    /// Units of the picture clock in a second, and when each packet is shown on it, in order; `hidden` are not shown.
+    scale: u64
+    times: Vec<i64>
+    hidden: Vec<bool>
+    /// The rate as a fraction.
+    rate: u64
+    per: u64
+    steady: bool
+    count: u64
+    /// Pictures that the decoder gave, and those of them that are shown.
+    seen: u64 = 0
+    shown: Vec<i64> = []
+    /// At most one each. They are on the heap because the H.265 encoder takes 400 KB, too much to pass on the stack.
+    h264: Vec<h264enc.Encoder>
+    hevc: Vec<hevcenc.Encoder>
+    shape264: Option<h264enc.Shape> = .None
+    shape265: Option<hevcenc.Shape> = .None
+    mux: Option<Mux> = .None
+    sound: Option<Feeder> = .None
+    gif: Option<gif.Stream> = .None
+    webp: Option<webp.Animation> = .None
+    apng: Option<frames.Animation> = .None
+    /// The file of an animation.
+    out: Option<std.os.Fd> = .None
+    /// The picture that waits until it is known how long it is shown, and the next place of an animation.
+    held: Vec<u8> = []
+    tick: u64 = 0
+}
+
+/// Converts the film at `input` into `output`, which is replaced only when the new file is whole. `seed` names the
+/// temporary files, which lie next to it. Fails with `Unread` for a file that is not converted here: the caller may give
+/// it to FFmpeg, unless `refused` or `closed` is true. `percent` goes up to 100.
+pub fn convert(input: str, output: str, wish: Wish, seed: u64, stop: std.sync.Atomic<bool>, percent: std.sync.Atomic<u64>) -> Converted needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Cancelled, Failed } {
+    let film = Film.open(input)?
+    let target = place_of(input, output)?
+    let temps = Temps { base: "${folder_of(target)}.sharex-$seed" }
+    let r: Result<Converted, Failed> = .Err(Failed { why: "" })
+    let stopped = false
+    let other: Option<Unread> = .None
+    try {
+        r = .Ok(convert_film(mut film, target, wish, mut temps, stop, percent)?)
+    } catch {
+        Failed { why } => r = .Err(Failed { why: why.clone() })
+        Cancelled {} => stopped = true
+        Unread { why, refused, closed } => other = .Some(Unread { why: why.clone(), refused, closed })
+    }
+    temps.remove()
+    if stopped || stop.load(std.sync.Ordering.Relaxed) && r is .Err(_) { fail Cancelled {} }
+    if move other is .Some(u) { fail move u }
+    match move r {
+        .Ok(made) => move made
+        .Err(e) => fail move e
+    }
+}
+
+/// The folder of `path`, with its separator; empty for a bare name.
+priv fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { end = i + 1 } }
+    path[0..end].clone()
+}
+
+/// The file that `output` stands for. The input itself is never written over.
+priv fn place_of(input: str, output: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let name = output.clone()
+    let kind = try std.sys.Fs.stat(output)
+    if kind is .Ok(s) {
+        if s.kind is .Symlink { name = std.sys.Fs.resolve(output) ?? output.clone() }
+        let same = false
+        try {
+            let fd = std.sys.Fs.open(input, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            same = mp4.Input.of(input, fd)?.is_at(name)
+        } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Could not compare the input and the output: ${kind}" } }
+        if same { fail Failed { why: "The output is the input file. Choose another name." } }
+    }
+    name
+}
+
+priv fn create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Failed { why: "Could not write the video: ${kind}" } }
+}
+
+/// A time in microseconds on a clock of `scale` units a second, rounded.
+priv fn ticks(us: i64, scale: u64) -> i64 { (std.num.max(us, 0) * scale.to_i64() + 500_000) / 1_000_000 }
+
+/// The shortest and the longest time from one picture to the next.
+priv fn steps(shown: [i64]) -> (i64, i64) {
+    let (low, high): (i64, i64) = (std.i64.MAX, 0)
+    for i in 1..shown.len() {
+        let d = shown[i] - shown[i - 1]
+        low = std.num.min(low, d)
+        high = std.num.max(high, d)
+    }
+    (low, high)
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    std.num.max(x, 1)
+}
+
+/// The rate of the new file as a fraction, and whether all pictures are shown equally long. An animation, whose times
+/// come from its rate, takes the shortest step when the steps differ, so that no picture is lost; `most` bounds it.
+priv fn rate_of(shown: [i64], scale: u64, animation: bool, most: u64) -> (u64, u64, bool) {
+    let n = shown.len()
+    if n < 2 { return (25, 1, true) }
+    let span = std.num.max(shown[n - 1] - shown[0], 1).to_u64()
+    let (low, high) = steps(shown)
+    let steady = high - low <= 1 && low > 0
+    // Pictures a second in thousandths: over the whole film, or from the shortest step.
+    let milli = if animation && !steady { scale * 1000 / std.num.max(low, 1).to_u64() } else { (n - 1) * scale * 1000 / span }
+    milli = std.num.clamp(milli, 100, most * 1000)
+    let g = gcd(milli, 1000)
+    (milli / g, 1000 / g, steady)
+}
+
+priv fn convert_film(mut film: Film, target: str, wish: Wish, mut temps: Temps, stop: std.sync.Atomic<bool>, percent: std.sync.Atomic<u64>) -> Converted needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Cancelled, Failed } {
+    let fd = open_file(film.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let index = read_index(film, fd)?
+    let moving = wish.target is .H264 | .Hevc
+    let samples = index.samples.len()
+    if samples == 0 { fail unread("the film has no picture to show") }
+
+    // When each packet's picture is shown, in the order of showing.
+    let order: Vec<(i64, bool)> = []
+    for i in 0..samples { order.push((index.samples[i].time, index.samples[i].hidden)) }
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    let times: Vec<i64> = []
+    let hidden: Vec<bool> = []
+    let shown: Vec<i64> = []
+    for i in 0..order.len() {
+        let (time, hide) = order[i]
+        let t = ticks(time - index.start, index.scale)
+        times.push(t)
+        hidden.push(hide || time < index.start)
+        if !hide && time >= index.start { shown.push(t) }
+    }
+    if shown.is_empty() { fail unread("the film has no picture to show") }
+    let (rate, per, steady) = rate_of(shown.view_of(), index.scale, !moving, if wish.target is .Gif { 50 } else { 100 })
+
+    // The packets in the forms of the decoders, in a file that is mapped into memory.
+    let stream = temps.name("video")
+    write_stream(film, index, fd, stream, stop)?
+
+    let (w, h) = (film.info.width.to_u64(), film.info.height.to_u64())
+    let (width, height) = if film.turn.swap { (h, w) } else { (w, h) }
+    let pixel = if film.turn.swap { (film.pixel.1, film.pixel.0) } else { film.pixel }
+    if moving && (width < 2 || height < 2) { fail unread("the picture is too small") }
+    let part = temps.name("part")
+    let sound: Option<Feeder> = if moving { feeder_for(film, index.sound, index.start, mut temps)? } else { .None }
+    let file: Option<std.os.Fd> = .None
+    let cannot = ""
+    try {
+        let old = std.mem.replace(mut file, .Some(create(part)?))
+        if move old is .Some(x) { std.sys.Fs.close_quiet(move x) }
+    } catch { Failed { why } => cannot = why.clone() }
+    let .Some(file) = move file else {
+        if move sound is .Some(a) { a.close() }
+        fail Failed { why: cannot.clone() }
+    }
+    let mux: Option<Mux> = .None
+    let out: Option<std.os.Fd> = .None
+    if moving {
+        let old = std.mem.replace(mut mux, .Some(Mux { fd: move file }))
+        if move old is .Some(x) { x.close() }
+    } else {
+        let old = std.mem.replace(mut out, .Some(move file))
+        if move old is .Some(x) { std.sys.Fs.close_quiet(move x) }
+    }
+    let sink = Sink {
+        wish: wish.target, bitrate: wish.bitrate, quality: wish.quality, needs_matrix: film.kind != .H264, turn: film.turn, width, height, pixel,
+        scale: index.scale, times: move times, hidden: move hidden, rate, per, steady, count: shown.len(),
+        mux: move mux, sound: move sound, out: move out,
+        h264: Vec.new_linear<h264enc.Encoder>(), hevc: Vec.new_linear<hevcenc.Encoder>(),
+    }
+    if stop.load(std.sync.Ordering.Relaxed) { close_sink(move sink, h264enc.Crew.new(), hevcenc.Crew.new()); fail Cancelled {} }
+
+    let map: Option<std.ReadMap> = .None
+    let unmapped = ""
+    try {
+        let old = std.mem.replace(mut map, .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(stream))?))
+        if move old is .Some(x) { std.ReadMap.close(move x) ?? () }
+    } catch { std.sys.IoError { kind, .. } => unmapped = "${kind}" }
+    // The mapping stays, and a run that is killed does not leave the file behind. Windows keeps it until the end.
+    if map is .Some(_) { let _ = try std.sys.Fs.remove(stream) }
+    let .Some(map) = move map else {
+        close_sink(move sink, h264enc.Crew.new(), hevcenc.Crew.new())
+        fail Failed { why: "Could not read the temporary video file: $unmapped" }
+    }
+    let made: Option<Converted> = .None
+    let why = ""
+    let stopped = false
+    let lost = ""
+    try { made = .Some(encode(film, map.view_of(), move sink, stop, percent)?) } catch {
+        Cancelled {} => stopped = true
+        Failed { why: w } => why = w.clone()
+        Unread { why: w } => lost = w.clone()
+    }
+    std.ReadMap.close(move map) ?? ()
+    if stopped { fail Cancelled {} }
+    if why != "" { fail Failed { why: why.clone() } }
+    let .Some(result) = move made else { fail unread(lost) }
+    if stop.load(std.sync.Ordering.Relaxed) { fail Cancelled {} }
+    let size = match (try std.sys.Fs.stat(part)) { .Ok(s) => s.len, .Err(_) => 0u64 }
+    try { std.sys.Fs.rename(part, target)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Could not write the video: ${kind}" } }
+    percent.store(100, std.sync.Ordering.Relaxed)
+    result.size = size
+    result.bitrate = if result.duration_ms > 0 { size * 8 / result.duration_ms } else { 0 }
+    move result
+}
+
+/// The sound of the film, ready to be encoded beside the pictures. `found` is the track and its first time.
+priv fn feeder_for(film: Film, found: Option<(u64, i64)>, start: i64, mut temps: Temps) -> Option<Feeder> needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+    let .Some((track, first)) = found else { return .None }
+    let pcm = sound_of(film, track, mut temps)?
+    if pcm.frames == 0 { return .None }
+    // A Matroska file with AAC counts the first packet, which only prepares the second.
+    let lead: i64 = if film.movie is .None && film.info.audio_codec == "aac" { 1024 * 1_000_000 / pcm.rate.to_i64() } else { 0 }
+    .Some(Feeder.new(pcm, first + lead - start)?)
+}
+
+/// Writes all picture packets of the film, in the order of decoding, into `path`.
+priv fn write_stream(f: Film, x: Index, fd: std.os.Fd, path: str, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { Unread, Cancelled, Failed } {
+    let out = create(path)?
+    defer std.sys.Fs.close_quiet(move out)
+    let bytes = std.bytes.Bytes.new()
+    let packet = std.bytes.Bytes.new()
+    let width = begin_stream(f, mut bytes)?
+    let why = ""
+    for n in 0..x.samples.len() {
+        if stop.load(std.sync.Ordering.Relaxed) { fail Cancelled {} }
+        packet.clear()
+        let _ = read_sample(fd, x.samples[n], mut packet, 0)?
+        push_packet(f, width, n, packet.view_of(), mut bytes)?
+        if bytes.len() >= 1_048_576 || n + 1 == x.samples.len() {
+            try { std.sys.Fs.write_all(out, bytes.view_of())? } catch { std.sys.IoError { kind, .. } => why = "${kind}" }
+            if why != "" { break }
+            bytes.clear()
+        }
+    }
+    if why != "" { fail Failed { why: "Could not write the video: $why" } }
+}
+
+/// Starts the threads of the encoder, takes all pictures through, and ends them.
+priv fn encode(f: Film, d: [u8], move sink: Sink, stop: std.sync.Atomic<bool>, percent: std.sync.Atomic<u64>) -> Converted needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Cancelled, Failed } {
+    let writer = h264enc.Crew.new()
+    let other = hevcenc.Crew.new()
+    let threads = std.num.clamp(std.tasks.Tasks.width(), 1, 64)
+    // The H.264 encoder can read files, but here it never does.
+    let nothing: Option<std.os.Fd> = .None
+    let why = ""
+    let stopped = false
+    let unread_why = ""
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 && sink.wish is .H264 { for _ in 0..threads { tasks.push_linear(fork { writer.work(b"", nothing) }) } }
+        if threads > 1 && sink.wish is .Hevc { for _ in 0..threads { tasks.push_linear(fork { other.work() }) } }
+        try {
+            decode_all(f, d, 0, stop) { move p =>
+                let go = true
+                try { sink.take(move p, writer, other, threads)? } catch {
+                    Failed { why: w } => { why = w.clone(); go = false }
+                    Unread { why: w } => { unread_why = w.clone(); go = false }
+                }
+                percent.store(std.num.min(99, sink.shown.len() * 100 / sink.count), std.sync.Ordering.Relaxed)
+                go && !stop.load(std.sync.Ordering.Relaxed)
+            }?
+            if why == "" && unread_why == "" && !stop.load(std.sync.Ordering.Relaxed) {
+                // A decoder that leaves pictures out would shift all that follow against their times.
+                if sink.seen != sink.times.len() { fail unread("the pictures cannot be matched with their times") }
+                sink.drain(writer, other, true)?
+            }
+        } catch {
+            Cancelled {} => stopped = true
+            Unread { why: w } => unread_why = w.clone()
+            Failed { why: w } => why = w.clone()
+        }
+        writer.stop()
+        other.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    if move nothing is .Some(x) { std.sys.Fs.close_quiet(move x) }
+    if stop.load(std.sync.Ordering.Relaxed) { stopped = true }
+    if stopped || why != "" || unread_why != "" {
+        close_sink(move sink, move writer, move other)
+        if stopped { fail Cancelled {} }
+        if why != "" { fail Failed { why: why.clone() } }
+        fail unread(unread_why)
+    }
+    finish_sink(move sink, move writer, move other, threads)?
+}
+
+/// Throws away an unfinished file and what its encoder holds.
+priv fn close_sink(move s: Sink, move writer: h264enc.Crew, move other: hevcenc.Crew) needs { std.sys.Fs } {
+    let Sink { h264, hevc, mux, sound, out, .. } = move s
+    h264.drain_with { move e => e.finish(writer) }
+    hevc.drain_with { move e => e.finish(other) }
+    if move mux is .Some(m) { m.close() }
+    if move sound is .Some(a) { a.close() }
+    if move out is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    writer.close()
+    other.close()
+}
+
+priv fn finish_sink(move s: Sink, move writer: h264enc.Crew, move other: hevcenc.Crew, threads: u64) -> Converted needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    if s.shown.is_empty() {
+        close_sink(move s, move writer, move other)
+        fail Failed { why: "The video has no pictures" }
+    }
+    // The last picture is shown as long as the others are on average.
+    let n = s.shown.len()
+    let last: i64 = if n > 1 { std.num.max(1, s.shown[n - 1] / (n - 1).to_i64()) } else { s.scale.to_i64() / 25 }
+    let end = s.shown[n - 1] + last
+    let made = Converted { duration_ms: end.to_u64() * 1000 / s.scale }
+    if s.wish is .H264 | .Hevc {
+        let picture = s.picture_track()
+        let Sink { h264, hevc, mux, sound, out, .. } = move s
+        h264.drain_with { move e => e.finish(writer) }
+        hevc.drain_with { move e => e.finish(other) }
+        if move out is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        writer.close()
+        other.close()
+        let .Some(m) = move mux else {
+            if move sound is .Some(a) { a.close() }
+            fail Failed { why: "Could not write the video" }
+        }
+        let heard: Option<Audio> = .None
+        if move sound is .Some(a) {
+            let failed = ""
+            try { heard = finish_sound(move a, mut m)? } catch { Failed { why } => failed = why.clone() }
+            if failed != "" {
+                m.close()
+                fail Failed { why: failed.clone() }
+            }
+        }
+        let .Some(p) = move picture else {
+            m.close()
+            fail Failed { why: "The video has no pictures" }
+        }
+        made.width = p.width.to_u32()
+        made.height = p.height.to_u32()
+        let fd = m.finish(move p, heard)?
+        try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Could not write the video: ${kind}" } }
+        return move made
+    }
+    made.width = s.width.to_u32()
+    made.height = s.height.to_u32()
+    let why = ""
+    try { s.animate(end, threads, true)? } catch { Failed { why: w } => why = w.clone() }
+    let Sink { h264, hevc, mux, sound, gif, webp, apng, out, .. } = move s
+    h264.drain_with { move e => e.finish(writer) }
+    hevc.drain_with { move e => e.finish(other) }
+    if move mux is .Some(m) { m.close() }
+    if move sound is .Some(a) { a.close() }
+    writer.close()
+    other.close()
+    let .Some(fd) = move out else { fail Failed { why: "Could not write the video" } }
+    if why == "" {
+        if move gif is .Some(g) { try { let _ = g.finish(fd)? } catch { gif.Bad { why: w } => why = w.clone() } }
+        if move webp is .Some(a) { try { let _ = a.finish(fd)? } catch { webp.Bad { why: w } => why = w.clone() } }
+        if move apng is .Some(a) { try { let _ = a.finish(fd)? } catch { frames.Bad { why: w } => why = w.clone() } }
+    }
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { kind, .. } => if why == "" { why = "${kind}" } }
+    if why != "" { fail Failed { why: "Could not write the video: $why" } }
+    move made
+}

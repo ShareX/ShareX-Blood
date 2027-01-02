@@ -1,6 +1,6 @@
 # Media shared library contract 1
 
-`pkg/media` reads video files inside the program, with the packages of [ShareX/ffmpeg-blood](https://github.com/ShareX/ffmpeg-blood). It is the only package that uses them. It starts no program and does not use the network. `video-tools` uses it for file information and thumbnails.
+`pkg/media` reads and converts video files inside the program, with the packages of [ShareX/ffmpeg-blood](https://github.com/ShareX/ffmpeg-blood). It is the only package that uses them. It starts no program and does not use the network. `video-tools` uses it for file information, thumbnails and converting.
 
 ## Public API (`namespace media`)
 
@@ -9,12 +9,32 @@
 | `Film.open(path)` | Reads the headers of a regular file. Fails with `Unread` |
 | `Film.info` | `Info`: length, bit rate, video codec, stored size, pictures a second and audio codec, with the numbers and names that FFmpeg gives |
 | `Film.picture(time_ms, width, stop)` | The first picture shown at or after `time_ms`, as `-ss` takes it, made smaller to `width` (0 keeps its size). `.None` when the film has no picture there. Fails with `Unread`, or with `Cancelled` when `stop` became true |
+| `convert(input, output, wish, seed, stop, percent)` | The whole film as `Wish.target`: `H264`, `Hevc`, `Gif`, `Webp` or `Apng`, with `Wish.bitrate` in bits a second or else `Wish.quality`. Gives `Converted` (size on screen, bytes, length, kb/s). Fails with `Unread`, `Cancelled` or `Failed { why }` |
 | `Unread { why, refused, closed }` | This file is not read here. The caller may give it to FFmpeg, unless `refused` or `closed` is true. `closed`: the file could not be opened or read at all, and `why` is the reason |
 
 - A film with a turned track header (phones) gives a turned picture. `Info` keeps the stored size, as FFmpeg does.
 - `stop` is looked at before each packet and inside the decoders before each picture that they begin, wait for or pass over, also one that is never shown. Reading the places of the packets of a Matroska file is not interrupted.
 - The colour matrix and the range come from the video, else from the container. H.264 that names no matrix in either is read as BT.601. For H.265, VP9 and AV1 that name none in either, `Film.info` is still given, and `Film.picture` fails with `Unread`, so that FFmpeg makes the pictures.
 - The pictures are not equal to FFmpeg's byte for byte: the colours are converted by our own code.
+
+## Converting
+
+| Subject | Rule |
+|---|---|
+| H.264 and H.265 | MP4 with the headers in front, H.265 as `hvc1`. 8 bit 4:2:0; H.265 keeps 10 bit. H.264 takes a quality from 12 to 51, H.265 from 8 to 51; a number outside gives the nearest |
+| Quality and size | The fork's H.264 encoder is its fast one. At the same quality number its files are larger and a little less sharp than x264's |
+| Odd sides | H.264 and H.265 need even ones: the last column or row is cut. FFmpeg's route stops with an error for such a film |
+| GIF, WebP, APNG | No sound, loop forever. A changing picture rate is sampled at the shortest step, GIF at no more than 50 pictures a second, the others 100 |
+| Turned films | Come out upright |
+| Colours | The matrix, range, primaries and transfer go into the new file. GIF, WebP and APNG convert with our own code, which repeats the colour samples instead of smoothing them |
+| Pixel shape | Kept in H.264 and H.265, from MP4 `pasp` or the Matroska display size |
+| Sound | The first sound track, as AAC-LC at 128 kbit/s, at 44.1 or 48 kHz with one or two channels (others are resampled or mixed down). Read here: AAC in MP4, MOV and Matroska, and Opus in Matroska and WebM |
+| Output | Written under `.sharex-SEED.*` names next to the output and renamed when whole. A cancel or a failure leaves an older file of that name as it was. The input is never written over |
+| A killed program | Can leave its `.sharex-*` files behind |
+
+`convert` is `Unread` for everything that `What is read` leaves out, and also for other sound (MP3, Vorbis, FLAC, AC-3, E-AC-3, ALAC, Opus in MP4), 6 channels of 96 kHz AAC, and GIF, WebP or APNG from H.265, VP9 or AV1 without a named colour matrix. The refused types are `Unread` with `refused` true; the converter hands them to FFmpeg all the same.
+
+`stop` is looked at between pictures. Decoding the sound at the start is not interrupted. The run needs disk space next to the output for a copy of the video packets and for the sound as raw samples.
 
 ## Refused types
 
@@ -57,7 +77,7 @@ Everything else is `Unread`, among it:
 
 ## Permissions
 
-`.Env`, `.Fs`, `.Scheduler` and `.Stdio`, because the fork's packages ask for them. A program that calls `Film.picture` provides `std.tasks.Tasks`; the decoders use up to 32 threads.
+`.Env`, `.Fs`, `.Process`, `.Scheduler` and `.Stdio`, because the fork's packages ask for them; `pkg/media` starts no program. A program that calls `Film.picture` or `convert` provides `std.tasks.Tasks`; the decoders use up to 32 threads.
 
 ## The pin
 

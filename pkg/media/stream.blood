@@ -100,14 +100,11 @@ priv fn parameter_sets(kind: Kind, d: [u8], mut out: std.bytes.Bytes) -> u64 fai
     width
 }
 
-/// The packets of `feed` as the decoder of `kind` takes them from memory: H.264 and H.265 with start codes, AV1 and VP9 as IVF.
-priv fn stream_of(f: Film, x: Index, feed: Feed, fd: std.os.Fd, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { std.sys.Fs } fails { Unread, Cancelled } {
-    let out = std.bytes.Bytes.new()
-    let packet = std.bytes.Bytes.new()
-    let read: u64 = 0
-    let width: u64 = 0
+/// What goes in front of the packets: parameter sets for H.264 and H.265, the IVF header for VP9 and AV1. Gives the bytes
+/// that tell a unit's length in the packets of H.264 and H.265.
+priv fn begin_stream(f: Film, mut out: std.bytes.Bytes) -> u64 fails { Unread } {
     match f.kind {
-        .H264 | .Hevc => { width = parameter_sets(f.kind, f.setup.view_of(), mut out)? }
+        .H264 | .Hevc => return parameter_sets(f.kind, f.setup.view_of(), mut out)?
         .Vp9 | .Av1 => {
             out.push_str("DKIF")
             out.push_u16_le(0)
@@ -121,28 +118,41 @@ priv fn stream_of(f: Film, x: Index, feed: Feed, fd: std.os.Fd, stop: std.sync.A
             out.push_u64_le(0)
         }
     }
+    0
+}
+
+/// Appends packet number `n`, whose bytes are `d`, in the form of the decoder.
+priv fn push_packet(f: Film, width: u64, n: u64, d: [u8], mut out: std.bytes.Bytes) fails { Unread } {
+    match f.kind {
+        .H264 | .Hevc => {
+            let at: u64 = 0
+            while at < d.len() {
+                let size = number(d, at, width)?
+                at = push_unit(d, at + width, size, mut out)?
+            }
+        }
+        .Vp9 | .Av1 => {
+            // AV1 settings that the samples do not repeat go in front of the first one.
+            let extra: u64 = if n == 0 && f.kind == .Av1 && f.setup.len() > 4 { f.setup.len() - 4 } else { 0 }
+            out.push_u32_le((extra + d.len()).to_u32())
+            out.push_u64_le(n)
+            if extra > 0 { out.push_bytes(f.setup.view_of()[4..f.setup.len()]) }
+            out.push_bytes(d)
+        }
+    }
+}
+
+/// The packets of `feed` as the decoder of `kind` takes them from memory: H.264 and H.265 with start codes, AV1 and VP9 as IVF.
+priv fn stream_of(f: Film, x: Index, feed: Feed, fd: std.os.Fd, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { std.sys.Fs } fails { Unread, Cancelled } {
+    let out = std.bytes.Bytes.new()
+    let packet = std.bytes.Bytes.new()
+    let read: u64 = 0
+    let width = begin_stream(f, mut out)?
     for n in 0..feed.places.len() {
         if stop.load(std.sync.Ordering.Relaxed) { fail Cancelled {} }
         packet.clear()
         read = read_sample(fd, x.samples[feed.places[n]], mut packet, read)?
-        let d = packet.view_of()
-        match f.kind {
-            .H264 | .Hevc => {
-                let at: u64 = 0
-                while at < d.len() {
-                    let size = number(d, at, width)?
-                    at = push_unit(d, at + width, size, mut out)?
-                }
-            }
-            .Vp9 | .Av1 => {
-                // AV1 settings that the samples do not repeat go in front of the first one.
-                let extra: u64 = if n == 0 && f.kind == .Av1 && f.setup.len() > 4 { f.setup.len() - 4 } else { 0 }
-                out.push_u32_le((extra + d.len()).to_u32())
-                out.push_u64_le(n)
-                if extra > 0 { out.push_bytes(f.setup.view_of()[4..f.setup.len()]) }
-                out.push_bytes(d)
-            }
-        }
+        push_packet(f, width, n, packet.view_of(), mut out)?
     }
     out.into_vec()
 }

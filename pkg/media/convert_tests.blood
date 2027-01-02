@@ -1,0 +1,86 @@
+/// Tests of the converter, with the 64x48 films of `fixtures/media/` (see `media_tests.blood`).
+namespace media
+
+priv const OUT: str = ".blood/media-convert"
+
+/// Runs `convert` and says how it ended: "" for done, else "unread", "cancelled" or the reason of the failure.
+priv fn outcome(input: str, output: str, target: Target, stopped: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(stopped)
+    let percent = std.sync.Atomic.new(0u64)
+    try { let _ = convert(input, output, Wish { target }, 7u64, stop, percent)? } catch {
+        Unread { .. } => return "unread"
+        Cancelled {} => return "cancelled"
+        Failed { why } => return why.clone()
+    }
+    ""
+}
+
+priv fn head(path: str, n: u64) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let got = ""
+    try {
+        let all = std.sys.Fs.read(path)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(all.view_of()[0..std.num.min(n, all.len())])
+        got = std.text.from_utf8_lossy(out.view_of())
+    } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "cannot read $path") }
+    got
+}
+
+priv fn only(folder: str, n: u64) needs { std.sys.Fs, std.test.Asserts } {
+    let listed = (try std.sys.Fs.list(folder)).unwrap_or([])
+    std.test.assert_msg(listed.len() == n, "$folder holds ${listed.len()} files instead of $n")
+}
+
+priv fn fresh(folder: str) needs { std.sys.Fs, std.test.Asserts } {
+    let _ = try std.sys.Fs.remove_tree(folder)
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "no folder $folder") }
+}
+
+test "a film becomes H.264 and H.265 with its pictures and its sound, and no temporary file stays" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-films"
+        fresh(folder)
+        for (target, name, codec) in [(Target.H264, "a.mp4", "h264"), (Target.Hevc, "b.mp4", "hevc")] {
+            let out = "$folder/$name"
+            std.test.assert_eq("outcome", outcome("${FILMS}h264.mp4", out, target, false), "")
+            try {
+                let film = Film.open(out)?
+                std.test.assert_eq("video", film.info.video_codec, codec)
+                std.test.assert_eq("audio", film.info.audio_codec, "aac")
+                assert film.info.width == 64 && film.info.height == 48 && film.info.duration_ms == 2000 && film.info.fps == 10.0
+                let .Some(p) = at(mut film, 500, 0) else { std.test.assert_msg(false, "no picture"); return }
+                let grey5 = p.pixels[(8 * 64 + 8) * 4].to_u64()
+                std.test.assert_msg(grey5 + 6 >= grey(5) && grey5 <= grey(5) + 6, "grey $grey5")
+            } catch { Unread { why } => std.test.assert_msg(false, why.clone()) }
+        }
+        only(folder, 2)
+    }
+}
+
+test "a film becomes a GIF, an animated WebP and an animated PNG" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-animations"
+        fresh(folder)
+        std.test.assert_eq("gif", outcome("${FILMS}h264.mp4", "$folder/a.gif", .Gif, false), "")
+        std.test.assert_eq("webp", outcome("${FILMS}h264.mp4", "$folder/a.webp", .Webp, false), "")
+        std.test.assert_eq("apng", outcome("${FILMS}h264.mp4", "$folder/a.png", .Apng, false), "")
+        std.test.assert_eq("gif", head("$folder/a.gif", 6), "GIF89a")
+        std.test.assert_eq("webp", head("$folder/a.webp", 4), "RIFF")
+        assert head("$folder/a.png", 4).contains("PNG")
+        only(folder, 3)
+    }
+}
+
+test "a cancelled, refused or unread conversion leaves the older file and nothing else" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-kept"
+        fresh(folder)
+        let out = "$folder/old.mp4"
+        try { std.sys.Fs.write(out, std.bytes.of_str("the user's own"))? } catch { std.sys.IoError { .. } => assert false }
+        std.test.assert_eq("cancelled", outcome("${FILMS}h264.mp4", out, .H264, true), "cancelled")
+        std.test.assert_eq("unread", outcome("${FILMS}wmv.wmv", out, .H264, false), "unread")
+        std.test.assert_eq("kept", head(out, 14), "the user's own")
+        only(folder, 1)
+        assert outcome("${FILMS}h264.mp4", "${FILMS}h264.mp4", .H264, false).contains("input file")
+    }
+}
