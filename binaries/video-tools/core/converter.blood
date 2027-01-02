@@ -606,18 +606,42 @@ priv fn file_stem(path: str) -> str {
     slice.to_owned()
 }
 
-/// The video info of `video`, read inside this program. `.None` means that FFmpeg has to read it.
-pub fn video_info(video: str) -> Option<ffmpeg.VideoInfo> needs { std.sys.Fs } {
-    let film = (try media.Film.open(video)).ok()?
-    .Some(info_of(video, film))
+/// What opening a video inside this program tells. Both empty means that FFmpeg has to read it.
+pub struct Looked {
+    /// Why file information and thumbnails refuse the file, for the user.
+    pub refused: str = ""
+    /// What to tell the user when the file cannot be opened; FFmpeg is not asked then.
+    pub problem: str = ""
+    /// Why the file is not read inside this program, when FFmpeg may still read it.
+    pub unread: str = ""
+    pub info: Option<ffmpeg.VideoInfo> = .None
 }
 
-/// Why file information and thumbnails refuse `video`, for the user. `.None` when they take it, here or with FFmpeg.
-pub fn refusal(video: str) -> Option<str> needs { std.sys.Fs } {
-    try { let _ = media.Film.open(video)? } catch {
-        media.Unread { why, refused } => if refused { return .Some(why.clone()) }
+/// Opens `video` once. This reads the file, so a window calls it away from its own thread.
+pub fn look_at(video: str) -> Looked needs { std.sys.Fs } {
+    try { return Looked { info: .Some(info_of(video, media.Film.open(video)?)) } } catch {
+        media.Unread { why, refused, closed } => {
+            if refused { return Looked { refused: why.clone() } }
+            if closed { return Looked { problem: cannot_open(why) } }
+            return Looked { unread: why.clone() }
+        }
     }
-    .None
+    Looked {}
+}
+
+priv fn cannot_open(why: str) -> str { "Could not open this video: $why" }
+
+/// What to say about a file that nothing here can read; `why` is what the reader inside this program found.
+pub fn unreadable(why: str) -> str {
+    // A kind that is only not read inside this program says nothing about what is wrong.
+    if why.is_empty() || why.ends_with("not read here") { return "This video cannot be read: it is damaged, or of a kind that is not known" }
+    "This video cannot be read: $why"
+}
+
+/// What to say about a file that FFmpeg reads and that is known to lack a part. Empty otherwise.
+pub fn incomplete(why: str) -> str {
+    if why != "the file is incomplete" && why != "the file ends too early" { return "" }
+    "This video is incomplete: some pictures may be missing"
 }
 
 priv fn info_of(video: str, film: media.Film) -> ffmpeg.VideoInfo {
@@ -688,6 +712,13 @@ priv fn write_sheet(imgs: Vec<image.Image>, ts_list: Vec<Option<u64>>, info: ffm
     .Ok(move sheet_path)
 }
 
+/// What a run gives for a file that is not read here: `.None`, which starts FFmpeg and may download it first, unless the run
+/// was cancelled meanwhile.
+pub fn left_for_ffmpeg(stop: std.sync.Atomic<bool>) -> Option<Result<Vec<ThumbFrame>, str>> {
+    if stop.load(std.sync.Ordering.Relaxed) { return .Some(.Err(STOPPED.clone())) }
+    .None
+}
+
 /// The thumbnails of a video that is read inside this program. `.None` means that FFmpeg has to do it; nothing is left behind.
 pub fn native_thumbnails(
     video: str,
@@ -701,10 +732,13 @@ pub fn native_thumbnails(
     let opened: Option<media.Film> = .None
     let refused = ""
     try { opened = .Some(media.Film.open(video)?) } catch {
-        media.Unread { why, refused: never_read } => if never_read { refused = why.clone() }
+        media.Unread { why, refused: never_read, closed } => {
+            if never_read { refused = why.clone() }
+            if closed { refused = cannot_open(why) }
+        }
     }
     if !refused.is_empty() { return .Some(.Err(refused)) }
-    let film = (move opened)?
+    let .Some(film) = move opened else { return left_for_ffmpeg(stop) }
     let info = info_of(video, film)
     let target = match move target_of(video, opts) { .Ok(t) => move t, .Err(e) => return .Some(.Err(e)) }
     let times = frame_times(info.duration_ms, opts.count, opts.random_frame, .None, seed)
@@ -723,9 +757,10 @@ pub fn native_thumbnails(
             picture = film.picture(t * 1000u64, 0u32, stop)?
         } catch {
             media.Cancelled {} => cancelled = true
-            media.Unread { .. } => {
+            media.Unread { why, closed } => {
                 remove_all(frames.view_of())
-                return .None
+                if closed { return .Some(.Err(cannot_open(why))) }
+                return left_for_ffmpeg(stop)
             }
         }
         if cancelled || stop.load(std.sync.Ordering.Relaxed) {
@@ -768,13 +803,13 @@ pub fn take_thumbnails(
     seed: u64,
     stop: std.sync.Atomic<bool>,
     percent: std.sync.Atomic<u64>,
-) -> Result<Vec<ThumbFrame>, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<ThumbFrame>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if validate_thumb_options(opts) is .Err(e) { return .Err(e) }
     if stop.load(std.sync.Ordering.Relaxed) { return .Err(STOPPED.clone()) }
     let .Some(info) = ffmpeg.probe(ffmpeg_bin, video) else {
-        return .Err("Could not read video duration/info via FFmpeg")
+        return .Err(unreadable(look_at(video).unread))
     }
-    if info.duration_ms == 0u64 { return .Err("Video has zero duration") }
+    if info.duration_ms == 0u64 { return .Err("This video has no length: the file may be damaged") }
     let target = match move target_of(video, opts) { .Ok(t) => move t, .Err(e) => return .Err(e) }
     let times = frame_times(info.duration_ms, opts.count, opts.random_frame, .None, seed)
     let frames: Vec<ThumbFrame> = Vec.new()
@@ -788,15 +823,29 @@ pub fn take_thumbnails(
         }
         let t = times[i]
         let out_p = host_path.join(target.folder, "${target.stem}-${t}.${target.ext}")
-        if ffmpeg.extract_frame(ffmpeg_bin, video, t, out_p) is .Ok(()) {
-            if (try std.sys.Fs.read(out_p)) is .Ok(raw) {
+        // FFmpeg writes straight into the file it is given, so it gets a name of this run's own: a picture that it cannot
+        // finish, or one that is only for the sheet, never takes the place of a file of the user's.
+        let part = host_path.join(target.folder, "${target.stem}-${t}.sharex-${seed}.${target.ext}")
+        if ffmpeg.extract_frame(ffmpeg_bin, video, t, part, stop) is .Ok(()) {
+            if (try std.sys.Fs.read(part)) is .Ok(raw) {
                 if move (try imaging.decode(raw.view_of(), imaging.Options {})) is .Ok(img) {
-                    frames.push(ThumbFrame { path: out_p.clone(), timestamp_s: .Some(t) })
+                    if !opts.combine || opts.keep_screenshots {
+                        try { std.sys.Fs.rename(part, out_p)? } catch {
+                            std.sys.IoError { kind, .. } => {
+                                let _ = try std.sys.Fs.remove(part)
+                                if !opts.keep_screenshots { remove_all(frames.view_of()) }
+                                return .Err("Could not write thumbnail: ${kind}")
+                            }
+                        }
+                        frames.push(ThumbFrame { path: out_p.clone(), timestamp_s: .Some(t) })
+                    }
                     imgs.push(move img)
                     ts_list.push(.Some(t))
                 }
             }
         }
+        // Gone already when it was renamed, and never made when FFmpeg failed before writing.
+        let _ = try std.sys.Fs.remove(part)
         let pct = ((i + 1u64) * 100u64) / std.num.max<u64>(1u64, times.len())
         percent.store(pct, std.sync.Ordering.Relaxed)
     }
@@ -804,6 +853,10 @@ pub fn take_thumbnails(
         if !opts.keep_screenshots { remove_all(frames.view_of()) }
         return .Err(STOPPED.clone())
     }
-    if frames.is_empty() { return .Err("FFmpeg did not produce any thumbnail frames") }
+    if imgs.is_empty() {
+        let why = look_at(video).unread.clone()
+        let what = if incomplete(why).is_empty() { "the file may be damaged, or the disk may be full" } else { "the file is incomplete" }
+        return .Err("No picture could be taken from this video: $what")
+    }
     finish(move frames, imgs, ts_list, info, target, opts)
 }

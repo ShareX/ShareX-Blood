@@ -49,22 +49,57 @@ test "H.264, H.265, VP9 and AV1 give their facts and the right pictures" {
     }
 }
 
-test "H.265 that names no colour matrix gives its facts, and its pictures are not guessed" {
+/// The top left pixel of the first picture of `name` is the colour that FFmpeg gives it, which is BT.709's.
+priv fn check_colour(name: str, want: [u64; 3]) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    try {
+        let film = Film.open("${FILMS}${name}")?
+        let .Some(p) = at(mut film, 0, 0) else { std.test.assert_msg(false, "$name: no picture"); return }
+        for c in 0u64..3u64 {
+            let got = p.pixels[c].to_u64()
+            std.test.assert_msg(got + 5 >= want[c] && got <= want[c] + 5, "$name: ${p.pixels[0]} ${p.pixels[1]} ${p.pixels[2]}")
+        }
+    } catch {
+        Unread { why } => std.test.assert_msg(false, "$name: $why")
+    }
+}
+
+test "H.265, VP9 and AV1 take the colour matrix from the video when the container names none" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        try {
-            // Coded with BT.709; the MP4 has no colour tag.
-            let film = Film.open("${FILMS}hevc709.mp4")?
-            std.test.assert_eq("video", film.info.video_codec, "hevc")
-            assert film.info.width == 64 && film.info.height == 48 && film.info.duration_ms == 2000
-            let never = std.sync.Atomic.new(false)
-            let why = ""
-            try { let _ = film.picture(500, 0, never)? } catch {
-                Unread { why: said } => why = said.clone()
-                Cancelled {} => std.test.assert_msg(false, "cancelled")
+        // All coded with BT.709; the MP4 files have no colour tag. Read as BT.601 each is far from these.
+        check_colour("hevc709.mp4", [124, 0, 251])
+        check_colour("vp9_709.mp4", [251, 0, 0])
+        check_colour("av1_709.mp4", [251, 0, 0])
+    }
+}
+
+test "a film that names no colour matrix anywhere gives its facts, and its pictures are not guessed" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let never = std.sync.Atomic.new(false)
+        for name in ["hevc_unnamed.mp4", "vp9_unnamed.mp4", "av1_unnamed.mp4"] {
+            try {
+                let film = Film.open("${FILMS}${name}")?
+                assert film.info.width == 64 && film.info.height == 48 && film.info.duration_ms == 1000
+                let why = ""
+                try { let _ = film.picture(500, 0, never)? } catch {
+                    Unread { why: said } => why = said.clone()
+                    Cancelled {} => std.test.assert_msg(false, "cancelled")
+                }
+                std.test.assert_eq(name.clone(), why, "the file does not name its colours")
+            } catch {
+                Unread { why } => std.test.assert_msg(false, "$name: $why")
             }
-            std.test.assert_eq("picture", why, "the file does not name its colours")
-        } catch {
-            Unread { why } => std.test.assert_msg(false, why.clone())
+        }
+    }
+}
+
+test "a file that cannot be opened is marked so, with the reason" {
+    provide { std.sys.SystemFs } {
+        for name in ["no-such-file.mp4", ""] {
+            let (why, closed) = ("", false)
+            try { let _ = Film.open("${FILMS}${name}")? } catch {
+                Unread { why: said, closed: at_all } => { why = said.clone(); closed = at_all }
+            }
+            std.test.assert_msg(closed && !why.is_empty(), "'$name': $why")
         }
     }
 }
@@ -198,5 +233,71 @@ test "cut and damaged films give an error or a picture, never a crash" {
             }
         }
         try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+/// A VP9 stream of `count` copies of the first key picture of `vp9.webm`, each marked as never shown.
+priv fn hidden_pictures(film: Film, count: u64) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    let never = std.sync.Atomic.new(false)
+    let one: Vec<u8> = []
+    try {
+        let fd = open_file(film.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let index = read_index(film, fd)?
+        one = stream_of(film, index, Feed { first: 0, places: [0u64], want: 0 }, fd, never)?
+    } catch {
+        Unread { why } => std.test.assert_msg(false, why.clone())
+        Cancelled {} => std.test.assert_msg(false, "cancelled")
+    }
+    // The IVF header, then a length and a time, then the picture. Its first byte ends in `show_frame` and `error_resilient`.
+    std.test.assert_msg(one.len() > 44 && one[44] == 0x82, "the fixture does not begin with a shown key picture")
+    one[44] = 0x80
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(one.view_of()[0..32])
+    for n in 0..count {
+        out.push_u32_le((one.len() - 44).to_u32())
+        out.push_u64_le(n)
+        out.push_bytes(one.view_of()[44..one.len()])
+    }
+    out.into_vec()
+}
+
+/// Decodes the first picture of `data`: whether a stop ended it, and the nanoseconds that it took.
+priv fn timed_run(film: Film, data: [u8], stop: std.sync.Atomic<bool>) -> (bool, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let cancelled = try {
+        let _ = run(film, data, 0, stop)?
+        false
+    } catch {
+        Unread { .. } => false
+        Cancelled {} => true
+    }
+    (cancelled, std.sys.Clock.now() - began)
+}
+
+priv fn stop_after(ns: i64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns })
+    stop.store(true, std.sync.Ordering.Relaxed)
+}
+
+test "a stop ends the decoder between pictures that are never shown" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        try {
+            let film = Film.open("${FILMS}vp9.webm")?
+            let data = hidden_pictures(film, 60_000)
+            let (cancelled, whole) = timed_run(film, data.view_of(), std.sync.Atomic.new(false))
+            assert !cancelled
+            // The same again, stopped from another thread after a tenth of that time.
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let timer = fork { stop_after((whole / 10).to_i64(), stop) }
+                let (stopped, took) = timed_run(film, data.view_of(), stop)
+                std.test.assert_msg(stopped, "the decoder ran to the end")
+                std.test.assert_msg(took < whole / 2, "stopped after $took ns of $whole ns")
+                let _ = timer.join_ok()
+            }
+        } catch {
+            Unread { why } => std.test.assert_msg(false, why.clone())
+        }
     }
 }

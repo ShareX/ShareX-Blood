@@ -130,7 +130,7 @@ test "regression: save path normalization, option safety, Windows paths, and ful
 
 test "a file that is read here gives its facts and thumbnails without FFmpeg" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        let .Some(info) = video_tools.core.video_info("fixtures/media/h264.mp4") else { assert false; return }
+        let .Some(info) = video_tools.core.look_at("fixtures/media/h264.mp4").info.clone() else { assert false; return }
         std.test.assert_eq("summary", info.video_codec, "h264")
         assert info.width == 64u32 && info.height == 48u32 && info.duration_ms == 2000u64
 
@@ -156,16 +156,16 @@ test "a file that is read here gives its facts and thumbnails without FFmpeg" {
         try { std.sys.Fs.remove(frames[0u64].path)? } catch { std.sys.IoError { .. } => assert false }
 
         // A file that is not read here is left for FFmpeg.
-        assert video_tools.core.refusal("fixtures/media/fragmented.mp4") is .None
-        assert video_tools.core.video_info("fixtures/media/fragmented.mp4") is .None
+        let fragmented = video_tools.core.look_at("fixtures/media/fragmented.mp4")
+        assert fragmented.refused.is_empty() && fragmented.info is .None
         assert video_tools.core.native_thumbnails("fixtures/media/fragmented.mp4", opts, 1u64, stop, percent) is .None
     }
 }
 
 test "a film that names no colour matrix gives its facts here and leaves its thumbnails to FFmpeg" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        let film = "fixtures/media/hevc709.mp4"
-        assert video_tools.core.video_info(film) is .Some(_)
+        let film = "fixtures/media/hevc_unnamed.mp4"
+        assert video_tools.core.look_at(film).info is .Some(_)
         let opts = video_tools.core.ThumbOptions { out_dir: ".blood/video-tools-colour" }
         let stop = std.sync.Atomic.new(false)
         let percent = std.sync.Atomic.new(0u64)
@@ -175,7 +175,7 @@ test "a film that names no colour matrix gives its facts here and leaves its thu
 
 test "refused types get their reason and no thumbnails" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        std.test.assert_eq("avi", video_tools.core.refusal("fixtures/media/mpeg4.avi") ?? "", "AVI files are not supported")
+        std.test.assert_eq("avi", video_tools.core.look_at("fixtures/media/mpeg4.avi").refused, "AVI files are not supported")
         let opts = video_tools.core.ThumbOptions { out_dir: ".blood/video-tools-refused" }
         let stop = std.sync.Atomic.new(false)
         let percent = std.sync.Atomic.new(0u64)
@@ -243,5 +243,90 @@ test "a run that fails while writing leaves no pictures behind" {
             }
             try { std.sys.Fs.remove("$folder/$blocked")? } catch { std.sys.IoError { .. } => assert false }
         }
+    }
+}
+
+test "the window drops the answer about an earlier choice of file" {
+    let s = video_tools.window.State { thumbnailer: true, input_seq: 2u64, opening: true, note: "Opening video..." }
+    assert !video_tools.window.apply_opened(mut s, video_tools.window.Opened { seq: 1u64, thumbnailer: true, refused: "AVI files are not supported" })
+    assert s.opening && s.refused.is_empty() && s.note == "Opening video..."
+    assert !video_tools.window.apply_opened(mut s, video_tools.window.Opened { seq: 2u64, thumbnailer: true, summary: "Filename: b.mp4" })
+    assert !s.opening && s.probe_summary == "Filename: b.mp4" && s.note == "Selected video."
+    // A refused file that was read for the thumbnailer is read again once the converter is open.
+    s.thumbnailer = false
+    assert video_tools.window.apply_opened(mut s, video_tools.window.Opened { seq: 2u64, thumbnailer: true, refused: "AVI files are not supported" })
+}
+
+test "a cancelled run is not handed to FFmpeg, which could have to be downloaded" {
+    let stop = std.sync.Atomic.new(false)
+    assert video_tools.core.left_for_ffmpeg(stop) is .None
+    stop.store(true, std.sync.Ordering.Relaxed)
+    let .Some(.Err(why)) = video_tools.core.left_for_ffmpeg(stop) else { assert false; return }
+    std.test.assert_eq("why", why, "Thumbnail generation cancelled")
+
+    let s = video_tools.window.State { busy: true }
+    let job = video_tools.window.WorkAsk.Thumbnails { ff: "", video: "a.mp4", opts: video_tools.core.ThumbOptions {}, seed: 1u64 }
+    video_tools.window.wait_for_ffmpeg(mut s, move job, true)
+    assert !s.busy && !s.want_ffmpeg && s.waiting.is_empty()
+}
+
+test "pictures that FFmpeg makes only for the sheet leave the user's files alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = ".blood/video-tools-ffmpeg"
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // Pictures are taken at 3, 6 and 9 s.
+        let names = ["long-3.png", "long-6.png", "long-9.png"]
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            for name in names { std.sys.Fs.write("$folder/$name", std.bytes.of_str("the user's own"))? }
+        } catch { std.sys.IoError { .. } => assert false }
+
+        let opts = video_tools.core.ThumbOptions { out_dir: folder.clone(), count: 3u32 }
+        // Even a cancelled run leaves the user's own files untouched.
+        assert video_tools.core.take_thumbnails(".blood/no-such-ffmpeg", "fixtures/media/long.mp4", opts, 1u64, std.sync.Atomic.new(true), percent) is .Err(_)
+        for name in names { std.test.assert_eq(name.clone(), text_of("$folder/$name"), "the user's own") }
+
+        if ffmpeg.installed() is .Some(bin) {
+            let .Ok(made) = video_tools.core.take_thumbnails(bin, "fixtures/media/long.mp4", opts, 1u64, stop, percent) else { assert false; return }
+            assert made.len() == 1u64
+            for name in names { std.test.assert_eq(name.clone(), text_of("$folder/$name"), "the user's own") }
+            let listed = (try std.sys.Fs.list(folder)).unwrap_or([])
+            assert listed.len() == 4u64
+            try { std.sys.Fs.remove("$folder/long_Thumbnail.png")? } catch { std.sys.IoError { .. } => assert false }
+        }
+
+        try {
+            for name in names { std.sys.Fs.remove("$folder/$name")? }
+        } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "a file that cannot be opened says so and is not handed to FFmpeg" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let missing = "fixtures/media/no-such-file.mp4"
+        let looked = video_tools.core.look_at(missing)
+        assert looked.problem.starts_with("Could not open this video: ") && looked.info is .None
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // Not `.None`, which would hand the file to FFmpeg.
+        let .Some(.Err(why)) = video_tools.core.native_thumbnails(missing, video_tools.core.ThumbOptions {}, 1u64, stop, percent) else { assert false; return }
+        std.test.assert_eq("why", why, looked.problem.clone())
+    }
+}
+
+test "a damaged file is told by what is wrong with it, not by FFmpeg" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let file = ".blood/video-tools-damaged.mp4"
+        try {
+            std.sys.Fs.make_dir_all(".blood")?
+            std.sys.Fs.write(file, std.bytes.of_str("this is text, not a video"))?
+        } catch { std.sys.IoError { .. } => assert false }
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        // With no FFmpeg at that path, the file is as unreadable as for an FFmpeg that gives up on it.
+        let .Err(why) = video_tools.core.take_thumbnails(".blood/no-such-ffmpeg", file, video_tools.core.ThumbOptions {}, 1u64, stop, percent) else { assert false; return }
+        assert why.starts_with("This video cannot be read: there is no moov box") && !why.contains("FFmpeg")
+        std.test.assert_eq("unknown kind", video_tools.core.unreadable("the video is mpeg4, which is not read here"), video_tools.core.unreadable(""))
     }
 }

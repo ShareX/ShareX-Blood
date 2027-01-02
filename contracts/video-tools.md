@@ -10,6 +10,12 @@ Single WebP and JPG thumbnails made inside the program are larger files than the
 
 AVI, WMV, FLV and MPEG-2 files are refused by `info` and `thumbnails` (`contracts/media.md`): the message names the type and says that it is not supported, on the command line, in the window and in the job reply, which has the code `unsupported-format`. FFmpeg is not started or downloaded for them. The Video Converter still takes them.
 
+A file that cannot be opened or read (missing, locked by another program, no permission) gives `Could not open this video: REASON` in `info`, in `thumbnails` and in the window, with the job code `io-error`. FFmpeg is not started or downloaded for it.
+
+A file that neither the program nor FFmpeg can read gives `This video cannot be read: WHAT IS WRONG`, in the window as soon as the file is chosen, and in `info` and `thumbnails` (job code `ffmpeg-failed`). A file that FFmpeg reads and that is known to be incomplete is reported as such when it is chosen. No message about a damaged file names FFmpeg.
+
+A thumbnail run that is cancelled never starts the download of FFmpeg, also when the file turns out not to be read inside the program at that moment.
+
 Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contracts/ffmpeg.md`) when something needs it; `ffmpeg-missing` means that this failed.
 
 ## Started with
@@ -38,7 +44,11 @@ Converting needs FFmpeg. A missing FFmpeg is downloaded and set up first (`contr
 
 Exit codes: `0` done, `1` failed or cancelled, `2` bad arguments or bad job request.
 
-A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for. For a film read inside the program, a contact sheet run without `keep` writes only the sheet, so a file that has a single picture's name is left alone.
+A thumbnail run that fails leaves no pictures behind, unless `keep` was asked for. A picture is written under a temporary name and renamed into place when it is whole, also the ones from FFmpeg, so a failed write (a full disk, for one) leaves no half-written picture and no older file is damaged. A contact sheet run without `keep` writes only the sheet, so a file that has a single picture's name is left alone.
+
+## Differences from Canary
+
+- The length in the video info line and on a contact sheet has two digits for the seconds (`00:00:02`, `00:01:00`). Canary writes `00:00:2` and `00:01:0`.
 
 ## Feature parity
 
@@ -59,6 +69,8 @@ A thumbnail run that fails leaves no pictures behind, unless `keep` was asked fo
 Note on issue #1 wording: Canary's Video Converter and Video Thumbnailer operate on one selected video file at a time (multi-file queue batching is not in Canary).
 
 ## Window
+
+A chosen file is read once, away from the window's thread, so the window stays usable with any file. Until the answer is there the status line says so and Create Thumbnails is off. An answer about an earlier choice is dropped.
 
 960 x 640 points, minimum 740 x 540. Persists theme, codec, rate control, quality, bitrate and thumbnailer options in `$XDG_DATA_HOME/sharex-blood/video-tools/state.json`. Damaged settings are reported and left untouched.
 

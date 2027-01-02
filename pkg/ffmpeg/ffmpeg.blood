@@ -389,10 +389,10 @@ pub fn Progress.feed(mut p: Progress, line: str) -> Option<f64> {
 
 priv fn pad2(v: u64) -> str { if v < 10u64 { "0${v}" } else { "${v}" } }
 
-/// Exact ShareX Canary `format_duration_summary`: `hh:mm:s` (unpadded seconds).
+/// ShareX Canary `format_duration_summary` with two digits for the seconds too: `hh:mm:ss`. Canary writes `hh:mm:s`.
 pub fn format_duration_summary(duration_ms: u64) -> str {
     let total = duration_ms / 1000u64
-    "${pad2((total / 3600u64) % 24u64)}:${pad2((total / 60u64) % 60u64)}:${total % 60u64}"
+    "${pad2((total / 3600u64) % 24u64)}:${pad2((total / 60u64) % 60u64)}:${pad2(total % 60u64)}"
 }
 
 /// Exact ShareX Canary `format_timestamp`: `hh:mm:ss` (or `d.hh:mm:ss`).
@@ -504,8 +504,10 @@ pub fn probe_output(ffmpeg_bin: str, path: str, file_size: u64) -> Option<Output
     .Some(parse_output_info(stderr, file_size))
 }
 
-/// Extracts one video frame at `time_s` seconds to `out_path` (30 s timeout).
-pub fn extract_frame(ffmpeg_bin: str, video: str, time_s: u64, out_path: str) -> Result<(), str> needs { std.sys.Process } {
+/// Extracts one video frame at `time_s` seconds to `out_path`. FFmpeg is ended when `stop` becomes true, and after 30 s:
+/// a film can make it work far longer than that for one picture.
+pub fn extract_frame(ffmpeg_bin: str, video: str, time_s: u64, out_path: str, stop: std.sync.Atomic<bool>) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(std.sync.Ordering.Relaxed) { return .Err("FFmpeg was ended while extracting the frame at ${time_s}s") }
     let args: Vec<str> = [
         "-protocol_whitelist", "file,pipe",
         "-ss", "${time_s}",
@@ -514,14 +516,38 @@ pub fn extract_frame(ffmpeg_bin: str, video: str, time_s: u64, out_path: str) ->
         "-vframes", "1",
         "-y", safe_path_arg(out_path),
     ]
-    let cmd = make_cmd(ffmpeg_bin, move args, FRAME_TIMEOUT_NS)
-    try {
-        let _ = std.sys.Process.run(cmd)?
-        .Ok(())
-    } catch {
-        std.sys.Nonzero { output } => .Err("FFmpeg exited ${exit_label(output.status)} extracting frame at ${time_s}s")
-        std.sys.IoError { kind, .. } => .Err("FFmpeg failed to extract frame: ${kind}")
+    let cmd = make_cmd(ffmpeg_bin, move args, 0u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
     }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("FFmpeg failed to extract frame: ${kind}")
+    }
+    let began = std.sys.Clock.now()
+    loop {
+        match (try child.try_wait()) {
+            .Ok(.Some(ex)) => {
+                let _ = try child.wait()
+                if exit_ok(ex) { return .Ok(()) }
+                return .Err("FFmpeg exited ${exit_label(ex)} extracting frame at ${time_s}s")
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                child.abort()
+                return .Err("FFmpeg failed to extract frame")
+            }
+        }
+        if stop.load(std.sync.Ordering.Relaxed) || std.sys.Clock.now() - began >= FRAME_TIMEOUT_NS {
+            child.abort()
+            return .Err("FFmpeg was ended while extracting the frame at ${time_s}s")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+    }
+    .Err("FFmpeg failed to extract frame")
 }
 
 priv fn ingest_stderr_bytes(
