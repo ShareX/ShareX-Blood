@@ -3,12 +3,16 @@ namespace media
 
 /// One picture packet, in decoding order. `time` counts in microseconds of the track's own clock.
 @derive(Copy)
-priv struct Sample { pos: u64, size: u64, time: i64, key: bool }
+priv struct Sample { pos: u64, size: u64, time: i64, key: bool, hidden: bool }
 
 priv struct Index {
     samples: Vec<Sample>
     /// The time at which the file begins: that of the earliest picture or sound.
     start: i64
+    /// Units of the picture track's clock in a second.
+    scale: u64
+    /// The first sound track and when it begins to be heard.
+    sound: Option<(u64, i64)>
 }
 
 /// A time in units of `scale` per second as microseconds.
@@ -86,7 +90,17 @@ priv fn open_mp4(path: str, fd: std.os.Fd, size: u64) -> Film needs { std.sys.Fs
     let look = Look {}
     try { read_entry(m, v, kind, mut setup, mut look)? } catch { mp4.Bad { why } => fail Unread { why }, Unread { why } => fail Unread { why } }
     let turn = turn_of(m.head.view_of(), m.tracks[v].track_header) catch { mp4.Bad { why } => fail Unread { why } }
-    Film { info: move info, path: path.clone(), kind, setup: move setup, look, turn, movie: .Some(move m), track: v }
+    let pixel = pixel_of(m, v) catch { mp4.Bad { why } => fail Unread { why } }
+    Film { info: move info, path: path.clone(), kind, setup: move setup, look, turn, pixel, movie: .Some(move m), track: v }
+}
+
+/// The shape of a pixel that the first sample entry names, or (0, 0).
+priv fn pixel_of(m: mp4.Movie, track: u64) -> (u64, u64) fails { mp4.Bad } {
+    let entries = mp4.sample_entries(m, track)?
+    if entries.len() == 0 || entries[0].body.len < 78 { return (0, 0) }
+    let d = m.head.view_of()
+    let .Some(c) = mp4.find_atom(d, mp4.tail(entries[0].body, 78)?, mp4.tag("pasp")) else { return (0, 0) }
+    (mp4.get32(d, c, 0)?, mp4.get32(d, c, 4)?)
 }
 
 /// The decoder's settings and the colours from the first sample entry.
@@ -104,6 +118,8 @@ priv fn read_entry(m: mp4.Movie, track: u64, kind: Kind, mut setup: Vec<u8>, mut
     if mp4.find_atom(d, rest, mp4.tag("colr")) is .Some(c) {
         let sort = mp4.get32(d, c, 0)?.to_u32()
         if sort == mp4.tag("nclx") || sort == mp4.tag("nclc") {
+            look.primaries = mp4.get16(d, c, 4)?
+            look.transfer = mp4.get16(d, c, 6)?
             look.matrix = mp4.get16(d, c, 8)?
             if sort == mp4.tag("nclx") { look.full = mp4.get8(d, c, 10)? >= 128 }
         }
@@ -164,19 +180,21 @@ priv fn mp4_index(m: mp4.Movie, track: u64) -> Index fails { Unread } {
         if samples.len() == mp4.MOST { fail Unread { why: "the file has too many packets" } }
         if p.pts > 9_000_000_000_000 || p.pts < -9_000_000_000_000 { fail Unread { why: "a time in the file is out of range" } }
         // A picture that an edit begins inside of keeps its own time, before the edit: FFmpeg does not show it.
-        samples.push(Sample { pos: p.pos, size: p.size, time: micros(p.pts + x.shift, scale)?, key: p.key })
+        samples.push(Sample { pos: p.pos, size: p.size, time: micros(p.pts + x.shift, scale)?, key: p.key, hidden: x.hides(p) })
     }
     let start: Option<i64> = .None
+    let sound: Option<(u64, i64)> = .None
     for t in 0..m.tracks.len() {
         if m.tracks[t].handler != mp4.VIDEO && m.tracks[t].handler != mp4.AUDIO { continue }
         let part = if t == track { x } else { only_part(m, t)? }
         if first_time(m, t, part)? is .Some(first) {
+            if m.tracks[t].handler == mp4.AUDIO && sound is .None { sound = .Some((t, first)) }
             if start is .None || first < (start ?? first) { start = .Some(first) }
         }
     }
     let .Some(begin) = start else { fail Unread { why: "the film has no picture to show" } }
     // Sound that warms the decoder up lies before the edit and is not heard.
-    Index { samples: move samples, start: std.num.max(begin, 0) }
+    Index { samples: move samples, start: std.num.max(begin, 0), scale, sound }
 }
 
 // --- Matroska and WebM ---
@@ -229,9 +247,13 @@ priv fn open_mkv(path: str, fd: std.os.Fd, size: u64) -> Film needs { std.sys.Fs
     set_length(mut info, segment_micros(fd, size, head.tick)?, size)?
     if t.settings.len > MOST_SETUP { fail Unread { why: "the settings of the decoder are too large" } }
     let setup = head.head.view_of()[t.settings.at..t.settings.at + t.settings.len].to_vec()
-    let (_, _, matrix, range) = t.colour.numbers()
-    let look = Look { matrix, full: range == 2 }
-    Film { info: move info, path: path.clone(), kind, setup: move setup, look, turn: Turn {}, track: v }
+    let (primaries, transfer, matrix, range) = t.colour.numbers()
+    let look = Look { primaries, transfer, matrix, full: range == 2 }
+    // The size on the screen in pixels says how wide a pixel is; other units do not.
+    let pixel: (u64, u64) = if t.unit == 0 && t.shown_width > 0 && t.shown_height > 0 && t.shown_width <= MOST_SIDE * 4 && t.shown_height <= MOST_SIDE * 4 {
+        (t.shown_width * t.height, t.shown_height * t.width)
+    } else { (0, 0) }
+    Film { info: move info, path: path.clone(), kind, setup: move setup, look, turn: Turn {}, pixel, track: v }
 }
 
 /// The length that the segment information names, which is what FFmpeg takes.
@@ -280,6 +302,7 @@ priv fn mkv_index(fd: std.os.Fd, track: u64) -> Index needs { std.sys.Fs } fails
     if f.tick == 0 || f.tick > 1_000_000_000 { fail Unread { why: "the clock of the file is out of range" } }
     let samples: Vec<Sample> = []
     let start: Option<i64> = .None
+    let sound: Option<(u64, i64)> = .None
     for i in 0..f.tracks.len() {
         let t = f.tracks.get_view(i) ?? fail Unread { why: "a track is missing" }
         if t.kind != 1 && t.kind != 2 { continue }
@@ -287,14 +310,20 @@ priv fn mkv_index(fd: std.os.Fd, track: u64) -> Index needs { std.sys.Fs } fails
             let x = t.packets[k]
             let ticks = x.begin()
             if ticks > 1_000_000_000_000 || ticks < -1_000_000_000_000 { fail Unread { why: "a time in the file is out of range" } }
-            let time = ticks * f.tick.to_i64() / 1000
+            let time = ticks.saturating_mul(f.tick.to_i64()) / 1000
             // The earliest packet of a track is among its first few.
             if k < 32 && (start is .None || time < (start ?? time)) { start = .Some(time) }
-            if i == track { samples.push(Sample { pos: x.place(), size: x.size.to_u64(), time, key: x.key }) }
+            if t.kind == 2 && k == 0 && sound is .None {
+                // AAC is heard earlier than its packets say by the codec delay. Opus leaves the same length out at its start.
+                let early = if mkv_codec(t) == "aac" { (t.delay / 1000).to_i64() } else { 0 }
+                sound = .Some((i, time - early))
+            }
+            if i == track { samples.push(Sample { pos: x.place(), size: x.size.to_u64(), time, key: x.key, hidden: false }) }
         }
     }
     let .Some(begin) = start else { fail Unread { why: "the film has no picture to show" } }
-    Index { samples: move samples, start: begin }
+    // Matroska counts in milliseconds or finer; this clock holds both and the usual picture rates.
+    Index { samples: move samples, start: begin, scale: 90_000, sound }
 }
 
 priv fn read_index(f: Film, fd: std.os.Fd) -> Index needs { std.sys.Fs } fails { Unread } {

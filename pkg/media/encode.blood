@@ -1,0 +1,233 @@
+/// What happens to one decoded picture on its way into the new file.
+namespace media
+
+/// The planes of `p` turned as the film asks, cut to even sides, with `depth` bits a sample.
+priv fn plane_bytes(p: Planes, turn: Turn, width: u64, height: u64, depth: u64, mut out: Vec<u8>) {
+    let wide: u64 = if p.depth > 8 { 2 } else { 1 }
+    let d = p.data.view_of()
+    let (w, h) = (p.width, p.height)
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    out.clear()
+    let at: u64 = 0
+    for plane in 0u64..3u64 {
+        let (sw, sh) = if plane == 0 { (w, h) } else { (cw, ch) }
+        let (nw, nh) = if plane == 0 { (width, height) } else { (width / 2, height / 2) }
+        // The size of the turned plane, of which the left and upper part is kept.
+        let (tw, th) = if turn.swap { (sh, sw) } else { (sw, sh) }
+        if p.depth == depth && wide == 1 && !turn.swap && !turn.flip_x && !turn.flip_y {
+            for y in 0..nh { for v in d[at + y * sw..at + y * sw + nw] { out.push(v) } }
+        } else {
+            for y in 0..nh {
+                let fy = if turn.flip_y { th - 1 - y } else { y }
+                for x in 0..nw {
+                    let fx = if turn.flip_x { tw - 1 - x } else { x }
+                    let (sx, sy) = if turn.swap { (fy, fx) } else { (fx, fy) }
+                    let i = at + (sy * sw + sx) * wide
+                    let v = if wide == 1 { d[i].to_u64() } else { d[i].to_u64() | (d[i + 1].to_u64() << 8) }
+                    if depth == 8 {
+                        let less = p.depth - 8
+                        let half: u64 = if less == 0 { 0 } else { 1 << (less - 1) }
+                        out.push(std.num.min(255, (v + half) >> less).to_u8())
+                    } else {
+                        let s = if p.depth > depth { std.num.min(1023, (v + (1 << (p.depth - depth - 1))) >> (p.depth - depth)) } else { v << (depth - p.depth) }
+                        out.push((s & 255).to_u8())
+                        out.push((s >> 8).to_u8())
+                    }
+                }
+            }
+        }
+        at += sw * sh * wide
+    }
+}
+
+priv fn code(x: u64) -> u8 { if x > 255 { 2u8 } else { x.to_u8() } }
+
+/// Takes the next picture of the decoder.
+fn Sink.take(mut s: Sink, move p: Planes, writer: h264enc.Crew, other: hevcenc.Crew, threads: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.tasks.Tasks } fails { Unread, Failed } {
+    let n = s.seen
+    s.seen += 1
+    if n >= s.times.len() { fail unread("the pictures cannot be matched with their times") }
+    if s.hidden[n] { return }
+    let (w, h) = if s.turn.swap { (p.height, p.width) } else { (p.width, p.height) }
+    if w != s.width || h != s.height { fail unread("the pictures change their size on the way") }
+    // The first picture is shown from the start.
+    let time = if s.shown.is_empty() { 0 } else { std.num.max(s.times[n], s.shown[s.shown.len() - 1] + 1) }
+    let (even_w, even_h) = (s.width - s.width % 2, s.height - s.height % 2)
+    match s.wish {
+        .H264 => {
+            if s.h264.is_empty() {
+                let o = h264enc.Options {
+                    width: even_w, height: even_h, rate: s.rate, per: s.per, quality: std.num.clamp(s.quality, 12, 51),
+                    bitrate: s.bitrate.map({ move b => std.num.clamp(b, 1000, 1_000_000_000) }), count: .Some(s.count), threads,
+                }
+                let shape: Option<h264enc.Shape> = .None
+                try { shape = .Some(o.shape()?) } catch { h264enc.Bad { why } => fail unread(why) }
+                let .Some(shape) = move shape else { fail unread("this size is not encoded here") }
+                shape.steady = s.steady
+                shape.full_range = p.look.full
+                if p.look.primaries != 2 || p.look.transfer != 2 || p.look.matrix != 2 { shape.colour = .Codes(code(p.look.primaries), code(p.look.transfer), code(p.look.matrix)) }
+                shape.set_pixel(s.pixel.0, s.pixel.1)
+                s.shape264 = .Some(shape)
+                s.h264.push_linear(h264enc.Encoder.new(move o, shape))
+            }
+            s.shown.push(time)
+            let px = writer.spare_picture(even_w * even_h * 3 / 2)
+            plane_bytes(p, s.turn, even_w, even_h, 8, mut px)
+            let none: Option<std.os.Fd> = .None
+            let why = ""
+            try { s.h264[0].push(writer, b"", none, .Own(move px))? } catch { h264enc.Bad { why: w } => why = w.clone() }
+            if move none is .Some(x) { std.sys.Fs.close_quiet(move x) }
+            if why != "" { fail Failed { why: "Could not encode the video: $why" } }
+        }
+        .Hevc => {
+            // Ten bits stay ten bits, as with libx265.
+            let depth: u64 = if p.depth > 8 { 10 } else { 8 }
+            if s.hevc.is_empty() {
+                let o = hevcenc.Options {
+                    width: even_w, height: even_h, depth, rate: s.rate, per: s.per, quality: std.num.clamp(s.quality, 8, 51),
+                    bitrate: s.bitrate.map({ move b => std.num.clamp(b, 1000, 800_000_000) }), threads,
+                }
+                let shape: Option<hevcenc.Shape> = .None
+                try { shape = .Some(o.shape()?) } catch { hevcenc.Bad { why } => fail unread(why) }
+                let .Some(shape) = move shape else { fail unread("this size is not encoded here") }
+                shape.full_range = p.look.full
+                if p.look.primaries != 2 || p.look.transfer != 2 || p.look.matrix != 2 { shape.colour = .Codes(code(p.look.primaries), code(p.look.transfer), code(p.look.matrix)) }
+                shape.set_pixel(s.pixel.0, s.pixel.1)
+                s.shape265 = .Some(shape)
+                s.hevc.push_linear(hevcenc.Encoder.new(move o, shape))
+            }
+            s.shown.push(time)
+            let px: Vec<u8> = []
+            if s.shape265 is .Some(shape) { plane_bytes(p, s.turn, even_w, even_h, shape.depth, mut px) }
+            let why = ""
+            try { s.hevc[0].push(other, px.view_of())? } catch { hevcenc.Bad { why: w } => why = w.clone() }
+            if why != "" { fail Failed { why: "Could not encode the video: $why" } }
+        }
+        .Gif | .Webp | .Apng => {
+            // FFmpeg may find the colours somewhere that is not looked at here.
+            if p.look.matrix == 2 && s.needs_matrix { fail unread("the file does not name its colours") }
+            s.animate(time, threads, false)?
+            let picture = to_image(p, s.turn)?
+            let rgb: Vec<u8> = Vec.with_capacity(s.width * s.height * 3)
+            let d = picture.pixels.view_of()
+            for i in 0..s.width * s.height { for c in d[i * 4..i * 4 + 3] { rgb.push(c) } }
+            s.held = move rgb
+            s.shown.push(time)
+        }
+    }
+    s.drain(writer, other, false)?
+    let now = time * 1_000_000 / s.scale.to_i64()
+    let sound = std.mem.replace(mut s.sound, .None)
+    if move sound is .Some(a) {
+        let mux = std.mem.replace(mut s.mux, .None)
+        let failed = ""
+        if move mux is .Some(m) {
+            // The sound is encoded in parts of 5.5 s, so it has to run ahead.
+            try { a.feed(now + 7_000_000, mut m, stop)? } catch { Failed { why } => failed = why.clone() }
+            let old = std.mem.replace(mut s.mux, .Some(move m))
+                if move old is .Some(x) { x.close() }
+        }
+        let old = std.mem.replace(mut s.sound, .Some(move a))
+                if move old is .Some(x) { x.close() }
+        if failed != "" { fail Failed { why: failed.clone() } }
+    }
+}
+
+/// Writes what the encoder has finished.
+fn Sink.drain(mut s: Sink, writer: h264enc.Crew, other: hevcenc.Crew, all: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let mux = std.mem.replace(mut s.mux, .None)
+    let .Some(m) = move mux else { return }
+    let failed = ""
+    if !s.h264.is_empty() {
+        while failed == "" && s.h264[0].pull(writer, all) is .Some(done) {
+            if done.trouble is .Some(why) { failed = why.clone() }
+            else { try { m.picture(done.unit.view_of(), done.key, m.video.len())? } catch { Failed { why } => failed = why.clone() } }
+            writer.give_back(move done)
+        }
+    }
+    if !s.hevc.is_empty() {
+        if all { s.hevc[0].end(other) }
+        while failed == "" && s.hevc[0].pull(other, all) is .Some(done) {
+            try { m.picture(done.unit.view_of(), done.key, done.place)? } catch { Failed { why } => failed = why.clone() }
+            other.give_back(move done)
+        }
+    }
+    let old = std.mem.replace(mut s.mux, .Some(move m))
+                if move old is .Some(x) { x.close() }
+    if failed != "" { fail Failed { why: "Could not encode the video: $failed" } }
+}
+
+/// Hands the held picture of an animation to its file at every place of the rate before `time`.
+fn Sink.animate(mut s: Sink, time: i64, threads: u64, last: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    if s.held.is_empty() { return }
+    if s.out is .None { return }
+    let begun = false
+    let why = ""
+    // Place k is at k * per / rate seconds, and belongs to the picture that is nearest.
+    let end = 2 * time.to_u64() * s.rate
+    let half = s.per * s.scale
+    loop {
+        let here = 2 * s.tick * s.per * s.scale
+        // At the very end each picture gets at least one place.
+        if here + half >= end + (if last && !begun { end } else { 0 }) { break }
+        begun = true
+        let file = std.mem.replace(mut s.out, .None)
+        let .Some(fd) = move file else { return }
+        match s.wish {
+            .Gif => {
+                let taken = std.mem.replace(mut s.gif, .None)
+                if taken is .None {
+                    let o = gif.Options { w: s.width, h: s.height, rate: s.rate, per: s.per, loops: .Some(0), style: gif.style_of(.Diffusion), scope: .Frame, threads, memory: 0 }
+                    try { taken = .Some(gif.Stream.new(move o)?) } catch { gif.Bad { why: w } => why = w.clone() }
+                }
+                if move taken is .Some(g) {
+                    try { g.push(s.held.view_of(), fd)? } catch { gif.Bad { why: w } => why = w.clone() }
+                    let old = std.mem.replace(mut s.gif, .Some(move g))
+                if move old is .Some(x) { let _ = x }
+                }
+            }
+            .Webp => {
+                let taken = std.mem.replace(mut s.webp, .None)
+                if taken is .None {
+                    try { taken = .Some(webp.Animation.new(webp.Wish { w: s.width, h: s.height, format: .Rgb }, (s.rate, s.per), 0)?) } catch { webp.Bad { why: w } => why = w.clone() }
+                }
+                if move taken is .Some(a) {
+                    try { a.push(s.held.view_of(), fd, threads)? } catch { webp.Bad { why: w } => why = w.clone() }
+                    let old = std.mem.replace(mut s.webp, .Some(move a))
+                if move old is .Some(x) { let _ = x }
+                }
+            }
+            _ => {
+                let taken = std.mem.replace(mut s.apng, .None)
+                if taken is .None {
+                    try { taken = .Some(frames.Animation.new(frames.Shape { w: s.width, h: s.height, format: .Rgb }, .Fast, s.rate, s.per, 0)?) } catch { frames.Bad { why: w } => why = w.clone() }
+                }
+                if move taken is .Some(a) {
+                    try { a.push(s.held.view_of(), fd)? } catch { frames.Bad { why: w } => why = w.clone() }
+                    let old = std.mem.replace(mut s.apng, .Some(move a))
+                if move old is .Some(x) { let _ = x }
+                }
+            }
+        }
+        let old = std.mem.replace(mut s.out, .Some(move fd))
+        if move old is .Some(x) { std.sys.Fs.close_quiet(move x) }
+        if why != "" { fail Failed { why: "Could not write the video: $why" } }
+        s.tick += 1
+    }
+}
+
+/// What the headers say about the picture track, whose last picture is shown until `end`.
+fn Sink.picture_track(s: Sink, end: i64) -> Option<Picture> {
+    let times = s.shown.clone()
+    if s.shape264 is .Some(shape) {
+        let shown = if s.pixel.0 > 0 && s.pixel.1 > 0 { shape.width * s.pixel.0 / s.pixel.1 } else { shape.width }
+        let entry = mp4.video_entry("avc1", h264enc.setup_box(shape), shape.width, shape.height, s.pixel.0, s.pixel.1)
+        return .Some(Picture { entry: move entry, width: shape.width, height: shape.height, shown_width: shown, scale: s.scale, times: move times, end })
+    }
+    if s.shape265 is .Some(shape) {
+        let shown = if s.pixel.0 > 0 && s.pixel.1 > 0 { shape.width * s.pixel.0 / s.pixel.1 } else { shape.width }
+        let entry = mp4.video_entry("hvc1", hevcenc.setup_box(shape), shape.width, shape.height, s.pixel.0, s.pixel.1)
+        return .Some(Picture { entry: move entry, width: shape.width, height: shape.height, shown_width: shown, scale: s.scale, times: move times, end })
+    }
+    .None
+}

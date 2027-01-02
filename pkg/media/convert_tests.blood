@@ -1,0 +1,188 @@
+/// Tests of the converter, with the 64x48 films of `fixtures/media/` (see `media_tests.blood`).
+namespace media
+
+priv const OUT: str = ".blood/media-convert"
+
+/// Runs `convert` and says how it ended: "" for done, else "unread", "cancelled" or the reason of the failure.
+priv fn outcome(input: str, output: str, target: Target, stopped: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(stopped)
+    let percent = std.sync.Atomic.new(0u64)
+    try { let _ = convert(input, output, Wish { target }, 7u64, stop, percent)? } catch {
+        Unread { .. } => return "unread"
+        Cancelled {} => return "cancelled"
+        Failed { why } => return why.clone()
+    }
+    ""
+}
+
+priv fn head(path: str, n: u64) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let got = ""
+    try {
+        let all = std.sys.Fs.read(path)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(all.view_of()[0..std.num.min(n, all.len())])
+        got = std.text.from_utf8_lossy(out.view_of())
+    } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "cannot read $path") }
+    got
+}
+
+priv fn only(folder: str, n: u64) needs { std.sys.Fs, std.test.Asserts } {
+    let listed = (try std.sys.Fs.list(folder)).unwrap_or([])
+    std.test.assert_msg(listed.len() == n, "$folder holds ${listed.len()} files instead of $n")
+}
+
+priv fn fresh(folder: str) needs { std.sys.Fs, std.test.Asserts } {
+    let _ = try std.sys.Fs.remove_tree(folder)
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => std.test.assert_msg(false, "no folder $folder") }
+}
+
+test "a film becomes H.264 and H.265 with its pictures and its sound, and no temporary file stays" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-films"
+        fresh(folder)
+        for (target, name, codec) in [(Target.H264, "a.mp4", "h264"), (Target.Hevc, "b.mp4", "hevc")] {
+            let out = "$folder/$name"
+            std.test.assert_eq("outcome", outcome("${FILMS}h264.mp4", out, target, false), "")
+            try {
+                let film = Film.open(out)?
+                std.test.assert_eq("video", film.info.video_codec, codec)
+                std.test.assert_eq("audio", film.info.audio_codec, "aac")
+                assert film.info.width == 64 && film.info.height == 48 && film.info.duration_ms == 2000 && film.info.fps == 10.0
+                let .Some(p) = at(mut film, 500, 0) else { std.test.assert_msg(false, "no picture"); return }
+                let grey5 = p.pixels[(8 * 64 + 8) * 4].to_u64()
+                std.test.assert_msg(grey5 + 6 >= grey(5) && grey5 <= grey(5) + 6, "grey $grey5")
+            } catch { Unread { why } => std.test.assert_msg(false, why.clone()) }
+        }
+        only(folder, 2)
+    }
+}
+
+test "a film becomes a GIF, an animated WebP and an animated PNG" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-animations"
+        fresh(folder)
+        std.test.assert_eq("gif", outcome("${FILMS}h264.mp4", "$folder/a.gif", .Gif, false), "")
+        std.test.assert_eq("webp", outcome("${FILMS}h264.mp4", "$folder/a.webp", .Webp, false), "")
+        std.test.assert_eq("apng", outcome("${FILMS}h264.mp4", "$folder/a.png", .Apng, false), "")
+        std.test.assert_eq("gif", head("$folder/a.gif", 6), "GIF89a")
+        std.test.assert_eq("webp", head("$folder/a.webp", 4), "RIFF")
+        assert head("$folder/a.png", 4).contains("PNG")
+        only(folder, 3)
+    }
+}
+
+test "a cancelled, refused or unread conversion leaves the older file and nothing else" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-kept"
+        fresh(folder)
+        let out = "$folder/old.mp4"
+        try { std.sys.Fs.write(out, std.bytes.of_str("the user's own"))? } catch { std.sys.IoError { .. } => assert false }
+        std.test.assert_eq("cancelled", outcome("${FILMS}h264.mp4", out, .H264, true), "cancelled")
+        std.test.assert_eq("unread", outcome("${FILMS}wmv.wmv", out, .H264, false), "unread")
+        std.test.assert_eq("kept", head(out, 14), "the user's own")
+        only(folder, 1)
+        assert outcome("${FILMS}h264.mp4", "${FILMS}h264.mp4", .H264, false).contains("input file")
+    }
+}
+
+/// When the sound of a film begins to be heard, in microseconds from the start of the film.
+priv fn heard_at(path: str) -> i64 needs { std.sys.Fs, std.test.Asserts } {
+    let at: i64 = -1
+    try {
+        let film = Film.open(path)?
+        let fd = open_file(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let x = read_index(film, fd)?
+        if x.sound is .Some((_, first)) { at = first - x.start }
+    } catch { Unread { why } => std.test.assert_msg(false, why.clone()) }
+    at
+}
+
+test "AAC in Matroska is heard earlier than its packets say by the codec delay" {
+    provide { std.sys.SystemFs } {
+        // FFmpeg writes a delay of 1024 samples at 48000 Hz, and both tracks begin at 0.
+        std.test.assert_eq("delay", heard_at("${FILMS}aac.mkv"), -21333i64)
+    }
+}
+
+test "the rate of an animation fits into the 16 bits of an animated PNG" {
+    // Matroska rounds 80 pictures a second to steps of 12 and 13 ms: 83333 thousandths.
+    let (rate, per, steady) = rate_of([0, 1080, 2250, 3330], 90_000, true, 100)
+    assert rate == 20_833 && per == 250 && !steady
+    for low in 900i64..3000i64 {
+        let (rate, per, _) = rate_of([0, low, 2 * low + 90], 90_000, true, 100)
+        std.test.assert_msg(rate <= 65_535 && per <= 65_535, "$rate/$per")
+    }
+}
+
+test "a lone picture is shown for the whole film" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-lone"
+        fresh(folder)
+        std.test.assert_eq("outcome", outcome("${FILMS}lone.mp4", "$folder/a.mp4", .H264, false), "")
+        try { assert Film.open("$folder/a.mp4")?.info.duration_ms == 3000 } catch { Unread { why } => std.test.assert_msg(false, why.clone()) }
+    }
+}
+
+test "sound that a file puts far off gives no more silence or sound than the film is long" {
+    // Half a second early, and on time, in a film of ten seconds.
+    assert sound_span(-500_000, 48000, 96000, 10_000_000) == (24000, 0, 72000)
+    assert sound_span(1_000_000, 48000, 96000, 10_000_000) == (0, 48000, 96000)
+    // Hours, years and the ends of the number range late: silence up to the end of the film and no sound.
+    for late in [3_600_000_000i64, 86_400_000_000_000, 2_000_000_000_000_000, std.i64.MAX] {
+        assert sound_span(late, 48000, 96000, 10_000_000) == (0, 480000, 0)
+    }
+    assert sound_span(std.i64.MIN, 48000, 96000, 10_000_000) == (96000, 0, 0)
+    // Sound that is longer than the film is cut.
+    assert sound_span(0, 48000, 9_600_000, 10_000_000) == (0, 0, 480000)
+}
+
+test "a picture more than a month after the start is refused, and the times up to there fit every clock" {
+    let refused = false
+    for (us, far) in [(0i64, false), (MOST_TIME, false), (MOST_TIME + 1, true), (std.i64.MAX, true)] {
+        refused = false
+        try { near(us)? } catch { Failed { .. } => refused = true }
+        assert refused == far
+    }
+    assert ticks(MOST_TIME, MOST_SCALE) == MOST_TIME
+    assert ticks(std.i64.MAX, 90_000) == 270_000_000_000
+}
+
+/// "" for sound that is unpacked, "damaged" or "unread".
+priv fn size_of(frames: u64, channels: u64, limit: u64) -> str {
+    try { fits(frames, 48000, channels, limit)? } catch {
+        Failed { .. } => return "damaged"
+        Unread { .. } => return "unread"
+    }
+    ""
+}
+
+test "sound that is far longer than its film, or too large, is not unpacked" {
+    // Ten seconds of film: its own sound and a little more, then the 5333 s of 250 000 packets.
+    std.test.assert_eq("as long", size_of(480_000, 2, 12_000_000), "")
+    std.test.assert_eq("a little longer", size_of(960_000, 2, 12_000_000), "")
+    std.test.assert_eq("far longer", size_of(256_000_000, 2, 12_000_000), "damaged")
+    std.test.assert_eq("endless", size_of(std.u64.MAX, 6, 12_000_000), "damaged")
+    // Ten hours of film and of sound.
+    std.test.assert_eq("too large", size_of(1_728_000_000, 2, 36_000_000_000), "unread")
+}
+
+test "a cancel during the sound stops it and leaves nothing behind" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let folder = "$OUT-sound"
+        fresh(folder)
+        let temps = Temps { base: "$folder/.sharex-9" }
+        let cancelled = false
+        try {
+            let film = Film.open("${FILMS}h264.mp4")?
+            let _ = sound_of(film, 1, 10_000_000, mut temps, std.sync.Atomic.new(true))?
+        } catch {
+            Cancelled {} => cancelled = true
+            Unread { why } => std.test.assert_msg(false, why.clone())
+            Failed { why } => std.test.assert_msg(false, why.clone())
+        }
+        assert cancelled
+        temps.remove()
+        only(folder, 0)
+    }
+}

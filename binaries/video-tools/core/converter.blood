@@ -285,6 +285,123 @@ pub fn build_args(s: ConvertSettings, output: str) -> Vec<str> {
     a
 }
 
+/// The endings of the files that a codec can be saved in; the first one is the usual.
+priv fn Codec.endings(c: Codec) -> Vec<str> {
+    match c {
+        .Vp8 | .Vp9 => ["webm", "mkv"]
+        .Av1 => ["mkv", "webm", "mp4"]
+        .Xvid => ["avi", "mkv"]
+        .Gif => ["gif"]
+        .Webp => ["webp"]
+        .Apng => ["apng", "png"]
+        _ => ["mp4", "mkv", "mov", "m4v"]
+    }
+}
+
+/// What is wrong with the name of the output, for the user. It is looked at before anything runs: FFmpeg takes the kind of
+/// the file from the name and may only find out half way that the codec does not fit into it.
+pub fn output_problem(codec: Codec, output: str) -> Option<str> {
+    let ending = file_ext_lower(output)
+    let endings = codec.endings()
+    if endings.contains(ending.clone()) { return .None }
+    let dotted = [".$e" for e in endings]
+    let wanted = std.text.join(dotted, " or ")
+    if ending.is_empty() { return .Some("Give the output file a name that ends in $wanted") }
+    .Some("${codec.display_name()} cannot be saved as .$ending. Use $wanted")
+}
+
+/// Runs FFmpeg into a new file next to the output and renames it when it is whole, so that a cancelled or failed run
+/// leaves an older file of that name as it was.
+pub fn ffmpeg_convert(
+    ff: str,
+    s: ConvertSettings,
+    output: str,
+    seed: u64,
+    stop: std.sync.Atomic<bool>,
+    percent: std.sync.Atomic<u64>,
+) -> ffmpeg.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if output_problem(s.codec, output) is .Some(why) { return .Failed { message: why } }
+    let target = output.clone()
+    if (try std.sys.Fs.stat(output)) is .Ok(found) {
+        if found.kind is .Symlink { target = std.sys.Fs.resolve(output) ?? output.clone() }
+    }
+    let end: u64 = 0
+    for i in 0..target.len() { if target.byte(i) == '/' || target.byte(i) == '\\' { end = i + 1 } }
+    let part = "${target[0..end]}.sharex-$seed.part.${file_ext_lower(output)}"
+    let args = build_args(s, part)
+    let outcome = ffmpeg.run_with_progress(ff, args.view_of(), stop, percent)
+    let problem = ""
+    match move outcome {
+        .Succeeded { last_line } => {
+            try { std.sys.Fs.rename(part, target)? } catch { std.sys.IoError { kind, .. } => problem = "Could not write the video: ${kind}" }
+            if problem.is_empty() { return .Succeeded { last_line: last_line.clone() } }
+        }
+        .Stopped => {
+            std.sys.Fs.remove(part) ?? ()
+            return .Stopped
+        }
+        .Failed { message } => problem = plain_failure(std.text.replace(message, part, output))
+    }
+    std.sys.Fs.remove(part) ?? ()
+    .Failed { message: problem.clone() }
+}
+
+/// FFmpeg's words for a failed run, or our own where it only says that it cannot make sense of the file.
+pub fn plain_failure(message: str) -> str {
+    if message.starts_with("Error opening input") && message.contains("Invalid data found") { return unreadable("") }
+    message.clone()
+}
+
+/// What the converter inside this program makes for a codec. The others are FFmpeg's.
+pub fn Codec.native(c: Codec) -> Option<media.Target> {
+    match c {
+        .X264 => .Some(.H264)
+        .X265 => .Some(.Hevc)
+        .Gif => .Some(.Gif)
+        .Webp => .Some(.Webp)
+        .Apng => .Some(.Apng)
+        _ => .None
+    }
+}
+
+/// Converts inside this program. `.None` means that FFmpeg has to do it; nothing is left behind. An output that is the
+/// input is refused for every codec: FFmpeg notices only the same spelling, and would empty the file under another one.
+pub fn native_convert(
+    s: ConvertSettings,
+    output: str,
+    seed: u64,
+    stop: std.sync.Atomic<bool>,
+    percent: std.sync.Atomic<u64>,
+) -> Option<Result<media.Converted, str>> needs { std.sys.Fs, std.tasks.Tasks } {
+    // An input that cannot be opened is reported by whoever reads it.
+    if media.is_same_file(s.input, output) ?? false { return .Some(.Err("The output is the input file. Choose another name")) }
+    let .Some(target) = s.codec.native() else { return .None }
+    // H.264 and H.265 are written as MP4 here; FFmpeg makes the Matroska file.
+    if file_ext_lower(output) == "mkv" { return .None }
+    let (low, high) = s.codec.quality_range()
+    let bitrate: Option<u64> = if s.use_bitrate && s.codec.can_choose_rate_control() && s.bitrate > 0i32 {
+        .Some(s.bitrate.to_u64() * 1000u64)
+    } else {
+        .None
+    }
+    let wish = media.Wish { target, bitrate, quality: clamp_i32(s.quality, low, high).to_u64() }
+    let made: Option<media.Converted> = .None
+    let cancelled = false
+    let problem = ""
+    try { made = .Some(media.convert(s.input, output, wish, seed, stop, percent)?) } catch {
+        media.Cancelled {} => cancelled = true
+        media.Failed { why } => problem = why.clone()
+        media.Unread { why, closed } => { if closed { problem = cannot_open(why) } }
+    }
+    if cancelled || made is .None && stop.load(std.sync.Ordering.Relaxed) { return .Some(.Err("Conversion cancelled")) }
+    if !problem.is_empty() { return .Some(.Err(problem.clone())) }
+    let .Some(result) = move made else {
+        percent.store(0u64, std.sync.Ordering.Relaxed)
+        return .None
+    }
+    .Some(.Ok(move result))
+}
+
 // --- Video Thumbnailer ---
 
 pub struct ThumbOptions {

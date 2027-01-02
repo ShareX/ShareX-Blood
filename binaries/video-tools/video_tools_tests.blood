@@ -330,3 +330,74 @@ test "a damaged file is told by what is wrong with it, not by FFmpeg" {
         std.test.assert_eq("unknown kind", video_tools.core.unreadable("the video is mpeg4, which is not read here"), video_tools.core.unreadable(""))
     }
 }
+
+test "a damaged file that FFmpeg gives up on is told in plain words" {
+    let raw = "Error opening input files: Invalid data found when processing input"
+    std.test.assert_eq("damaged", video_tools.core.plain_failure(raw), video_tools.core.unreadable(""))
+    std.test.assert_eq("other", video_tools.core.plain_failure("No space left on device"), "No space left on device")
+}
+
+test "the codecs that are converted inside the program are not handed to FFmpeg" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new(false)
+        let percent = std.sync.Atomic.new(0u64)
+        let out = ".blood/video-tools-native.mp4"
+        let settings = video_tools.core.ConvertSettings { input: "fixtures/media/h264.mp4" }
+        let .Some(.Ok(made)) = video_tools.core.native_convert(settings, out, 3u64, stop, percent) else { assert false; return }
+        assert made.width == 64u32 && made.height == 48u32 && made.size > 0u64
+        // VP9 stays with FFmpeg, and so does a film that is not read here.
+        let vp9 = video_tools.core.ConvertSettings { input: "fixtures/media/h264.mp4", codec: .Vp9 }
+        assert video_tools.core.native_convert(vp9, out, 3u64, stop, percent) is .None
+        let wmv = video_tools.core.ConvertSettings { input: "fixtures/media/wmv.wmv" }
+        assert video_tools.core.native_convert(wmv, out, 3u64, stop, percent) is .None
+        // The input is never the output, whoever converts it and however it is written.
+        for codec in video_tools.core.all_codecs() {
+            let onto = video_tools.core.ConvertSettings { input: "fixtures/media/h264.mp4", codec }
+            let .Some(.Err(why)) = video_tools.core.native_convert(onto, "fixtures/../fixtures/media/h264.mp4", 3u64, stop, percent) else { assert false; return }
+            assert why.contains("input file")
+        }
+        let cancelled = video_tools.core.native_convert(settings, out, 3u64, std.sync.Atomic.new(true), percent)
+        assert cancelled is .Some(.Err(_))
+        try { std.sys.Fs.remove(out)? } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "a conversion that waits for FFmpeg can be cancelled before it is downloaded" {
+    let s = video_tools.window.State { busy: true }
+    let job = video_tools.window.WorkAsk.Convert { ff: "", settings: video_tools.core.ConvertSettings {}, out: "a.mp4", seed: 1u64 }
+    video_tools.window.wait_for_ffmpeg(mut s, move job, true)
+    assert !s.busy && !s.want_ffmpeg && s.waiting.is_empty() && s.note == "Conversion cancelled."
+}
+
+test "a file name that does not fit the codec is refused before anything runs" {
+    assert video_tools.core.output_problem(.Vp9, "a.webm") is .None
+    assert video_tools.core.output_problem(.Vp9, "a.MKV") is .None
+    assert video_tools.core.output_problem(.X264, "C:\\films\\a.mp4") is .None
+    assert video_tools.core.output_problem(.Apng, "a.png") is .None
+    assert (video_tools.core.output_problem(.Vp9, "a.mp4") ?? "") == "VP9 cannot be saved as .mp4. Use .webm or .mkv"
+    assert video_tools.core.output_problem(.Gif, "a.mp4") is .Some(_)
+    assert video_tools.core.output_problem(.X264, "a") is .Some(_)
+}
+
+test "a failed or cancelled FFmpeg run leaves the older file and no temporary one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let folder = ".blood/video-tools-replace"
+        let _ = try std.sys.Fs.remove_tree(folder)
+        let out = "$folder/old.webm"
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write(out, std.bytes.of_str("the user's own"))?
+        } catch { std.sys.IoError { .. } => assert false }
+        let settings = video_tools.core.ConvertSettings { input: "fixtures/media/h264.mp4", codec: .Vp9 }
+        let percent = std.sync.Atomic.new(0u64)
+        // A program that is not there, one that fails, and a run that is cancelled.
+        for (program, stopped) in [(".blood/no-such-ffmpeg", false), ("/bin/false", false), ("/bin/false", true)] {
+            // What a run with this seed has half written.
+            try { std.sys.Fs.write("$folder/.sharex-5.part.webm", std.bytes.of_str("half"))? } catch { std.sys.IoError { .. } => assert false }
+            let outcome = video_tools.core.ffmpeg_convert(program, settings, out, 5u64, std.sync.Atomic.new(stopped), percent)
+            assert !(outcome is .Succeeded { .. })
+            std.test.assert_eq(program.clone(), text_of(out), "the user's own")
+            assert (try std.sys.Fs.list(folder)).unwrap_or([]).len() == 1u64
+        }
+    }
+}

@@ -7,7 +7,7 @@ ShareX Blood reads, converts, edits and records through the FFmpeg program today
 - No format or feature disappears without the owner's yes. The owner's decisions so far are listed below.
 - Only `pkg/media` talks to the fork. The other programs use `pkg/media`.
 
-State: 2 January 2027, fork commit `1396841d`. Moved: file information and thumbnails in Video tools, for the files that `contracts/media.md` lists, which also names the types that they refuse. Everything else still uses FFmpeg.
+State: 2 January 2027, fork commit `be064ff0`. Moved: file information and thumbnails in Video tools, and its converter for H.264, H.265, GIF, WebP and APNG, for the files that `contracts/media.md` lists, which also names the types that they refuse. Everything else still uses FFmpeg.
 
 ## What each tool needs
 
@@ -17,13 +17,13 @@ State: 2 January 2027, fork commit `1396841d`. Moved: file information and thumb
 |---|---|---|---|---|
 | Video tools | File information | `mp4`, `mkv`, `hls` (TS) | Ready | No AVI, WMV, FLV or MPEG-PS. GIF through our own `imaging` |
 | Video tools | Thumbnails | `thumbs`, `h264`, `hevc`, `vp9`, `av1` | Ready for H.264 in MP4 | `thumbs` takes H.264 in MP4 and MOV only. The others need our own seek and decode. `av1` does not read WebM |
-| Video tools | H.264 and H.265 | `h264enc`, `hevcenc` | Ready | 8 bit 4:2:0 with even sides (`hevcenc` also 10 bit) |
+| Video tools | H.264 and H.265 | `h264enc`, `hevcenc` | Moved | 8 bit 4:2:0 with even sides (`hevcenc` also 10 bit). H.264 uses the fast encoder; `--final` is not used yet |
 | Video tools | VP9 and AV1 | `vp9enc`, `av1enc` | Ready | `av1enc` has no target bitrate, and its largest picture is about 4096 x 2304 |
 | Video tools | VP8 | none | **Missing** | No encoder. No decoder either, so old VP8 files cannot be read |
 | Video tools | Xvid in AVI | none | **Missing** | No MPEG-4 Part 2 encoder or decoder, no AVI reader or writer |
 | Video tools | NVENC, AMF, Quick Sync | none that fits | **Missing** | `nvidia` has NVENC for one Linux job only |
-| Video tools | GIF, animated WebP | `gif`, `webp` | Ready | Our workspace has a package called `gif` too, so one of them needs another name |
-| Video tools | APNG | `frames` writes PNG | **Small gap** | The animation chunks are missing |
+| Video tools | GIF, animated WebP | `gif`, `webp` | Moved | Our own package is now `gif_file` |
+| Video tools | APNG | `frames` | Moved | |
 | Video tools | AAC, Opus, MP3 sound | `aac`, `opus`, `mp3` | Ready | One or two channels. AAC at 44.1 and 48 kHz only, and HE-AAC is not read |
 | Video tools, Audio Editor | Vorbis sound | `vorbis` reads | **Missing** | No Vorbis encoder |
 | Audio Editor | Reading any sound | `aac`, `mp3`, `opus`, `vorbis`, `flac`, `ac3`, `dts`, `resample` | Ready | No WMA, ALAC or AIFF. No HE-AAC |
@@ -92,7 +92,7 @@ Vorbis, APNG, reading VP8, playing sound, and reading the screen and sound on Wi
 ## Order
 
 1. File information and thumbnails in Video tools, with `pkg/media`.
-2. Converter and GIF.
+2. Converter and GIF. The converter is partly moved: VP9, AV1, graphics card encoders and several input kinds are left.
 3. Audio Editor: reading and export.
 4. Video Editor: preview and export.
 5. Screen Recorder.

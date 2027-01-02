@@ -1,6 +1,6 @@
 # GIF tools contract 1
 
-`gif-tools` holds the two GIF tools of ShareX: the **Animated GIF maker** (pictures in, one animated GIF out) and the **Animated GIF trimmer** (cut, crop and resize an existing GIF). Both live in one Blood Sheet window with two tabs, and both work from the command line and through `--job`. It needs no running ShareX. The GIF format itself is `pkg/gif` (`contracts/gif.md`), pictures come through `pkg/imaging` (`contracts/imaging.md`).
+`gif-tools` holds the two GIF tools of ShareX: the **Animated GIF maker** (pictures in, one animated GIF out) and the **Animated GIF trimmer** (cut, crop and resize an existing GIF). Both live in one Blood Sheet window with two tabs, and both work from the command line and through `--job`. It needs no running ShareX. The GIF format itself is `pkg/gif_file` (`contracts/gif.md`), pictures come through `pkg/imaging` (`contracts/imaging.md`).
 
 Reference: ShareX Canary (`crates/sharex-tools/src/animated_gif_maker.rs`, `animated_gif_trimmer.rs`, `crates/sharex-nsh-app/src/tool_video_gif.rs`) and ShareX-GPUI (`animated_gif_maker_window.rs`, `animated_gif_trimmer_window.rs`, `trimmer_timeline.rs`). Canary wins where they differ.
 

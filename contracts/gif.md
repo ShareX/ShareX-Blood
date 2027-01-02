@@ -1,6 +1,6 @@
 # GIF library contract 1
 
-`pkg/gif` writes animated GIF files with ShareX's own colours, reads the blocks of a GIF without decoding it, and shows its frames as a viewer does.
+`pkg/gif_file` writes animated GIF files with ShareX's own colours, reads the blocks of a GIF without decoding it, and shows its frames as a viewer does.
 
 Reference: ShareX Canary `09326ec4`, `crates/sharex-tools/src/image_converter.rs` (`mod gif`) and `animated_gif_trimmer.rs`.
 
@@ -36,5 +36,5 @@ The files in `fixtures/gif` come from Canary's code. The tests compare whole fil
 
 Two differences:
 
-- **256 colours.** Canary counts the palette in one byte, so a picture without transparency that needs all 256 colours gets an empty search tree, and most of its pixels turn into the first colour. `pkg/gif` maps them properly. The fixtures use Canary's code with that one line corrected.
-- **Size limit.** Canary opens canvases up to 512 MiB, `pkg/gif` up to the 256 MiB of `pkg/imaging`.
+- **256 colours.** Canary counts the palette in one byte, so a picture without transparency that needs all 256 colours gets an empty search tree, and most of its pixels turn into the first colour. `pkg/gif_file` maps them properly. The fixtures use Canary's code with that one line corrected.
+- **Size limit.** Canary opens canvases up to 512 MiB, `pkg/gif_file` up to the 256 MiB of `pkg/imaging`.
